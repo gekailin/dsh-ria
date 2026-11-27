@@ -117,4 +117,55 @@ const lastEvent = host => host.events[host.events.length - 1]
   } finally { cleanup(host) }
 }
 
+// 6. Concurrent startReflectionRun calls (e.g. turn/start + user/message firing
+//    on the same tick) must single-flight and create only ONE ticket.
+{
+  const host = makeHost({ state: { lastCompletedDate: before, forDate: before, attempts: 1 } })
+  try {
+    delete host.startReflectionRun
+    let requestCalls = 0
+    host.tickets = { tickets: () => [], ticket: () => null }
+    host.controller = {
+      state: { setTicketMeta() {}, ticketMeta: () => null },
+      async requestTicket() {
+        requestCalls += 1
+        await new Promise(resolve => setTimeout(resolve, 20))
+        return { ok: true, ticketId: 'ticket_single_flight', status: 'open' }
+      },
+    }
+    const [a, b] = await Promise.all([
+      host.startReflectionRun({ forDate: today, trigger: 'schedule', source: 'reflection-due-turn' }),
+      host.startReflectionRun({ forDate: today, trigger: 'schedule', source: 'reflection-schedule' }),
+    ])
+    assert.equal(requestCalls, 1, 'concurrent startReflectionRun must single-flight')
+    assert.equal(a.runId, 'ticket_single_flight')
+    assert.equal(b.runId, 'ticket_single_flight')
+  } finally { cleanup(host) }
+}
+
+// 7. A failed scheduled startReflectionRun records lastAttemptForDate so
+//    subsequent turns do not spam retries on every Chat message.
+{
+  const host = makeHost({ state: { lastCompletedDate: before, forDate: before, attempts: 1 } })
+  try {
+    delete host.startReflectionRun
+    let requestCalls = 0
+    host.tickets = { tickets: () => [], ticket: () => null }
+    host.controller = {
+      state: { setTicketMeta() {}, ticketMeta: () => null },
+      async requestTicket() {
+        requestCalls += 1
+        return { ok: false, code: 'advisor_unavailable', message: 'advisor down' }
+      },
+    }
+    const first = await host.reflectionDueCheck('turn', at)
+    assert.equal(first.ok, false)
+    assert.equal(requestCalls, 1)
+    const second = await host.reflectionDueCheck('turn', at)
+    assert.equal(second.ok, true)
+    assert.equal(second.skipped, 'attempted_for_date')
+    assert.equal(requestCalls, 1, 'failed scheduled attempt must not re-fire on every turn')
+  } finally { cleanup(host) }
+}
+
 console.log('reflection due gate ok')

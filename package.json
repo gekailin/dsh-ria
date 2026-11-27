@@ -43,6 +43,7 @@
     "lib/turn-end.mjs",
     "lib/outbox.mjs",
     "lib/reflection.mjs",
+    "lib/reflection",
     "lib/reflection-sage-context.mjs",
     "lib/role-context.mjs",
     "lib/memory.mjs",

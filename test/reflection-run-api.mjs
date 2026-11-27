@@ -186,8 +186,12 @@ try {
     { forDate: '2026-11-27', today: '2026-11-27', dueAt: 1000, nowMs: 2000, enabled: true, activeRunId: null },
   )
   assert.equal(idleAfterDue.phase, 'due', 'persisted idle must flip to due once dueAt passes')
-  assert.match(REFLECTION_SCHEDULE_PROMPT, /发起失败或未尝试/)
+  // The reminder must tell Chat to report, never to start the run itself.
+  assert.match(REFLECTION_SCHEDULE_PROMPT, /仅需告知用户/)
+  assert.doesNotMatch(REFLECTION_SCHEDULE_PROMPT, /ria_chat_reflect\(action="run"/)
   assert.doesNotMatch(REFLECTION_SCHEDULE_PROMPT, /已自动尝试发起/)
+  assert.match(REFLECTION_CATCHUP_PROMPT('2026-11-28'), /仅需告知用户/)
+  assert.doesNotMatch(REFLECTION_CATCHUP_PROMPT('2026-11-28'), /ria_chat_reflect\(action="run"/)
 
   // Explicit phase/date/dueAt/attempts stay machine-readable and are the
   // fields the status text is built from. Old fields remain present.

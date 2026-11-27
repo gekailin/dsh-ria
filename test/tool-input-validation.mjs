@@ -50,13 +50,12 @@ try {
   assert.match(unknown.message, /executorId/)
   assert.match(unknown.message, /goal/)
 
-  // 2. The same boundary applies to a deprecated tool alias, under its own
-  //    name, with the matching legacy hint.
-  const aliasUnknown = await fixture.callAs(chat, 'chat_request', { goal: 'alias', workerSeq: 2 })
-  assertShape(aliasUnknown, 'unknown_parameter', 'workerSeq')
-  assert.equal(aliasUnknown.tool, 'chat_request')
-  assert.equal(aliasUnknown.replacement, 'executorSeq')
-  assert.match(aliasUnknown.message, /executorSeq/)
+  // 2. Chat tool aliases were removed on purpose: a stale name is now a missing
+  //    tool (no alias shim, no silent resolution).
+  await assert.rejects(
+    fixture.callAs(chat, 'chat_request', { goal: 'alias', workerSeq: 2 }),
+    /tool not installed for .*: chat_request/,
+  )
 
   // 3. Missing required and type / enum failures are distinct codes.
   const missing = await fixture.callAs(chat, 'ria_chat_request', { acceptance: 'x' })
@@ -158,7 +157,7 @@ try {
     assert.ok(routerInvalid.some(item => item.payload && item.payload.code === code), code)
   }
   const auditedTools = new Set(routerInvalid.map(item => item.payload && item.payload.tool))
-  for (const tool of ['ria_chat_request', 'chat_request', 'ria_ticket_block', 'ria_executor_report', 'ria_sage_read', 'ria_reflect_status', 'ria_session_events']) {
+  for (const tool of ['ria_chat_request', 'ria_ticket_block', 'ria_executor_report', 'ria_sage_read', 'sage_read', 'ria_reflect_status', 'ria_session_events']) {
     assert.ok(auditedTools.has(tool), 'missing audit for ' + tool)
   }
   const auditText = JSON.stringify(routerInvalid)

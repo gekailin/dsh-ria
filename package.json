@@ -29,6 +29,8 @@
     "lib/index.js",
     "lib/client.js",
     "lib/router",
+    "lib/http",
+    "lib/board",
     "lib/core",
     "lib/roles",
     "lib/prompts",

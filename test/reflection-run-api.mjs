@@ -134,7 +134,7 @@ try {
   assert.equal(startedCalls[1].forDate, '2026-11-24')
   assert.equal(startedCalls[1].trigger, 'catchup')
 
-  const source = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../lib/http/router.mjs', import.meta.url), 'utf8')
   const start = source.indexOf("url.pathname.endsWith('/reflection/run')")
   const end = source.indexOf("url.pathname.endsWith('/ensure')", start)
   assert.ok(start >= 0 && end > start, 'reflection/run handler exists')

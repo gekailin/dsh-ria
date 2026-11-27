@@ -37,16 +37,25 @@ try {
   assert.equal(afterIdle.prompt, REFLECTION_SCHEDULE_PROMPT)
   assert.equal(afterIdle.updatedAt, beforeIdle, 'unchanged prompt must not bump updatedAt')
 
-  // A stale prompt is the only case that edits.
+  // A manual edit to the stored entry is a user override: as long as the
+  // reflection settings did not change afterwards, the settings must not
+  // overwrite it.
   await service.schedule.edit({ id: afterIdle.id, action: 'update', patch: { prompt: 'STALE AGAIN' } })
   await new Promise(resolve => setTimeout(resolve, 15))
   const stale = (await service.schedule.list({ limit: 50 })).items.find(item => item.title === TITLE)
-  const updated = await service.ensureReflectionSchedule('test-update')
-  assert.equal(updated.ok, true)
-  assert.equal(updated.unchanged, undefined)
+  const kept = await service.ensureReflectionSchedule('test-user-override')
+  assert.equal(kept.ok, true)
+  assert.equal(kept.skipped, 'user-override')
+  assert.equal((await service.schedule.list({ limit: 50 })).items.find(item => item.title === TITLE).prompt, 'STALE AGAIN')
+
+  // A real settings change makes the settings authoritative again, so the stale
+  // prompt and the timing are both refreshed.
+  const updated = await service.applyReflectionSettings({ time: '23:50' })
+  assert.equal(updated.ok, true, JSON.stringify(updated))
   const fresh = (await service.schedule.list({ limit: 50 })).items.find(item => item.title === TITLE)
   assert.equal(fresh.prompt, REFLECTION_SCHEDULE_PROMPT)
   assert.notEqual(fresh.updatedAt, stale.updatedAt, 'changed prompt must bump updatedAt')
+  assert.match(String(fresh.rrule), /T235000/, 'settings change must rewrite the timing')
 
   console.log('startup schedule ok')
 } finally { fixture.cleanup() }

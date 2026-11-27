@@ -61,18 +61,43 @@ const limitOf = text => [...text].length
   assert.equal(body.includes('ticket_abc'), false, 'the partial token is dropped entirely')
 }
 
-// 7. The Claw/QQ outbound queue applies the same bound before chunking.
+// 7. The outbound queue itself does NOT truncate: an ordinary 2000-character
+//    assistant reply is delivered verbatim (only segmented, never shortened).
 {
   const sent = []
   const outbound = new Outbound({ send: async text => { sent.push(text); return 'ok' }, prefix: '', gapMs: 0 })
-  await outbound.enqueue('长'.repeat(4000), { kind: 'assistant' })
-  assert.equal(sent.length, 1, 'bounded text fits in one chunk')
-  assert.ok(limitOf(sent[0]) <= CHANNEL_NOTICE_MAX_CHARS, 'delivered text respects the budget: ' + limitOf(sent[0]))
-  assert.ok(sent[0].endsWith(HINT), 'the phone copy says it was truncated')
-  assert.equal(sent[0].includes('长'.repeat(600)), false)
+  const reply = ('正常回复内容' + '，细节').repeat(300) // ~2000 chars
+  assert.ok(limitOf(reply) >= 2000)
+  await outbound.enqueue(reply, { kind: 'assistant' })
+  const delivered = sent.join('')
+  assert.equal(limitOf(delivered), limitOf(reply), 'outbound must not shorten an ordinary reply')
+  assert.equal(delivered, reply, 'content is byte-identical')
+  assert.equal(delivered.includes(HINT), false, 'no truncation hint on a normal reply')
 }
 
-// 8. Nothing changes when the message already fits.
+// 8. The only truncating delivery path is the co-managed relay notice: its Claw
+//    copy is bounded, while the same turn's ordinary reply above is not.
+{
+  const { createFixture } = await import('./support/ria-fixture.mjs')
+  const fixture = await createFixture({ stateDefault: true })
+  try {
+    const controller = fixture.service.controller
+    const watch = { watchId: 'watch-bound-trunc', sessionId: 'session-bound-trunc', titleSnapshot: 'Rebuild' }
+    const body = '众源重建的结论：\n' + '细节很多。'.repeat(400) // ~2000 chars
+    await controller.sendWatchRelay(watch, body, { riaTaskTurn: true })
+    const relayed = controller.watchRelayLog.at(-1).text
+    const head = '【协管·Rebuild】\n'
+    assert.ok(relayed.startsWith(head), 'keeps the co-managed heading')
+    const copy = relayed.slice(head.length)
+    assert.ok(limitOf(copy) <= CHANNEL_NOTICE_MAX_CHARS, 'relay copy is bounded: ' + limitOf(copy))
+    assert.ok(copy.endsWith(HINT), 'relay copy carries the truncation hint')
+    assert.ok(limitOf(copy) < limitOf(body), 'the relay copy is shorter than the raw body')
+  } finally {
+    fixture.cleanup()
+  }
+}
+
+// 9. Nothing changes when the message already fits.
 {
   const sent = []
   const outbound = new Outbound({ send: async text => { sent.push(text); return 'ok' }, prefix: '', gapMs: 0 })

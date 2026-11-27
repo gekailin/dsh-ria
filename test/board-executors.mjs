@@ -170,7 +170,7 @@ try {
   // The old title-bar modal became a first-class tab: no overlay/button, but
   // the diagnostics table and its sorting stay.
   assert.match(client, /id: "executors", active: true/)
-  assert.match(client, /executorsPanel\(\)/)
+  assert.match(client, /BoardExecutorsPanel/)
   assert.doesNotMatch(client, /data-ria-board-executors/)
   assert.doesNotMatch(client, /data-ria-executors-overlay/)
   assert.match(client, /data-ria-executors-table/)

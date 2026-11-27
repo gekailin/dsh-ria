@@ -5,9 +5,9 @@ import { noticeText, renderNotice } from '../lib/core/notice.mjs'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // Every user-facing ticket notice must carry the COMPLETE ticket id, because the
-// reader resumes the ticket from the notice alone. The short tail may appear
-// only as a derived display form (formatTicketRef), and chunking must never cut
-// an id in half.
+// reader resumes the ticket from the notice alone. The six-character tail is no
+// longer rendered next to it (it was redundant), and chunking must never cut an
+// id in half.
 
 /** The durable ticket id shape: ticket_<8>_<10 hex>. */
 const FULL_ID = /^ticket_[0-9a-z]{8}_[0-9a-f]{10}$/
@@ -38,10 +38,11 @@ for (const status of ['done', 'blocked', 'failed', 'cancelled']) {
     reason: status === 'blocked' ? '等你确认是否部署' : undefined,
   })
   assert.equal(notice.ticketId, TICKET)
-  assert.equal(notice.ref, '#1cce0e（' + TICKET + '）')
+  assert.equal(notice.ref, TICKET)
   assertCarriesFullId(notice.text, TICKET, status + ' notice')
-  // The short tail is derived, never a separate input.
-  assert.ok(notice.text.startsWith('#1cce0e（' + TICKET + '） ' + status + ' · '))
+  // Only the complete id is rendered: no shortened prefix next to it.
+  assert.ok(notice.text.startsWith(TICKET + ' ' + status + ' · '))
+  assert.equal(notice.text.includes('#' + TICKET.slice(-6)), false, 'the short tail must not be rendered')
 }
 
 // A very long summary must lose summary text, never ticket identity.

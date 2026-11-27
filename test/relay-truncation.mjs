@@ -28,7 +28,7 @@ const noTicket = formatRelayBody(long, 400)
 assert.ok(noTicket.includes('完整内容已记入会话记录'))
 
 const status = formatStatusNotice({ ticketId: 'ticket_abc123', status: 'done', summary: long })
-assert.ok(status.text.startsWith('#abc123（ticket_abc123） done · '))
+assert.ok(status.text.startsWith('ticket_abc123 done · '))
 assert.ok([...status.text].length <= 120)
 assert.equal(status.text.includes('长'.repeat(300)), false)
 
@@ -47,7 +47,7 @@ try {
   assert.ok(relayed.text.includes('完整内容已记入会话记录'))
   assert.equal(relayed.fullBody, long, 'full body remains in relay log/session record')
   const managed = await controller.notifyTicketStatus('ticket_abc123', 'done', long)
-  assert.ok(managed.text.startsWith('#abc123（ticket_abc123） done · '))
+  assert.ok(managed.text.startsWith('ticket_abc123 done · '))
   assert.ok([...managed.text].length <= 120)
   assert.equal(managed.text.includes('长'.repeat(300)), false)
 

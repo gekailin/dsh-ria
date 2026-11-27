@@ -201,6 +201,7 @@ const promptTextOf = (fixture, sessionId) => {
 {
   const source = readFileSync(new URL('../lib/reflection/service-methods.mjs', import.meta.url), 'utf8')
   const controller = readFileSync(new URL('../lib/core/controller.mjs', import.meta.url), 'utf8')
+    + readFileSync(new URL('../lib/core/dispatcher.mjs', import.meta.url), 'utf8')
   assert.equal(controller.split('boundReflectionDispatch(').length - 1, 1, 'controller must call the bound builder exactly once')
   const startBlock = source.slice(source.indexOf('async startReflectionRun'), source.indexOf('async boundReflectionDispatch'))
   assert.ok(startBlock.length > 0)

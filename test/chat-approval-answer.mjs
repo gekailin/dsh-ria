@@ -122,18 +122,56 @@ try {
   assert.equal(notApplicable.code, 'approval_not_applicable')
   controller.pendingApprovals.delete('approval_chat_stale')
 
-  // 8) answer: only a session parked on a question accepts the answer; the text
-  // travels through the same delivery path as forward.
+  // 8a) answer: pendingInput=['question'] WITHOUT a live user-questions/request
+  // handle must NOT fake success via injectUserMessage; it fails honestly.
+  const steeredBefore = fixture.steered.length
+  const noLive = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: 'session-ask', answer: '没有 live 请求的回答' })
+  assert.equal(noLive.ok, false)
+  assert.equal(noLive.code, 'answer_no_live_request')
+  assert.equal(fixture.steered.length, steeredBefore, 'must not silently fall back to injectUserMessage')
+
+  // 8b) answer with a LIVE user-questions/request waterfall: settles the exact
+  // waterfall promise with AskUserQuestionAnswer so ask_user_question resumes
+  // and pendingInput clears.
+  const questionPromise = fixture.emit('user-questions/request', {
+    agent: { id: 'session-ask' },
+    questions: [{ id: 'q_env', question: '先在哪个环境验证？', options: [{ label: '预发环境' }, { label: '生产环境' }] }],
+    signal: new AbortController().signal,
+  }, () => new Promise(() => {}))
+  await settle()
+  assert.ok(controller.liveQuestionSettlerFor('session-ask'), 'noticeQuestion captures live settler')
   const answered = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: 'session-ask', answer: '是的，先在预发环境验证' })
   assert.equal(answered.ok, true, JSON.stringify(answered))
   assert.equal(answered.sessionId, 'session-ask')
+  assert.equal(answered.delivery, 'waterfall')
   assert.match(String(answered.requestId), /^ria_answer_/)
-  const delivered = fixture.steered.map(item => String(item && item.content && item.content[0] ? item.content[0].text : ''))
-  assert.ok(delivered.includes('是的，先在预发环境验证'), 'answer is delivered verbatim: ' + JSON.stringify(delivered))
+  const resolvedAnswer = await questionPromise
+  assert.deepEqual(resolvedAnswer, { answers: [{ id: 'q_env', selected: [], custom: '是的，先在预发环境验证' }] })
+  assert.equal(controller.liveQuestionSettlerFor('session-ask'), null, 'settler is cleaned up after resolution')
+  assert.equal(fixture.steered.length, steeredBefore, 'answer went through waterfall, not injectUserMessage')
   const answerEvents = fixture.service.routerEvents.query({ limit: 200 }).events.filter(item => item.event === 'chat.answer.sent')
   assert.equal(answerEvents.length, 1)
   assert.equal(answerEvents[0].payload.actorSource, 'chat')
+  assert.equal(answerEvents[0].payload.delivery, 'waterfall')
   assert.equal(answerEvents[0].payload.answerDigest, '是的，先在预发环境验证')
+
+  // 8c) exact option label match populates `selected` instead of `custom`, and
+  // also works for a managed Executor whose ticket was parked on the question.
+  const execQuestionPromise = fixture.emit('user-questions/request', {
+    agent: { id: executor },
+    questions: [{ id: 'q_mode', question: '选择模式', options: [{ label: '快速模式' }, { label: '完整模式' }] }],
+    signal: new AbortController().signal,
+  }, () => new Promise(() => {}))
+  await settle()
+  assert.equal(ticketOf(ticketId).status, 'blocked', 'executor question parks ticket as blocked(user)')
+  assert.equal(ticketOf(ticketId).waitingOn, 'user')
+  const execAnswered = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: executor, answer: '快速模式' })
+  assert.equal(execAnswered.ok, true, JSON.stringify(execAnswered))
+  assert.equal(execAnswered.delivery, 'waterfall')
+  const execResolved = await execQuestionPromise
+  assert.deepEqual(execResolved, { answers: [{ id: 'q_mode', selected: ['快速模式'] }] })
+  assert.equal(ticketOf(ticketId).status, 'working', 'answering executor question resumes parked ticket to working')
+  assert.equal(controller.liveQuestionSettlerFor(executor), null)
 
   // 9) no pending question: readable error that lists the current state.
   const notWaiting = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: 'session-busy', answer: '好的' })

@@ -24,6 +24,14 @@ const eventsOf = stateDir => listDailyLogFiles(stateDir, 'router-events.jsonl')
     await fixture.callAs(chat, 'ria_chat_steer', { ticketId: ticket.ticketId, message: 'pending direction' })
     assert.equal(controller.state.pendingInbox(ticket.ticketId, executor).length, 1)
 
+    // Ensure cancel() preserves `this` binding on sessionController (DSH's
+    // real SessionController.cancel() reads `this.commands.cancel(...)`).
+    const origCancel = fixture.ctx.sessionController.cancel
+    fixture.ctx.sessionController.commands = { cancel: req => origCancel(req) }
+    fixture.ctx.sessionController.cancel = function cancel(req) {
+      return this.commands.cancel(req)
+    }
+
     // The guard rejects a non-Chat caller even if it reaches the method.
     const forbidden = await controller.chatStopTicket({ ticketId: ticket.ticketId, reason: 'nope' }, { agent: fixture.agentFor(executor) })
     assert.equal(forbidden.ok, false)

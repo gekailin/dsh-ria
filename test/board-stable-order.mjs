@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 
 const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const start = client.indexOf('    function stableBoardOrder')
-const end = client.indexOf('    function boardLayout', start)
+const end = client.indexOf('    /* board-layout:end */', start)
 assert.ok(start > 0 && end > start, 'stable order helpers are present')
 const helpers = new Function(client.slice(start, end) + '\nreturn { stableBoardOrder, compareBoardProject, compareBoardTopic, compareBoardCard }')()
 const key = (item, field) => item[field]

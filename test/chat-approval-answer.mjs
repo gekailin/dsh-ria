@@ -130,23 +130,64 @@ try {
   assert.equal(noLive.code, 'answer_no_live_request')
   assert.equal(fixture.steered.length, steeredBefore, 'must not silently fall back to injectUserMessage')
 
-  // 8b) answer with a LIVE user-questions/request waterfall: settles the exact
-  // waterfall promise with AskUserQuestionAnswer so ask_user_question resumes
-  // and pendingInput clears.
-  const questionPromise = fixture.emit('user-questions/request', {
+  // 8b) End-to-end verification with a simulated typertGateway downstream:
+  // tracks pendingRemoteEvents (driving sessionController.state().pendingInput)
+  // and Web UI cancel frames via request.signal abort.
+  const pendingRemoteEvents = new Map()
+  const webUiCancelFrames = []
+  const origState = fixture.ctx.sessionController.state
+  fixture.ctx.sessionController.state = async (req, signal) => {
+    const base = await origState(req, signal)
+    const sid = String(req && req.sessionId || '')
+    if (sid !== 'session-ask' && sid !== executor) return base
+    const kinds = new Set()
+    for (const item of pendingRemoteEvents.values()) {
+      if (item.agentId === sid && item.event === 'user-questions/request') kinds.add('question')
+    }
+    return { ...base, pendingInput: [...kinds] }
+  }
+  const simulateGatewayDownstream = (eventId, request) => () => new Promise((_resolve, reject) => {
+    const agentId = String(request.agent.id)
+    pendingRemoteEvents.set(eventId, { eventId, agentId, event: 'user-questions/request' })
+    const finishRemoteEvent = () => {
+      if (!pendingRemoteEvents.has(eventId)) return
+      pendingRemoteEvents.delete(eventId)
+      webUiCancelFrames.push({ type: 'cancel', eventId, agentId })
+      reject(new Error('typert gateway: Remote event was cancelled'))
+    }
+    if (request.signal) {
+      if (request.signal.aborted) finishRemoteEvent()
+      else request.signal.addEventListener('abort', finishRemoteEvent, { once: true })
+    }
+  })
+
+  const upstreamAskAbort = new AbortController()
+  const askRequest = {
     agent: { id: 'session-ask' },
     questions: [{ id: 'q_env', question: '先在哪个环境验证？', options: [{ label: '预发环境' }, { label: '生产环境' }] }],
-    signal: new AbortController().signal,
-  }, () => new Promise(() => {}))
+    signal: upstreamAskAbort.signal,
+  }
+  const questionPromise = fixture.emit('user-questions/request', askRequest, simulateGatewayDownstream('evt-ask-1', askRequest))
   await settle()
   assert.ok(controller.liveQuestionSettlerFor('session-ask'), 'noticeQuestion captures live settler')
+  const stateBefore = await fixture.ctx.sessionController.state({ sessionId: 'session-ask' }, new AbortController().signal)
+  assert.deepEqual(stateBefore.pendingInput, ['question'], 'pendingInput reports question before Chat answers')
+
   const answered = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: 'session-ask', answer: '是的，先在预发环境验证' })
   assert.equal(answered.ok, true, JSON.stringify(answered))
   assert.equal(answered.sessionId, 'session-ask')
   assert.equal(answered.delivery, 'waterfall')
   assert.match(String(answered.requestId), /^ria_answer_/)
+  // Assertion (1): ask_user_question receives the structured answer and resumes.
   const resolvedAnswer = await questionPromise
   assert.deepEqual(resolvedAnswer, { answers: [{ id: 'q_env', selected: [], custom: '是的，先在预发环境验证' }] })
+  assert.equal(upstreamAskAbort.signal.aborted, false, 'upstream caller signal is NOT aborted')
+  assert.equal(askRequest.signal, upstreamAskAbort.signal, 'original request.signal is restored')
+  // Assertion (2): pendingInput becomes empty [].
+  const stateAfter = await fixture.ctx.sessionController.state({ sessionId: 'session-ask' }, new AbortController().signal)
+  assert.deepEqual(stateAfter.pendingInput, [], 'pendingInput clears immediately after ria_chat_answer')
+  // Assertion (3): Web UI card receives the cancel frame so it disappears.
+  assert.deepEqual(webUiCancelFrames, [{ type: 'cancel', eventId: 'evt-ask-1', agentId: 'session-ask' }], 'Web UI card receives cancel frame')
   assert.equal(controller.liveQuestionSettlerFor('session-ask'), null, 'settler is cleaned up after resolution')
   assert.equal(fixture.steered.length, steeredBefore, 'answer went through waterfall, not injectUserMessage')
   const answerEvents = fixture.service.routerEvents.query({ limit: 200 }).events.filter(item => item.event === 'chat.answer.sent')
@@ -157,21 +198,29 @@ try {
 
   // 8c) exact option label match populates `selected` instead of `custom`, and
   // also works for a managed Executor whose ticket was parked on the question.
-  const execQuestionPromise = fixture.emit('user-questions/request', {
+  const execUpstreamAbort = new AbortController()
+  const execAskRequest = {
     agent: { id: executor },
     questions: [{ id: 'q_mode', question: '选择模式', options: [{ label: '快速模式' }, { label: '完整模式' }] }],
-    signal: new AbortController().signal,
-  }, () => new Promise(() => {}))
+    signal: execUpstreamAbort.signal,
+  }
+  const execQuestionPromise = fixture.emit('user-questions/request', execAskRequest, simulateGatewayDownstream('evt-exec-1', execAskRequest))
   await settle()
   assert.equal(ticketOf(ticketId).status, 'blocked', 'executor question parks ticket as blocked(user)')
   assert.equal(ticketOf(ticketId).waitingOn, 'user')
+  const execStateBefore = await fixture.ctx.sessionController.state({ sessionId: executor }, new AbortController().signal)
+  assert.deepEqual(execStateBefore.pendingInput, ['question'])
   const execAnswered = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: executor, answer: '快速模式' })
   assert.equal(execAnswered.ok, true, JSON.stringify(execAnswered))
   assert.equal(execAnswered.delivery, 'waterfall')
   const execResolved = await execQuestionPromise
   assert.deepEqual(execResolved, { answers: [{ id: 'q_mode', selected: ['快速模式'] }] })
+  const execStateAfter = await fixture.ctx.sessionController.state({ sessionId: executor }, new AbortController().signal)
+  assert.deepEqual(execStateAfter.pendingInput, [], 'executor pendingInput clears immediately')
+  assert.ok(webUiCancelFrames.some(frame => frame.eventId === 'evt-exec-1' && frame.agentId === executor), 'executor Web UI card receives cancel frame')
   assert.equal(ticketOf(ticketId).status, 'working', 'answering executor question resumes parked ticket to working')
   assert.equal(controller.liveQuestionSettlerFor(executor), null)
+  fixture.ctx.sessionController.state = origState
 
   // 9) no pending question: readable error that lists the current state.
   const notWaiting = await fixture.callAs(chat, 'ria_chat_answer', { sessionId: 'session-busy', answer: '好的' })

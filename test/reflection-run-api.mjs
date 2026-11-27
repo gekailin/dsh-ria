@@ -161,8 +161,8 @@ try {
   assert.equal(Boolean(dueAgain.queued), false, 'same due run must not create another ticket')
   assert.ok(['active', 'attempted_for_date', 'already_running'].includes(dueAgain.skipped) || dueAgain.already_running, JSON.stringify(dueAgain))
 
-  // Cross-midnight fallback: a missed 23:40 occurrence from yesterday is still
-  // picked up the next morning (e.g. 06:00 Shanghai = 22:00Z previous UTC day).
+  // Before today's scheduled time (e.g. 06:00 Shanghai when scheduled at 23:40),
+  // automatic due-check must NOT backfill yesterday; it waits for today's time.
   writeReflectionState(dir, {
     ...readReflectionState(dir),
     lastCompletedDate: '2026-11-25',
@@ -170,14 +170,14 @@ try {
     attempts: 3,
     activeRunId: null,
     lastAttemptAt: null,
+    lastAttemptForDate: '2026-11-25',
     phase: 'completed',
   })
   const nextMorning = Date.parse('2026-11-27T06:00:00+08:00')
-  const catchupDue = await service.reflectionDueCheck('morning', nextMorning)
-  assert.equal(catchupDue.ok, true)
-  assert.equal(catchupDue.queued, true, JSON.stringify(catchupDue))
-  assert.equal(catchupDue.forDate, '2026-11-26', 'must catch up missed yesterday 23:40 occurrence')
-  assert.equal(readReflectionState(dir).attempts, 1, 'new day resets attempts to 1')
+  const beforeDue = await service.reflectionDueCheck('morning', nextMorning)
+  assert.equal(beforeDue.ok, true)
+  assert.equal(Boolean(beforeDue.queued), false, 'must not backfill yesterday before today due time')
+  assert.equal(beforeDue.skipped, 'not_due_today')
 
   // Persisted phase='idle' for today must still transition to 'due' once now >= dueAt.
   const { deriveReflectionPhase } = await import('../lib/reflection.mjs')

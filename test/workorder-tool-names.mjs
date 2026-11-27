@@ -9,6 +9,7 @@ import { RIA_TOOL_NAME_SET, RIA_TOOL_NAMES, candidateWorkOrderTools } from '../l
 // The catalog must mirror the actual registrations, not a hand-maintained
 // allow-list that drifts from the tool surface.
 const registrationSource = readFileSync(new URL('../lib/tools/registry.mjs', import.meta.url), 'utf8')
+  + readFileSync(new URL('../lib/reflection/service-methods.mjs', import.meta.url), 'utf8')
   + readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
 const registered = new Set([...registrationSource.matchAll(/register\(\s*'([a-z0-9_]+)'/g)].map(match => match[1]))
 for (const name of RIA_TOOL_NAMES) assert.ok(registered.has(name), 'catalog name not registered: ' + name)

@@ -36,6 +36,7 @@ const makeHost = ({ state = {}, start = null } = {}) => {
   return host
 }
 const cleanup = host => rmSync(host.stateDir, { recursive: true, force: true })
+const lastEvent = host => host.events[host.events.length - 1]
 
 // 1. A catch-up for yesterday, executed today, must not block today's run.
 //    This is the exact 06:40 failure: lastAttemptAt fell on today's calendar day.
@@ -56,6 +57,11 @@ const cleanup = host => rmSync(host.stateDir, { recursive: true, force: true })
     assert.equal(result.ok, true, JSON.stringify(result))
     assert.equal(result.skipped, undefined, 'yesterday catch-up must not skip today: ' + JSON.stringify(result))
     assert.deepEqual(host.calls, [today], 'startReflectionRun must be called for today')
+    const event = lastEvent(host)
+    assert.equal(event.event, 'reflection.auto_check')
+    assert.equal(event.payload.result, 'started')
+    assert.equal(event.payload.forDate, today)
+    assert.equal(event.payload.lastAttemptForDate, yesterday)
   } finally { cleanup(host) }
 }
 
@@ -69,15 +75,45 @@ const cleanup = host => rmSync(host.stateDir, { recursive: true, force: true })
     assert.equal(result.ok, true)
     assert.equal(result.skipped, 'attempted_for_date')
     assert.deepEqual(host.calls, [], 'no second automatic run on the same day')
+    const event = lastEvent(host)
+    assert.equal(event.payload.result, 'skipped:attempted_for_date', 'a skip must still be recorded')
+    assert.equal(event.payload.forDate, today)
   } finally { cleanup(host) }
 }
 
-// 3. A completed day still skips.
+// 3. Other early skips are recorded too (no more silent returns).
 {
   const host = makeHost({ state: { lastCompletedDate: today, forDate: today, attempts: 1 } })
   try {
     const result = await host.reflectionDueCheck('turn', at)
     assert.equal(result.skipped, 'completed')
+    const event = lastEvent(host)
+    assert.equal(event.payload.result, 'skipped:completed')
+    assert.equal(event.payload.forDate, today)
+  } finally { cleanup(host) }
+}
+
+// 4. A failed start is recorded as failed, with the code.
+{
+  const host = makeHost({
+    state: { forDate: before, lastAttemptForDate: before, attempts: 1 },
+    start: async () => ({ ok: false, code: 'advisor_unavailable', message: 'no advisor' }),
+  })
+  try {
+    const result = await host.reflectionDueCheck('turn', at)
+    assert.equal(result.ok, false)
+    const event = lastEvent(host)
+    assert.equal(event.payload.result, 'failed')
+    assert.equal(event.payload.code, 'advisor_unavailable')
+  } finally { cleanup(host) }
+}
+
+// 5. The auto check fires for every reason, not only turns.
+{
+  const host = makeHost({ state: { lastCompletedDate: today, forDate: today, attempts: 1 } })
+  try {
+    await host.reflectionDueCheck('startup', at)
+    assert.equal(lastEvent(host).reason, 'startup')
   } finally { cleanup(host) }
 }
 

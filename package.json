@@ -45,6 +45,7 @@
     "lib/grants.mjs",
     "lib/turn-end.mjs",
     "lib/outbox.mjs",
+    "lib/outbox",
     "lib/reflection.mjs",
     "lib/reflection",
     "lib/reflection-sage-context.mjs",

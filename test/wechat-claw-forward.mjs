@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
+import { CHANNEL_NOTICE_MAX_CHARS, CHANNEL_TRUNCATION_HINT } from '../lib/core/notifications.mjs'
 import { Outbound } from '../lib/wechat/outbound.mjs'
 import { WECHAT_ASSISTANT_NOTE_KIND } from '../lib/outbox.mjs'
 import { createFixture } from './support/ria-fixture.mjs'
@@ -67,8 +68,8 @@ function makeClaw({ stateDir, send, sendImage, imageOptions = { inbound: true, o
   }
 }
 
-// A long report is split into several endpoint-safe messages and the tail is
-// never replaced by a truncation note.
+// A long report is bounded at the channel boundary: one endpoint-safe message
+// with a truncation hint, instead of a multi-thousand-character wall.
 {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-ria-claw-forward-'))
   const sent = []
@@ -77,10 +78,11 @@ function makeClaw({ stateDir, send, sendImage, imageOptions = { inbound: true, o
     const text = '报告'.repeat(2500) + '结尾标记'
     claw.forwardAssistant(text, { seq: 2 })
     await waitFor(() => claw.lastAssistantForward && claw.lastAssistantForward.reason === 'delivered', 'long delivery')
-    assert.ok(sent.length >= 2, 'a 5000-character report must be split before sendmessage')
     const joined = sent.join('')
-    assert.ok(joined.includes('结尾标记'), 'the tail must survive chunking')
-    assert.equal(joined.includes('已截断'), false)
+    assert.equal(sent.length, 1, 'the bounded report fits in a single message')
+    assert.ok([...joined].length <= CHANNEL_NOTICE_MAX_CHARS, 'the phone copy respects the channel budget')
+    assert.ok(joined.endsWith(CHANNEL_TRUNCATION_HINT), 'the phone copy says it was truncated')
+    assert.equal(joined.includes('结尾标记'), false, 'the tail is not delivered by design')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

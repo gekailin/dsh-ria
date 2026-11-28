@@ -63,10 +63,10 @@ try {
     const targetPath = result.path
     writeFileSync(targetPath, '# changed\n')
     const ioWrite = (file, value) => {
-      if (file === targetPath) throw Object.assign(new Error('read only'), { code: 'EROFS' })
-      writeFileSync(file, value)
+      if (file.includes('canonical-write-failed')) { writeFileSync(file, value); return }
+      throw Object.assign(new Error('read only'), { code: 'EROFS' })
     }
-    const failed = fixture.service.writeReflectionCanonicalFromTicket(request.ticketId, { summary: 'short' }, { ioWrite })
+    const failed = fixture.service.writeReflectionCanonicalFromTicket(request.ticketId, { summary: 'short' }, { ioWrite, force: true })
     assert.equal(failed.reason, 'write_failed')
     const marker = readFileSync(failed.markerPath, 'utf8')
     assert.match(marker, /EROFS/)

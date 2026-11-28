@@ -79,6 +79,10 @@ const cleanup = host => rmSync(host.stateDir, { recursive: true, force: true })
   assert.equal(diffReflectionSchedule({ prompt: REFLECTION_SCHEDULE_PROMPT, kind: 'rrule', rrule: spec.rrule }, spec).changed, false)
   assert.deepEqual(diffReflectionSchedule({ prompt: REFLECTION_SCHEDULE_PROMPT, kind: 'rrule', rrule: 'old' }, spec).fields, ['timing'])
   assert.deepEqual(diffReflectionSchedule({ prompt: 'old prompt', kind: 'rrule', rrule: spec.rrule }, spec).fields, ['prompt'])
+  // A paused entry with identical rule still needs active:true, without rewriting RRULE/prompt.
+  const paused = { prompt: REFLECTION_SCHEDULE_PROMPT, kind: 'rrule', rrule: spec.rrule, active: false }
+  assert.deepEqual(diffReflectionSchedule(paused, spec).fields, ['active'])
+  assert.equal(decideReflectionScheduleSync({ item: paused, spec, state: { scheduleSyncedAt: nowMs - 1000 }, settingsChangedAt: nowMs }, nowMs).action, 'update')
   // The user edited the entry after both the settings and our last sync.
   assert.equal(decideReflectionScheduleSync({
     item: { prompt: REFLECTION_SCHEDULE_PROMPT, kind: 'rrule', rrule: 'old', updatedAt: new Date(nowMs - 30_000).toISOString() },

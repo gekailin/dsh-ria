@@ -95,6 +95,8 @@ const expireAttempt = (fixture, ticketId) => {
   const { fixture, replies, setReply } = await makeFixture({ running: true })
   try {
     fixture.setRunning(SID, false)
+    // The late settle must bind the turn that triggered the ticket (Batch B).
+    fixture.service.currentRiaTurn = 1
     setReply({ turn: 1, text: '已经处理好了，结论如下。' })
     replies.verdict = JSON.stringify({ verdict: 'done', consistent: true, question: '', reason: '已完成' })
     const calls = []

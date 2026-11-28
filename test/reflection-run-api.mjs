@@ -193,10 +193,12 @@ try {
   assert.equal(due.queued, true, JSON.stringify(due))
   assert.equal(due.forDate, '2026-11-27')
   const persistedDue = readReflectionState(dir)
-  assert.equal(persistedDue.phase, 'running')
+  // phase/dueAt are derived at read time (Batch B): the anchors are durable, the
+  // display state is not persisted, so a stale "running" can never survive.
+  assert.equal(persistedDue.phase, null, 'phase is derived at read time, not persisted')
   assert.equal(persistedDue.forDate, '2026-11-27')
   assert.equal(persistedDue.attempts, 1)
-  assert.ok(Number.isFinite(persistedDue.dueAt))
+  assert.equal(persistedDue.dueAt, null, 'dueAt is no longer persisted')
   const dueAgain = await service.reflectionDueCheck('test', dueAt)
   assert.equal(dueAgain.ok, true)
   assert.equal(Boolean(dueAgain.queued), false, 'same due run must not create another ticket')
@@ -239,10 +241,13 @@ try {
   const dueState = { ...readReflectionState(dir), phase: 'due', forDate: today, dueAt: Date.now() + 60_000, attempts: 0, activeRunId: null, lastCompletedDate: null, lastStatus: null, lastError: null, skipReason: null }
   writeReflectionState(dir, dueState)
   const dueStatus = service.reflectionStatusSummary()
-  assert.equal(dueStatus.phase, 'due')
+  // phase is derived from the schedule + anchors, not from the persisted hint:
+  // before the scheduled time it is idle, after it is due.
+  assert.equal(dueStatus.phase, Date.now() >= dueStatus.dueAt ? 'due' : 'idle')
   assert.equal(dueStatus.forDate, today)
   assert.equal(dueStatus.attempts, 0)
-  assert.match(dueStatus.statusText, /今天 .* 23:40 应跑；当前 due/)
+  assert.ok(dueStatus.statusText.includes('当前 ' + dueStatus.phase))
+  assert.match(dueStatus.statusText, /今天 .* 应跑/)
   assert.equal(dueStatus.lastCompletedDate, null, 'old field remains present')
 
   const runningState = { ...dueState, phase: 'running', attempts: 1, activeRunId: due.runId, lastStatus: 'running' }

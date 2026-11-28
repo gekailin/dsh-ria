@@ -134,6 +134,43 @@ try {
   assert.equal(startedCalls[1].forDate, '2026-11-24')
   assert.equal(startedCalls[1].trigger, 'catchup')
 
+  // Wrapped DSH schedule delivery formats: [SCHEDULE REMINDER BATCH] and [SCHEDULE REMINDER].
+  const batchWrapped = [
+    '[SCHEDULE REMINDER BATCH]',
+    'This is a scheduled message from the user',
+    'reminders_json: ' + JSON.stringify([{
+      schedule_id: 'schedule-9a372701-b103-47c2-a66b-ab7e802f8119',
+      occurrence_at: '2026-11-27T22:40:00.000Z',
+      reminder_prompt: REFLECTION_SCHEDULE_PROMPT,
+    }]),
+  ].join('\n')
+  const triggeredBatch = fakeCtrl.maybeTriggerScheduledReflection({
+    type: 'user/message',
+    time: Date.parse('2026-11-27T22:40:01.000Z'),
+    data: { content: [{ type: 'text', text: batchWrapped }] },
+  })
+  assert.equal(triggeredBatch, true, 'must unwrap [SCHEDULE REMINDER BATCH] reminders_json')
+  assert.equal(startedCalls.length, 3)
+  assert.equal(startedCalls[2].forDate, '2026-11-28')
+  assert.equal(startedCalls[2].trigger, 'schedule')
+
+  const oneShotWrapped = [
+    '[SCHEDULE REMINDER]',
+    'This is a scheduled message from the user',
+    'schedule_id_json: "schedule-oneshot"',
+    'occurrence_at: 2026-11-27T22:40:00.000Z',
+    'reminder_prompt_json: ' + JSON.stringify(REFLECTION_SCHEDULE_PROMPT),
+  ].join('\n')
+  const triggeredOneShot = fakeCtrl.maybeTriggerScheduledReflection({
+    type: 'user/message',
+    time: Date.parse('2026-11-27T22:40:02.000Z'),
+    data: { content: [{ type: 'text', text: oneShotWrapped }] },
+  })
+  assert.equal(triggeredOneShot, true, 'must unwrap [SCHEDULE REMINDER] reminder_prompt_json')
+  assert.equal(startedCalls.length, 4)
+  assert.equal(startedCalls[3].forDate, '2026-11-28')
+  assert.equal(startedCalls[3].trigger, 'schedule')
+
   const source = readFileSync(new URL('../lib/http/router.mjs', import.meta.url), 'utf8')
   const start = source.indexOf("url.pathname.endsWith('/reflection/run')")
   const end = source.indexOf("url.pathname.endsWith('/ensure')", start)

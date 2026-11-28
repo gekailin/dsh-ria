@@ -38,9 +38,10 @@ import { reflectionDate } from '../lib/reflection.mjs'
     fixture.service.store.setSettings({ reflection: { enabled: true, cadence: 'daily', time: '06:40', weekday: 1 } })
     const stateDir = fixture.stateDir
     // A drifted record: activeRunId cleared but phase still "running".
+    const today = reflectionDate(Date.now())
     writeReflectionState(stateDir, {
       phase: 'running', dueAt: Date.now() - 1000,
-      lastStatus: 'done', lastCompletedDate: '2026-11-28', forDate: '2026-11-28',
+      lastStatus: 'done', lastCompletedDate: today, forDate: today,
       activeRunId: null, attempts: 1,
     })
     const raw = JSON.parse(readFileSync(join(stateDir, 'reflections', 'state.json'), 'utf8'))

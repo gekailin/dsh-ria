@@ -38,37 +38,34 @@ const makeHost = ({ state = {}, start = null } = {}) => {
 const cleanup = host => rmSync(host.stateDir, { recursive: true, force: true })
 const lastEvent = host => host.events[host.events.length - 1]
 
-// 1. A catch-up for yesterday, executed today, must not block today's run.
-//    This is the exact 06:40 failure: lastAttemptAt fell on today's calendar day.
+// 1. A run for yesterday whose timestamp landed today must not block today's run.
+//    The gate checks (state.forDate === forDate && attempts > 0), not lastAttemptAt's day.
 {
   const host = makeHost({
-    state: { forDate: yesterday, lastAttemptForDate: yesterday, lastAttemptAt: at },
+    state: { forDate: yesterday, attempts: 1, lastAttemptAt: at },
   })
   try {
-    // Pre-fix predicate, verbatim: it reads the calendar day of lastAttemptAt,
-    // so a catch-up for yesterday that ran today blocks today's run. The new
-    // gate must disagree with it here.
-    const seeded = { forDate: yesterday, attempts: 1, lastAttemptAt: at, lastAttemptForDate: yesterday }
+    const seeded = { forDate: yesterday, attempts: 1, lastAttemptAt: at }
     const legacyAttemptedForDate = (state, forDate) => (state.forDate === forDate && Number(state.attempts) > 0)
       || (state.lastAttemptAt && reflectionDate(state.lastAttemptAt) === forDate)
     assert.equal(legacyAttemptedForDate(seeded, today), true, 'pre-fix gate skipped this case (the 06:40 bug)')
 
     const result = await host.reflectionDueCheck('turn', at)
     assert.equal(result.ok, true, JSON.stringify(result))
-    assert.equal(result.skipped, undefined, 'yesterday catch-up must not skip today: ' + JSON.stringify(result))
+    assert.equal(result.skipped, undefined, 'yesterday attempt must not skip today: ' + JSON.stringify(result))
     assert.deepEqual(host.calls, [today], 'startReflectionRun must be called for today')
     const event = lastEvent(host)
     assert.equal(event.event, 'reflection.auto_check')
     assert.equal(event.payload.result, 'started')
     assert.equal(event.payload.forDate, today)
-    assert.equal(event.payload.lastAttemptForDate, yesterday)
+    assert.equal(event.payload.stateForDate, yesterday)
   } finally { cleanup(host) }
 }
 
 // 2. Same-day retry stays blocked (the guard the fix must not weaken).
 {
   const host = makeHost({
-    state: { forDate: today, lastAttemptForDate: today, lastAttemptAt: at },
+    state: { forDate: today, attempts: 1, lastAttemptAt: at },
   })
   try {
     const result = await host.reflectionDueCheck('turn', at)
@@ -96,7 +93,7 @@ const lastEvent = host => host.events[host.events.length - 1]
 // 4. A failed start is recorded as failed, with the code.
 {
   const host = makeHost({
-    state: { forDate: before, lastAttemptForDate: before, attempts: 1 },
+    state: { forDate: before, attempts: 1 },
     start: async () => ({ ok: false, code: 'advisor_unavailable', message: 'no advisor' }),
   })
   try {
@@ -143,7 +140,7 @@ const lastEvent = host => host.events[host.events.length - 1]
   } finally { cleanup(host) }
 }
 
-// 7. A failed scheduled startReflectionRun records lastAttemptForDate so
+// 7. A failed scheduled startReflectionRun records forDate + attempts so
 //    subsequent turns do not spam retries on every Chat message.
 {
   const host = makeHost({ state: { lastCompletedDate: before, forDate: before, attempts: 1 } })

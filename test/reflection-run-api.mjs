@@ -170,7 +170,6 @@ try {
     attempts: 3,
     activeRunId: null,
     lastAttemptAt: null,
-    lastAttemptForDate: '2026-11-25',
     phase: 'completed',
   })
   const nextMorning = Date.parse('2026-11-27T06:00:00+08:00')

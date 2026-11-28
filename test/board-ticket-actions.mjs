@@ -142,4 +142,37 @@ const spies = controller => {
   } finally { fixture.cleanup() }
 }
 
+// 5. Archived done ticket -> say creates a follow-up ticket without throwing
+//    ReferenceError on exec; archived cancelled ticket is still rejected.
+{
+  const fixture = await createFixture({ stateDefault: true })
+  try {
+    const controller = fixture.service.controller
+    const done = ticketWith(fixture, { status: 'done', resolution: { kind: 'done', summary: 'done', evidence: [] } })
+    const cancelled = ticketWith(fixture, { status: 'cancelled' })
+    const store = fixture.service.store
+    const archivedRows = [store.ticket(done.ticketId), store.ticket(cancelled.ticketId)]
+    store.runtime.archive(archivedRows, Date.now())
+    store.data.tickets = store.data.tickets.filter(t => t.ticketId !== done.ticketId && t.ticketId !== cancelled.ticketId)
+    store.save()
+    assert.equal(fixture.service.store.ticket(done.ticketId), undefined, 'done ticket moved out of active store')
+
+    const spy = spies(controller)
+    try {
+      const rDone = await controller.boardTicketAction({ ticketId: done.ticketId, action: 'say', message: '归档后继续' })
+      assert.equal(rDone.ok, true, JSON.stringify(rDone))
+      assert.equal(rDone.archived, true)
+      assert.equal(rDone.followedTicketId, done.ticketId)
+      assert.equal(spy.calls.request.length, 1)
+      assert.deepEqual(spy.calls.request[0].args.follows, [done.ticketId])
+      assert.equal(spy.calls.request[0].exec.source, 'board')
+
+      const rCancelled = await controller.boardTicketAction({ ticketId: cancelled.ticketId, action: 'say', message: '不该跟随已取消归档单' })
+      assert.equal(rCancelled.ok, false)
+      assert.equal(rCancelled.code, 'cancelled_requires_reopen')
+      assert.equal(spy.calls.request.length, 1)
+    } finally { spy.restore() }
+  } finally { fixture.cleanup() }
+}
+
 console.log('board ticket actions ok')

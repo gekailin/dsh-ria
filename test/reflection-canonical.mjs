@@ -51,6 +51,15 @@ try {
   assert.match(forced.path, /2026-11-20\.r2\.md$/)
   assert.equal(readFileSync(target, 'utf8'), before, 'forced retry publishes r2, never overwrites')
 
+  // Settlement path calls writeReflectionCanonicalFromTicket(ticketId, report)
+  // without passing { force }; it must inherit meta.reflectionForce.
+  writeRetry(retrySource, '# retry report\n\nthird attempt via meta\n')
+  controller.state.setTicketMeta(request.ticketId, { reflectionForce: true })
+  const forcedViaMeta = service.writeReflectionCanonicalFromTicket(request.ticketId, {})
+  assert.equal(forcedViaMeta.reason, 'written')
+  assert.match(forcedViaMeta.path, /2026-11-20\.r3\.md$/)
+  assert.equal(readFileSync(target, 'utf8'), before, 'meta.reflectionForce publishes r3 without overwriting')
+
   // Verify run stats (compressedBytesRead / decompressedBytesRead / durationMs) are applied to front matter when writing canonical from a draft.
   const runDate = '2026-11-21'
   const runReq = await controller.requestTicket({ goal: 'reflect stats', acceptance: 'report' }, { agent: { id: chat } }, { mode: 'reflection' })

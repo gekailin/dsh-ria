@@ -99,9 +99,11 @@ try {
   let disableCalls = 0
   const fakeCtrl = Object.create(Controller.prototype)
   fakeCtrl.log = () => {}
+  const chatNotices = []
+  fakeCtrl.queueChatNotice = notice => chatNotices.push(notice)
   fakeCtrl.service = {
     store: { reflectionSettings: () => ({ enabled: reflectionEnabled }) },
-    startReflectionRun: async opts => { startedCalls.push(opts); return { ok: true, queued: true } },
+    startReflectionRun: async opts => { startedCalls.push(opts); return { ok: true, queued: true, runId: 'ticket_sched_' + startedCalls.length } },
     disableReflectionSchedule: async () => { disableCalls += 1; return { ok: true } },
   }
   const ignored = fakeCtrl.maybeTriggerScheduledReflection({
@@ -170,6 +172,8 @@ try {
   assert.equal(startedCalls.length, 4)
   assert.equal(startedCalls[3].forDate, '2026-11-28')
   assert.equal(startedCalls[3].trigger, 'schedule')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(chatNotices.some(n => n && n.kind === 'reflection' && /已开跑/.test(n.summary)), 'scheduled start notifies Chat')
 
   const source = readFileSync(new URL('../lib/http/router.mjs', import.meta.url), 'utf8')
   const start = source.indexOf("url.pathname.endsWith('/reflection/run')")

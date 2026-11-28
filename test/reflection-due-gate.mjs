@@ -62,27 +62,28 @@ const lastEvent = host => host.events[host.events.length - 1]
   } finally { cleanup(host) }
 }
 
-// 2. Same-day retry stays blocked (the guard the fix must not weaken).
+// 2. When lastCompletedDate is earlier than today, attempts alone does not block
+//    (attempts gate is removed; only DSH schedule + manual triggers run reflection).
 {
   const host = makeHost({
-    state: { forDate: today, attempts: 1, lastAttemptAt: at },
+    state: { lastCompletedDate: before, forDate: today, attempts: 1, lastAttemptAt: at },
   })
   try {
-    const result = await host.reflectionDueCheck('turn', at)
+    const result = await host.reflectionDueCheck('schedule', at)
     assert.equal(result.ok, true)
-    assert.equal(result.skipped, 'attempted_for_date')
-    assert.deepEqual(host.calls, [], 'no second automatic run on the same day')
+    assert.equal(result.skipped, undefined)
+    assert.deepEqual(host.calls, [today])
     const event = lastEvent(host)
-    assert.equal(event.payload.result, 'skipped:attempted_for_date', 'a skip must still be recorded')
+    assert.equal(event.payload.result, 'started')
     assert.equal(event.payload.forDate, today)
   } finally { cleanup(host) }
 }
 
-// 3. Other early skips are recorded too (no more silent returns).
+// 3. Completed today skips with completed.
 {
   const host = makeHost({ state: { lastCompletedDate: today, forDate: today, attempts: 1 } })
   try {
-    const result = await host.reflectionDueCheck('turn', at)
+    const result = await host.reflectionDueCheck('schedule', at)
     assert.equal(result.skipped, 'completed')
     const event = lastEvent(host)
     assert.equal(event.payload.result, 'skipped:completed')
@@ -97,7 +98,7 @@ const lastEvent = host => host.events[host.events.length - 1]
     start: async () => ({ ok: false, code: 'advisor_unavailable', message: 'no advisor' }),
   })
   try {
-    const result = await host.reflectionDueCheck('turn', at)
+    const result = await host.reflectionDueCheck('schedule', at)
     assert.equal(result.ok, false)
     const event = lastEvent(host)
     assert.equal(event.payload.result, 'failed')
@@ -105,17 +106,7 @@ const lastEvent = host => host.events[host.events.length - 1]
   } finally { cleanup(host) }
 }
 
-// 5. The auto check fires for every reason, not only turns.
-{
-  const host = makeHost({ state: { lastCompletedDate: today, forDate: today, attempts: 1 } })
-  try {
-    await host.reflectionDueCheck('startup', at)
-    assert.equal(lastEvent(host).reason, 'startup')
-  } finally { cleanup(host) }
-}
-
-// 6. Concurrent startReflectionRun calls (e.g. turn/start + user/message firing
-//    on the same tick) must single-flight and create only ONE ticket.
+// 5. Concurrent startReflectionRun calls must single-flight and create only ONE ticket.
 {
   const host = makeHost({ state: { lastCompletedDate: before, forDate: before, attempts: 1 } })
   try {
@@ -131,7 +122,7 @@ const lastEvent = host => host.events[host.events.length - 1]
       },
     }
     const [a, b] = await Promise.all([
-      host.startReflectionRun({ forDate: today, trigger: 'schedule', source: 'reflection-due-turn' }),
+      host.startReflectionRun({ forDate: today, trigger: 'schedule', source: 'reflection-schedule' }),
       host.startReflectionRun({ forDate: today, trigger: 'schedule', source: 'reflection-schedule' }),
     ])
     assert.equal(requestCalls, 1, 'concurrent startReflectionRun must single-flight')
@@ -140,28 +131,14 @@ const lastEvent = host => host.events[host.events.length - 1]
   } finally { cleanup(host) }
 }
 
-// 7. A failed scheduled startReflectionRun records forDate + attempts so
-//    subsequent turns do not spam retries on every Chat message.
+// 6. Active run still skips duplicate start.
 {
-  const host = makeHost({ state: { lastCompletedDate: before, forDate: before, attempts: 1 } })
+  const host = makeHost({ state: { lastCompletedDate: before, forDate: today, activeRunId: 'ticket_active' } })
   try {
-    delete host.startReflectionRun
-    let requestCalls = 0
-    host.tickets = { tickets: () => [], ticket: () => null }
-    host.controller = {
-      state: { setTicketMeta() {}, ticketMeta: () => null },
-      async requestTicket() {
-        requestCalls += 1
-        return { ok: false, code: 'advisor_unavailable', message: 'advisor down' }
-      },
-    }
-    const first = await host.reflectionDueCheck('turn', at)
-    assert.equal(first.ok, false)
-    assert.equal(requestCalls, 1)
-    const second = await host.reflectionDueCheck('turn', at)
-    assert.equal(second.ok, true)
-    assert.equal(second.skipped, 'attempted_for_date')
-    assert.equal(requestCalls, 1, 'failed scheduled attempt must not re-fire on every turn')
+    const result = await host.reflectionDueCheck('schedule', at)
+    assert.equal(result.ok, true)
+    assert.equal(result.skipped, 'active')
+    assert.deepEqual(host.calls, [])
   } finally { cleanup(host) }
 }
 

@@ -70,6 +70,20 @@ import { createFixture } from './support/ria-fixture.mjs'
     assert.equal(await controller.finalAssistantTextForTurn(sid, 2), '第二轮的回复')
     assert.equal(await controller.finalAssistantTextForTurn(sid, 1), '第一轮的回复')
     assert.equal(await controller.finalAssistantTextForTurn(sid, 99), '', 'an unknown turn never falls back to the session tail')
+
+    // When turn is null but afterSeq is provided, only prose after the
+    // triggering user/message and before the next user/message is returned.
+    fixture.ctx.sessionController.events = async () => ({
+      records: [
+        { type: 'event', event: { type: 'assistant/message', seq: 10, data: { turn: 1, message: { content: [{ type: 'text', text: '上一轮的无关回复' }] } } } },
+        { type: 'event', event: { type: 'user/message', seq: 20, data: { content: [{ type: 'text', text: '本轮触发消息' }] } } },
+        { type: 'event', event: { type: 'user/message', seq: 30, data: { content: [{ type: 'text', text: '下一轮消息' }] } } },
+        { type: 'event', event: { type: 'assistant/message', seq: 35, data: { turn: 3, message: { content: [{ type: 'text', text: '下一轮回复' }] } } } },
+      ],
+      hasMore: false,
+      cursor: 35,
+    })
+    assert.equal(await controller.finalAssistantTextForTurn(sid, null, { afterSeq: 20 }), '', 'empty turn after seq=20 must not read seq=10 or seq=35')
   } finally { fixture.cleanup() }
 }
 

@@ -95,15 +95,17 @@ const expireAttempt = (fixture, ticketId) => {
   const { fixture, replies, setReply } = await makeFixture({ running: true })
   try {
     fixture.setRunning(SID, false)
-    // The late settle must bind the turn that triggered the ticket (Batch B).
-    fixture.service.currentRiaTurn = 1
+    // Even when Chat's currentRiaTurn is undefined (the normal real-world case
+    // when a user types directly in a co-managed session), the late settle must
+    // bind via the triggering user/message seq and read only that turn's reply.
+    fixture.service.currentRiaTurn = undefined
     setReply({ turn: 1, text: '已经处理好了，结论如下。' })
     replies.verdict = JSON.stringify({ verdict: 'done', consistent: true, question: '', reason: '已完成' })
     const calls = []
     const original = fixture.service.controller.settleCompletedTurnFallback.bind(fixture.service.controller)
-    fixture.service.controller.settleCompletedTurnFallback = async (ticket, sessionId) => {
-      calls.push({ ticketId: ticket.ticketId, sessionId })
-      return await original(ticket, sessionId)
+    fixture.service.controller.settleCompletedTurnFallback = async (ticket, sessionId, turn, opts) => {
+      calls.push({ ticketId: ticket.ticketId, sessionId, turn, opts })
+      return await original(ticket, sessionId, turn, opts)
     }
     observe(fixture, 2)
     await settle(80)
@@ -111,6 +113,7 @@ const expireAttempt = (fixture, ticketId) => {
     assert.equal(calls.length, 1, 'an idle creation settles immediately')
     assert.equal(calls[0].sessionId, SID)
     assert.equal(calls[0].ticketId, ticket.ticketId)
+    assert.equal(calls[0].opts && calls[0].opts.afterSeq, 2, 'late settle scopes by triggering seq')
     assert.equal(fixture.service.store.ticket(ticket.ticketId).status, 'done', 'the ticket must not hang in working')
   } finally {
     fixture.cleanup()

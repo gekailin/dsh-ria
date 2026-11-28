@@ -135,7 +135,7 @@ const eventsFor = (fixture, ticketId) => fixture.service.routerEvents.query({ ti
   } finally { fixture.cleanup() }
 }
 
-// 4) normal JSON -> parsed WorkOrder and maxTokens=8000 passed to the model.
+// 4) normal JSON -> parsed WorkOrder and the default maxTokens passed to the model.
 {
   const fixture = await createFixture({ stateDefault: true, llmReply: JSON.stringify({ action: 'plan', workOrder: { summary: 'normal', steps: ['do it'] } }) })
   try {
@@ -149,7 +149,8 @@ const eventsFor = (fixture, ticketId) => fixture.service.routerEvents.query({ ti
     const planned = eventsFor(fixture, ticket.ticketId).find(item => item.event === 'advisor.plan')
     assert.equal(planned.payload.maxTokens, ADVISOR_MAX_TOKENS)
     assert.equal(planned.payload.finishReason, 'stop')
-    assert.equal(ADVISOR_TIMEOUT_MS, 60_000)
+    // Code default only: settings.advisorTimeoutMs overrides it at call time.
+    assert.equal(ADVISOR_TIMEOUT_MS, 90_000)
   } finally { fixture.cleanup() }
 }
 

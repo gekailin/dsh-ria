@@ -62,6 +62,10 @@ const settle = (ms = 40) => new Promise(resolve => setTimeout(resolve, ms))
       action: 'add', sessionId: sid, cwd: '/work/demo', allowDispatch: false,
     })
     assert.equal(added.ok, true, JSON.stringify(added))
+    // The observed message arrives while that session is running its turn; a
+    // noWorkOrder ticket is created against the running turn (not a dispatch),
+    // so the busy state must look like production here.
+    fixture.setRunning(sid, true)
 
     // 1. Casual chatter -> isTask=false -> no ticket created.
     classifyReply = JSON.stringify({ isTask: false, goal: '', reason: '打招呼' })

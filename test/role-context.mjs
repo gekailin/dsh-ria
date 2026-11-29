@@ -116,6 +116,53 @@ try {
   assert.ok(compactWindow.entries[0].input.prompt.length <= 401)
   assert.ok(compactWindow.entries[0].output.raw.length <= 201)
 
+  // Backward pagination via before + nextBefore cursor and sampling metadata.
+  const pageBase = at + 10_000
+  for (let i = 1; i <= 5; i += 1) {
+    appendRoleContext(root, {
+      at: pageBase + i * 1000,
+      role: 'router',
+      ticketId: 'ticket_page_' + i,
+      phase: 'dispatch',
+      input: { seq: i },
+      output: { selected: 'session-' + i },
+    })
+  }
+  const sinceIso = new Date(pageBase).toISOString()
+  const page1 = readRoleContext(root, { role: 'router', since: sinceIso, limit: 2, maxChars: 20000, now: pageBase + 10_000 })
+  assert.equal(page1.total, 5)
+  assert.equal(page1.returned, 2)
+  assert.equal(page1.dropped, 3)
+  assert.equal(page1.sampled, true)
+  assert.equal(page1.samplingRatio, 0.4)
+  assert.deepEqual(page1.entries.map(item => item.ticketId), ['ticket_page_5', 'ticket_page_4'])
+  assert.equal(page1.nextBefore, page1.entries[1].at)
+
+  const page2 = readRoleContext(root, { role: 'router', since: sinceIso, before: page1.nextBefore, limit: 2, maxChars: 20000, now: pageBase + 10_000 })
+  assert.equal(page2.total, 3)
+  assert.equal(page2.returned, 2)
+  assert.equal(page2.dropped, 1)
+  assert.equal(page2.sampled, true)
+  assert.equal(page2.appliedBefore, page1.nextBefore)
+  assert.deepEqual(page2.entries.map(item => item.ticketId), ['ticket_page_3', 'ticket_page_2'])
+  assert.equal(page2.nextBefore, page2.entries[1].at)
+
+  const page3 = readRoleContext(root, { role: 'router', since: sinceIso, before: page2.nextBefore, limit: 2, maxChars: 20000, now: pageBase + 10_000 })
+  assert.equal(page3.total, 1)
+  assert.equal(page3.returned, 1)
+  assert.equal(page3.dropped, 0)
+  assert.equal(page3.sampled, false)
+  assert.equal(page3.samplingRatio, 1)
+  assert.equal(page3.nextBefore, null)
+  assert.deepEqual(page3.entries.map(item => item.ticketId), ['ticket_page_1'])
+
+  // Same pagination passes through toolReflectReadRoleContext.
+  const toolPage2 = RiaService.prototype.toolReflectReadRoleContext.call(fake, 's', 'r', {
+    role: 'router', since: sinceIso, before: page1.nextBefore, limit: 2,
+  })
+  assert.deepEqual(toolPage2.entries.map(item => item.ticketId), ['ticket_page_3', 'ticket_page_2'])
+  assert.equal(toolPage2.nextBefore, page2.nextBefore)
+
   console.log('role context ok')
 } finally {
   rmSync(root, { recursive: true, force: true })

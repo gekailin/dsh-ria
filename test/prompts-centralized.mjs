@@ -17,6 +17,9 @@ assert.equal(advisor.advisorPrompt(), core.advisorPrompt())
 assert.equal(sage.sagePrompt({ principles: 'p' }), core.sagePrompt({ principles: 'p' }))
 assert.equal(executor.executorPrompt({ executorSeq: 1 }), core.executorPrompt({ executorSeq: 1 }))
 assert.equal(typeof chat.STYLE_PRESET_PROMPTS.concise, 'string')
+// Chat must re-read the ticket before answering status questions: board actions
+// do not push a notice, so dialogue memory can be stale.
+assert.ok(chat.chatPrompt().includes('必须先调用 ria_chat_status'), 'chat prompt requires a fresh ria_chat_status read for status questions')
 assert.equal(advisor.advisorPlanSystemPrompt(), coreAdvisorSystem())
 
 const run = { runId: 'refl-test', forDate: '2026-11-20', windowStart: 1, windowEnd: 2, deadlineAt: 3, executorSessionId: 's', attempt: 1, reportFinal: '/tmp/x' }

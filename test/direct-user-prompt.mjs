@@ -152,7 +152,8 @@ try {
     controller.state.addExecutor(executor, { status: 'idle', currentTicketId: null })
   }
 
-  // waitingOn=user: the user must be able to answer the clarification.
+  // A managed Executor with blocked(waitingOn=user) still rejects direct input:
+  // the user answers through Ria, which resolves the ticket and re-dispatches.
   {
     const ticket = fixture.service.store.addTicket({
       status: 'blocked',
@@ -162,9 +163,12 @@ try {
     })
     const input = [direct('user-waiting')]
     const result = await preStep(executor, input)
-    assert.equal(result.messages, input)
+    assert.deepEqual(result.messages, [])
     assert.equal(fixture.service.store.ticket(ticket.ticketId).status, 'blocked')
     assert.equal(fixture.service.store.ticket(ticket.ticketId).waitingOn, 'user')
+    const event = fixture.service.routerEvents.query({ limit: 100 }).events.filter(item => item.event === 'direct_user.blocked' && item.sessionId === executor).at(-1)
+    assert.equal(event.payload.code, 'executor_rejects_user_input')
+    assert.equal(controller.directUserGuardsSnapshot().sessions[executor]?.role, 'executor')
   }
 
   // Advisor waitingOn=user uses the 'advisor' executor role.

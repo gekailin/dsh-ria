@@ -113,7 +113,7 @@ const makeLayout = new Function(
   'topicTicketTerminal',
   'Date',
   'topicGroupLimit',
-  layoutSource + '\nreturn { topicTicketLayout, topicRecentCompletedFallback, topicCardCompletedInfo }',
+  layoutSource + '\nreturn { topicTicketLayout, topicGraphLayout, topicRecentCompletedFallback, topicCardCompletedInfo }',
 )
 const isTerminal = ticket => ['done', 'cancelled', 'failed'].includes(ticket && ticket.status)
 const testTopicGroupLimit = topic => Number.isSafeInteger(topic && topic.groupLimit) && topic.groupLimit > 0 ? topic.groupLimit : 0
@@ -142,6 +142,42 @@ assert.equal(cardInfo.totalCount, 5)
 assert.equal(cardInfo.recentCount, 4)
 const cardFallback = layout.topicCardCompletedInfo({})
 assert.deepEqual(cardFallback.shown, [], 'missing completed data falls back safely instead of throwing')
+
+// 2D DAG layout for the topic modal: no type grouping; downstream tickets sit
+// above their depends/follows upstream sources with routed arrow edges.
+{
+  const t1 = { ticketId: 't1', status: 'done', createdAt: now - 3 * hour, updatedAt: now - 3 * hour }
+  const t2 = { ticketId: 't2', status: 'working', createdAt: now - 2 * hour, updatedAt: now - 2 * hour, dependsOn: ['t1'] }
+  const t3 = { ticketId: 't3', status: 'open', createdAt: now - 1 * hour, updatedAt: now - 1 * hour, follows: ['t2'] }
+  const graph = layout.topicGraphLayout([t1, t2, t3], [
+    { from: 't1', to: 't2', kind: 'depends' },
+    { from: 't2', to: 't3', kind: 'follows' },
+  ], 860)
+  assert.equal(graph.nodes.length, 3)
+  assert.equal(graph.edges.length, 2)
+  const byId = new Map(graph.nodes.map(n => [n.ticketId, n]))
+  assert.ok(byId.get('t3').y < byId.get('t2').y, 'follows downstream sits above upstream')
+  assert.ok(byId.get('t2').y < byId.get('t1').y, 'depends downstream sits above upstream')
+  assert.ok(graph.edges.some(e => e.kind === 'depends' && e.from === 't1' && e.to === 't2' && e.path.startsWith('M ')))
+  assert.ok(graph.edges.some(e => e.kind === 'follows' && e.from === 't2' && e.to === 't3' && e.path.startsWith('M ')))
+}
+
+// Topic modal "unfinished" filter includes unreviewed (待阅) terminal tickets,
+// and excludes already-reviewed terminal tickets.
+{
+  const filterStart = client.indexOf('    function topicTicketNeedsReview')
+  const filterEnd = client.indexOf('\n    // Filter bubbles', filterStart)
+  assert.ok(filterStart > 0 && filterEnd > filterStart, 'topic filter helpers are present')
+  const filterApi = new Function(
+    'TOPIC_TERMINAL_STATUSES',
+    client.slice(filterStart, filterEnd) + '\nreturn { topicTicketNeedsReview, topicTicketMatchesFilter }',
+  )({ done: true, failed: true, cancelled: true })
+  assert.equal(filterApi.topicTicketMatchesFilter({ status: 'working' }, 'unfinished'), true)
+  assert.equal(filterApi.topicTicketMatchesFilter({ status: 'done', needsReview: true }, 'unfinished'), true, 'unfinished includes unreviewed done')
+  assert.equal(filterApi.topicTicketMatchesFilter({ status: 'failed', needsReview: true }, 'unfinished'), true, 'unfinished includes unreviewed failed')
+  assert.equal(filterApi.topicTicketMatchesFilter({ status: 'done', needsReview: false, reviewedAt: now }, 'unfinished'), false, 'unfinished excludes reviewed done')
+  assert.equal(filterApi.topicTicketMatchesFilter({ status: 'cancelled' }, 'unfinished'), false, 'unfinished excludes cancelled')
+}
 
 console.log('topic recent completed selection ok')
 // The board card and the topic dialog must carry the same completed segment.

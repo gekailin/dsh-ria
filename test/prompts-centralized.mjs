@@ -20,6 +20,10 @@ assert.equal(typeof chat.STYLE_PRESET_PROMPTS.concise, 'string')
 // Chat must re-read the ticket before answering status questions: board actions
 // do not push a notice, so dialogue memory can be stale.
 assert.ok(chat.chatPrompt().includes('必须先调用 ria_chat_status'), 'chat prompt requires a fresh ria_chat_status read for status questions')
+// ria_chat_debug is a debug tool, user-initiated only, announced before use.
+assert.ok(chat.chatPrompt().includes('ria_chat_debug 是调试工具'))
+assert.ok(chat.chatPrompt().includes('只有在用户明确要求时才能调用'))
+assert.ok(chat.chatPrompt().includes('调用前必须告诉用户'))
 assert.equal(advisor.advisorPlanSystemPrompt(), coreAdvisorSystem())
 
 const run = { runId: 'refl-test', forDate: '2026-11-20', windowStart: 1, windowEnd: 2, deadlineAt: 3, executorSessionId: 's', attempt: 1, reportFinal: '/tmp/x' }

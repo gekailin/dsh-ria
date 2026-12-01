@@ -140,14 +140,11 @@ try {
   assert.equal(unarchiveOther.ok, true, JSON.stringify(unarchiveOther))
   assert.deepEqual(unarchived, [other])
 
-  // Compaction goes through the official compaction service and is audited first.
-  const compacted = []
-  fixture.ctx.compaction = { compactNow: async () => { compacted.push(1); return { compactionId: 'cmp_1' } } }
+  // Compaction is isolated in the agent preset group; the debug tool reports
+  // an explicit unsupported result rather than pretending to compact.
   const compaction = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: other, field: 'compaction', confirm: 'user-requested', reason: 'long context' })
-  assert.equal(compaction.ok, true, JSON.stringify(compaction))
-  assert.equal(compaction.effective, 'immediate')
-  assert.match(String(compaction.note), /替换/)
-  assert.equal(compacted.length, 1)
+  assert.equal(compaction.ok, false, JSON.stringify(compaction))
+  assert.equal(compaction.code, 'not_supported')
 
   // Not exposed to other roles at all.
   assert.equal(fixture.visibleTools(fixture.advisorSession).includes('ria_chat_debug'), false)

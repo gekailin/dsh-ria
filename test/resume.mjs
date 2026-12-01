@@ -301,7 +301,7 @@ for (const unavailable of ['archived', 'missing', 'unresolvable']) {
 
     const { ticketId, executorId, advisor } = await planAndDispatch(fixture, chat)
     const granted = await fixture.callAs(chat, 'ria_chat_grant', { action: 'set', ticketId,
-      sandboxMode: 'danger-full-access', approvalPolicy: 'never', reason: 'explicit ticket grant', ttlSeconds: 60 })
+      sandboxMode: 'danger-full-access', approvalPolicy: 'never', reason: 'explicit ticket grant' })
     assert.equal(granted.ok, true, JSON.stringify(granted))
     assert.equal(granted.grant.ticketId, ticketId)
     await fixture.callAs(executorId, 'ria_executor_report', { ticketId, status: 'blocked', summary: 'handoff', question: 'choose executor?' })

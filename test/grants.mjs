@@ -79,14 +79,16 @@ const created = await service.set({
   userConfirmed: true,
 })
 assert.equal(created.status, 'active')
-assert.equal(created.expiresAt - created.createdAt, 30 * 60_000)
+assert.equal(created.expiresAt, null)
+assert.equal(created.kind, 'permanent')
 assert.equal(permissions.sandboxOverride, 'danger-full-access')
 assert.equal(permissions.approvalOverride, 'never')
-
-const expiring = store.grant(created.grantId)
-expiring.expiresAt = Date.now() - 1
+// No TTL: a startup reconcile keeps the escalation.
 await service.reconcile()
-assert.equal(grants.length, 0)
+assert.equal(grants.length, 1)
+assert.equal(permissions.sandboxOverride, 'danger-full-access')
+const createdReset = await service.restore(created.grantId, 'explicit-reset')
+assert.equal(createdReset.restored, true)
 assert.equal(permissions.sandboxOverride, 'workspace-write')
 assert.equal(permissions.approvalOverride, 'ask')
 
@@ -146,7 +148,9 @@ const orphan = await service.set({
 })
 tickets.splice(tickets.findIndex(item => item.ticketId === 'task-2'), 1)
 await service.reconcile()
-assert.equal(grants.length, 0)
+assert.equal(grants.length, 1, 'no TTL: missing ticket does not revoke')
+assert.equal(permissions.sandboxOverride, 'danger-full-access')
+await service.restore(orphan.grantId, 'explicit-reset')
 assert.equal(permissions.sandboxOverride, 'workspace-write')
 
 // A mixed change with a sandbox downgrade and an approval escalation is
@@ -161,14 +165,14 @@ const mixed = await service.set({
   approvalPolicy: 'never',
   userConfirmed: true,
 })
-assert.equal(mixed.kind, 'temporary')
+assert.equal(mixed.kind, 'permanent')
 assert.equal(permissions.sandboxOverride, 'workspace-write')
 assert.equal(permissions.approvalOverride, 'never')
-store.grant(mixed.grantId).expiresAt = Date.now() - 1
 await service.reconcile()
-assert.equal(grants.length, 0)
+assert.equal(grants.length, 1, 'no TTL means no reconcile restore')
 assert.equal(permissions.sandboxOverride, 'workspace-write')
-assert.equal(permissions.approvalOverride, 'ask')
+assert.equal(permissions.approvalOverride, 'never')
+await service.restore(mixed.grantId, 'explicit-reset')
 
 const failing = await service.set({
   sessionId: 'session-w',
@@ -183,12 +187,9 @@ assert.match(store.grant(failing.grantId).lastError, /not found/)
 service.shutdown()
 
 const audit = readFileSync(service.auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
-assert.ok(audit.some(item => item.event === 'grant/restored' && item.trigger === 'expired'))
-assert.ok(audit.some(item => item.event === 'grant/restored' && item.trigger === 'startup'))
-assert.ok(audit.some(item => item.event === 'grant/restored' && item.trigger === 'ticket-done' && item.grantId === orphan.grantId))
+assert.ok(audit.some(item => item.event === 'grant/restored' && item.trigger === 'explicit-reset'))
 assert.ok(audit.some(item => item.event === 'grant/restored' && item.trigger === 'manual-test' && item.skipped.includes('sandboxMode')))
 assert.ok(audit.some(item => item.event === 'grant/restore_failed' && item.trigger === 'manual-test'))
-assert.ok(audit.some(item => item.event === 'grant/restored' && item.grantId === mixed.grantId && item.trigger === 'expired' && item.restored.includes('approvalPolicy') && !item.restored.includes('sandboxMode')))
 
 // Ticket-scoped grants move with an explicitly reassigned executor, without a new TTL.
 {
@@ -211,7 +212,7 @@ assert.ok(audit.some(item => item.event === 'grant/restored' && item.grantId ===
       setPolicy: (agent, value) => { states.get(agent.id).approval = value } },
   } })
   try {
-    const grant = await moving.set({ ticketId: ticket.ticketId, sandboxMode: 'danger-full-access', approvalPolicy: 'never', ttlSeconds: 60, userConfirmed: true })
+    const grant = await moving.set({ ticketId: ticket.ticketId, sandboxMode: 'danger-full-access', approvalPolicy: 'never', userConfirmed: true })
     assert.equal(grant.scopeKey, 'ticket:' + ticket.ticketId)
     assert.equal(grant.sessionId, 'executor-a')
     ticket.executor = 'executor-b'
@@ -227,12 +228,12 @@ assert.ok(audit.some(item => item.event === 'grant/restored' && item.grantId ===
     assert.equal(moving.activeForTicket('other-ticket', 'executor-b').length, 0)
     movingStore.grant(grant.grantId).expiresAt = Date.now() - 1
     await moving.reconcile()
-    assert.equal(records.length, 0)
-    assert.equal(states.get('executor-b').sandbox, 'workspace-write')
-    assert.equal(states.get('executor-b').approval, 'ask')
+    assert.equal(records.length, 1, 'legacy expiresAt is ignored; no auto restore')
+    assert.equal(states.get('executor-b').sandbox, 'danger-full-access')
+    assert.equal(states.get('executor-b').approval, 'never')
+    await moving.restore(grant.grantId, 'explicit-reset')
     const migrationAudit = readFileSync(moving.auditFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
     assert.ok(migrationAudit.some(item => item.event === 'grant/moved' && item.ticketId === ticket.ticketId && item.grantId === grant.grantId))
-    assert.ok(migrationAudit.some(item => item.event === 'grant/restored' && item.ticketId === ticket.ticketId && item.grantId === grant.grantId && item.trigger === 'expired'))
   } finally { moving.shutdown() }
 }
 

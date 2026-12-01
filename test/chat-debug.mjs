@@ -15,12 +15,13 @@ const auditRecords = () => (existsSync(auditFile()) ? readFileSync(auditFile(), 
 const enable = () => fixture.service.store.setSettings({ chatDebugTools: { enabled: true } })
 
 const writes = []
-controller.selectSessionModel = async (sessionId, selection) => { writes.push({ sessionId, selection }); return { ok: true, before: { provider: 'p0', model: 'm0' }, after: selection } }
-controller.executorModelOf = async () => ({ provider: 'p0', model: 'm0', reasoningEffort: 'low' })
+let modelState = { provider: 'p0', model: 'm0', reasoningEffort: 'low' }
+controller.selectSessionModel = async (sessionId, selection) => { writes.push({ sessionId, selection }); modelState = { ...selection }; return { ok: true, before: { provider: 'p0', model: 'm0' }, after: selection } }
+controller.executorModelOf = async () => modelState
 const appends = []
 fixture.ctx.sessionController.resolveAgent = async () => ({ session: { append: (type, data) => appends.push({ type, data }) } })
 let effectiveApproval = 'ask'
-fixture.ctx.sandboxPolicy = { resolve: () => ({ mode: 'workspace-write' }), overrideOf: () => null }
+fixture.ctx.sandboxPolicy = { resolve: () => ({ mode: (appends.filter(item => item.type === 'sandbox/mode').at(-1)?.data.mode) || 'workspace-write' }), overrideOf: () => null }
 fixture.ctx.approval = { effectivePolicy: () => effectiveApproval, overrideOf: () => null, setPolicy: (agent, policy) => { effectiveApproval = policy; appends.push({ type: 'approval/policy', data: { policy } }) } }
 
 try {
@@ -59,24 +60,48 @@ try {
   assert.equal(writes.length, 1)
   assert.equal(writes[0].selection.model, 'm1')
 
-  // D. relaxing a permission without TTL is rejected.
-  const relaxNoTtl = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'approvalPolicy', value: 'never', confirm: 'user-requested', reason: 'debug' })
-  assert.equal(relaxNoTtl.code, 'ttl_required')
-
-  // E. tightening is permanent and needs no TTL.
-  effectiveApproval = 'never'
-  const tighten = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'approvalPolicy', value: 'ask', confirm: 'user-requested', reason: 'tighten' })
-  assert.equal(tighten.ok, true, JSON.stringify(tighten))
-
-  // I. relaxation with TTL is applied and reverted by the sweep.
-  const relax = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'approvalPolicy', value: 'never', confirm: 'user-requested', reason: 'debug window', ttlSeconds: 60 })
+  // D/E. Permission changes are permanent; no TTL is required or recorded.
+  const relax = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'approvalPolicy', value: 'never', confirm: 'user-requested', reason: 'debug window' })
   assert.equal(relax.ok, true, JSON.stringify(relax))
   assert.equal(relax.effective, 'immediate')
-  assert.ok(relax.expiresAt > Date.now())
-  const swept = await controller.chatDebugSweep(relax.expiresAt + 1)
-  assert.equal(swept.restored, 1)
-  assert.equal(effectiveApproval, 'ask', 'expired relaxation restores the old policy')
-  assert.ok(auditRecords().some(record => record.event === 'chat.debug' && record.reason === 'ttl_expired' && record.outcome === 'ok'))
+  assert.equal(relax.expiresAt, undefined, 'no TTL is returned')
+  assert.equal(effectiveApproval, 'never')
+  const tighten = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'approvalPolicy', value: 'ask', confirm: 'user-requested', reason: 'tighten' })
+  assert.equal(tighten.ok, true, JSON.stringify(tighten))
+  assert.equal(effectiveApproval, 'ask')
+
+  // A multi-field model+provider switch is one atomic selection.
+  const multiModel = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', model: 'm9', provider: 'p9', reasoningEffort: 'high', confirm: 'user-requested', reason: 'multi field' })
+  assert.equal(multiModel.ok, true, JSON.stringify(multiModel))
+  assert.equal(writes.at(-1).selection.provider, 'p9')
+  assert.equal(writes.at(-1).selection.model, 'm9')
+  assert.equal(writes.at(-1).selection.reasoningEffort, 'high')
+  modelState = { provider: 'p9', model: 'm9', reasoningEffort: 'high' }
+  const afterMulti = await fixture.callAs(chat, 'ria_chat_debug', { action: 'get', target: 'chat' })
+  assert.equal(afterMulti.config.provider, 'p9')
+  assert.equal(afterMulti.config.model, 'm9')
+  assert.equal(afterMulti.config.reasoningEffort, 'high')
+
+  // Provider and reasoning effort can also be changed alone (current model kept).
+  const providerSet = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'provider', value: 'p10', confirm: 'user-requested', reason: 'provider only' })
+  assert.equal(providerSet.ok, true, JSON.stringify(providerSet))
+  assert.equal(writes.at(-1).selection.provider, 'p10')
+  assert.equal(writes.at(-1).selection.model, 'm9')
+  const reasoningSet = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'reasoningEffort', value: 'low', confirm: 'user-requested', reason: 'effort only' })
+  assert.equal(reasoningSet.ok, true, JSON.stringify(reasoningSet))
+  assert.equal(writes.at(-1).selection.reasoningEffort, 'low')
+  const afterFields = await fixture.callAs(chat, 'ria_chat_debug', { action: 'get', target: 'chat' })
+  assert.equal(afterFields.config.provider, 'p10')
+  assert.equal(afterFields.config.model, 'm9')
+  assert.equal(afterFields.config.reasoningEffort, 'low')
+
+  // Sandbox mode is permanent and readable after the write.
+  const sandboxWrite = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'sandboxMode', value: 'read-only', confirm: 'user-requested', reason: 'tighten sandbox' })
+  assert.equal(sandboxWrite.ok, true, JSON.stringify(sandboxWrite))
+  assert.ok(appends.some(item => item.type === 'sandbox/mode' && item.data.mode === 'read-only'))
+  const afterSandbox = await fixture.callAs(chat, 'ria_chat_debug', { action: 'get', target: 'chat' })
+  assert.equal(afterSandbox.config.sandboxMode, 'read-only')
+
 
   // G. every call is audited with old/new/reason/outcome.
   const records = auditRecords()
@@ -93,7 +118,7 @@ try {
   assert.equal(writes.length, before, 'the model write never ran')
 
   // K. the tool cannot touch its own switch or other settings.
-  const selfEnable = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'chatDebugTools', value: 'true', confirm: 'user-requested', reason: 'x', ttlSeconds: 60 })
+  const selfEnable = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: 'chat', field: 'chatDebugTools', value: 'true', confirm: 'user-requested', reason: 'x' })
   assert.ok(['invalid_field', 'invalid_argument'].includes(selfEnable.code), JSON.stringify(selfEnable))
 
   // Archive: Chat cannot archive itself.
@@ -114,9 +139,6 @@ try {
   const unarchiveOther = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: other, field: 'archived', value: 'false', confirm: 'user-requested', reason: 'wrongly archived' })
   assert.equal(unarchiveOther.ok, true, JSON.stringify(unarchiveOther))
   assert.deepEqual(unarchived, [other])
-  // TTL does not apply to non-permission fields.
-  const archiveTtl = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: other, field: 'archived', value: 'true', confirm: 'user-requested', reason: 'x', ttlSeconds: 60 })
-  assert.equal(archiveTtl.code, 'invalid_ttl')
 
   // Compaction goes through the official compaction service and is audited first.
   const compacted = []

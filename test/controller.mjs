@@ -245,7 +245,6 @@ try {
     sessionId: executor,
     ticketId: created.ticketId,
     sandboxMode: 'read-only',
-    ttlSeconds: 60,
     reason: 'the user asked to test a narrower sandbox',
   })
   assert.equal(granted.ok, true)
@@ -308,14 +307,13 @@ try {
   assert.ok(fixture.prompts.some(prompt => prompt.sessionId === executor
     && prompt.content[0].text.includes('[Manager resume]') && prompt.content[0].text.includes('use Markdown')))
 
-  // A grant bound to a ticket must not outlive it. The next grant is still
-  // active when the Executor reports done, so completion itself must restore it.
+  // Grants are permanent now: ticket completion does not revoke them; only an
+  // explicit reset does.
   const doneGrant = await fixture.callAs(chat, 'ria_chat_grant', {
     action: 'set',
     sessionId: executor,
     ticketId: created.ticketId,
     approvalPolicy: 'never',
-    ttlSeconds: 60,
     reason: 'the user asked to run without approval prompts for this ticket',
   })
   assert.equal(doneGrant.ok, true)
@@ -332,7 +330,8 @@ try {
   assert.equal(closed.resolution.summary, 'summary written')
   assert.ok(fixture.prompts.some(item => item.sessionId === chat && item.content[0].text.includes(created.ticketId + ' done ·')))
   const afterDoneGrants = await fixture.callAs(chat, 'ria_chat_grant', { action: 'list' })
-  assert.deepEqual(afterDoneGrants.grants, [])
+  assert.equal(afterDoneGrants.count, 1, 'ticket done leaves the permanent grant active')
+  await fixture.callAs(chat, 'ria_chat_grant', { action: 'reset', grantId: doneGrant.grant.grantId })
 
   const status = await fixture.callAs(chat, 'ria_chat_status', { ticketId: created.ticketId })
   assert.equal(status.ok, true)

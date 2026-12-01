@@ -31,7 +31,7 @@ executor 要么是 executor 的 sessionId，要么是 `self`：Ria 默认把任�
 不做的部分：
 
 - 不轮询 executor 进度，不维护独立 bridge，不额外占端口；只监听宿主事件与 executor idle。
-- 默认按风险代批 executor 的权限请求：低风险只放行本次调用，高风险只能转给用户或拒绝；只有在用户明确要求时才通过 `ria_chat_grant` 调整会话权限；纯降权永久，任何提权都必须带 TTL 并自动恢复，从不自动放宽。
+- 默认按风险代批 executor 的权限请求：低风险只放行本次调用，高风险只能转给用户或拒绝；只有在用户明确要求时才通过 `ria_chat_grant` 调整会话权限；降权和提权都持续到用户显式 reset；不再有 TTL 或自动恢复，从不自动放宽。
 - 不把 subagent 当 executor；派发目标必须是顶层会话。
 - 不写 transcript；Ria 与 executor 的会话日志仍由 DSH 管理。
 

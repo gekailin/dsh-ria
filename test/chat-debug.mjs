@@ -140,11 +140,12 @@ try {
   assert.equal(unarchiveOther.ok, true, JSON.stringify(unarchiveOther))
   assert.deepEqual(unarchived, [other])
 
-  // Compaction is isolated in the agent preset group; the debug tool reports
-  // an explicit unsupported result rather than pretending to compact.
+  // Compaction goes through the official /compact command registry.
+  const executed = []
+  fixture.ctx.commands = { execute: async (_agent, line) => { executed.push(line); return { commandId: 'cmd_1', result: { kind: 'success', text: 'Compacted 2 history items' } } } }
   const compaction = await fixture.callAs(chat, 'ria_chat_debug', { action: 'set', target: other, field: 'compaction', confirm: 'user-requested', reason: 'long context' })
-  assert.equal(compaction.ok, false, JSON.stringify(compaction))
-  assert.equal(compaction.code, 'not_supported')
+  assert.equal(compaction.ok, true, JSON.stringify(compaction))
+  assert.deepEqual(executed, ['/compact'])
 
   // Not exposed to other roles at all.
   assert.equal(fixture.visibleTools(fixture.advisorSession).includes('ria_chat_debug'), false)

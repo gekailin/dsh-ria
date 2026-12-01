@@ -31,6 +31,18 @@ try {
   assert.equal(memoryRejected.status, 400)
   assert.equal(memoryRejected.body.code, 'invalid_argument')
 
+  // chatDebugTools is a persisted boolean settings field exposed by the Ria settings panel.
+  const debugOn = await call('POST', { chatDebugTools: { enabled: true } })
+  assert.equal(debugOn.status, 200, JSON.stringify(debugOn.body))
+  assert.equal(debugOn.body.chatDebugTools.enabled, true)
+  const debugOnRead = await call('GET')
+  assert.equal(debugOnRead.body.chatDebugTools.enabled, true)
+  const debugOff = await call('POST', { chatDebugTools: { enabled: false } })
+  assert.equal(debugOff.status, 200, JSON.stringify(debugOff.body))
+  assert.equal(debugOff.body.chatDebugTools.enabled, false)
+  const debugOffRead = await call('GET')
+  assert.equal(debugOffRead.body.chatDebugTools.enabled, false)
+
   const after = await call('GET')
   assert.equal(after.status, 200)
   assert.equal(Object.hasOwn(after.body, 'storage'), false)

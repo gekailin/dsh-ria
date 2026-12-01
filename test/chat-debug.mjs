@@ -30,6 +30,12 @@ try {
   assert.equal(disabled.code, 'debug_disabled')
   assert.equal(auditRecords().length, 1)
 
+  // Settings channel read/write: the UI writes this same field and the guard is hot-read.
+  assert.notEqual(fixture.service.store.settings().chatDebugTools && fixture.service.store.settings().chatDebugTools.enabled, true)
+  fixture.service.store.setSettings({ chatDebugTools: { enabled: true } })
+  assert.equal(fixture.service.store.settings().chatDebugTools.enabled, true)
+  fixture.service.store.setSettings({ chatDebugTools: { enabled: false } })
+  assert.equal(fixture.service.store.settings().chatDebugTools.enabled, false)
   enable()
   // L. not visible to the Advisor's tool face.
   assert.equal(fixture.visibleTools(fixture.advisorSession).includes('ria_chat_debug'), false)

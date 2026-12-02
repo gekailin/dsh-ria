@@ -57,6 +57,24 @@
 - **单向嵌套（防死锁）**：
   - 永远只允许 `ticketLock(T)` → `executorLock(E)`，绝不允许反向；`settle` 只持有 `executorLock(E)` 并通过同步原子的 `transitionTicket()` 迁移状态。
 
+## 7. 看板阅读态（待阅 / 已阅）
+
+- **独立于工单状态机**：待阅/已阅仅用于看板阅读追踪，不引入新的 `ticket.status`，不触发状态迁移或通知副作用。
+- **字段与判定**（存 `ticket.meta`）：记录 `reviewedAt` 与 `reviewedRevision`：
+  - 工单处于 `done` 或 `failed` 时，若尚未标记已阅（`reviewedAt == null`）或工单 reopen 再次结案导致版本推进（`reviewedRevision < ticket.revision`），看板显示为 **「待阅」**。
+  - 用户在看板卡片或详情页点击 **「已阅」**，写入 `reviewedAt = now()`、`reviewedRevision = ticket.revision`（支持手动撤回为「待阅」）。
+- **看板呈现**：提供「待阅」计数角标与一键筛选，方便用户集中确认已完成/失败工单的结果。
+
+## 8. 语义后续关联（`follows`）
+
+- **与硬阻塞依赖解耦**：
+  - 现有 `dependsOn` 保持为**调度级硬阻塞依赖**（上游未 `done` 不允许派发）。
+  - 新增独立的语义关联字段 **`follows: string[]`**（最多 5 个，禁止自指），用于表达「本工单是哪些前置工单的后续/延续任务」，**不产生任何调度阻塞**（上游为 `done` / `failed` / `blocked` / `cancelled` 均可关联）。
+- **写入与消费**：
+  - `ria_chat_request` 支持可选传入 `follows`；
+  - 看板详情页双向展示「前置工单（`follows`）」与「后续工单（`followedBy`）」，支持沿任务脉络跳转查线索；
+  - Advisor 规划时自动读取前置工单的 `goal` 与 `resolution.summary` 作为上下文，避免后续任务丢失前因后果。
+
 ## 7. Chat 侧单次审批与会话回答工具
 
 Chat 有两个受限决定入口（**仅 Chat 角色注册**；工具名已登记在 `lib/tools/tool-catalog.mjs`）。它们都不新建状态机、不直改工单，只把决定交给既有路径。

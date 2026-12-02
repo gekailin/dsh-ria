@@ -44,8 +44,23 @@ try {
   assert.equal(asked.body.ok, true)
   assert.equal(asked.body.attachments[0].name, 'hello.txt')
 
+  const ticket = fixture.service.store.addTicket({ goal: 'ticket say target' })
+  const askedTicket = await post('/ask', {
+    source: 'ticket', ticketId: ticket.ticketId, projectTitle: 'say project', topicTitle: 'say dialog topic',
+    text: '帮我跟进这张工单', attachments: [uploaded.body],
+  })
+  assert.equal(askedTicket.status, 200, JSON.stringify(askedTicket.body))
+  assert.equal(askedTicket.body.ok, true)
+  assert.equal(askedTicket.body.ticketId, ticket.ticketId)
+  assert.equal(askedTicket.body.attachments[0].name, 'hello.txt')
+  const ticketPrompt = fixture.prompts[fixture.prompts.length - 1]
+  assert.match(String(ticketPrompt.content[0].text), new RegExp(ticket.ticketId))
+  assert.match(String(ticketPrompt.content[0].text), /帮我跟进这张工单/)
+  assert.match(String(ticketPrompt.content[0].text), /\[附件\] hello\.txt/)
+
   const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   assert.match(client, /function SayDialog\(props\)/)
+  assert.equal(client.includes('allowAttachments: false'), false, 'ticket say must allow attachments like project/topic say')
   assert.match(client, /data-ria-say-dialog/)
   assert.match(client, /data-ria-say-input/)
   assert.match(client, /data-ria-say-attach/)

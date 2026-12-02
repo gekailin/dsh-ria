@@ -96,6 +96,31 @@ assert.equal(sections[0].entries[1].key, 'resolution', 'resolution follows goal 
 assert.ok(sections.find(section => section.id === 'metadata').entries.some(entry => entry.key === 'unknownFutureField'))
 assert.equal(sections.find(section => section.id === 'report').entries.find(entry => entry.key === 'resolution').kind, 'resolution')
 assert.equal(sections.find(section => section.id === 'report').entries.find(entry => entry.key === 'goal').kind, 'markdown')
+
+// Non-done tickets with empty resolution fall back to executor report / lastResult.
+const failedTicket = { ...sample, status: 'failed', resolution: null }
+const failedFromReply = ticketDetailSections(failedTicket, {
+  ticket: failedTicket,
+  reports: [],
+  lastResult: { text: '编译报错：找不到模块 foo', turn: 3, at: 12345 },
+})
+const failedRes = failedFromReply.find(s => s.id === 'report').entries.find(e => e.key === 'resolution').value
+assert.equal(failedRes.summary, '编译报错：找不到模块 foo')
+assert.equal(failedRes.fromExecutorReply, true)
+assert.equal(failedRes.turn, 3)
+
+const blockedTicket = { ...sample, status: 'blocked', resolution: null }
+const blockedFromReport = ticketDetailSections(blockedTicket, {
+  ticket: blockedTicket,
+  reports: [{ status: 'blocked', summary: '需要数据库密码', question: '请提供测试库密码', evidence: ['err: auth failed'], at: 999 }],
+  lastResult: { text: '无关文本', turn: 4 },
+})
+const blockedRes = blockedFromReport.find(s => s.id === 'report').entries.find(e => e.key === 'resolution').value
+assert.match(blockedRes.summary, /需要数据库密码/)
+assert.match(blockedRes.summary, /请提供测试库密码/)
+assert.deepEqual(blockedRes.evidence, ['err: auth failed'])
+assert.equal(blockedRes.fromExecutorReply, true)
+
 assert.doesNotMatch(source, /dangerouslySetInnerHTML/)
 
 console.log('board markdown ok')

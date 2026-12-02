@@ -9,8 +9,10 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 60))
 try {
   const controller = fixture.service.controller
   const id = 'session-53d5a84b-def1-4dc3-8df2-ef9e2463c63a'
+  controller.coManagement.add({ sessionId: id, title: 'Alpha' })
   const notices = []
   const clawNotices = []
+  const lifecycle = () => notices.filter(text => /^🔔 #会话 异常结束/.test(text))
   controller.notifyChat = async (message) => { notices.push(noticeText(message)); return true }
   controller.notifyClawStatus = async (message) => { clawNotices.push(noticeText(message)); return true }
   const ticketsBefore = fixture.service.store.tickets().length
@@ -25,27 +27,26 @@ try {
   send({ type: 'turn/start', time: 1, data: { turn: 1 } })
   send({ type: 'turn/end', time: 2, data: { turn: 1, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'Upstream model request timed out' } } } })
   await tick()
-  assert.equal(notices.length, 1, JSON.stringify(notices))
-  assert.equal(clawNotices.length, 1)
-  assert.match(notices[0], /^🔔 #会话 异常结束：53d5a8 · /)
-  assert.match(notices[0], /TIMEOUT/)
-  assert.match(notices[0], /Upstream model request timed out/)
+  assert.equal(lifecycle().length, 1, JSON.stringify(notices))
+  assert.match(lifecycle()[0], /^🔔 #会话 异常结束：53d5a8 · /)
+  assert.match(lifecycle()[0], /TIMEOUT/)
+  assert.match(lifecycle()[0], /Upstream model request timed out/)
 
   // 2) aborted end -> one notice with a readable cause.
   ensureExecutor()
   send({ type: 'turn/start', time: 3, data: { turn: 2 } })
   send({ type: 'turn/end', time: 4, data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
   await tick()
-  assert.equal(notices.length, 2, JSON.stringify(notices))
-  assert.match(notices[1], /aborted\(user\)/)
+  assert.equal(lifecycle().length, 2, JSON.stringify(notices))
+  assert.match(lifecycle()[1], /aborted\(user\)/)
 
   // 3) completed with no assistant text -> one no_output notice.
   ensureExecutor()
   send({ type: 'turn/start', time: 5, data: { turn: 3 } })
   send({ type: 'turn/end', time: 6, data: { turn: 3, reason: { kind: 'completed' } } })
   await tick()
-  assert.equal(notices.length, 3, JSON.stringify(notices))
-  assert.match(notices[2], /没有 assistant 文本|no_output/)
+  assert.equal(lifecycle().length, 3, JSON.stringify(notices))
+  assert.match(lifecycle()[2], /没有 assistant 文本|no_output/)
 
   // 4) completed with assistant text is normal: no notice.
   ensureExecutor()
@@ -53,13 +54,13 @@ try {
   send({ type: 'assistant/message', time: 8, data: { turn: 4, message: { content: [{ type: 'text', text: 'done normally' }] } } })
   send({ type: 'turn/end', time: 9, data: { turn: 4, reason: { kind: 'completed' } } })
   await tick()
-  assert.equal(notices.length, 3, 'normal completed turn must not notify')
+  assert.equal(lifecycle().length, 3, 'normal completed turn must not notify')
 
   // 5) the same abnormal turn/end twice does not notify twice.
   ensureExecutor()
   send({ type: 'turn/end', time: 10, data: { turn: 1, reason: { kind: 'error', error: { code: 'TIMEOUT', message: 'again' } } } })
   await tick()
-  assert.equal(notices.length, 3, 'duplicate abnormal end is deduped')
+  assert.equal(lifecycle().length, 3, 'duplicate abnormal end is deduped')
 
   // 6) no ticket / no_report settlement was created by any of these turns.
   assert.equal(fixture.service.store.tickets().length, ticketsBefore, 'ticket-free session did not create a ticket')

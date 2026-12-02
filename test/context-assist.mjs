@@ -16,10 +16,14 @@ import { createFixture } from './support/ria-fixture.mjs'
     controller.state.addExecutor(ex, { status: 'working', currentTicketId: ticket.ticketId })
     fixture.setRunning(ex, true)
 
-    // 1. Default setting is false.
+    // 1. Default setting is false, and Chat system prompt explicitly marks it disabled.
     assert.equal(store.settings().contextAssist, false, 'contextAssist defaults to false')
+    const chatAgent = fixture.agentFor(chat)
+    const disabledPrompt = fixture.assembleSystemPrompt(chat, { scope: chatAgent })
+    assert.match(disabledPrompt, /^\[主动上下文补全\] 已关闭/m)
+    assert.doesNotMatch(disabledPrompt, /^\[主动上下文补全\] 已开启/m)
 
-    // 2. kind='assist' is rejected while disabled; normal steer still works.
+    // 2. kind='assist' is rejected while disabled (with explicit anti-workaround message); normal steer still works.
     const blocked = await fixture.callAs(chat, 'ria_chat_steer', {
       ticketId: ticket.ticketId,
       kind: 'assist',
@@ -27,6 +31,7 @@ import { createFixture } from './support/ria-fixture.mjs'
     })
     assert.equal(blocked.ok, false)
     assert.equal(blocked.code, 'context_assist_disabled')
+    assert.match(blocked.message, /ria_chat_forward/)
     assert.equal(controller.state.pendingInbox(ticket.ticketId, ex).length, 0)
 
     const normal = await fixture.callAs(chat, 'ria_chat_steer', {
@@ -35,9 +40,17 @@ import { createFixture } from './support/ria-fixture.mjs'
     })
     assert.equal(normal.ok, true, JSON.stringify(normal))
 
-    // 3. Enable via settings API and persist.
+    // 3. Enable via settings API and persist; Chat system prompt flips to enabled dynamically.
     store.setSettings({ contextAssist: true })
     assert.equal(store.settings().contextAssist, true)
+    const enabledPrompt = fixture.assembleSystemPrompt(chat, { scope: chatAgent })
+    assert.match(enabledPrompt, /^\[主动上下文补全\] 已开启/m)
+    assert.doesNotMatch(enabledPrompt, /^\[主动上下文补全\] 已关闭/m)
+
+    // 4. Tool description for ria_chat_forward explicitly forbids bypassing context_assist_disabled.
+    const forwardTool = fixture.agentTools.get(chat).get('ria_chat_forward')
+    assert.ok(forwardTool, 'ria_chat_forward registered')
+    assert.match(forwardTool.description, /context_assist_disabled/)
 
     // 4. kind='assist' succeeds, wraps optional-reference prefix, and logs steer.assist_sent.
     const assisted = await fixture.callAs(chat, 'ria_chat_steer', {

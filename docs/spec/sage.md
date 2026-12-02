@@ -5,7 +5,7 @@
 ## 1. 角色定位与边界
 
 - **慢脑、全局唯一**：与负责实时响应与编排的快脑（Chat / Router / Advisor）分工，Sage 专注长期记忆沉淀、冲突裁决与结构治理。
-- **认知库唯一写者**：SQLite 认知表（`cognition_entries`、`cognition_projects`、`cognition_proposals`）仅允许 Sage 写入与裁决。
+- **认知库唯一写者**：SQLite 认知操作日志与投影表（`cognition_ops`、`cognition_entries`、`cognition_projects`、`cognition_proposals`）及项目背景文档（`stateDir/projects/<projectId>/*.md`）仅允许 Sage 写入与裁决；这些写入由 Sage 的专用工具直连认知存储（项目背景文档亦由工具落盘），不依赖文件系统写权限（见 §2「权限：可只读运行」）。
 - **明确边界（不做什么）**：
   - 不直接面向用户对话（用户在 DSH 界面直连 Sage 时仅返回固定提示，引导通过 Ria 交互）；
   - 不改业务代码、不持有 shell/文件写入/subagent 工具；
@@ -14,10 +14,17 @@
 ## 2. 工具面（5 个专用工具）
 
 1. **`ria_sage_read`**：只读查询认知库概况（`summary`）、条目检索（`entries` / `entry`）、项目档案（`projects`）与待裁决提案箱（`inbox`）。
-2. **`ria_sage_write`**：新增/更新认知条目（`upsert_entry`）、变更条目状态（`set_status`：`active` / `disputed` / `retired`，退役填 `supersededBy`，争议必填 `disputeReason`）、维护项目档案（`upsert_project`）。
+2. **`ria_sage_write`**：通过追加 `cognition_ops` 并同步更新终态投影来新增/更新认知条目（`upsert_entry`）、变更状态（`set_status`：`active` / `disputed` / `retired` / `blacklist` / `restore`，争议必填 `disputeReason`，退役填 `supersededBy`）、刷新 `verified_at`、维护项目档案（`upsert_project`）及读写项目背景文档（`upsert_project_doc` / `delete_project_doc`）。
 3. **`ria_sage_decide`**：对 `pending` 提案做正式裁决（`accepted` / `rejected` / `deferred` / `merged`），`rationale` 必填且须包含证据指针。
 4. **`ria_sage_request`**：当认知条目疑似与现行代码、环境或会话事实冲突且自身无法确认时，向 Router 发起 `mode=reflection`（只读核查）或 `mode=work` 调研请求（携带 `workspace`、`relatedEntryIds`、`relatedProposalId`）；完成后自动以 `[Sage 核查回执]` 回传。
 5. **`ria_sage_topic`**：主题园丁，仅整理两级 Project/Topic 结构（`list` / `update` / `merge` / `archive`）；不改工单状态，且拒绝归档仍有未完成工单的主题（`topic_unfinished`）。
+
+### 权限：可只读运行
+
+Sage 可以运行在 `read-only` sandbox 下，不需要 `workspace-write` 或 `danger-full-access`：它不通过文件系统修改任何东西。
+
+- **写 cognition 的能力由工具提供**：`ria_sage_write`、`ria_sage_decide`、`ria_sage_request` 等工具直接操作 cognition 存储（SQLite 的 `cognition_ops` / `cognition_entries` / `cognition_projects` / `cognition_proposals`；项目背景文档也由 `ria_sage_write` 的工具路径落盘），不经过文件系统写工具，因此与 sandbox 权限无关。
+- **推论**：把 Sage 提权到 `workspace-write` 不会让它「更能写认知」，只会扩大它能触达的文件范围，属不必要的风险敞口。审查 Sage 权限时应以此为准。
 
 ## 3. 提案裁决规范
 
@@ -36,7 +43,10 @@
 - **主观偏好冲突升级用户**：涉及用户主观意图或偏好分叉（无法靠代码事实判定）时，标为 `disputed` 并写明待确认问题，交由反思/Chat 升级给用户拍板。
 - **绝不新旧并存**：规则演进时要么原地更新，要么将旧条目 `set_status(retired, supersededBy=新id)`。
 
-## 5. 主题治理与项目档案维护
+## 5. 主题治理与项目背景维护
 
 - **防主题碎片化**：合并同项目下的重复/过碎主题（单项目活跃主题控制在合理规模），归档已全部完结的历史主题。
-- **保持项目档案鲜活**：根据活跃主题与已沉淀条目，持续维护 `cognition_projects` 的 `workspaces` 与 `overview`，为 Chat 识别项目工作区、Advisor 生成 WorkOrder 提供准确上下文。
+- **保持项目档案与背景文档鲜活**：
+  - 持续维护 `cognition_projects` 的 `workspaces` 与 `overview`，为 Chat 识别项目工作区、Advisor 生成 WorkOrder 提供准确上下文；
+  - 维护 `stateDir/projects/<projectId>/*.md` 项目背景文档（冷启动只读调研建档，按主题原地更新、不堆碎文件），并在收到过时反馈时及时刷新；写盘由 `ria_sage_write` 的 `upsert_project_doc` / `delete_project_doc` 完成，Sage 自身不需要文件写权限。
+- **唤醒捎带整理（Tidy）**：每次被唤醒时顺带核对少量最久未复核条目与卫生告警，优先以指针式 `merge` / `retire` / `verify` 收敛，不随意改写既定条目正文，尊重用户黑名单与受保护条目。

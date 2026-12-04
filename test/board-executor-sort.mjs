@@ -123,4 +123,14 @@ assert.equal(source.includes('暂无自动标签'), true)
 assert.equal(source.includes('记录轮次'), true)
 assert.equal(source.includes('距今轮次'), true)
 assert.equal(source.includes('data-ria-executor-autotags-tooltip'), true)
+// The autoTags hover handler must call a method the popover hook really
+// returns: a refactor once called showAt() before the hook defined it, which
+// threw on every hover and left the tooltip invisible.
+const hookStart = source.indexOf('function useHoverPopover(')
+const hookEnd = source.indexOf('function useCopyToast(')
+assert.ok(hookStart >= 0 && hookEnd > hookStart, 'popover hook markers')
+const hookBlock = source.slice(hookStart, hookEnd)
+assert.equal(hookBlock.includes('function showAt('), true, 'useHoverPopover defines showAt')
+assert.match(hookBlock, /return \{[^}]*showAt: showAt/, 'useHoverPopover returns showAt')
+assert.equal(source.includes('executorTagTipPopover.showAt('), true, 'autoTags hover uses the popover showAt')
 console.log('board executor sort ok')

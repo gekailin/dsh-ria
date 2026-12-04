@@ -57,17 +57,19 @@ try {
   assert.ok(suppressed.some(item => item.payload && item.payload.kind === 'approval'))
   assert.ok(suppressed.some(item => item.payload && item.payload.kind === 'question'))
 
-  // Role sessions are silent and do not create suppressed events.
+  // Role sessions are silent: no chat notice, but their asks are traced as
+  // notice.suppressed just like any other unwatched session.
   const advisor = await fixture.advisorSession()
   const executor = (await fixture.service.controller.ensureExecutor('global')).sessionId
-  for (const id of [chat, advisor, executor]) {
+  const roleIds = [chat, advisor, executor]
+  for (const id of roleIds) {
     const beforeNotice = notices().length
-    const beforeEvent = events().length
     await fixture.emit('user-questions/request', question(id, 'role-q'), async () => ({ answers: [] }))
     await settle()
     assert.equal(notices().length, beforeNotice)
-    assert.equal(events().length, beforeEvent)
   }
+  const roleSuppressed = events().filter(item => item.event === 'notice.suppressed' && item.payload && item.payload.kind === 'question' && roleIds.includes(item.sessionId))
+  assert.equal(roleSuppressed.length, roleIds.length, 'role asks are traced once each')
 
   console.log('state blocked notices ok')
 } finally {

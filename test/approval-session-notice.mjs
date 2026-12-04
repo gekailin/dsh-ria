@@ -56,17 +56,31 @@ const base = (overrides = {}) => {
   assert.equal(ctx.queued[0], '🔔 #session-co 等待审批：bash（need access） · 受影响：executor session session-co')
 }
 
-// 1c) An internal Advisor session keeps the session-level notice.
+// 1c) An internal Advisor session is not co-managed: silent.
 {
   const ctx = base()
   await Controller.prototype.noticeApproval.call(ctx, { agent: { id: 'session-advisor' }, toolName: 'write', callId: 'call-advisor', reason: 'need scope' }, async () => 'rejected')
-  assert.equal(ctx.queued.length, 1)
-  assert.ok(ctx.queued[0].includes('#session-advisor 等待审批：write'))
+  assert.equal(ctx.queued.length, 0, 'unwatched internal role must be silent')
+}
+
+// 1d) A removed/inactive co-managed executor with no ticket is silent.
+{
+  const ctx = base({
+    roleFor: () => 'executor',
+    coManagement: { active: () => null, watch: () => ({ status: 'inactive' }) },
+    evaluateApprovalRisk: () => ({ decision: 'ask', ticketId: null, risk: { level: 'high' }, key: 'k' }),
+    auditApprovalRisk: () => {},
+    pendingApprovalFor: () => null,
+    createApprovalSettler: () => ({ settled: false, promise: new Promise(() => {}) }),
+    closeApprovalSettler: () => {},
+  })
+  await Controller.prototype.noticeApproval.call(ctx, { agent: { id: 'session-inactive' }, toolName: 'bash', callId: 'call-i', reason: 'need access' }, async () => 'rejected')
+  assert.equal(ctx.queued.length, 0, 'inactive co-managed executor must be silent')
 }
 
 // 2) There is no timeout reminder and no pending timer after the first notice.
 {
-  const ctx = base()
+  const ctx = base({ coManagement: { active: () => ({ sessionId: 'session-advisor' }) } })
   Controller.prototype.notifySessionApproval.call(ctx, 'session-advisor', { toolName: 'Bash', reason: 'need access', callId: 'call-2' })
   assert.equal(ctx.queued.length, 1)
   assert.equal(Controller.prototype.notifySessionApproval.call(ctx, 'session-advisor', { toolName: 'Bash', reason: 'need access', callId: 'call-2' }), false)
@@ -93,6 +107,9 @@ const base = (overrides = {}) => {
   assert.equal(outcome, 'rejected')
   assert.equal(ctx.queued.length, 0, 'ticket path must not duplicate the generic notice')
 }
+
+assert.equal(Controller.prototype.ticketNoticeAllowed.call({ coManagement: { watch: () => ({ status: 'inactive' }) } }, { executor: 'session-inactive' }), false)
+assert.equal(Controller.prototype.ticketNoticeAllowed.call({ coManagement: { watch: () => ({ status: 'active' }) } }, { executor: 'session-active' }), true)
 
 assert.match(chatPrompt(), /收到审批通知/)
 assert.ok(chatPrompt().includes('批准 / 拒绝 / 稍后处理'))

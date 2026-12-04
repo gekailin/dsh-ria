@@ -8,6 +8,7 @@ const fixture = await createFixture({
   extraSessions: [
     { sessionId: 'session-unwatched', running: false, blank: false, updatedAt: 5, cwd: '/tmp', projections: { values: { title: 'Unwatched' } } },
     { sessionId: 'session-watched', running: false, blank: false, updatedAt: 6, cwd: '/tmp', projections: { values: { title: 'Watched' } } },
+    { sessionId: 'session-inactive', running: false, blank: false, updatedAt: 7, cwd: '/tmp', projections: { values: { title: 'Inactive' } } },
   ],
 })
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
@@ -44,6 +45,25 @@ try {
   assert.equal(aEvents.length, 1, JSON.stringify(events()))
   assert.equal(aEvents[0].reason, 'unwatched')
 
+  // An explicitly removed (inactive) registration: approval and ask are silent.
+  controller.coManagement.add({ sessionId: 'session-inactive', title: 'Inactive' })
+  controller.coManagement.remove({ sessionId: 'session-inactive' })
+  before = notices().length
+  await fixture.emit(
+    'approval/request',
+    { agent: { id: 'session-inactive' }, toolName: 'bash', callId: 'inactive-approval', reason: 'inactive', signal: new AbortController().signal },
+    async () => 'rejected',
+  )
+  await fixture.emit(
+    'user-questions/request',
+    { agent: { id: 'session-inactive' }, questions: [{ id: 'q-inactive', question: 'inactive question?' }], signal: new AbortController().signal },
+    async () => ({ answers: [] }),
+  )
+  await settle()
+  assert.equal(notices().length, before, 'inactive co-managed session must not notify approval or ask')
+  assert.equal(suppressed('approval').filter(item => item.sessionId === 'session-inactive').length, 1)
+  assert.equal(suppressed('question').filter(item => item.sessionId === 'session-inactive').length, 1)
+
   // Watched session: only the co-management notice, never the generic one.
   controller.coManagement.add({ sessionId: 'session-watched', title: 'Watched' })
   before = notices().length
@@ -72,7 +92,7 @@ try {
   assert.equal(approvalNotices.filter(text => text.includes('需要你决定的提权')).length, 0)
   assert.equal(suppressed('approval').some(item => item.sessionId === 'session-watched'), false)
 
-  // Role sessions remain silent with no suppressed event.
+  // Role sessions remain silent and are traced as suppressed.
   const advisor = await fixture.advisorSession()
   const executor = (await controller.ensureExecutor('global')).sessionId
   for (const id of [chat, advisor, executor]) {
@@ -85,7 +105,7 @@ try {
     )
     await settle()
     assert.equal(notices().length, before)
-    assert.equal(events().length, beforeEvents)
+    assert.equal(events().length, beforeEvents + 1, 'role sessions are suppressed with a diagnostic event')
   }
 
   console.log('state notice scope ok')

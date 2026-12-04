@@ -28,6 +28,9 @@ try {
   assert.match(written, /artifacts\/report\.md/)
 
   const service = fixture.service
+  const status = service.reflectionRunSummary({ forDate, reportFinal: join(fixture.stateDir, 'reflections', 'runs', 'missing', 'report.final.md'), status: 'completed' })
+  assert.equal(status.reportPath, target, 'status falls back to the canonical report when report.final.md is absent')
+  assert.ok(existsSync(status.reportPath))
   const same = service.writeReflectionCanonicalFromTicket(request.ticketId, { summary, evidence: ['artifacts/report.md'] })
   assert.equal(same.skipped, true)
   assert.equal(same.reason, 'same_content')

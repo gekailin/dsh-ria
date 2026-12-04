@@ -54,7 +54,7 @@ dsh plugin --profile web add github:gekailin/dsh-ria
 
 重启 dsh web 生效。
 
-若 `dsh plugin` 报 pnpm store 不可写，进入 `~/.dsh/profiles/web` 执行 `pnpm add --ignore-scripts github:gekailin/dsh-ria`；github: 简写解析不稳时改用 `git+https://github.com/gekailin/dsh-ria.git`。本地改代码调试才用 `file:` 路径：`dsh plugin --profile web add file:$PWD`。
+若 `dsh plugin` 报 pnpm store 不可写，进入 `~/.dsh/profiles/web` 执行 `pnpm add --ignore-scripts github:gekailin/dsh-ria`；github: 简写解析不稳时改用 `git+https://github.com/gekailin/dsh-ria.git`。`--ignore-scripts` 会跳过 `prepare`，装完需在包目录补一次 `npm run build`。本地改代码调试才用 `file:` 路径：`dsh plugin --profile web add file:$PWD`。
 
 ## 开发
 

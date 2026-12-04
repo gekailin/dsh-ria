@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import {
   bootMarkerPath, captureBoot, classifyBoot, formatRestartNotice,
   installBootExitHooks, markCleanExit, readBootMarker, writeBootMarker,
-} from '../lib/state/boot-marker.mjs'
+} from '../dist/state/boot-marker.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-boot-marker-'))
 try {

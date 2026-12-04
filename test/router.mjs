@@ -8,7 +8,7 @@ import {
   parseJsonObject,
   routeWithLlm,
   routeWithModel,
-} from '../lib/router/index.mjs'
+} from '../dist/router/index.js'
 
 const projectCandidates = defaultCandidates('project')
 const sessionCandidates = defaultCandidates('session')

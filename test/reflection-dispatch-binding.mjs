@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { REFLECTION_TOOLS, readReflectionRun, readReflectionState } from '../lib/reflection.mjs'
+import { REFLECTION_TOOLS, readReflectionRun, readReflectionState } from '../dist/reflection.js'
 
 const planAndDispatch = async (fixture, controller, ticketId) => {
   const advisor = controller.advisor('global').sessionId
@@ -199,9 +199,9 @@ const promptTextOf = (fixture, sessionId) => {
 // 5) Static guard: the ticket dispatch has exactly one construction site for
 //    reflection prompts, and startReflectionRun no longer builds one.
 {
-  const source = readFileSync(new URL('../lib/reflection/service-methods.mjs', import.meta.url), 'utf8')
-  const controller = readFileSync(new URL('../lib/core/controller.mjs', import.meta.url), 'utf8')
-    + readFileSync(new URL('../lib/core/dispatcher.mjs', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../lib/reflection/service-methods.ts', import.meta.url), 'utf8')
+  const controller = readFileSync(new URL('../lib/core/controller.ts', import.meta.url), 'utf8')
+    + readFileSync(new URL('../lib/core/dispatcher.ts', import.meta.url), 'utf8')
   assert.equal(controller.split('boundReflectionDispatch(').length - 1, 1, 'controller must call the bound builder exactly once')
   const startBlock = source.slice(source.indexOf('async startReflectionRun'), source.indexOf('async boundReflectionDispatch'))
   assert.ok(startBlock.length > 0)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { REFLECTION_SCHEDULE_PROMPT } from '../lib/prompts/reflection.mjs'
+import { REFLECTION_SCHEDULE_PROMPT } from '../dist/prompts/reflection.js'
 
 const TITLE = 'Ria: 定期反思'
 const RRULE = 'DTSTART;TZID=Asia/Shanghai:20261125T234000\nRRULE:FREQ=DAILY'

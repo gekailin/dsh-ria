@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaService } from '../lib/index.js'
-import { readMemoryContext } from '../lib/reflection.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { RiaService } from '../dist/index.js'
+import { readMemoryContext } from '../dist/reflection.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-reflect-memory-'))
 try {

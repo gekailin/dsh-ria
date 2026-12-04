@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import { createFixture } from './support/ria-fixture.mjs'
-import { installBoardMethods } from '../lib/board/board-methods.mjs'
-import { handleRiaHttp } from '../lib/http/router.mjs'
+import { installBoardMethods } from '../dist/board/board-methods.js'
+import { handleRiaHttp } from '../dist/http/router.js'
 
 // Board read-path smoke test (P0 regression guard).
 //

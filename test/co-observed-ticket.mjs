@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { parseTaskClassification } from '../lib/router/task-classifier.mjs'
+import { parseTaskClassification } from '../dist/router/task-classifier.js'
 
 const settle = (ms = 40) => new Promise(resolve => setTimeout(resolve, ms))
 

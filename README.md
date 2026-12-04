@@ -56,6 +56,15 @@ dsh plugin --profile web add github:gekailin/dsh-ria
 
 若 `dsh plugin` 报 pnpm store 不可写，进入 `~/.dsh/profiles/web` 执行 `pnpm add --ignore-scripts github:gekailin/dsh-ria`；github: 简写解析不稳时改用 `git+https://github.com/gekailin/dsh-ria.git`。本地改代码调试才用 `file:` 路径：`dsh plugin --profile web add file:$PWD`。
 
+## 开发
+
+源码是 `lib/**/*.ts`，插件实际运行的是构建产物 `dist/`。宿主从 `node_modules` 加载插件时 Node 不做类型剥离，所以仓库不能直接以 `.ts` 运行。
+
+- `npm run build`：`tsc` 编译到 `dist/`，并把浏览器端 `lib/client.js` 复制为 `dist/client.js`
+- `npm run typecheck`：类型检查（存量模块暂时以 `// @ts-nocheck` 通过，见 TODO）
+- `npm test`：先 build，再跑全部测试
+- 本地 `file:` 安装不会自动构建；改完源码先 `npm run build`，再重启 dsh web
+
 ## 致谢
 
 感谢 dsh（DeepSeek Harness）框架：阿汐运行在它之上，插件形态、会话和审批能力都来自它。

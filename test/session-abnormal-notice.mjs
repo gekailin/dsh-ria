@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
+import { noticeText } from '../dist/core/notice.js'
 
 // A ticket-free co-managed session that ends abnormally must notify Chat once,
 // without entering any ticket/no_report settlement path.

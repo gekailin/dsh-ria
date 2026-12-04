@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { installChannelBridge } from '../lib/channels/channel-bridge.mjs'
-import { WECHAT_ASSISTANT_NOTE_KIND } from '../lib/outbox.mjs'
+import { installChannelBridge } from '../dist/channels/channel-bridge.js'
+import { WECHAT_ASSISTANT_NOTE_KIND } from '../dist/outbox.js'
 
 // Minimal outbox seam: only the methods collapseAssistantBacklog uses. The test
 // deliberately does not copy Outbox internals; it asserts the public outcome.

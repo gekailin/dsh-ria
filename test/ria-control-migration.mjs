@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { migrateRiaControl } from '../lib/state/control-migration.mjs'
-import { RiaStore } from '../lib/index.js'
+import { migrateRiaControl } from '../dist/state/control-migration.js'
+import { RiaStore } from '../dist/index.js'
 
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 const dir = mkdtempSync(join(tmpdir(), 'ria-control-migration-'))

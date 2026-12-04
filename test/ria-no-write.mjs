@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
+import { RiaStore } from '../dist/index.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-no-write-'))
 const riaPath = join(dir, 'ria.json')

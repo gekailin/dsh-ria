@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { Controller } from '../lib/core/controller.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+import { Controller } from '../dist/core/controller.js'
+import { Outbound } from '../dist/wechat/outbound.js'
 
 // 1) A session owning a working ticket stays on the ticket settlement lane:
 // sendWatchRelay never emits a conversational relay or duplicate status notice.

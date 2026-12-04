@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { clipStructuredText, stripLeadingVoiceHeading } from '../lib/core/shared.mjs'
+import { clipStructuredText, stripLeadingVoiceHeading } from '../dist/core/shared.js'
 
 // Structure-preserving clip: under-limit text is byte-for-byte unchanged.
 const multiline = '定位：先给结论。\n\n- 第一项\n- 第二项'

@@ -12,9 +12,9 @@ import {
   parseImageContent,
   pruneInboundImages,
   receiveInboundImage,
-} from '../lib/wechat/image.mjs'
-import { InboundBridge, WechatService } from '../lib/wechat/service.mjs'
-import { WebWxClient } from '../lib/wechat/wxweb.mjs'
+} from '../dist/wechat/image.js'
+import { InboundBridge, WechatService } from '../dist/wechat/service.js'
+import { WebWxClient } from '../dist/wechat/wxweb.js'
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

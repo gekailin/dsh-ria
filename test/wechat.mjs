@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DEFAULT_WECHAT_IMAGE_OPTIONS, imagePartFromMessage, isImageMessage, normalizeWechatImageOptions } from '../lib/wechat/image.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
-import { InboundBridge, WechatService, assistantText } from '../lib/wechat/service.mjs'
+import { DEFAULT_WECHAT_IMAGE_OPTIONS, imagePartFromMessage, isImageMessage, normalizeWechatImageOptions } from '../dist/wechat/image.js'
+import { Outbound } from '../dist/wechat/outbound.js'
+import { InboundBridge, WechatService, assistantText } from '../dist/wechat/service.js'
 
 function fakeCtx() {
   const handlers = new Map()

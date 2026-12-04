@@ -148,7 +148,7 @@ try {
   assert.ok(boundedRow.cause.length <= 240, 'proposal cause is bounded in the list')
   assert.ok(boundedRow.rationale.length <= 400, 'proposal rationale is bounded in the list')
 
-  const cognitionSource = readFileSync(new URL('../lib/roles/cognition.mjs', import.meta.url), 'utf8')
+  const cognitionSource = readFileSync(new URL('../lib/roles/cognition.ts', import.meta.url), 'utf8')
   assert.ok(!/SELECT \* FROM cognition_entries|SELECT \* FROM cognition_proposals/.test(cognitionSource), 'cognition reads name their columns')
 
   console.log('cognition page api ok')

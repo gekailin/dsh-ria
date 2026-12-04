@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { InboundImageBuffer, DEFAULT_IMAGE_BUFFER_OPTIONS, normalizeImageBufferOptions } from '../lib/channels/image-buffer.mjs'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
-import { InboundBridge, WechatService } from '../lib/wechat/service.mjs'
+import { InboundImageBuffer, DEFAULT_IMAGE_BUFFER_OPTIONS, normalizeImageBufferOptions } from '../dist/channels/image-buffer.js'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
+import { InboundBridge, WechatService } from '../dist/wechat/service.js'
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
 

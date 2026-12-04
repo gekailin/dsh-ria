@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { STATE_TMP_MAX_AGE_MS } from '../lib/shared/fs.mjs'
+import { STATE_TMP_MAX_AGE_MS } from '../dist/shared/fs.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-state-tmp-cleanup-'))
 try {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { parseTurnVerdict } from '../lib/router/turn-verdict.mjs'
+import { parseTurnVerdict } from '../dist/router/turn-verdict.js'
 
 // Unit tests for JSON verdict parsing.
 {

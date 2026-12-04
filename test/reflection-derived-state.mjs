@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { deriveReflectionPhase, readReflectionState, writeReflectionState } from '../lib/reflection/state.mjs'
-import { reflectionDueAt } from '../lib/settings/normalize.mjs'
-import { reflectionDate } from '../lib/reflection.mjs'
+import { deriveReflectionPhase, readReflectionState, writeReflectionState } from '../dist/reflection/state.js'
+import { reflectionDueAt } from '../dist/settings/normalize.js'
+import { reflectionDate } from '../dist/reflection.js'
 
 // Batch B item 5: phase/dueAt are derived at read time from the durable anchors
 // (last result, active run, success date). They are no longer persisted, old

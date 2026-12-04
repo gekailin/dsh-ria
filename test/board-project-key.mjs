@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createFixture } from './support/ria-fixture.mjs'
-import { projectKey } from '../lib/roles/cognition.mjs'
+import { projectKey } from '../dist/roles/cognition.js'
 
 // /board groups by projectKey and exposes Executor identity tags.
 const workspace = '/tmp/ria-board-project-key-test'

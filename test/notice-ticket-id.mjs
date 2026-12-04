@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { formatStatusNotice, formatTicketRef } from '../lib/core/notifications.mjs'
-import { chunk, protectChunkBoundary } from '../lib/wechat/outbound.mjs'
-import { noticeText, renderNotice } from '../lib/core/notice.mjs'
+import { formatStatusNotice, formatTicketRef } from '../dist/core/notifications.js'
+import { chunk, protectChunkBoundary } from '../dist/wechat/outbound.js'
+import { noticeText, renderNotice } from '../dist/core/notice.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // Every user-facing ticket notice must carry the COMPLETE ticket id, because the

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { REFLECTION_TOOLS, reflectionInstruction, ticketView } from '../lib/reflection.mjs'
-import { isNoWorkOrderTicket } from '../lib/tickets.mjs'
-import { advisorPrompt, chatPrompt, executorPrompt, sagePrompt } from '../lib/prompts/shared.mjs'
+import { REFLECTION_TOOLS, reflectionInstruction, ticketView } from '../dist/reflection.js'
+import { isNoWorkOrderTicket } from '../dist/tickets.js'
+import { advisorPrompt, chatPrompt, executorPrompt, sagePrompt } from '../dist/prompts/shared.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 assert.equal(REFLECTION_TOOLS.length, 8)
@@ -89,7 +89,7 @@ assert.match(sageText, /工具面只有五个/)
   }
 }
 
-const registry = readFileSync(new URL('../lib/tools/registry.mjs', import.meta.url), 'utf8')
-const catalog = readFileSync(new URL('../lib/tools/tool-catalog.mjs', import.meta.url), 'utf8')
+const registry = readFileSync(new URL('../lib/tools/registry.ts', import.meta.url), 'utf8')
+const catalog = readFileSync(new URL('../lib/tools/tool-catalog.ts', import.meta.url), 'utf8')
 assert.equal(/lesson_|lesson_search|lesson_review/.test(registry + catalog), false)
 console.log('reflection prompt tools ok')

@@ -4,9 +4,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { StateStore } from '../lib/store/store.mjs'
-import { advisorPrompt, chatPrompt, ticketBrief, executorPrompt } from '../lib/core/prompts.mjs'
+import { RiaStore } from '../dist/index.js'
+import { StateStore } from '../dist/store/store.js'
+import { advisorPrompt, chatPrompt, ticketBrief, executorPrompt } from '../dist/core/prompts.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -79,27 +79,27 @@ assert.match(executorPrompt({}), /只对 Ria\/Advisor 负责/)
 assert.match(ticketBrief({ ticketId: 't', goal: 'g' }, {}, {}), /阶段: advisor/)
 
 // --- the removed surfaces stay removed ----------------------------------
-const index = read('../lib/index.js')
+const index = read('../lib/index.ts')
 for (const name of ['toolTicket', 'toolResolve', 'toolSpawn', 'toolModel', 'toolTitle', 'toolStatus', 'toolRequest', 'toolSendFile', 'toolRead', 'toolQueue', 'toolTopic', 'toolApproval', 'toolApprovalDecision', 'toolGrant', 'toolMemory']) {
   assert.equal(index.includes('async ' + name + '('), false, name + ' must be gone')
 }
 assert.equal(index.includes('tasks.log'), false, 'tasks.log compatibility path must be gone')
 assert.equal(index.includes('LEGACY_TICKET_LOG'), false)
 assert.equal(index.includes('ria_send_file'), false)
-const roles = read('../lib/roles/roles.mjs')
+const roles = read('../lib/roles/roles.ts')
 assert.equal(roles.includes('LEGACY_ROLE_CHAT'), false)
 assert.equal(roles.includes('normalizeRole'), false)
-const controller = read('../lib/core/controller.mjs')
+const controller = read('../lib/core/controller.ts')
 for (const gone of ['ensureAdvisor', 'retireLegacyAdvisor', 'advisorMode', 'chatbotSessionId']) {
   assert.equal(controller.includes(gone), false, gone + ' must be gone from the controller')
 }
 assert.equal(controller.includes("roleSessionTitle('chatbot')"), false)
-const storeSource = read('../lib/store/store.mjs')
+const storeSource = read('../lib/store/store.ts')
 assert.equal(storeSource.includes('advisorMode'), false)
 assert.equal(storeSource.includes('setAdvisorMode'), false)
 assert.equal(storeSource.includes('chatbotSessionId'), false)
 assert.ok(storeSource.includes('chatSessionId'))
-const cognition = read('../lib/roles/cognition.mjs')
+const cognition = read('../lib/roles/cognition.ts')
 assert.equal(cognition.includes('chatbot'), false)
 assert.ok(cognition.includes('chatDigest'))
 assert.equal(index.includes('cognition/chatbot'), false)

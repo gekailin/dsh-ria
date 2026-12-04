@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { QqBotService, normalizeQqBotTypingOptions } from '../lib/channels/qq-bot.mjs'
+import { QqBotService, normalizeQqBotTypingOptions } from '../dist/channels/qq-bot.js'
 
 function fakeContext(prompts = []) {
   return {

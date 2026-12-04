@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { StateWriter } from '../lib/state/writer.mjs'
-import { TicketRepository } from '../lib/state/tickets-repository.mjs'
-import { openDatabase, transaction } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
+import { RiaStore } from '../dist/index.js'
+import { StateWriter } from '../dist/state/writer.js'
+import { TicketRepository } from '../dist/state/tickets-repository.js'
+import { openDatabase, transaction } from '../dist/state/sqlite/db.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-domain-write-'))
 try {

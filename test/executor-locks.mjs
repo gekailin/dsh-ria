@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { KeyedLock } from '../lib/core/locks.mjs'
+import { KeyedLock } from '../dist/core/locks.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))

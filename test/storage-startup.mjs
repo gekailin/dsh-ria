@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { StateStore } from '../lib/store/store.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { RiaStore } from '../dist/index.js'
+import { StateStore } from '../dist/store/store.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-storage-startup-'))

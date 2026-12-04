@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { WechatClawService, WECHAT_CLAW_PEER_TTL_MS } from '../lib/channels/wechat-claw.mjs'
+import { WechatClawService, WECHAT_CLAW_PEER_TTL_MS } from '../dist/channels/wechat-claw.js'
 
 const TOKEN = 'context-token-secret'
 

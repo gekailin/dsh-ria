@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { reflectionInstruction } from '../lib/prompts/reflection.mjs'
-import { advisorPlanSystemPrompt } from '../lib/prompts/advisor.mjs'
-import { advisorPrompt, lessonsBrief, sagePrompt } from '../lib/prompts/shared.mjs'
+import { reflectionInstruction } from '../dist/prompts/reflection.js'
+import { advisorPlanSystemPrompt } from '../dist/prompts/advisor.js'
+import { advisorPrompt, lessonsBrief, sagePrompt } from '../dist/prompts/shared.js'
 
 const reflection = reflectionInstruction({
   runId: 'run-phase2', forDate: '2026-11-24', windowStart: 1, windowEnd: 2, deadlineAt: 3,

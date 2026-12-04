@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
-import { ensureDir, readJsonSafe, writeJsonAtomic } from '../lib/shared/fs.mjs'
-import { clip, imageMediaType, measureText } from '../lib/shared/text.mjs'
+import { ensureDir, readJsonSafe, writeJsonAtomic } from '../dist/shared/fs.js'
+import { clip, imageMediaType, measureText } from '../dist/shared/text.js'
 
 assert.equal(clip('abcdef', 3), 'abc…')
 assert.equal(clip('abcdef', 6), 'abcdef')

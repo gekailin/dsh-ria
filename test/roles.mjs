@@ -2,10 +2,10 @@
 // is gone. Historical ticket rows still carry it (SQLite history is
 // append-only), so normalizeTicket maps the actor on read only.
 import assert from 'node:assert/strict'
-import { normalizeTicket } from '../lib/tickets.mjs'
-import { ROLE_CHAT, isChatRole } from '../lib/roles/roles.mjs'
-import { roleSessionTitle } from '../lib/core/controller.mjs'
-import { chatPrompt, roleLabel, sagePrompt } from '../lib/core/prompts.mjs'
+import { normalizeTicket } from '../dist/tickets.js'
+import { ROLE_CHAT, isChatRole } from '../dist/roles/roles.js'
+import { roleSessionTitle } from '../dist/core/controller.js'
+import { chatPrompt, roleLabel, sagePrompt } from '../dist/core/prompts.js'
 import { readFileSync } from 'node:fs'
 
 // --- role ids ------------------------------------------------------------
@@ -14,7 +14,7 @@ assert.equal(isChatRole('chat'), true)
 assert.equal(isChatRole('chatbot'), false)
 assert.equal(isChatRole('advisor'), false)
 assert.equal(isChatRole(undefined), false)
-const rolesSource = readFileSync(new URL('../lib/roles/roles.mjs', import.meta.url), 'utf8')
+const rolesSource = readFileSync(new URL('../lib/roles/roles.ts', import.meta.url), 'utf8')
 assert.equal(rolesSource.includes('LEGACY_ROLE_CHAT'), false)
 assert.equal(rolesSource.includes('normalizeRole'), false)
 

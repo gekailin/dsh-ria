@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { verifySqliteState } from '../scripts/sqlite-verify.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 import { seedSqliteFromState } from './support/sqlite-seed.mjs'
 
 const script = fileURLToPath(new URL('../scripts/sqlite-verify.mjs', import.meta.url))

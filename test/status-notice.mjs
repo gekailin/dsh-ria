@@ -3,9 +3,9 @@ import {
   STATUS_NOTICE_BLOCKED_MAX_CHARS,
   STATUS_NOTICE_MAX_CHARS,
   formatStatusNotice,
-} from '../lib/core/notifications.mjs'
+} from '../dist/core/notifications.js'
 import { createFixture } from './support/ria-fixture.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+import { Outbound } from '../dist/wechat/outbound.js'
 
 // Formatting is pure: no report body, evidence or goal can pass through.
 {
@@ -167,7 +167,7 @@ import { Outbound } from '../lib/wechat/outbound.mjs'
 
 // WeChatService sendDispatchNote / sendApprovalNote must not double-prefix with 🌊.
 {
-  const { WechatService } = await import('../lib/wechat/service.mjs')
+  const { WechatService } = await import('../dist/wechat/service.js')
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')

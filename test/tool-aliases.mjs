@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { isDeprecatedToolAlias } from '../lib/tools/registry.mjs'
+import { isDeprecatedToolAlias } from '../dist/tools/registry.js'
 
 // Chat tool aliases (chat_*, chatbot_*) are gone: each Chat tool used to be
 // registered three times, which cost prompt tokens and let the model pick a

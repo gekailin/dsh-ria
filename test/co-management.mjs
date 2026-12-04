@@ -3,9 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { CoManagement } from '../lib/roles/co-management.mjs'
-import { StateStore } from '../lib/store/store.mjs'
-import { chatPrompt } from '../lib/prompts/shared.mjs'
+import { CoManagement } from '../dist/roles/co-management.js'
+import { StateStore } from '../dist/store/store.js'
+import { chatPrompt } from '../dist/prompts/shared.js'
 
 const tempDir = () => mkdtempSync(join(tmpdir(), 'ria-co-management-'))
 const dirs = [tempDir()]
@@ -121,7 +121,7 @@ try {
       // Slash co-management commands were removed. /协管列表 is ordinary Chat
       // text: it must not be parsed as a command or mutate co-management.
       assert.equal(typeof fixture.service.controller.handleWatchCommand, 'undefined')
-      assert.doesNotMatch(readFileSync(new URL('../lib/core/controller.mjs', import.meta.url), 'utf8'), new RegExp('function direct' + 'Command'))
+      assert.doesNotMatch(readFileSync(new URL('../lib/core/controller.ts', import.meta.url), 'utf8'), new RegExp('function direct' + 'Command'))
       const watchCountBeforeSlash = fixture.service.controller.coManagement.watches().length
       const promptsBeforeSlash = fixture.prompts.length
       await fixture.service.wechatClaw.deliverText('/协管列表')

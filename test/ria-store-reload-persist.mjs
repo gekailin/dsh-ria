@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/store/ria-store.mjs'
+import { RiaStore } from '../dist/store/ria-store.js'
 
 const roots = []
 const tempDir = () => {

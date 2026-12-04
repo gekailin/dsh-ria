@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import * as chat from '../lib/prompts/chat.mjs'
-import * as advisor from '../lib/prompts/advisor.mjs'
-import * as sage from '../lib/prompts/sage.mjs'
-import * as executor from '../lib/prompts/executor.mjs'
-import * as reflection from '../lib/prompts/reflection.mjs'
-import { RIA_SHARED_HEAD, chatPrompt, sagePrompt } from '../lib/prompts/shared.mjs'
+import * as chat from '../dist/prompts/chat.js'
+import * as advisor from '../dist/prompts/advisor.js'
+import * as sage from '../dist/prompts/sage.js'
+import * as executor from '../dist/prompts/executor.js'
+import * as reflection from '../dist/prompts/reflection.js'
+import { RIA_SHARED_HEAD, chatPrompt, sagePrompt } from '../dist/prompts/shared.js'
 
 assert.ok(RIA_SHARED_HEAD.includes('阿汐（Ria）是用户在 DSH 中的唯一超级助理'))
 for (const mod of [chat, advisor, sage, executor, reflection]) assert.equal(mod.PROMPT_VERSION, '2026-11-24')

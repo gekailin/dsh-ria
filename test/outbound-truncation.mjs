@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { CHANNEL_NOTICE_MAX_CHARS, CHANNEL_TRUNCATION_HINT, boundChannelText } from '../lib/core/notifications.mjs'
-import { Outbound } from '../lib/channels/shared/outbound.mjs'
+import { CHANNEL_NOTICE_MAX_CHARS, CHANNEL_TRUNCATION_HINT, boundChannelText } from '../dist/core/notifications.js'
+import { Outbound } from '../dist/channels/shared/outbound.js'
 
 // The outbound boundary bounds every channel message. These cases pin the
 // policy: 600 characters, keep the head, add one hint, never break a code block

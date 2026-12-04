@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { executorDisplayLabel, roleExecutorTitle } from '../lib/core/controller.mjs'
+import { executorDisplayLabel, roleExecutorTitle } from '../dist/core/controller.js'
 
 // A co-managed Session belongs to the user: dispatching a ticket must never
 // rename it, and a restart migration must not mint a Executor seq for it.

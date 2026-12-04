@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createFixture } from './support/ria-fixture.mjs'
-import { advisorPlanSystemPrompt } from '../lib/core/advisor.mjs'
-import { advisorPrompt, chatPrompt, sagePrompt, executorPrompt } from '../lib/core/prompts.mjs'
-import { reflectionInstruction } from '../lib/reflection.mjs'
-import { RIA_TOOL_NAME_SET, RIA_TOOL_NAMES, candidateWorkOrderTools } from '../lib/tools/tool-catalog.mjs'
+import { advisorPlanSystemPrompt } from '../dist/core/advisor.js'
+import { advisorPrompt, chatPrompt, sagePrompt, executorPrompt } from '../dist/core/prompts.js'
+import { reflectionInstruction } from '../dist/reflection.js'
+import { RIA_TOOL_NAME_SET, RIA_TOOL_NAMES, candidateWorkOrderTools } from '../dist/tools/tool-catalog.js'
 
 // The catalog must mirror the actual registrations, not a hand-maintained
 // allow-list that drifts from the tool surface.
-const registrationSource = readFileSync(new URL('../lib/tools/registry.mjs', import.meta.url), 'utf8')
-  + readFileSync(new URL('../lib/reflection/service-methods.mjs', import.meta.url), 'utf8')
-  + readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+const registrationSource = readFileSync(new URL('../lib/tools/registry.ts', import.meta.url), 'utf8')
+  + readFileSync(new URL('../lib/reflection/service-methods.ts', import.meta.url), 'utf8')
+  + readFileSync(new URL('../lib/index.ts', import.meta.url), 'utf8')
 const registered = new Set([...registrationSource.matchAll(/register\(\s*'([a-z0-9_]+)'/g)].map(match => match[1]))
 for (const name of RIA_TOOL_NAMES) assert.ok(registered.has(name), 'catalog name not registered: ' + name)
 for (const name of registered) assert.ok(RIA_TOOL_NAME_SET.has(name), 'registered name missing from catalog: ' + name)

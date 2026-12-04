@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
-import { WECHAT_ASSISTANT_NOTE_KIND, WECHAT_ASSISTANT_RETRY_DELAYS_MS } from '../lib/outbox.mjs'
+import { noticeText } from '../dist/core/notice.js'
+import { WECHAT_ASSISTANT_NOTE_KIND, WECHAT_ASSISTANT_RETRY_DELAYS_MS } from '../dist/outbox.js'
 
 const fixture = await createFixture({ state: true })
 try {

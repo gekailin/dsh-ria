@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { countReflectionIterationItems, parseMemoryCandidateTarget, parseMemoryCandidates, validateReflectionReport } from '../lib/reflection.mjs'
+import { countReflectionIterationItems, parseMemoryCandidateTarget, parseMemoryCandidates, validateReflectionReport } from '../dist/reflection.js'
 
 const markdown = readFileSync(new URL('./fixtures/reflection-report-2026-11-14.md', import.meta.url), 'utf8')
 const run = {

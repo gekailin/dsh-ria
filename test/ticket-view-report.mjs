@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { Controller, selectLatestReport, deriveTicketSummary } from '../lib/core/controller.mjs'
+import { Controller, selectLatestReport, deriveTicketSummary } from '../dist/core/controller.js'
 
 const report = (id, status, summary = id) => ({ reportId: id, status, summary, evidence: [] })
 const ticket = (status, extra = {}) => ({

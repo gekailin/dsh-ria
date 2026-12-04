@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
 
-import { listDailyLogFiles } from '../lib/shared/daily-log.mjs'
+import { listDailyLogFiles } from '../dist/shared/daily-log.js'
 
 const eventsOf = stateDir => listDailyLogFiles(stateDir, 'router-events.jsonl')
   .flatMap(item => readFileSync(item.path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))

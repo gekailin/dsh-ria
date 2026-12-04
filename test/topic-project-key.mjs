@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { normalizeProjectKey, topicProjectKey, topicSuggestions } from '../lib/topics.mjs'
+import { normalizeProjectKey, topicProjectKey, topicSuggestions } from '../dist/topics.js'
 
 assert.equal(normalizeProjectKey('  dsh-ria-a1b2c3d4 '), 'dsh-ria-a1b2c3d4')
 assert.equal(normalizeProjectKey(''), null)

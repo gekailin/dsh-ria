@@ -20,32 +20,33 @@ try {
 }
 const packed = new Set((pack[0] && pack[0].files ? pack[0].files : []).map(item => item.path))
 
-// 1) every first-level lib directory has at least one file in the package.
-const libDirs = readdirSync(join(root, 'lib'), { withFileTypes: true })
+// 1) every first-level dist directory has at least one file in the package.
+const libDirs = readdirSync(join(root, 'dist'), { withFileTypes: true })
   .filter(item => item.isDirectory())
   .map(item => item.name)
   .sort()
 for (const dir of libDirs) {
-  assert.ok([...packed].some(path => path.startsWith('lib/' + dir + '/')), 'packed lib/' + dir + '/ is missing')
+  assert.ok([...packed].some(path => path.startsWith('dist/' + dir + '/')), 'packed dist/' + dir + '/ is missing')
 }
 
-// 2) every file under lib/prompts is packed (not just the directory entry).
+// 2) every file under dist/prompts is packed (not just the directory entry).
 const walk = dir => readdirSync(dir, { withFileTypes: true }).flatMap(item => {
   const full = join(dir, item.name)
   return item.isDirectory() ? walk(full) : [relative(root, full)]
 })
-const prompts = walk(join(root, 'lib', 'prompts')).sort()
-assert.ok(prompts.length > 0, 'lib/prompts is empty on disk')
+const prompts = walk(join(root, 'dist', 'prompts')).sort()
+assert.ok(prompts.length > 0, 'dist/prompts is empty on disk')
 for (const file of prompts) assert.ok(packed.has(file), 'packed file missing: ' + file)
 
-// 3) lib/index.js and every static relative import it makes are packed.
-assert.ok(packed.has('lib/index.js'), 'packed lib/index.js is missing')
-const indexFile = join(root, 'lib', 'index.js')
+// 3) dist/index.js, dist/client.js and every static relative import are packed.
+assert.ok(packed.has('dist/index.js'), 'packed dist/index.js is missing')
+assert.ok(packed.has('dist/client.js'), 'packed dist/client.js is missing')
+const indexFile = join(root, 'dist', 'index.js')
 const source = readFileSync(indexFile, 'utf8')
 const imports = [...source.matchAll(/from\s+['"](\.\.?\/[^'"]+)['"]/g)].map(match => match[1])
-assert.ok(imports.length > 0, 'no static imports found in lib/index.js')
+assert.ok(imports.length > 0, 'no static imports found in dist/index.js')
 for (const spec of imports) {
   const target = relative(root, join(dirname(indexFile), spec))
   assert.ok(packed.has(target), 'static import not packed: ' + spec + ' -> ' + target)
 }
-console.log('pack integrity ok: ' + packed.size + ' files, ' + libDirs.length + ' lib dirs, ' + prompts.length + ' prompts, ' + imports.length + ' imports')
+console.log('pack integrity ok: ' + packed.size + ' files, ' + libDirs.length + ' dist dirs, ' + prompts.length + ' prompts, ' + imports.length + ' imports')

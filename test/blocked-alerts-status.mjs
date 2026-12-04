@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
+import { noticeText } from '../dist/core/notice.js'
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 

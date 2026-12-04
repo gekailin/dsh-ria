@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { copyFileSync, existsSync, readdirSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SCHEMA_SQL } from '../lib/state/sqlite/schema.mjs'
-import { importLessonCandidates } from '../lib/state/sqlite/lesson-candidates.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SCHEMA_SQL } from '../dist/state/sqlite/schema.js'
+import { importLessonCandidates } from '../dist/state/sqlite/lesson-candidates.js'
 
 const stateDir = process.env.RIA_STATE_DIR || process.argv[2] || join(process.env.HOME || '.', '.dsh', 'state', 'ria')
 const dbPath = process.env.RIA_DB || process.argv[3] || join(stateDir, 'ria.sqlite')

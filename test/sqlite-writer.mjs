@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { StateWriter } from '../lib/state/writer.mjs'
-import { TicketRepository } from '../lib/state/tickets-repository.mjs'
+import { StateWriter } from '../dist/state/writer.js'
+import { TicketRepository } from '../dist/state/tickets-repository.js'
 
 // C2: one FIFO writer per process. Jobs run in submission order, each inside
 // exactly one transaction, and post-commit notifications run outside the queue.

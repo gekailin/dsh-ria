@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { isTerminal } from '../lib/tickets.mjs'
+import { isTerminal } from '../dist/tickets.js'
 
 function open(store, overrides = {}) {
   return store.addTicket({

@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { archiveLegacyTicketsLog } from '../lib/state/legacy-tickets-log.mjs'
-import { writeMirrorSnapshot } from '../lib/state/sqlite/mirror.mjs'
-import { readStateSource } from '../lib/state/sqlite/source.mjs'
+import { archiveLegacyTicketsLog } from '../dist/state/legacy-tickets-log.js'
+import { writeMirrorSnapshot } from '../dist/state/sqlite/mirror.js'
+import { readStateSource } from '../dist/state/sqlite/source.js'
 import { seedSqliteFromState } from './support/sqlite-seed.mjs'
-import { RiaStore } from '../lib/index.js'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
+import { RiaStore } from '../dist/index.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
 
 const dirs = []
 const make = () => {
@@ -15,7 +15,7 @@ const make = () => {
   dirs.push(dir)
   return dir
 }
-import { listDailyLogFiles } from '../lib/shared/daily-log.mjs'
+import { listDailyLogFiles } from '../dist/shared/daily-log.js'
 const events = dir => listDailyLogFiles(dir, 'router-events.jsonl')
   .flatMap(item => readFileSync(item.path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
 

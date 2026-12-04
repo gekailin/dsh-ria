@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { QqBotService } from '../lib/channels/qq-bot.mjs'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
-import { WechatService } from '../lib/wechat/service.mjs'
+import { QqBotService } from '../dist/channels/qq-bot.js'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
+import { WechatService } from '../dist/wechat/service.js'
 
 const SERVICES = {
   wechat: { Service: WechatService, prefix: 'wx_' },

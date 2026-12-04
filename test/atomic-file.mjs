@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { writeAtomic } from '../lib/state/atomic-file.mjs'
-import { cleanupStaleStateTemps, STATE_TMP_MAX_AGE_MS } from '../lib/shared/fs.mjs'
+import { writeAtomic } from '../dist/state/atomic-file.js'
+import { cleanupStaleStateTemps, STATE_TMP_MAX_AGE_MS } from '../dist/shared/fs.js'
 
 const dir = fs.mkdtempSync(join(tmpdir(), 'ria-atomic-file-'))
 try {

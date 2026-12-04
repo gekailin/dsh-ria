@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
-import { WECHAT_ASSISTANT_NOTE_KIND } from '../lib/outbox.mjs'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
+import { Outbound } from '../dist/wechat/outbound.js'
+import { WECHAT_ASSISTANT_NOTE_KIND } from '../dist/outbox.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const PNG_1X1 = Buffer.from(

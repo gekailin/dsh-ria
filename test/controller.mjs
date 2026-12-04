@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { ticketBrief } from '../lib/core/prompts.mjs'
+import { ticketBrief } from '../dist/core/prompts.js'
 
 const independentCwd = mkdtempSync(join(tmpdir(), 'ria-independent-'))
 const fixture = await createFixture({
@@ -476,7 +476,7 @@ try {
 // the channel-facing session id pointing at the half-installed session.
 const errorDir = mkdtempSync(join(tmpdir(), 'dsh-ria-state-error-'))
 try {
-  const { StateStore } = await import('../lib/store/store.mjs')
+  const { StateStore } = await import('../dist/store/store.js')
   const store = new StateStore(errorDir)
   store.recordError('chat', new Error('install exploded'), { sessionId: 'session-bad', phase: 'create' })
   const reloaded = new StateStore(errorDir)

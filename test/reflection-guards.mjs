@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaService } from '../lib/index.js'
+import { RiaService } from '../dist/index.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-reflection-guards-'))

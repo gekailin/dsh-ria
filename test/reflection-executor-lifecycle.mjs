@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { StateStore } from '../lib/store/store.mjs'
+import { StateStore } from '../dist/store/store.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const legacyId = 'session-legacy-reflection-2'

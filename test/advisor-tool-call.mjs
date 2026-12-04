@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { advisorPlanSystemPrompt, detectToolCallTraces, parseAdvisorOutput } from '../lib/core/advisor.mjs'
+import { advisorPlanSystemPrompt, detectToolCallTraces, parseAdvisorOutput } from '../dist/core/advisor.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const eventsFor = (fixture, ticketId) => fixture.service.routerEvents.query({ ticketId, limit: 100 }).events

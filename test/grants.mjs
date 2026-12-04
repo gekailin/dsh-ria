@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
-import { GrantService } from '../lib/grants.mjs'
+import { GrantService } from '../dist/grants.js'
 
 const stateDir = mkdtempSync(join(tmpdir(), 'dsh-ria-grants-'))
 const grants = []

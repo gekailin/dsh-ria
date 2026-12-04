@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaService } from '../lib/index.js'
-import { Controller } from '../lib/core/controller.mjs'
-import { readReflectionState, writeReflectionState, reflectionDate } from '../lib/reflection.mjs'
-import { REFLECTION_SCHEDULE_PROMPT, REFLECTION_CATCHUP_PROMPT } from '../lib/prompts/reflection.mjs'
+import { RiaService } from '../dist/index.js'
+import { Controller } from '../dist/core/controller.js'
+import { readReflectionState, writeReflectionState, reflectionDate } from '../dist/reflection.js'
+import { REFLECTION_SCHEDULE_PROMPT, REFLECTION_CATCHUP_PROMPT } from '../dist/prompts/reflection.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-reflection-api-'))
 try {
@@ -175,7 +175,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.ok(chatNotices.some(n => n && n.kind === 'reflection' && /已开跑/.test(n.summary)), 'scheduled start notifies Chat')
 
-  const source = readFileSync(new URL('../lib/http/router.mjs', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../lib/http/router.ts', import.meta.url), 'utf8')
   const start = source.indexOf("url.pathname.endsWith('/reflection/run')")
   const end = source.indexOf("url.pathname.endsWith('/ensure')", start)
   assert.ok(start >= 0 && end > start, 'reflection/run handler exists')
@@ -222,7 +222,7 @@ try {
   assert.equal(beforeDue.skipped, 'not_due_today')
 
   // Persisted phase='idle' for today must still transition to 'due' once now >= dueAt.
-  const { deriveReflectionPhase } = await import('../lib/reflection.mjs')
+  const { deriveReflectionPhase } = await import('../dist/reflection.js')
   const idleAfterDue = deriveReflectionPhase(
     { phase: 'idle', forDate: '2026-11-27', activeRunId: null },
     { forDate: '2026-11-27', today: '2026-11-27', dueAt: 1000, nowMs: 2000, enabled: true, activeRunId: null },

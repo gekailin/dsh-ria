@@ -5,7 +5,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
 import {
   CLAW_FILE_EXTENSIONS,
   CLAW_INBOUND_FILE_DIR,
@@ -19,8 +19,8 @@ import {
   receiveInboundClawFile,
   safeClawFileName,
   uploadClawFile,
-} from '../lib/channels/wechat-claw-file.mjs'
-import { encryptAesEcb } from '../lib/channels/wechat-claw-image.mjs'
+} from '../dist/channels/wechat-claw-file.js'
+import { encryptAesEcb } from '../dist/channels/wechat-claw-image.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const PDF = Buffer.from('%PDF-1.4\nRia file transfer test\n%%EOF\n', 'utf8')

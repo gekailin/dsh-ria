@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { readReflectionState, writeReflectionState } from '../lib/reflection.mjs'
+import { readReflectionState, writeReflectionState } from '../dist/reflection.js'
 
 const reflectionPlan = async (fixture, controller) => {
   const chat = controller.state.chatSessionId

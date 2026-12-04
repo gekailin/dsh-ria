@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { installReflectionMethods } from '../lib/reflection/service-methods.mjs'
-import { writeReflectionState } from '../lib/reflection/state.mjs'
-import { reflectionDate } from '../lib/reflection.mjs'
+import { installReflectionMethods } from '../dist/reflection/service-methods.js'
+import { writeReflectionState } from '../dist/reflection/state.js'
+import { reflectionDate } from '../dist/reflection.js'
 
 // Regression for the missed 06:40 run: a catch-up attempt for *yesterday* ran
 // today, and the gate used the calendar day of lastAttemptAt, so today's

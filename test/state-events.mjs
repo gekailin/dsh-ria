@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { StateStore } from '../lib/store/store.mjs'
-import { EventLog } from '../lib/state/event-log.mjs'
+import { StateStore } from '../dist/store/store.js'
+import { EventLog } from '../dist/state/event-log.js'
 
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 const seed = () => ({

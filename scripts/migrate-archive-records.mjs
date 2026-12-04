@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { cleanupArchiveRecords, rollbackArchiveRecords } from '../lib/state/sqlite/archive-records.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { cleanupArchiveRecords, rollbackArchiveRecords } from '../dist/state/sqlite/archive-records.js'
 
 const args = process.argv.slice(2)
 const stateDir = process.env.RIA_STATE_DIR || args.find(arg => arg.startsWith('--state-dir='))?.slice('--state-dir='.length) || join(process.env.HOME || '.', '.dsh', 'state', 'ria')

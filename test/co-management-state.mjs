@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { StateStore } from '../lib/store/store.mjs'
-import { CoManagement } from '../lib/roles/co-management.mjs'
+import { StateStore } from '../dist/store/store.js'
+import { CoManagement } from '../dist/roles/co-management.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-co-management-state-'))
 try {

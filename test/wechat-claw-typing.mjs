@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
 
 function readJsonBody(request) {
   return new Promise((resolve, reject) => {

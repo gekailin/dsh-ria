@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { formatRelayBody, isReportLike, formatStatusNotice } from '../lib/core/notifications.mjs'
+import { formatRelayBody, isReportLike, formatStatusNotice } from '../dist/core/notifications.js'
 
 const short = '短回复'.repeat(25) // 100 chars
 assert.equal(formatRelayBody(short, 400, { ticketId: 'ticket_abc123' }), short)

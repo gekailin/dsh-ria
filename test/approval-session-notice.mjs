@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { Controller } from '../lib/core/controller.mjs'
-import { chatPrompt } from '../lib/prompts/shared.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
+import { Controller } from '../dist/core/controller.js'
+import { chatPrompt } from '../dist/prompts/shared.js'
+import { noticeText } from '../dist/core/notice.js'
 
 const base = (overrides = {}) => {
   const notices = []

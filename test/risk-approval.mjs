@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { advisorPrompt, chatPrompt, executorPrompt } from '../lib/core/prompts.mjs'
+import { advisorPrompt, chatPrompt, executorPrompt } from '../dist/core/prompts.js'
 import {
   DEFAULT_ESCALATION_POLICY,
   ESCALATION_POLICIES,
@@ -11,7 +11,7 @@ import {
   decideEscalation,
   mergeRiskLevels,
   resolveEscalationPolicy,
-} from '../lib/core/risk.mjs'
+} from '../dist/core/risk.js'
 
 const WORKSPACE = process.cwd()
 

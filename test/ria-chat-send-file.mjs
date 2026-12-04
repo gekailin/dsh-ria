@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createDecipheriv } from 'node:crypto'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+import { Outbound } from '../dist/wechat/outbound.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // Every Claw/CDN request is intercepted by a loopback server. Never read

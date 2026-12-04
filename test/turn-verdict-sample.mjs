@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { clip, clipHeadTail } from '../lib/shared/text.mjs'
-import { buildTurnVerdictPrompt } from '../lib/router/turn-verdict.mjs'
+import { clip, clipHeadTail } from '../dist/shared/text.js'
+import { buildTurnVerdictPrompt } from '../dist/router/turn-verdict.js'
 
 // turn-verdict used to send only the first 4000 characters of the executor's
 // final reply, so a conclusion at the end of a long delivery was invisible and

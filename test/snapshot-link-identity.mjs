@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
-import { publishState } from '../lib/state/snapshot.mjs'
+import { RiaStore } from '../dist/index.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
+import { publishState } from '../dist/state/snapshot.js'
 import { seedSqliteFromState } from './support/sqlite-seed.mjs'
 
 const ticket = id => ({

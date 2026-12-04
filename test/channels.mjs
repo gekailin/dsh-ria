@@ -4,16 +4,16 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { QqBotService, decryptBindSecret } from '../lib/channels/qq-bot.mjs'
-import { WechatClawService, normalizeAccountId } from '../lib/channels/wechat-claw.mjs'
-import { qrDataUrl } from '../lib/channels/common.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+import { QqBotService, decryptBindSecret } from '../dist/channels/qq-bot.js'
+import { WechatClawService, normalizeAccountId } from '../dist/channels/wechat-claw.js'
+import { qrDataUrl } from '../dist/channels/common.js'
+import { Outbound } from '../dist/wechat/outbound.js'
 import {
   isForeignChannelRequestId,
   isQqRequestId,
   isWechatClawRequestId,
-} from '../lib/channels/request-ids.mjs'
-import { RIA_REQUEST_PREFIX, isHostRequestId, isRiaRequestId } from '../lib/wechat/request-ids.mjs'
+} from '../dist/channels/request-ids.js'
+import { RIA_REQUEST_PREFIX, isHostRequestId, isRiaRequestId } from '../dist/wechat/request-ids.js'
 
 function fakeContext() {
   return {

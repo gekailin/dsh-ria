@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readSageContext } from '../lib/reflection-sage-context.mjs'
-import { RiaService } from '../lib/index.js'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { readSageContext } from '../dist/reflection-sage-context.js'
+import { RiaService } from '../dist/index.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-sage-context-'))
 try {

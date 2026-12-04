@@ -6,3 +6,4 @@ node_modules/
 *.tgz
 .DS_Store
 ria-runs/
+dist/

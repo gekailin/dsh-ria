@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { buildMirrorSnapshot, writeMirrorSnapshot } from '../lib/state/sqlite/mirror.mjs'
+import { buildMirrorSnapshot, writeMirrorSnapshot } from '../dist/state/sqlite/mirror.js'
 import { pathToFileURL } from 'node:url'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketAdapter } from '../lib/state/sqlite/adapter.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketAdapter } from '../dist/state/sqlite/adapter.js'
 
 // legacy: offline rollback/export path; reads ria.json/state.json only to
 // rebuild a JSON-mode snapshot. Live runtime does not use this reader.

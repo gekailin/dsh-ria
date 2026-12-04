@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { StateStore } from '../lib/store/store.mjs'
+import { StateStore } from '../dist/store/store.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-state-meta-removal-'))
 try {

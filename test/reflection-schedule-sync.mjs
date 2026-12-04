@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { installReflectionMethods } from '../lib/reflection/service-methods.mjs'
-import { readReflectionState, writeReflectionState } from '../lib/reflection/state.mjs'
+import { installReflectionMethods } from '../dist/reflection/service-methods.js'
+import { readReflectionState, writeReflectionState } from '../dist/reflection/state.js'
 import {
   REFLECTION_SCHEDULE_TITLE,
   buildReflectionScheduleSpec,
   decideReflectionScheduleSync,
   diffReflectionSchedule,
-} from '../lib/reflection/schedule-sync.mjs'
-import { REFLECTION_SCHEDULE_PROMPT } from '../lib/prompts/reflection.mjs'
+} from '../dist/reflection/schedule-sync.js'
+import { REFLECTION_SCHEDULE_PROMPT } from '../dist/prompts/reflection.js'
 
 // Regression: changing settings.reflection.time must rewrite the stored RRULE and
 // DTSTART. ensureReflectionSchedule used to compare only the prompt and return

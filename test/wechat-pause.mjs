@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Outbound, PauseError, chunk } from '../lib/wechat/outbound.mjs'
-import { WechatService } from '../lib/wechat/service.mjs'
+import { Outbound, PauseError, chunk } from '../dist/wechat/outbound.js'
+import { WechatService } from '../dist/wechat/service.js'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 

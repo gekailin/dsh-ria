@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketAdapter } from '../lib/state/sqlite/adapter.mjs'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
-import { topicSuggestions } from '../lib/topics.mjs'
+import { RiaStore } from '../dist/index.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketAdapter } from '../dist/state/sqlite/adapter.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
+import { topicSuggestions } from '../dist/topics.js'
 
 const ticket = { ticketId: 't1', status: 'open', waitingOn: 'ria', executor: 'advisor', goal: 'topic read', acceptance: 'a', revision: 1, createdAt: 100, updatedAt: 100, attempt: { legacy: true }, failure: null, resolution: null, history: [] }
 const legacyTopics = [{ topicId: 'topic_a', title: 'Alpha', projectKey: 'p', tags: ['t'], brief: 'b', createdAt: 1, updatedAt: 2, archivedAt: null, mergedInto: null }]

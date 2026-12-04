@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { ADVISOR_MAX_TOKENS, ADVISOR_TIMEOUT_MS } from '../lib/core/advisor.mjs'
+import { ADVISOR_MAX_TOKENS, ADVISOR_TIMEOUT_MS } from '../dist/core/advisor.js'
 
 const makeTicket = controller => controller.service.store.addTicket({
   status: 'open', waitingOn: 'ria', executor: 'advisor', goal: 'advisor error test', acceptance: 'x',

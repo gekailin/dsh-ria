@@ -6,7 +6,7 @@ import {
   BOARD_TOPIC_GROUP_LIMIT,
   COMPLETED_RECENT_WINDOW_MS,
   selectRecentCompleted,
-} from '../lib/board-completed.mjs'
+} from '../dist/board-completed.js'
 
 const now = 2_000_000_000_000
 const hour = 60 * 60 * 1000

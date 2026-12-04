@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
+import { noticeText } from '../dist/core/notice.js'
 
 // The restart notice is a single Chat message driven by the boot marker:
 // first boot stays silent, a different pid announces with both pids, a missing

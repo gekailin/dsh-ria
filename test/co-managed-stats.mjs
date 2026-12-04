@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createFixture } from './support/ria-fixture.mjs'
-import { StateStore } from '../lib/store/store.mjs'
-import { CoManagement } from '../lib/roles/co-management.mjs'
+import { StateStore } from '../dist/store/store.js'
+import { CoManagement } from '../dist/roles/co-management.js'
 
 // Co-managed Executors are filtered out of state.json.executors. Their durable
 // completion stats must live in coManagement[].stats, survive a restart, and be
@@ -121,8 +121,8 @@ try {
   assert.deepEqual(rebuilt.executor('session-cm-stats').autoTags, { code: 5, 'dsh-ria': 5 }, 'stats survive delete + reload')
   // Both physical-delete sites migrate stats before removing the binding, and
   // StateStore.removeExecutor keeps the same guard for any future caller.
-  const controllerSource = readFileSync(new URL('../lib/core/controller.mjs', import.meta.url), 'utf8')
-  const poolSource = readFileSync(new URL('../lib/core/executor-pool.mjs', import.meta.url), 'utf8')
+  const controllerSource = readFileSync(new URL('../lib/core/controller.ts', import.meta.url), 'utf8')
+  const poolSource = readFileSync(new URL('../lib/core/executor-pool.ts', import.meta.url), 'utf8')
   assert.match(controllerSource, /preserveCoManagedStats\(id\)\s*\n\s*this\.state\.removeExecutor\(id\)/)
   assert.match(poolSource, /preserveCoManagedStats\(item\.sessionId\)\s*\n\s*this\.state\.removeExecutor\(item\.sessionId\)/)
   console.log('co-managed stats persistence ok')

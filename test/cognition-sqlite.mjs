@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CognitionStore, normalizeCognitionSettings } from '../lib/roles/cognition.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { RiaStore } from '../lib/index.js'
+import { CognitionStore, normalizeCognitionSettings } from '../dist/roles/cognition.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { RiaStore } from '../dist/index.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-cognition-sqlite-'))
 const projectDir = join(dir, 'workspace', 'dsh-ria')

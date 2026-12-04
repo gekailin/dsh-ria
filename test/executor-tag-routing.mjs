@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { AUTO_TAG_LIMIT, TAG_LIMIT, normalizeTags, mergeTags } from '../lib/store/tags.mjs'
-import { rankCandidateExecutors, isExecutorEligible } from '../lib/core/executor-pool.mjs'
+import { AUTO_TAG_LIMIT, TAG_LIMIT, normalizeTags, mergeTags } from '../dist/store/tags.js'
+import { rankCandidateExecutors, isExecutorEligible } from '../dist/core/executor-pool.js'
 
 // normalizeTags: lowercase, whitespace/underscore to hyphen, filter, dedupe.
 assert.deepEqual(normalizeTags([' Frontend ', 'SQLite', 'frontend', 'a  b', 'a_b', 'x/y']),

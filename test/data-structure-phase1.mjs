@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { CognitionStore } from '../lib/roles/cognition.mjs'
-import { StateStore } from '../lib/store/store.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { CognitionStore } from '../dist/roles/cognition.js'
+import { StateStore } from '../dist/store/store.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-data-phase1-'))
 try {

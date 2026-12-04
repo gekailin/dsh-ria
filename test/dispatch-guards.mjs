@@ -78,7 +78,7 @@ const mkTicket = (fixture, patch) => fixture.service.store.addTicket({
 // The queue-ready notice must name the current tool, not the deleted one.
 {
   const { readFileSync } = await import('node:fs')
-  const source = readFileSync(new URL('../lib/outbox/pump.mjs', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../lib/outbox/pump.ts', import.meta.url), 'utf8')
   assert.ok(source.includes('用 ria_chat_request 派发并带上 queueToken'), 'the queue notice names ria_chat_request')
   assert.equal(source.includes('用 ria_request 派发'), false, 'the deleted ria_request tool is gone from the notice')
 }

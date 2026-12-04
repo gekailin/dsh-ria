@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { AUTO_TAG_TURN_THRESHOLD, activeAutoTags } from '../lib/store/tags.mjs'
-import { isExecutorEligible, scoreExecutor } from '../lib/core/executor-pool.mjs'
+import { AUTO_TAG_TURN_THRESHOLD, activeAutoTags } from '../dist/store/tags.js'
+import { isExecutorEligible, scoreExecutor } from '../dist/core/executor-pool.js'
 
 // Completion-only learning: done adds ticket/topic tags as {tag: lastTurn} and
 // moves lastUsedAt; cancelled/failed/blocked/human-abort must not touch either.

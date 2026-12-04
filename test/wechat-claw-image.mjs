@@ -4,13 +4,13 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDecipheriv, randomBytes } from 'node:crypto'
-import { WechatClawService } from '../lib/channels/wechat-claw.mjs'
+import { WechatClawService } from '../dist/channels/wechat-claw.js'
 import {
   DEFAULT_WECHAT_CLAW_IMAGE_OPTIONS,
   encryptAesEcb,
   normalizeWechatClawImageOptions,
-} from '../lib/channels/wechat-claw-image.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+} from '../dist/channels/wechat-claw-image.js'
+import { Outbound } from '../dist/wechat/outbound.js'
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

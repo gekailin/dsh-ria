@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { reflectionInstruction, reflectionMemorySourceSection, ensureReflectionMemorySource, REFLECTION_MEMORY_SOURCE } from '../lib/reflection.mjs'
+import { reflectionInstruction, reflectionMemorySourceSection, ensureReflectionMemorySource, REFLECTION_MEMORY_SOURCE } from '../dist/reflection.js'
 
 const section = reflectionMemorySourceSection()
 assert.match(section, /记忆来源：SQLite cognition_entries \/ cognition_projects \/ cognition_proposals/)

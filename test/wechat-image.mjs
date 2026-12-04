@@ -3,10 +3,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { DEFAULT_WECHAT_IMAGE_OPTIONS, imageMediaType } from '../lib/wechat/image.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
-import { WechatService, extractAssistantImages } from '../lib/wechat/service.mjs'
-import { WebWxClient } from '../lib/wechat/wxweb.mjs'
+import { DEFAULT_WECHAT_IMAGE_OPTIONS, imageMediaType } from '../dist/wechat/image.js'
+import { Outbound } from '../dist/wechat/outbound.js'
+import { WechatService, extractAssistantImages } from '../dist/wechat/service.js'
+import { WebWxClient } from '../dist/wechat/wxweb.js'
 
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

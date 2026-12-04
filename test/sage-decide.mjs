@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { CognitionStore } from '../lib/roles/cognition.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { CognitionStore } from '../dist/roles/cognition.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 
 const fixture = await createFixture({ stateDefault: true })
 let store

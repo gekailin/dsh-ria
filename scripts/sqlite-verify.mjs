@@ -10,10 +10,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketAdapter } from '../lib/state/sqlite/adapter.mjs'
-import { readStateSource } from '../lib/state/sqlite/source.mjs'
-import { checkDomainTables, checkIntegrity, checkSelfConsistency, compareCounts } from '../lib/state/sqlite/verify.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketAdapter } from '../dist/state/sqlite/adapter.js'
+import { readStateSource } from '../dist/state/sqlite/source.js'
+import { checkDomainTables, checkIntegrity, checkSelfConsistency, compareCounts } from '../dist/state/sqlite/verify.js'
 
 const error = (code, message) => Object.assign(new Error(message), { code })
 

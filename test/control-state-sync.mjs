@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { StateStore } from '../lib/store/store.mjs'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { StateStore } from '../dist/store/store.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-control-sync-'))
 try {

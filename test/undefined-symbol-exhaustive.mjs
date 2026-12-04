@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
 import { createFixture } from './support/ria-fixture.mjs'
-import { installBoardMethods } from '../lib/board/board-methods.mjs'
-import { handleRiaHttp } from '../lib/http/router.mjs'
+import { installBoardMethods } from '../dist/board/board-methods.js'
+import { handleRiaHttp } from '../dist/http/router.js'
 
 // Exhaustive undefined-symbol guard.
 //
@@ -22,7 +22,7 @@ import { handleRiaHttp } from '../lib/http/router.mjs'
 // a defect; ordinary TypeErrors from minimal inputs do not.
 
 const ROOT = new URL('..', import.meta.url).pathname
-const LIB = join(ROOT, 'lib')
+const LIB = join(ROOT, 'dist')
 const isRefError = error => error instanceof ReferenceError || /is not defined/.test(String(error && error.message))
 const defects = []
 const note = (where, error) => defects.push(where + ' :: ' + String(error && error.message || error))
@@ -41,7 +41,7 @@ const walk = dir => {
 const moduleFiles = walk(LIB)
     // lib/client.js is the browser bundle: it needs window/document and is not a
     // server module. Everything else must load under Node.
-    .filter(file => !file.endsWith(join('lib', 'client.js')))
+    .filter(file => !file.endsWith(join('dist', 'client.js')))
 let exportCount = 0
 const originalCwd = process.cwd()
 const scratch = mkdtempSync(join(tmpdir(), 'ria-undef-scratch-'))
@@ -75,7 +75,7 @@ try {
   process.chdir(originalCwd)
   rmSync(scratch, { recursive: true, force: true })
 }
-assert.ok(exportCount > 700, 'expected the lib export inventory, got ' + exportCount)
+assert.ok(exportCount > 700, 'expected the dist export inventory, got ' + exportCount)
 
 // ---- shared fixture --------------------------------------------------------
 const fixture = await createFixture({ stateDefault: true })
@@ -93,7 +93,7 @@ try {
   service.store.historyRecords = () => [archiveRecord]
 
   // ---- B. every HTTP route -------------------------------------------------
-  const routerSource = readFileSync(join(LIB, 'http', 'router.mjs'), 'utf8')
+  const routerSource = readFileSync(join(LIB, 'http', 'router.js'), 'utf8')
   const routes = []
   let method = 'GET'
   for (const line of routerSource.split('\n')) {

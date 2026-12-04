@@ -8,10 +8,10 @@ import {
   decideMarkdownFile,
   markdownFileName,
   normalizeMarkdownFileOptions,
-} from '../lib/wechat/markdown.mjs'
-import { Outbound } from '../lib/wechat/outbound.mjs'
-import { WechatService } from '../lib/wechat/service.mjs'
-import { WebWxClient } from '../lib/wechat/wxweb.mjs'
+} from '../dist/wechat/markdown.js'
+import { Outbound } from '../dist/wechat/outbound.js'
+import { WechatService } from '../dist/wechat/service.js'
+import { WebWxClient } from '../dist/wechat/wxweb.js'
 
 const wait = () => new Promise(resolve => setTimeout(resolve, 0))
 

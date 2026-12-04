@@ -11,7 +11,7 @@ import {
   reflectionRunOrdinal,
   reflectionTitle,
   writeReflectionRun,
-} from '../lib/reflection.mjs'
+} from '../dist/reflection.js'
 
 const stateDir = mkdtempSync(join(tmpdir(), 'dsh-ria-reflection-naming-'))
 

@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaService } from '../lib/index.js'
-import { appendRoleContext, appendRoleContextAsync, pruneRoleContextFiles, readRoleContext, roleContextFile } from '../lib/role-context.mjs'
-import { reflectionInstruction } from '../lib/prompts/reflection.mjs'
+import { RiaService } from '../dist/index.js'
+import { appendRoleContext, appendRoleContextAsync, pruneRoleContextFiles, readRoleContext, roleContextFile } from '../dist/role-context.js'
+import { reflectionInstruction } from '../dist/prompts/reflection.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-role-context-'))

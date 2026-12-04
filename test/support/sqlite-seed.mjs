@@ -2,9 +2,9 @@
 // The production one-shot importer has been removed; this fixture writes the
 // same adapter records directly so runtime/schema/verify tests keep a real DB.
 import { join } from 'node:path'
-import { openDatabase, transaction } from '../../lib/state/sqlite/db.mjs'
-import { SqliteTicketAdapter } from '../../lib/state/sqlite/adapter.mjs'
-import { readStateSource } from '../../lib/state/sqlite/source.mjs'
+import { openDatabase, transaction } from '../../dist/state/sqlite/db.js'
+import { SqliteTicketAdapter } from '../../dist/state/sqlite/adapter.js'
+import { readStateSource } from '../../dist/state/sqlite/source.js'
 
 export function seedSqliteFromState({ stateDir, dbPath = join(stateDir, 'ria.sqlite'), extraRecords = [] }) {
   // The JSON fallback is intentional here: the DB does not exist yet, and

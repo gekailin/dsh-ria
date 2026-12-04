@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { buildAdvisorPlanInput, parseAdvisorOutput } from '../lib/core/advisor.mjs'
-import { dispatchBrief } from '../lib/roles/co-managed.mjs'
-import { CognitionStore } from '../lib/roles/cognition.mjs'
-import { selectAdvisorExperience } from '../lib/roles/cognition-experience.mjs'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
+import { buildAdvisorPlanInput, parseAdvisorOutput } from '../dist/core/advisor.js'
+import { dispatchBrief } from '../dist/roles/co-managed.js'
+import { CognitionStore } from '../dist/roles/cognition.js'
+import { selectAdvisorExperience } from '../dist/roles/cognition-experience.js'
+import { openDatabase } from '../dist/state/sqlite/db.js'
 
 const fixture = await createFixture({ stateDefault: true })
 try {

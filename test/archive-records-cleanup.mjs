@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketAdapter } from '../lib/state/sqlite/adapter.mjs'
-import { inspectArchiveRecords, cleanupArchiveRecords, rollbackArchiveRecords } from '../lib/state/sqlite/archive-records.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketAdapter } from '../dist/state/sqlite/adapter.js'
+import { inspectArchiveRecords, cleanupArchiveRecords, rollbackArchiveRecords } from '../dist/state/sqlite/archive-records.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-archive-cleanup-'))
 const dbPath = join(root, 'ria.sqlite')

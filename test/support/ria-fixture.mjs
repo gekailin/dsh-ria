@@ -1,11 +1,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../../lib/index.js'
-import { roleSessionTitle } from '../../lib/core/controller.mjs'
-import { ticketBrief } from '../../lib/core/prompts.mjs'
-import { isDeprecatedToolAlias } from '../../lib/tools/registry.mjs'
-import { openDatabase } from '../../lib/state/sqlite/db.mjs'
+import { apply } from '../../dist/index.js'
+import { roleSessionTitle } from '../../dist/core/controller.js'
+import { ticketBrief } from '../../dist/core/prompts.js'
+import { isDeprecatedToolAlias } from '../../dist/tools/registry.js'
+import { openDatabase } from '../../dist/state/sqlite/db.js'
 
 const RIA_ID = 'session-ria'
 const MODEL_CATALOG = [

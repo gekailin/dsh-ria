@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { KINDS, makeNotice, renderNotice, isNotice, formatTicketRef } from '../lib/core/notice.mjs'
-import { Outbox, WECHAT_ASSISTANT_NOTE_KIND } from '../lib/outbox.mjs'
-import { chunk, protectChunkBoundary } from '../lib/wechat/outbound.mjs'
+import { KINDS, makeNotice, renderNotice, isNotice, formatTicketRef } from '../dist/core/notice.js'
+import { Outbox, WECHAT_ASSISTANT_NOTE_KIND } from '../dist/outbox.js'
+import { chunk, protectChunkBoundary } from '../dist/wechat/outbound.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // One structured notice is the source of truth; every rendered string is derived

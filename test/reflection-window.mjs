@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { REFLECTION_WINDOW_MAX_MS, reflectionLookbackWindow, writeReflectionState } from '../lib/reflection/state.mjs'
+import { REFLECTION_WINDOW_MAX_MS, reflectionLookbackWindow, writeReflectionState } from '../dist/reflection/state.js'
 
 // The reflection window used to be one fixed calendar day, so a missed day fell
 // out of the next report. It now runs from the previous successful completion

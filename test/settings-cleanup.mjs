@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RiaStore } from '../lib/index.js'
+import { RiaStore } from '../dist/index.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // Settings cleanup: the memory-budget section and the per-reflection model
 // override are gone; custom voice text fully replaces the preset text.
 
 const client = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-const index = readFileSync(new URL('../lib/index.js', import.meta.url), 'utf8')
+const index = readFileSync(new URL('../lib/index.ts', import.meta.url), 'utf8')
 
 // 1) The two settings sections and their field names are gone from the client.
 for (const marker of [
@@ -28,7 +28,7 @@ assert.ok(client.includes('完全覆盖'), 'style hint explains the full overrid
 assert.ok(client.includes('data-ria-style-custom'), 'custom style control is kept')
 
 // 2) Backend memory budget plumbing is gone with its only consumer.
-assert.equal(existsSync(new URL('../lib/memory.mjs', import.meta.url)), false, 'memory budget module removed')
+assert.equal(existsSync(new URL('../lib/memory.ts', import.meta.url)), false, 'memory budget module removed')
 for (const marker of ['normalizeMemorySettings', 'memoryStatusView', 'MEMORY_SETTINGS', 'memorySettings(', 'body.memory', 'settings.memory']) {
   assert.equal(index.includes(marker), false, 'server still contains removed memory setting: ' + marker)
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { SAGE_PRINCIPLES_MAX_CHARS } from '../lib/core/prompts.mjs'
+import { SAGE_PRINCIPLES_MAX_CHARS } from '../dist/core/prompts.js'
 
 const fixture = await createFixture({ stateDefault: true })
 try {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chatPrompt } from '../lib/prompts/shared.mjs'
+import { chatPrompt } from '../dist/prompts/shared.js'
 
 // The Chat must not guess/auto-dispatch just because it auto-registers a session.
 const prompt = chatPrompt()

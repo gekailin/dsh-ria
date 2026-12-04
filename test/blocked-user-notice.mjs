@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { noticeText } from '../lib/core/notice.mjs'
+import { noticeText } from '../dist/core/notice.js'
 
 const fixture = await createFixture({ stateDefault: true })
 const tick = () => new Promise(resolve => setTimeout(resolve, 40))

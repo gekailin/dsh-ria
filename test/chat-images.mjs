@@ -3,7 +3,7 @@ import { createHash, createDecipheriv } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { Outbound } from '../lib/wechat/outbound.mjs'
+import { Outbound } from '../dist/wechat/outbound.js'
 import { createFixture } from './support/ria-fixture.mjs'
 
 // Every Session is a fixture; every HTTP request is intercepted and restricted

@@ -145,10 +145,10 @@ try {
   }
 
   // SQL layer: no SELECT * on the ticket read path; the adapter names columns.
-  const adapter = readFileSync(new URL('../lib/state/sqlite/adapter.mjs', import.meta.url), 'utf8')
+  const adapter = readFileSync(new URL('../lib/state/sqlite/adapter.ts', import.meta.url), 'utf8')
   assert.ok(!/SELECT \* FROM tickets/.test(adapter), 'ticket reads must not use SELECT *')
   assert.match(adapter, /const TICKET_COLUMNS =/)
-  const runtime = readFileSync(new URL('../lib/state/sqlite/runtime.mjs', import.meta.url), 'utf8')
+  const runtime = readFileSync(new URL('../lib/state/sqlite/runtime.ts', import.meta.url), 'utf8')
   assert.ok(!/SELECT \* FROM topics/.test(runtime), 'topic reads must not use SELECT *')
   assert.ok(!/SELECT \* FROM topic_links/.test(runtime), 'topic link reads must not use SELECT *')
 

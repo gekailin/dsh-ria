@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { parseReflectionFrontMatter, validateReflectionReport } from '../lib/reflection.mjs'
+import { parseReflectionFrontMatter, validateReflectionReport } from '../dist/reflection.js'
 
 // Saved from ~/.dsh/state/ria/reflections/2026-11-14.md. The degraded list is
 // kept in the block form the executor originally wrote; the file on disk was

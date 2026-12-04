@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { createFixture } from './support/ria-fixture.mjs'
-import { ADVISOR_MAX_TOKENS, ADVISOR_TIMEOUT_MS } from '../lib/core/advisor.mjs'
+import { ADVISOR_MAX_TOKENS, ADVISOR_TIMEOUT_MS } from '../dist/core/advisor.js'
 import {
   ADVISOR_MAX_TOKENS_DEFAULT,
   ADVISOR_TIMEOUT_DEFAULT_MS,
   normalizeAdvisorMaxTokens,
   normalizeAdvisorTimeoutMs,
-} from '../lib/settings/normalize.mjs'
+} from '../dist/settings/normalize.js'
 
 // The Advisor budget is runtime-tunable through Ria settings. The code default
 // is 90s, and BOTH timeout layers (the outer Promise.race and the AbortController

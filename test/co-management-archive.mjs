@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createFixture } from './support/ria-fixture.mjs'
-import { CoManagement } from '../lib/roles/co-management.mjs'
-import { StateStore } from '../lib/store/store.mjs'
+import { CoManagement } from '../dist/roles/co-management.js'
+import { StateStore } from '../dist/store/store.js'
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 30))
 const clone = value => JSON.parse(JSON.stringify(value))

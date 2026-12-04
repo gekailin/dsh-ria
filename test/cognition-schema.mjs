@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SCHEMA_VERSION } from '../lib/state/sqlite/schema.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SCHEMA_VERSION } from '../dist/state/sqlite/schema.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'ria-cognition-schema-'))
 const dbPath = join(dir, 'ria.sqlite')

@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../lib/state/sqlite/db.mjs'
-import { SqliteTicketRuntime } from '../lib/state/sqlite/runtime.mjs'
-import { StateStore } from '../lib/store/store.mjs'
-import { appendDailyLog, dailyLogFile, listDailyLogFiles, pruneDailyLogs } from '../lib/shared/daily-log.mjs'
+import { openDatabase } from '../dist/state/sqlite/db.js'
+import { SqliteTicketRuntime } from '../dist/state/sqlite/runtime.js'
+import { StateStore } from '../dist/store/store.js'
+import { appendDailyLog, dailyLogFile, listDailyLogFiles, pruneDailyLogs } from '../dist/shared/daily-log.js'
 
 const root = mkdtempSync(join(tmpdir(), 'ria-exec-logs-'))
 try {

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Append-only Router/Advisor context log for reflection review.
 // One JSON object per line under stateDir/logs/YYYY-MM-DD/role-context.jsonl.
 // Write order: build -> truncate -> redact -> hash -> append. Write failures
@@ -22,8 +21,8 @@ function redactDeep(value) {
   if (typeof value === 'string') return redactText(value)
   if (Array.isArray(value)) return value.map(redactDeep)
   if (!value || typeof value !== 'object') return value
-  const out = {}
-  for (const [key, item] of Object.entries(value)) {
+  const out: Record<string, any> = {}
+  for (const [key, item] of Object.entries<any>(value)) {
     out[key] = /token|secret|password|passwd|api[_-]?key|cookie|authorization/i.test(key) ? '***' : redactDeep(item)
   }
   return out
@@ -38,14 +37,14 @@ function truncateDeep(value, maxString, state) {
   }
   if (Array.isArray(value)) return value.map(item => truncateDeep(item, maxString, state))
   if (!value || typeof value !== 'object') return value
-  const out = {}
-  for (const [key, item] of Object.entries(value)) out[key] = truncateDeep(item, maxString, state)
+  const out: Record<string, any> = {}
+  for (const [key, item] of Object.entries<any>(value)) out[key] = truncateDeep(item, maxString, state)
   return out
 }
 
 export const roleContextFile = (stateDir, at = Date.now()) => dailyLogFile(stateDir, ROLE_CONTEXT_FILE, at)
 
-export function pruneRoleContextFiles(stateDir, { retentionDays = ROLE_CONTEXT_RETENTION_DAYS, now = Date.now(), log = console.warn } = {}) {
+export function pruneRoleContextFiles(stateDir, { retentionDays = ROLE_CONTEXT_RETENTION_DAYS, now = Date.now(), log = console.warn }: Record<string, any> = {}) {
   return pruneDailyLogs(stateDir, {
     name: ROLE_CONTEXT_FILE,
     retentionDays,
@@ -54,7 +53,7 @@ export function pruneRoleContextFiles(stateDir, { retentionDays = ROLE_CONTEXT_R
   })
 }
 
-export function prepareRoleContext(record = {}, { maxBytes = ROLE_CONTEXT_MAX_BYTES } = {}) {
+export function prepareRoleContext(record: Record<string, any> = {}, { maxBytes = ROLE_CONTEXT_MAX_BYTES }: Record<string, any> = {}) {
   const state = { truncated: false }
   const at = record.at === undefined ? Date.now() : record.at
   const rawInput = truncateDeep(record.input === undefined ? null : record.input, 12000, state)
@@ -87,7 +86,7 @@ export function prepareRoleContext(record = {}, { maxBytes = ROLE_CONTEXT_MAX_BY
   return prepared
 }
 
-export function appendRoleContext(stateDir, record = {}, { maxBytes = ROLE_CONTEXT_MAX_BYTES, retentionDays = ROLE_CONTEXT_RETENTION_DAYS, now = Date.now() } = {}) {
+export function appendRoleContext(stateDir, record: Record<string, any> = {}, { maxBytes = ROLE_CONTEXT_MAX_BYTES, retentionDays = ROLE_CONTEXT_RETENTION_DAYS, now = Date.now() }: Record<string, any> = {}) {
   const prepared = prepareRoleContext(record, { maxBytes })
   const dir = String(stateDir)
   appendDailyLog(dir, ROLE_CONTEXT_FILE, prepared, { at: prepared.at })
@@ -100,7 +99,7 @@ export function appendRoleContext(stateDir, record = {}, { maxBytes = ROLE_CONTE
 }
 
 /** Fire-and-forget: callers must never await or fail because of logging. */
-export function appendRoleContextAsync(stateDir, record = {}, options = {}) {
+export function appendRoleContextAsync(stateDir, record: Record<string, any> = {}, options: Record<string, any> = {}) {
   try { return appendRoleContext(stateDir, record, options) } catch (error) {
     try { (options.log || console.warn)('role-context write failed: ' + String(error && error.message ? error.message : error)) } catch {}
     return null
@@ -174,7 +173,7 @@ function summarizeRoleEntryForReflection(entry) {
   return next
 }
 
-export function readRoleContext(stateDir, { role, since, before, ticketId, limit = 20, maxChars = 20000, compact = false, now = Date.now() } = {}) {
+export function readRoleContext(stateDir, { role, since, before, ticketId, limit = 20, maxChars = 20000, compact = false, now = Date.now() }: Record<string, any> = {}) {
   const wantedRole = role === 'router' || role === 'advisor' ? role : 'advisor'
   const lim = Math.max(1, Math.min(100, Number.isSafeInteger(Number(limit)) ? Number(limit) : 20))
   const budget = Math.max(1, Math.min(100000, Number.isFinite(Number(maxChars)) ? Number(maxChars) : 20000))

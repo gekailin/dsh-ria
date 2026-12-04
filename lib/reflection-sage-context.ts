@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Read-only Sage context for a reflection run: SQLite cognition snapshot,
 // pending proposals, decision history and a metadata-only Sage activity summary.
 import { existsSync } from 'node:fs'
@@ -59,7 +58,7 @@ function applyBudget(result, maxChars) {
 
 function buildSageActivity(events, sageSessionId) {
   const activity = Array.isArray(events) ? events : []
-  const sageActivity = {
+  const sageActivity: any = {
     sessionId: sageSessionId || '', available: Boolean(sageSessionId),
     items: activity.slice(0, 200).map(event => ({ type: text(event.type || event.event || 'unknown'), at: event.at || event.time || null })),
     counts: {
@@ -161,7 +160,7 @@ function buildSqliteContext(db, { sinceInfo, budget, events, sageSessionId, now 
   return applyBudget(result, budget)
 }
 
-export function readSageContext(stateDir, { since, maxChars = 20000, now = Date.now(), events = [], sageSessionId = '', cognition = null, log = null } = {}) {
+export function readSageContext(stateDir, { since, maxChars = 20000, now = Date.now(), events = [], sageSessionId = '', cognition = null, log = null }: Record<string, any> = {}) {
   const sinceInfo = parseSince(since, now)
   const budget = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 20000
   if (cognition) {

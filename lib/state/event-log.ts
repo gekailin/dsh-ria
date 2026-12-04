@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureDir } from '../shared/fs.ts'
@@ -16,6 +15,12 @@ const idOf = (kind, item) => kind === 'request' ? item.requestId
           : item.id
 
 export class EventLog {
+  declare stateDir: any;
+  declare path: any;
+  declare maxBytes: any;
+  declare retainDays: any;
+  declare now: any;
+  declare warn: any;
   constructor({ stateDir, maxBytes = 50 * 1024 * 1024, retainDays = 14, now = Date.now, warn = () => {} }) {
     this.stateDir = stateDir
     this.path = join(stateDir, CURRENT)
@@ -105,7 +110,7 @@ export class EventLog {
         }
       }
     }
-    const trimMap = (map, limit) => Object.fromEntries(Object.entries(map).slice(-limit))
+    const trimMap = (map, limit) => Object.fromEntries(Object.entries<any>(map).slice(-limit))
     data.requests = trimMap(data.requests, limits.requests ?? EVENT_LIMITS.requests)
     data.workOrders = trimMap(data.workOrders, limits.workOrders ?? EVENT_LIMITS.workOrders)
     const trimList = (list, limit) => Number.isFinite(limit) && limit > 0 ? list.slice(-limit) : list

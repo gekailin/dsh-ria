@@ -1,4 +1,3 @@
-// @ts-nocheck
 // WeChat Claw (iLink bot) image support.
 //
 // Inbound: an image_item carries CDN coordinates (media.full_url or an
@@ -37,6 +36,9 @@ export const DEFAULT_CLAW_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 const DOWNLOAD_TIMEOUT_MS = 60000
 
 export class ClawImageError extends Error {
+  declare name: string;
+  declare code: any;
+  declare reason: any;
   constructor(message, code, reason) {
     super(message)
     this.name = 'ClawImageError'
@@ -153,7 +155,7 @@ export async function receiveInboundClawImage({
   signal,
   cdnBaseUrl,
   fetchImpl = fetch,
-} = {}) {
+}: Record<string, any> = {}) {
   if (!stateDir) throw new ClawImageError('缺少状态目录', 'image_no_state', '缺少状态目录')
   if (!item || typeof item !== 'object') throw new ClawImageError('图片结构无效', 'image_invalid', '图片结构无效')
   const url = imageUrl(item, cdnBaseUrl)
@@ -204,14 +206,14 @@ export async function receiveInboundClawImage({
 }
 
 /** Delete old Claw inbound images; the generic WeChat prune helper already does the policy. */
-export function pruneClawInboundImages(stateDir, options = {}) {
+export function pruneClawInboundImages(stateDir, options: Record<string, any> = {}) {
   return pruneInboundImages(join(stateDir, CLAW_INBOUND_IMAGE_DIR), options)
 }
 
 /**
  * Upload one image to the iLink CDN and return the coordinates sendmessage needs.
  */
-export async function uploadClawImage(options = {}) {
+export async function uploadClawImage(options: Record<string, any> = {}) {
   return uploadClawMedia({
     ...options,
     mediaType: 1,

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Ticket-scoped permission grants, with legacy session-only grants supported.
 //
 // A grant records the session's effective sandbox mode and approval policy
@@ -28,7 +27,7 @@ const SANDBOX_RANK = { 'read-only': 0, 'workspace-write': 1, 'danger-full-access
 // Grants are permanent now: they are undone only by an explicit reset.
 // Legacy temporary records are treated as permanent so no timer or ticket-close
 // path silently revokes them after upgrade.
-const isPermanentGrant = () => true
+const isPermanentGrant = (_grant = null) => true
 
 // A grant is an escalation when any requested field widens access. Pure
 // downgrades are permanent: they need no TTL and must survive ticket close and
@@ -58,7 +57,11 @@ function fieldSummary(before, after) {
 
 export function publicGrant(grant) {
   const permanent = grant.expiresAt === null || grant.kind === 'permanent'
-  const item = {
+  const item: {
+    grantId: any; sessionId: any; ticketId: any; scopeKey: any; status: any; kind: string; permanent: boolean
+    createdAt: any; expiresAt: any; before: Record<string, any>; after: Record<string, any>
+    reason?: any; lastError?: any
+  } = {
     grantId: grant.grantId,
     sessionId: grant.sessionId,
     ticketId: grant.ticketId || grant.taskId || null,
@@ -85,6 +88,17 @@ export function publicGrant(grant) {
 }
 
 export class GrantService {
+  declare ctx: any;
+  declare store: any;
+  declare isExecutor: any;
+  declare log: any;
+  declare ttlMs: any;
+  declare stateDir: any;
+  declare auditFile: any;
+  declare timers: Map<any, any>;
+  declare retryTimers: Map<any, any>;
+  declare restoring: Set<any>;
+  declare migrations: Map<any, any>;
   constructor({ ctx, store, stateDir, isExecutor, log = () => {}, ttlMs = DEFAULT_GRANT_TTL_MS }) {
     this.ctx = ctx
     this.store = store
@@ -185,7 +199,7 @@ export class GrantService {
     const createdAt = Date.now()
     const expiresAt = null
 
-    const grant = {
+    const grant: Record<string, any> = {
       grantId: newGrantId(),
       sessionId,
       ticketId: ticketId || null,

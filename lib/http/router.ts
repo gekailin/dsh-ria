@@ -1,4 +1,3 @@
-// @ts-nocheck
 // HTTP API router for RiaService.
 // Extracted from lib/index.js so route dispatch stays isolated from orchestration.
 import { jsonSend, readBody, sameOrigin } from './helpers.ts'
@@ -96,7 +95,7 @@ export function handleRiaHttp(service, req, res) {
       // Keep this above 4/3 x the 10MB board limit.
       readBody(req, 16 * 1024 * 1024).then(async raw => {
         let body
-        try { body = JSON.parse(raw || '{}') } catch { jsonSend(res, 400, { error: 'body must be JSON' }); return }
+        try { body = JSON.parse(String(raw || '{}')) } catch { jsonSend(res, 400, { error: 'body must be JSON' }); return }
         try {
           jsonSend(res, 200, await service.boardUpload(body))
         } catch (error) {
@@ -110,7 +109,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(async raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return
@@ -139,7 +138,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(async raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return
@@ -170,7 +169,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(async raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return
@@ -245,7 +244,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(async raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { ok: false, code: 'invalid_body', message: 'body must be JSON' })
           return
@@ -362,7 +361,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(async raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return
@@ -371,7 +370,7 @@ export function handleRiaHttp(service, req, res) {
           jsonSend(res, 400, { error: 'body must be a JSON object' })
           return
         }
-        const patch = {}
+        const patch: Record<string, any> = {}
         if ('wechatAutoPause' in body) {
           if (typeof body.wechatAutoPause !== 'boolean') {
             jsonSend(res, 400, { error: 'body.wechatAutoPause must be a boolean' })
@@ -399,7 +398,7 @@ export function handleRiaHttp(service, req, res) {
             jsonSend(res, 400, { error: 'body.approvalAutoAllow must be a JSON object' })
             return
           }
-          const nextAllow = {}
+          const nextAllow: Record<string, any> = {}
           if ('enabled' in allow) {
             if (typeof allow.enabled !== 'boolean') {
               jsonSend(res, 400, { error: 'body.approvalAutoAllow.enabled must be a boolean' })
@@ -473,7 +472,7 @@ export function handleRiaHttp(service, req, res) {
             jsonSend(res, 400, { error: 'body.style must be a JSON object' })
             return
           }
-          const nextStyle = {}
+          const nextStyle: Record<string, any> = {}
           if ('enabled' in style) {
             if (typeof style.enabled !== 'boolean') {
               jsonSend(res, 400, { error: 'body.style.enabled must be a boolean' })
@@ -523,7 +522,7 @@ export function handleRiaHttp(service, req, res) {
             jsonSend(res, 500, { error: result.error, settings: result.settings })
             return
           }
-          const other = {}
+          const other: Record<string, any> = {}
           if ('wechatAutoPause' in patch) other.wechatAutoPause = patch.wechatAutoPause
           if ('contextAssist' in patch) other.contextAssist = patch.contextAssist
           if ('approvalAutomation' in patch) other.approvalAutomation = patch.approvalAutomation
@@ -563,9 +562,9 @@ export function handleRiaHttp(service, req, res) {
     }
     if (req.method === 'POST' && url.pathname.endsWith('/reflection/run')) {
       readBody(req).then(async raw => {
-        let body = {}
+        let body: Record<string, any> = {}
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return
@@ -641,7 +640,7 @@ export function handleRiaHttp(service, req, res) {
         readBody(req).then(raw => {
           let body
           try {
-            body = JSON.parse(raw || '{}')
+            body = JSON.parse(String(raw || '{}'))
           } catch {
             jsonSend(res, 400, { error: 'body must be JSON' })
             return
@@ -678,7 +677,7 @@ export function handleRiaHttp(service, req, res) {
       readBody(req).then(raw => {
         let body
         try {
-          body = JSON.parse(raw || '{}')
+          body = JSON.parse(String(raw || '{}'))
         } catch {
           jsonSend(res, 400, { error: 'body must be JSON' })
           return

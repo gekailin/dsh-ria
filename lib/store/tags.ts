@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Tag normalization for the state Executor routing layer.
 //
 // All tags that enter the system (user, Advisor, or auto-learned) go through
@@ -66,18 +65,18 @@ export function normalizeAutoTagTurnThreshold(value, fallback = AUTO_TAG_TURN_TH
  * evicts the smallest lastTurn first, then the lexicographically smaller tag.
  */
 export function normalizeAutoTags(input) {
-  const out = {}
+  const out: Record<string, any> = {}
   if (Array.isArray(input)) {
     for (const tag of normalizeTags(input, AUTO_TAG_LIMIT)) out[tag] = 0
   } else if (input && typeof input === 'object') {
-    for (const [rawTag, rawTurn] of Object.entries(input)) {
+    for (const [rawTag, rawTurn] of Object.entries<any>(input)) {
       const tag = normalizeOne(rawTag)
       if (!tag) continue
       const turn = Number.isSafeInteger(Number(rawTurn)) && Number(rawTurn) >= 0 ? Number(rawTurn) : 0
       if (!Object.hasOwn(out, tag) || turn > out[tag]) out[tag] = turn
     }
   }
-  const entries = Object.entries(out).sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
+  const entries = Object.entries<any>(out).sort((left, right) => left[1] - right[1] || left[0].localeCompare(right[0]))
   return Object.fromEntries(entries.slice(-AUTO_TAG_LIMIT))
 }
 
@@ -90,7 +89,7 @@ export function autoTagKeys(input) {
 export function activeAutoTags(input, currentTurn = 0, threshold = AUTO_TAG_TURN_THRESHOLD) {
   const at = Number.isSafeInteger(Number(currentTurn)) && Number(currentTurn) >= 0 ? Number(currentTurn) : 0
   const limit = normalizeAutoTagTurnThreshold(threshold)
-  return Object.entries(normalizeAutoTags(input))
+  return Object.entries<any>(normalizeAutoTags(input))
     .filter(([, lastTurn]) => at - lastTurn <= limit)
     .map(([tag]) => tag)
 }

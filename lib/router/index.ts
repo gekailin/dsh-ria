@@ -1,6 +1,6 @@
-// @ts-nocheck
 import { buildRoutingPrompt, ROUTER_PROMPT_VERSION } from './prompt.ts'
 import { decideRoute, decisionMatches, normalizeRouterScores } from './decide.ts'
+import type { RouterDecisionOptions } from './decide.ts'
 import { cases, defaultCandidates, ROUTER_MODES } from './cases.ts'
 import { normalizeCandidates, parseJsonObject, RouterError } from './parse.ts'
 import { createLlmModel } from './llm-model.ts'
@@ -20,7 +20,14 @@ export {
   createLlmModel,
 }
 
-export async function routeWithModel({ model, mode, request, candidates, options = {} }) {
+interface RouterOptions extends RouterDecisionOptions {
+  maxTokens?: number
+  temperature?: number
+  timeoutMs?: number
+  reasoningEffort?: string
+}
+
+export async function routeWithModel({ model, mode, request, candidates, options = {} as RouterOptions }) {
   if (!ROUTER_MODES.includes(mode)) {
     throw new RouterError('invalid_mode', 'mode must be project or session')
   }
@@ -75,7 +82,7 @@ export async function routeWithModel({ model, mode, request, candidates, options
   }
 }
 
-export async function routeWithLlm({ llm, provider, model, mode, request, candidates, options = {} }) {
+export async function routeWithLlm({ llm, provider, model, mode, request, candidates, options = {} as RouterOptions }) {
   const adapter = createLlmModel({
     llm,
     provider,

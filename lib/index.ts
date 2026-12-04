@@ -1,4 +1,3 @@
-// @ts-nocheck
 // dsh-ria host half.
 //
 // state (the default): a Chat session faces the user, a Global Advisor turns a
@@ -178,8 +177,8 @@ function losslessToolValue(value) {
   if (value && typeof value === 'object') {
     const proto = Object.getPrototypeOf(value)
     if (proto !== Object.prototype && proto !== null) return null
-    const record = {}
-    for (const [key, item] of Object.entries(value)) {
+    const record: Record<string, any> = {}
+    for (const [key, item] of Object.entries<any>(value)) {
       if (item === undefined) continue
       const cleaned = losslessToolValue(item)
       if (cleaned !== undefined) record[key] = cleaned
@@ -232,7 +231,7 @@ function textOfContent(content) {
  * The last assistant reply of a executor's final turn. The detail panel reads
  * this lazily; it never changes the board payload or the ticket schema.
  */
-function lastAssistantResult(records, options = {}) {
+function lastAssistantResult(records, options: Record<string, any> = {}) {
   const maxChars = Number.isFinite(options.maxChars) && options.maxChars > 0 ? options.maxChars : Infinity;
   const list = Array.isArray(records) ? records : []
   const lastTurn = lastTurnEnd(list)
@@ -257,7 +256,7 @@ function lastAssistantResult(records, options = {}) {
   }
   if (!found) return null
   const chars = [...found.text]
-  const result = { text: chars.length > maxChars ? clipText(found.text, maxChars) + '…' : found.text }
+  const result: { text: string; turn?: number; at?: number; outcome?: string } = { text: chars.length > maxChars ? clipText(found.text, maxChars) + '…' : found.text }
   if (found.turn !== undefined) result.turn = found.turn
   else if (turn !== undefined) result.turn = turn
   if (found.at !== undefined) result.at = found.at
@@ -358,7 +357,81 @@ function activeTurnNumber(session) {
 }
 
 export class RiaService {
-  constructor(ctx, stateDir, options = {}) {
+  declare ctx: any;
+  declare stateDir: any;
+  declare options: any;
+  declare boot: any;
+  declare stateTmpCleanup: any;
+  declare runtime: any;
+  declare store: any;
+  declare writer: any;
+  declare tickets: any;
+  declare routerEvents: any;
+  declare outbox: any;
+  declare boardSse: any;
+  declare boardStreams: any;
+  declare sessionListCache: any;
+  declare sessionListCacheAt: number;
+  declare sessionListCacheTtlMs: number;
+  declare readyChecks: Map<any, any>;
+  declare publishingReady: boolean;
+  declare dependencyReconciling: boolean;
+  declare queuePumpSuspended: boolean;
+  declare currentRiaTurn: any;
+  declare pumping: any;
+  declare pumpAgain: boolean;
+  declare outboxTimer: any;
+  declare outboxTickRunning: any;
+  declare outboxNoProgressTicks: number;
+  declare outboxProgressKey: string;
+  declare outboxBacklogKey: string;
+  declare outboxDeferredAlertKey: string;
+  declare dispatchPending: Map<any, any>;
+  declare dispatchConfirmBlocked: Set<any>;
+  declare installed: WeakSet<object>;
+  declare disposers: any[];
+  declare reflections: Map<any, any>;
+  declare reflectionBindings: Map<any, any>;
+  declare reflectionInstalled: WeakSet<object>;
+  declare reflectionDisposers: Map<any, any>;
+  declare reflectionSeenRefs: Map<any, any>;
+  declare reflectionActivity: Map<any, any>;
+  declare reflectionScheduleError: any;
+  declare schedule: any;
+  declare scheduleFiber: any;
+  declare routerLlm: any;
+  declare routerLlmFiber: any;
+  declare creatingId: any;
+  declare ensuring: any;
+  declare started: boolean;
+  declare grants: any;
+  declare wechat: any;
+  declare wechatClaw: any;
+  declare qqBot: any;
+  declare controller: any;
+  declare updateReflectionStateFromTicket: any;
+  declare reflectionStartupCheck: any;
+  declare isExecutor: any;
+  declare notifyWechatAutoPause: any;
+  declare recordAutoPauseEvent: any;
+  declare handleWechatResume: any;
+  declare channelFileOptions: any;
+  declare notifyChannelAutoPause: any;
+  declare notifyWechatAssistantFallback: any;
+  declare handleWechatClawInbound: any;
+  declare notifyClawDegraded: any;
+  declare invalidateSessionList: any;
+  declare pumpOutbox: any;
+  declare notifyDispatchNote: any;
+  declare installReflectionTools: any;
+  declare archivedSessions: any;
+  declare listSessions: any;
+  declare workspaceProblem: any;
+  declare install: any;
+  declare startOutbox: any;
+  declare shutdownOutbox: any;
+  declare reconcileAutoPauseSettings: any;
+  constructor(ctx, stateDir, options: Record<string, any> = {}) {
     this.ctx = ctx
     this.stateDir = stateDir
     this.options = options
@@ -375,7 +448,7 @@ export class RiaService {
     try { migrateRiaControl({ stateDir }) } catch (error) { this.log && this.log('warn', 'ria control migration failed: ' + String(error && error.message ? error.message : error)) }
     // SQLite is the only runtime store. Open it unconditionally; a missing DB
     // is a hard startup failure rather than an implicit JSON fallback.
-    this.runtime = new SqliteTicketRuntime({ stateDir, log: (level, message) => this.log(level, message) })
+    this.runtime = new SqliteTicketRuntime({ stateDir, log: ((level, message) => this.log(level, message)) as () => void })
     this.store = new RiaStore(stateDir, { runtime: this.runtime })
     this.writer = new StateWriter({
       transaction: task => this.tickets ? this.tickets.transaction(task) : task(),
@@ -494,7 +567,7 @@ export class RiaService {
       store: this.store,
       stateDir,
       isExecutor: sessionId => this.isExecutor(sessionId),
-      log: (level, message) => this.log(level, 'grant: ' + message),
+      log: ((level, message) => this.log(level, 'grant: ' + message)) as () => void,
     })
     // currentRiaTurn is set by turn/start and cleared by turn/end for Ria's
     // own session only. It is the same signal the outbox uses to decide
@@ -528,6 +601,7 @@ export class RiaService {
       imageOptions: () => this.store.settings().wechatClawImage,
       fileOptions: () => this.channelFileOptions('wechat-claw'),
       imageBufferOptions: () => this.options.channels?.['wechat-claw']?.imageBuffer,
+      imageBufferClock: undefined,
       onChannelEvent: event => this.routerEvent(event),
       onAutoPause: status => this.notifyChannelAutoPause('wechat-claw', status),
       onAutoPauseEvent: info => this.recordAutoPauseEvent('wechat-claw', info),
@@ -685,7 +759,7 @@ export class RiaService {
 
   /** Build the attempt record for a dispatch, preserving an early turn/start. */
   dispatchAttempt(pending) {
-    const attempt = { lastRequestId: pending.requestId, startedAt: pending.registeredAt, legacy: false }
+    const attempt: { lastRequestId: any; startedAt: any; legacy: boolean; confirmedAt?: any; immediate?: boolean } = { lastRequestId: pending.requestId, startedAt: pending.registeredAt, legacy: false }
     if (pending.mode === 'steer') {
       // Steer injects into the running turn and never emits a new turn/start.
       attempt.confirmedAt = pending.registeredAt
@@ -952,7 +1026,7 @@ export class RiaService {
    * wakes were newly enqueued. This is idempotent and is called from the store
    * commit hook, startup, and Ria turn end.
    */
-  publishReadyNotices(options = {}) {
+  publishReadyNotices(options: Record<string, any> = {}) {
     if (this.publishingReady) return 0
     const onlyTicketId = typeof options.ticketId === 'string' ? options.ticketId : ''
     this.publishingReady = true
@@ -1300,7 +1374,7 @@ export class RiaService {
   }
 
 
-  async modelForTarget(sessionId, signal) {
+  async modelForTarget(sessionId, signal = undefined) {
     try {
       const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
       const current = resolved && resolved.agent && resolved.agent.model && typeof resolved.agent.model.current === 'function'
@@ -1386,7 +1460,7 @@ export class RiaService {
         ? attention.askedAt
         : (Number.isFinite(ticket.updatedAt) ? ticket.updatedAt : null)
       const waitedMs = askedAt !== null ? Math.max(0, nowValue - askedAt) : 0
-      const item = {
+      const item: Record<string, any> = {
         ticketId: ticket.ticketId,
         goal: ticket.goal,
         question: attention ? attention.question : ticket.blockedReason,
@@ -1456,7 +1530,7 @@ export class RiaService {
    * WeChat mirror. Remote delivery is at-least-once: a crash after sending but
    * before marking delivered can duplicate the mirror.
    */
-  appendDispatchNote(agent, note, ticketId, turnOverride) {
+  appendDispatchNote(agent, note, ticketId, turnOverride = undefined) {
     const riaId = this.store.riaSessionId
     if (!agent || String(agent.id) !== String(riaId)) {
       this.log('warn', 'could not queue dispatch note: not on Ria')
@@ -1465,7 +1539,7 @@ export class RiaService {
     const turn = Number.isSafeInteger(turnOverride) ? turnOverride : this.currentRiaTurn
     if (Number.isSafeInteger(turn)) this.currentRiaTurn = turn
     const noteId = newId('note_')
-    const payload = { noteId, sessionId: riaId, note, isTicket: true }
+    const payload: Record<string, any> = { noteId, sessionId: riaId, note, isTicket: true }
     if (Number.isSafeInteger(turn)) payload.turn = turn
     if (ticketId) payload.ticketId = String(ticketId)
     try {
@@ -1491,7 +1565,7 @@ export class RiaService {
     return this.ensuring
   }
 
-  async workspaceForPath(path, title) {
+  async workspaceForPath(path, title = undefined) {
     const registry = this.ctx.workspaceRegistry
     if (!registry || typeof registry.create !== 'function') {
       throw new Error('the Workspace registry is unavailable')

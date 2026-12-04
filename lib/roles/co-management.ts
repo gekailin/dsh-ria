@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Co-management (watch) transport state and relay pipeline.
 //
 // This module owns only the transport layer: which independent sessions are
@@ -89,7 +88,22 @@ function normalizeWatch(raw) {
  *  - notify(message) -> void; Chat-visible notice.
  */
 export class CoManagement {
-  constructor({ stateDir = '', state = null, now = nowDefault, log = () => {}, send, notify, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS, maxWatches = MAX_WATCHES } = {}) {
+  declare stateDir: any;
+  declare state: any;
+  declare now: any;
+  declare log: any;
+  declare send: any;
+  declare notify: any;
+  declare retryDelaysMs: any;
+  declare maxWatches: any;
+  declare data: any;
+  declare staleNotified: Set<any>;
+  declare dedupe: Map<any, any>;
+  declare buffers: Map<any, any>;
+  declare rate: Map<any, any>;
+  declare pendingQuestions: Map<any, any>;
+  declare timers: Set<any>;
+  constructor({ stateDir = '', state = null, now = nowDefault, log = () => {}, send, notify, retryDelaysMs = DEFAULT_RETRY_DELAYS_MS, maxWatches = MAX_WATCHES }: Record<string, any> = {}) {
     if (!state && !stateDir) throw new Error('CoManagement requires state or stateDir')
     this.stateDir = stateDir
     this.state = state
@@ -118,7 +132,7 @@ export class CoManagement {
         return
       }
       if (this.state) {
-        const legacyExecutors = Object.values(this.state.data.executors || {}).filter(item => item && item.kind === 'co-managed')
+        const legacyExecutors = Object.values<any>(this.state.data.executors || {}).filter(item => item && item.kind === 'co-managed')
         if (legacyExecutors.length) {
           const migrated = legacyExecutors
             .map(executor => normalizeWatch({
@@ -155,7 +169,7 @@ export class CoManagement {
     // with a stale watch snapshot.
     this.state.data.coManagement = this.data.watches.map(watch => {
       const next = clone(watch)
-      const stored = bySession.get(String(watch.sessionId || ''))
+      const stored: any = bySession.get(String(watch.sessionId || ''))
       const storedStats = stored && stored.stats && typeof stored.stats === 'object' ? stored.stats : null
       if (storedStats) {
         const executorStats = hasExecutorStats(storedStats) ? normalizeExecutorStats(storedStats) : {}
@@ -187,7 +201,7 @@ export class CoManagement {
     return found ? clone(found) : null
   }
 
-  add({ sessionId, title, cwd, tags, roleNote, allowDispatch, manual = false, addedBy = 'chat', options, relay, reason = '', ticketId = '' } = {}) {
+  add({ sessionId, title, cwd, tags, roleNote, allowDispatch, manual = false, addedBy = 'chat', options, relay, reason = '', ticketId = '' }: Record<string, any> = {}) {
     const id = String(sessionId || '')
     if (!id) return { ok: false, code: 'session_required', message: 'sessionId is required' }
     const existing = this.data.watches.find(item => item.sessionId === id && item.status !== 'revoked')
@@ -235,7 +249,7 @@ export class CoManagement {
     return { ok: true, watch: clone(watch), existing: false }
   }
 
-  update(target, patch = {}) {
+  update(target, patch: Record<string, any> = {}) {
     const wanted = String(target || '')
     const watch = this.data.watches.find(item => item.watchId === wanted || item.sessionId === wanted)
     if (!watch) return { ok: false, code: 'watch_missing' }
@@ -255,7 +269,7 @@ export class CoManagement {
     return { ok: true, watch: clone(watch) }
   }
 
-  remove({ sessionId, all = false } = {}) {
+  remove({ sessionId, all = false }: Record<string, any> = {}) {
     const wantedSession = text(sessionId)
     if (all !== true && !wantedSession) {
       return { ok: false, code: 'target_required', message: 'sessionId or all is required' }
@@ -318,7 +332,7 @@ export class CoManagement {
     return { ok: true, watch: clone(watch), already: false }
   }
 
-  touchCursor(sessionId, patch = {}) {
+  touchCursor(sessionId, patch: Record<string, any> = {}) {
     const watch = this.data.watches.find(item => item.sessionId === String(sessionId))
     if (!watch) return null
     if (Number.isSafeInteger(patch.lastRelayedSeq) && patch.lastRelayedSeq > watch.cursors.lastRelayedSeq) watch.cursors.lastRelayedSeq = patch.lastRelayedSeq
@@ -353,7 +367,7 @@ export class CoManagement {
     return timer
   }
 
-  onAssistant(sessionId, payload = {}) {
+  onAssistant(sessionId, payload: Record<string, any> = {}) {
     const watch = this.active(sessionId)
     if (!watch || watch.options.relayReplies === false) return { ok: false, code: 'watch_inactive' }
     const seq = Number.isSafeInteger(payload.seq) ? payload.seq : undefined
@@ -376,7 +390,7 @@ export class CoManagement {
     return { ok: true, buffered: true, seq }
   }
 
-  onUserMessage(sessionId, payload = {}) {
+  onUserMessage(sessionId, payload: Record<string, any> = {}) {
     const watch = this.watch(sessionId)
     if (!watch || watch.status !== 'active') return { ok: false, code: 'watch_inactive' }
     const seq = Number.isSafeInteger(payload.seq) ? payload.seq : undefined
@@ -387,7 +401,7 @@ export class CoManagement {
     return { ok: true, seq }
   }
 
-  onUserQuestion(sessionId, question, meta = {}) {
+  onUserQuestion(sessionId, question, meta: Record<string, any> = {}) {
     const watch = this.active(sessionId)
     if (!watch || watch.options.relayQuestions === false) return { ok: false, code: 'watch_inactive' }
     const key = String(sessionId) + ':' + text(meta.questionId || meta.callId || question)

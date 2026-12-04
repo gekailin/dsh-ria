@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared pure helpers for Controller and its extracted domain modules.
 import { randomUUID } from 'node:crypto'
 import { resolve, sep } from 'node:path'
@@ -208,9 +207,9 @@ export function scrubValue(value, depth = 0) {
   if (typeof value !== 'object') return value
   if (depth >= 4) return '[truncated]'
   if (Array.isArray(value)) return value.slice(0, 20).map(item => scrubValue(item, depth + 1))
-  const out = {}
+  const out: Record<string, any> = {}
   let count = 0
-  for (const [key, item] of Object.entries(value)) {
+  for (const [key, item] of Object.entries<any>(value)) {
     if (count >= 30) {
       out['…'] = '[truncated]'
       break
@@ -375,7 +374,7 @@ export function normalizeTitle(value) {
 }
 
 export function titleBigrams(value) {
-  const chars = Array.from(value)
+  const chars = Array.from(value as string)
   const grams = new Map()
   for (let index = 0; index < chars.length - 1; index += 1) {
     const gram = chars[index] + chars[index + 1]

@@ -33,7 +33,7 @@ function fsyncDirectory(io, file) {
  * The parent directory is fsynced after rename so the rename itself is durable.
  * The io seam is for deterministic fault injection, never a sandbox bypass.
  */
-export function writeAtomic(file, value, { mode = 0o600, io = fs, beforeRename = null } = {}) {
+export function writeAtomic(file, value, { mode = 0o600, io = fs, beforeRename = null }: Record<string, any> = {}) {
   const target = String(file)
   if (activeTargets.has(target)) {
     throw Object.assign(new Error('Atomic write already in progress for ' + target), { code: 'atomic_write_busy' })
@@ -75,7 +75,7 @@ export function writeAtomic(file, value, { mode = 0o600, io = fs, beforeRename =
 /** Publish a new file atomically without replacing an existing target.
  * The temp file is fully written/fsynced, then hard-linked into place; an
  * existing target raises EEXIST and is never overwritten. */
-export function writeAtomicNew(file, value, { mode = 0o600, io = fs } = {}) {
+export function writeAtomicNew(file, value, { mode = 0o600, io = fs }: Record<string, any> = {}) {
   const target = String(file)
   if (activeTargets.has(target)) throw Object.assign(new Error('Atomic write already in progress for ' + target), { code: 'atomic_write_busy' })
   activeTargets.add(target)
@@ -107,7 +107,7 @@ export function writeAtomicNew(file, value, { mode = 0o600, io = fs } = {}) {
     activeTargets.delete(target)
   }
 }
-export function writeJsonAtomic(file, value, options = {}) {
+export function writeJsonAtomic(file, value, options: Record<string, any> = {}) {
   ensureDir(dirname(file))
   writeAtomic(file, JSON.stringify(value, null, 2) + '\n', options)
 }
@@ -126,7 +126,7 @@ export function readJsonSafe(file, fallback = null) {
  * directory is scanned; missing/unreadable directories and individual unlink
  * failures never throw. The caller records the returned names as one event.
  */
-export function cleanupStaleStateTemps(stateDir, { now = Date.now, maxAgeMs = STATE_TMP_MAX_AGE_MS, io = fs, log = null } = {}) {
+export function cleanupStaleStateTemps(stateDir, { now = Date.now, maxAgeMs = STATE_TMP_MAX_AGE_MS, io = fs, log = null }: Record<string, any> = {}) {
   const removed = []
   const errors = []
   let entries

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { isAbsolute, join, resolve } from 'node:path'
 import { PTC_TRANSPORTS, classify as classifyRisk, decideEscalation, mergeRiskLevels, parseTransportCall, resolveEscalationPolicy } from './risk.ts'
 import { clipText, now, redactSecrets, text } from './shared.ts'
@@ -22,6 +21,19 @@ function clockText(ms) {
 }
 
 export class ApprovalCoordinator extends ExecutorPool {
+  declare settleTicketFromExecutorEvent: any;
+  declare approvalTerminals: any;
+  declare service: any;
+  declare pendingApprovals: any;
+  declare state: any;
+  declare approvalAskedRisks: any;
+  declare approvalRisks: any;
+  declare completedReportFor: any;
+  declare finalizeSavedDone: any;
+  declare pendingSettlers: any;
+  declare chatDecidedApprovals: any;
+  declare pendingQuestionSettlers: any;
+  declare approvalToolCalls: any;
   /**
    * Approval audit events drive ticket state, so a Executor parked on a human
    * decision is visible as blocked(waitingOn=approval) instead of silently
@@ -298,7 +310,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     }
     let resolveFn
     const promise = new Promise(resolve => { resolveFn = resolve })
-    const entry = {
+    const entry: Record<string, any> = {
       key,
       sessionId: String(sessionId),
       toolName,
@@ -334,7 +346,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     if (this.pendingSettlers.get(entry.key) === entry) this.pendingSettlers.delete(entry.key)
   }
 
-  closeApprovalSettlersFor(sessionId, approvalId, callId) {
+  closeApprovalSettlersFor(sessionId, approvalId = '', callId = '') {
     const wantedApproval = text(approvalId)
     const wantedCall = text(callId)
     for (const [key, entry] of [...this.pendingSettlers]) {
@@ -395,7 +407,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     }
   }
 
-  recordSuccessfulApprovalOperation(sessionId, data = {}) {
+  recordSuccessfulApprovalOperation(sessionId, data: Record<string, any> = {}) {
     // Only an explicit successful command/tool result for the matching call is
     // evidence. An unrelated read or grant alone cannot fabricate execution.
     const result = data.result && typeof data.result === 'object' ? data.result : data
@@ -413,7 +425,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     for (const ticketId of affected) this.resumeAfterApproval(ticketId, 'successful operation superseded stale approval')
   }
 
-  supersedeApproval(approvalId, record, { grantId = null, reason = 'completed operation', outcome = 'rejected' } = {}) {
+  supersedeApproval(approvalId, record, { grantId = null, reason = 'completed operation', outcome = 'rejected' }: Record<string, any> = {}) {
     if (!record) return null
     const terminal = { decision: 'superseded', status: 'superseded', grantId, ticketId: record.ticketId || null,
       sessionId: record.sessionId, callId: record.callId || '', key: record.key || '', reason, outcome, at: now() }
@@ -438,7 +450,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     return item
   }
 
-  supersedeTicketApprovals(ticketId, options = {}) {
+  supersedeTicketApprovals(ticketId, options: Record<string, any> = {}) {
     const items = []
     for (const [approvalId, record] of [...this.pendingApprovals]) {
       if (record && record.ticketId === ticketId) items.push(this.supersedeApproval(approvalId, record, options))
@@ -513,7 +525,7 @@ export class ApprovalCoordinator extends ExecutorPool {
    * @param {{approvalId?: string, decision?: string, reason?: string}} input
    * @returns {{ok: true, approvalId: string, ticketId: string|null, decision: string, outcome: string}|{ok: false, code: string, message: string}}
    */
-  settleApprovalByChat({ approvalId, decision, reason = '' } = {}) {
+  settleApprovalByChat({ approvalId, decision, reason = '' }: Record<string, any> = {}) {
     const id = text(approvalId)
     const outcome = decision === 'approve' ? 'allowed-once' : 'rejected'
     if (!id) return { ok: false, code: 'approval_not_found', message: 'approvalId is required' }
@@ -667,7 +679,7 @@ export class ApprovalCoordinator extends ExecutorPool {
    * inner calls take the worst level; reasons always say which inner command
    * the decision was based on.
    */
-  classifyTransportRisk(inner, toolName, context = {}) {
+  classifyTransportRisk(inner, toolName, context: Record<string, any> = {}) {
     const cwd = context.cwd || ''
     const workspace = context.workspace || cwd
     const justification = context.justification || ''
@@ -754,7 +766,7 @@ export class ApprovalCoordinator extends ExecutorPool {
     const executor = this.state.executor(sessionId)
     const cwd = text(executor && executor.cwd) || text(meta && meta.projectCwd)
     const workspace = text(meta && meta.projectCwd) || cwd
-    let settings = {}
+    let settings: Record<string, any> = {}
     try { settings = this.service.store.settings() } catch { settings = {} }
     const resolved = resolveEscalationPolicy({
       ticket: { escalationPolicy: meta && meta.escalationPolicy },

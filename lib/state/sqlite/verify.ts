@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { isDeepStrictEqual } from 'node:util'
 
 // C3 verification. Every check here is read-only: the migrator calls it against a
@@ -10,7 +9,7 @@ export function checkSelfConsistency(db) {
   const checks = []
   const issues = []
   const count = sql => Number(db.prepare(sql).get().n)
-  const record = (name, actual, expected, ok, detail) => {
+  const record = (name, actual, expected, ok, detail?) => {
     checks.push({ name, actual, expected, ok, detail })
     if (!ok) issues.push('rule=' + name + ': actual=' + JSON.stringify(actual) + ' expected=' + JSON.stringify(expected) + (detail ? ' (' + detail + ')' : ''))
   }
@@ -96,9 +95,9 @@ function diff(label, expected, actual, mismatches) {
   if (!isDeepStrictEqual(expected, actual)) mismatches.push({ field: label, expected, actual })
 }
 
-export function compareSample(adapter, source, { sampleSize = 20, history = true } = {}) {
+export function compareSample(adapter, source, { sampleSize = 20, history = true }: Record<string, any> = {}) {
   const ids = sampleTicketIds(source, sampleSize)
-  const byId = new Map(source.records.map(record => [record.ticket.ticketId, record]))
+  const byId: Map<any, any> = new Map(source.records.map(record => [record.ticket.ticketId, record]))
   const results = []
   for (const id of ids) {
     const expected = byId.get(id)
@@ -151,7 +150,7 @@ export function checkDomainTables(db) {
   return { ok: issues.length === 0, counts, issues }
 }
 
-export function verifyDatabase(db, adapter, source, { sampleSize = 20, requireSourceHash = true } = {}) {
+export function verifyDatabase(db, adapter, source, { sampleSize = 20, requireSourceHash = true }: Record<string, any> = {}) {
   const integrity = checkIntegrity(db)
   const counts = compareCounts(adapter.counts(), source.counts)
   const sample = compareSample(adapter, source, { sampleSize })

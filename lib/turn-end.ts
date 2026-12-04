@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Reading the reason a executor's last turn ended.
 //
 // DSH appends one `turn/end` event per turn with `data.reason`:
@@ -41,7 +40,7 @@ export function lastTurnEnd(source) {
     const record = raw && raw.type === 'event' && raw.event ? raw.event : raw
     if (!record || record.type !== 'turn/end') continue
     const data = record.data && typeof record.data === 'object' ? record.data : {}
-    const result = { outcome: turnEndOutcome(data.reason) }
+    const result: any = { outcome: turnEndOutcome(data.reason) }
     if (Number.isSafeInteger(data.turn)) result.turn = data.turn
     return result
   }

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared iLink CDN download/upload/storage primitives for WeChat Claw media
 // (images and files). Parameterized by error class, media_type, and labels so
 // wechat-claw-image.mjs and wechat-claw-file.mjs share one implementation.
@@ -104,7 +103,7 @@ export async function uploadClawMedia({
   aesEcbPaddedSize,
   encryptAesEcb,
   readErrorBody = false,
-} = {}) {
+}: Record<string, any> = {}) {
   if (!baseUrl) throw new ErrorClass('微信 Claw 未登录', errorCode, '未登录')
   if (!toUserId) throw new ErrorClass('微信 Claw 缺少回复目标', errorCode, '缺少回复目标')
   if (!Buffer.isBuffer(buffer) || !buffer.length) {

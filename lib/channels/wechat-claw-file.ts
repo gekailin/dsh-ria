@@ -1,4 +1,3 @@
-// @ts-nocheck
 // WeChat Claw (iLink bot) file support.
 //
 // Inbound: a file_item (type 4) carries CDN coordinates plus file_name/len.
@@ -74,6 +73,9 @@ const UPLOAD_TIMEOUT_MS = 60000
 const UPLOAD_ATTEMPTS = 3
 
 export class ClawFileError extends Error {
+  declare name: string;
+  declare code: any;
+  declare reason: any;
   constructor(message, code, reason) {
     super(message)
     this.name = 'ClawFileError'
@@ -192,7 +194,7 @@ export async function receiveInboundClawFile({
   signal,
   cdnBaseUrl,
   fetchImpl = fetch,
-} = {}) {
+}: Record<string, any> = {}) {
   if (!stateDir) throw new ClawFileError('缺少状态目录', 'file_no_state', '缺少状态目录')
   if (!item || typeof item !== 'object') throw new ClawFileError('文件结构无效', 'file_invalid', '文件结构无效')
   const name = safeClawFileName(item.file_name, 'file.bin')
@@ -239,14 +241,14 @@ export async function receiveInboundClawFile({
 }
 
 /** Delete old Claw inbound files; the generic WeChat prune helper already does the policy. */
-export function pruneClawInboundFiles(stateDir, options = {}) {
+export function pruneClawInboundFiles(stateDir, options: Record<string, any> = {}) {
   return pruneInboundImages(join(stateDir, CLAW_INBOUND_FILE_DIR), options)
 }
 
 /**
  * Upload one file to the iLink CDN and return the coordinates sendmessage needs.
  */
-export async function uploadClawFile(options = {}) {
+export async function uploadClawFile(options: Record<string, any> = {}) {
   return uploadClawMedia({
     ...options,
     mediaType: 3,

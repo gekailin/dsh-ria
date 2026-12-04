@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Compact, user-facing ticket status notices.
 //
 // Full reports stay in the ticket/report store. Notifications carry only a
@@ -49,7 +48,7 @@ function firstSentence(value) {
  * @param {{ticketId?: string, status?: string, summary?: string, waitingOn?: string, reason?: string}} input
  * @returns {{ticketId: string, ref: string, status: string, summary: string, waitingOn?: string, text: string}}
  */
-export function formatStatusNotice(input = {}, { blockedMaxChars = STATUS_NOTICE_BLOCKED_MAX_CHARS } = {}) {
+export function formatStatusNotice(input: Record<string, any> = {}, { blockedMaxChars = STATUS_NOTICE_BLOCKED_MAX_CHARS }: Record<string, any> = {}) {
   const rawStatus = oneLine(input.status).toLowerCase()
   const status = STATUS_SET.has(rawStatus) ? rawStatus : 'failed'
   // The complete id is the only stored form; #tail is derived from it inside
@@ -69,9 +68,10 @@ export function formatStatusNotice(input = {}, { blockedMaxChars = STATUS_NOTICE
     ...(reason === undefined ? {} : { reason }),
     ...(Number.isInteger(blockedMaxChars) && blockedMaxChars > 0 ? { maxChars: blockedMaxChars } : {}),
   })
-  const result = { ticketId, ref: formatTicketRef(ticketId), status, summary, notice }
+  const result: { ticketId: string; ref: string; status: string; summary: string; notice: any; waitingOn?: string; text: string } = {
+    ticketId, ref: formatTicketRef(ticketId), status, summary, notice, text: renderNotice(notice),
+  }
   if (waitingOn !== undefined) result.waitingOn = waitingOn
-  result.text = renderNotice(notice)
   return result
 }
 export const DEFAULT_RELAY_MAX_CHARS = 400
@@ -144,7 +144,7 @@ function relayHint(ticketId, report = false) {
 }
 
 /** Bound a relay body; caller adds 【协管·标题】 prefix outside this limit. */
-export function formatRelayBody(text, maxChars = DEFAULT_RELAY_MAX_CHARS, { ticketId = null } = {}) {
+export function formatRelayBody(text, maxChars = DEFAULT_RELAY_MAX_CHARS, { ticketId = null }: Record<string, any> = {}) {
   const value = String(text == null ? '' : text)
   const limit = normalizeRelayMaxChars(maxChars)
   if (limit === 0) return value

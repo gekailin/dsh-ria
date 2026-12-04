@@ -1,4 +1,3 @@
-// @ts-nocheck
 // WeChat "Claw" channel: the iLink bot protocol used by Tencent's
 // openclaw-weixin plugin.
 //
@@ -71,7 +70,7 @@ function baseInfo() {
   return { channel_version: CHANNEL_VERSION }
 }
 
-function botHeaders(token, extra = {}) {
+function botHeaders(token, extra: Record<string, any> = {}) {
   const uin = randomBytes(4).readUInt32BE(0)
   return {
     'content-type': 'application/json',
@@ -138,6 +137,56 @@ function redactPeerError(error, secret) {
 }
 
 export class WechatClawService {
+  declare ctx: any;
+  declare stateDir: any;
+  declare ensureRia: any;
+  declare getRiaId: any;
+  declare log: any;
+  declare isRiaBusy: any;
+  declare onAutoPause: any;
+  declare onAutoPauseEvent: any;
+  declare onResume: any;
+  declare onHumanMessage: any;
+  declare getOutboxStats: any;
+  declare onAssistantUndelivered: any;
+  declare onInbound: any;
+  declare onDegraded: any;
+  declare autoPauseEnabled: any;
+  declare imageOptions: any;
+  declare fileOptions: any;
+  declare typingOptions: any;
+  declare typingTickets: Map<any, any>;
+  declare typingUsers: Map<any, any>;
+  declare typingLocks: Map<any, any>;
+  declare dir: any;
+  declare imageBuffer: any;
+  declare credsFile: any;
+  declare stateFile: any;
+  declare cursorFile: any;
+  declare login: Record<string, any>;
+  declare loginNonce: number;
+  declare loginAbort: any;
+  declare session: any;
+  declare outbound: any;
+  declare peer: any;
+  declare peerAt: any;
+  declare peerRestored: boolean;
+  declare lastError: any;
+  declare degraded: any;
+  declare lastInboundAt: any;
+  declare started: boolean;
+  declare timer: any;
+  declare paused: any;
+  declare pausedBy: any;
+  declare pauseReason: any;
+  declare pausedAt: any;
+  declare resumedAt: any;
+  declare resumedBy: any;
+  declare seenUserSources: Set<any>;
+  declare seenMessages: Set<any>;
+  declare deliveryAbort: AbortController;
+  declare lastAssistantForward: any;
+  declare lastFileSend: any;
   constructor({ ctx, stateDir, ensureRia, getRiaId, log, isRiaBusy, imageOptions, fileOptions, typingOptions, imageBufferOptions, imageBufferClock, onChannelEvent, onAutoPause, onAutoPauseEvent, onResume, onHumanMessage, getOutboxStats, onAssistantUndelivered, onInbound, onDegraded, autoPauseEnabled }) {
     this.ctx = ctx
     this.stateDir = stateDir
@@ -156,13 +205,13 @@ export class WechatClawService {
     this.autoPauseEnabled = typeof autoPauseEnabled === 'function' ? autoPauseEnabled : () => true
     this.imageOptions = typeof imageOptions === 'function'
       ? () => normalizeWechatClawImageOptions(imageOptions())
-      : () => normalizeWechatClawImageOptions()
+      : () => normalizeWechatClawImageOptions(undefined)
     this.fileOptions = typeof fileOptions === 'function'
       ? () => normalizeWechatClawFileOptions(fileOptions())
-      : () => normalizeWechatClawFileOptions()
+      : () => normalizeWechatClawFileOptions(undefined)
     this.typingOptions = typeof typingOptions === 'function'
       ? () => normalizeWechatClawTypingOptions(typingOptions())
-      : () => normalizeWechatClawTypingOptions()
+      : () => normalizeWechatClawTypingOptions(undefined)
     this.typingTickets = new Map()
     this.typingUsers = new Map()
     this.typingLocks = new Map()
@@ -282,7 +331,7 @@ export class WechatClawService {
           at: this.peerAt || this.lastInboundAt || Date.now(),
         }
       : undefined
-    const state = {
+    const state: Record<string, any> = {
       version: 1,
       lastInboundAt: this.lastInboundAt,
       paused: this.paused,
@@ -385,7 +434,7 @@ export class WechatClawService {
     if (this.pausedBy === PAUSE_BY_CHANNEL) this.setPaused(false, { by: PAUSE_BY_CHANNEL, reason })
   }
 
-  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' } = {}) {
+  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' }: Record<string, any> = {}) {
     const wasPaused = this.paused
     const next = Boolean(paused)
     this.paused = next
@@ -455,7 +504,7 @@ export class WechatClawService {
     void this.startTyping(userId, { contextToken })
   }
 
-  async startTyping(userId, { contextToken = '' } = {}) {
+  async startTyping(userId, { contextToken = '' }: Record<string, any> = {}) {
     const options = this.typingOptions()
     if (!options.enabled) return false
     const session = this.session
@@ -555,7 +604,7 @@ export class WechatClawService {
     if (this.typingUsers.get(state.userId) === state) this.typingUsers.delete(state.userId)
   }
 
-  async flushTypingStop(state, reason, session, { signal } = {}) {
+  async flushTypingStop(state, reason, session, { signal }: Record<string, any> = {}) {
     if (!state.started || state.cancelSent) return
     state.cancelSent = true
     if (!session) return
@@ -566,7 +615,7 @@ export class WechatClawService {
     }
   }
 
-  async stopTypingLocked(userId, reason, session = this.session, { signal } = {}) {
+  async stopTypingLocked(userId, reason, session = this.session, { signal }: Record<string, any> = {}) {
     const state = this.typingUsers.get(userId)
     if (!state) return
     this.beginTypingStop(state)
@@ -574,7 +623,7 @@ export class WechatClawService {
     this.finishTypingStop(state)
   }
 
-  async cancelTyping(userId, reason = 'cancelled', { session = this.session, signal } = {}) {
+  async cancelTyping(userId, reason = 'cancelled', { session = this.session, signal }: Record<string, any> = {}) {
     const state = this.typingUsers.get(userId)
     if (!state) return false
     this.beginTypingStop(state)
@@ -586,7 +635,7 @@ export class WechatClawService {
     return true
   }
 
-  cancelAllTyping(reason, { session = this.session, signal } = {}) {
+  cancelAllTyping(reason, { session = this.session, signal }: Record<string, any> = {}) {
     for (const userId of [...this.typingUsers.keys()]) {
       void this.cancelTyping(userId, reason, { session, signal })
     }
@@ -595,7 +644,7 @@ export class WechatClawService {
   async typingTicket(state, session, signal) {
     const cached = this.typingTickets.get(state.userId)
     if (cached) return cached
-    const body = { ilink_user_id: state.userId, base_info: baseInfo() }
+    const body: Record<string, any> = { ilink_user_id: state.userId, base_info: baseInfo() }
     if (state.contextToken) body.context_token = state.contextToken
     const data = await requestJson(session.baseUrl + '/ilink/bot/getconfig', {
       method: 'POST',
@@ -632,7 +681,7 @@ export class WechatClawService {
     return data
   }
 
-  async sendTypingStatus(state, status, session, { signal } = {}) {
+  async sendTypingStatus(state, status, session, { signal }: Record<string, any> = {}) {
     let lastError
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -916,7 +965,7 @@ export class WechatClawService {
     }
   }
 
-  async deliverText(text, { peerId = this.peer?.userId || '', messageId = '', receivedAt = this.imageBuffer.now() } = {}) {
+  async deliverText(text, { peerId = this.peer?.userId || '', messageId = '', receivedAt = this.imageBuffer.now() }: Record<string, any> = {}) {
     return this.imageBuffer.submit({
       sessionId: () => this.ensureRia(), peerId, messageId, receivedAt,
       prepare: async () => ({ hasText: true, imageOnly: false, content: [{ type: 'text', text }] }),
@@ -1252,7 +1301,7 @@ export class WechatClawService {
     return true
   }
 
-  async sendNote(message, { durable = false, allowPaused = false, ref, kind, prefix } = {}) {
+  async sendNote(message, { durable = false, allowPaused = false, ref, kind, prefix }: Record<string, any> = {}) {
     const value = String(message == null ? '' : message).trim()
     if (!value) return false
     if (!this.noteTarget()) {
@@ -1284,38 +1333,38 @@ export class WechatClawService {
     }
   }
 
-  async sendDispatchNote(note, { isTask = true, durable = false } = {}) {
+  async sendDispatchNote(note, { isTask = true, durable = false }: Record<string, any> = {}) {
     const value = String(note == null ? '' : note).trim()
     if (!value) return false
     return this.sendNote((isTask ? '📌 任务已派发：' : '📌 消息已转交：') + value, { durable, kind: 'raw' })
   }
 
-  async sendApprovalNote(note, { durable = false } = {}) {
+  async sendApprovalNote(note, { durable = false }: Record<string, any> = {}) {
     const value = String(note == null ? '' : note).trim()
     if (!value) return false
     return this.sendNote('🔐 等待权限审批：' + value, { durable, kind: 'raw' })
   }
 
-  async sendPauseNotice(text, { durable = false } = {}) {
+  async sendPauseNotice(text, { durable = false }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     return this.sendNote(value, { durable, allowPaused: true, kind: 'raw' })
   }
 
-  async sendRecoveryNotice(text, { durable = false } = {}) {
+  async sendRecoveryNotice(text, { durable = false }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     return this.sendNote(value, { durable, kind: 'raw' })
   }
 
-  async sendAssistantNote(text, { durable = true } = {}) {
+  async sendAssistantNote(text, { durable = true }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     return this.sendNote('【Ria·补发】\n' + value, { durable, kind: 'raw' })
   }
 
   assistantFailure(error) {
-    const fields = { error: errorText(error) }
+    const fields: Record<string, any> = { error: errorText(error) }
     if (error && error.code) fields.errorCode = error.code
     if (error && Number.isFinite(error.ret)) fields.ret = error.ret
     if (error && typeof error.errmsg === 'string' && error.errmsg) fields.errmsg = error.errmsg
@@ -1341,9 +1390,9 @@ export class WechatClawService {
     }
   }
 
-  recordAssistantForward(reason, text, event, extra = {}, options = {}) {
+  recordAssistantForward(reason, text, event, extra: Record<string, any> = {}, options: Record<string, any> = {}) {
     const value = String(text == null ? '' : text)
-    const record = {
+    const record: Record<string, any> = {
       at: new Date().toISOString(),
       reason,
       chars: value.length,
@@ -1377,12 +1426,12 @@ export class WechatClawService {
     return record
   }
 
-  forwardAssistant(text, event, options = {}) {
+  forwardAssistant(text, event, options: Record<string, any> = {}) {
     const value = String(text == null ? '' : text)
     // Origin of a relayed text (a co-managed session, not Ria's own session).
     // The durable fallback keys on it, so two sessions that happen to share an
     // event seq never collapse into one outbox entry.
-    const origin = {}
+    const origin: Record<string, any> = {}
     if (options.sessionId) origin.sessionId = String(options.sessionId)
     if (Number.isSafeInteger(options.turn)) origin.turn = options.turn
     const settled = result => {
@@ -1413,7 +1462,7 @@ export class WechatClawService {
     })
   }
 
-  async deliverAssistant(text, { kind = 'assistant', prefix } = {}) {
+  async deliverAssistant(text, { kind = 'assistant', prefix }: Record<string, any> = {}) {
     const outbound = this.outbound
     if (!outbound) return { chars: 0, images: 0, imagesFailed: 0 }
     const value = String(text == null ? '' : text)

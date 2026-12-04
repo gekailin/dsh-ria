@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Executor turn-end settlement engine, completion auto-tags, and co-managed stats backfill.
 import { basename } from 'node:path'
 import { clip } from './prompts.ts'
@@ -10,7 +9,30 @@ import { normalizeExecutorStats } from '../store/executor-stats.ts'
 import { TERMINAL, arrayOfText, assistantProse, eventOf, newId, turnEndDetail, turnEndKind, turnEndRawError } from './controller-helpers.ts'
 
 class Mixin {
-  async settleTicketFromExecutorEvent(sessionId, event = {}, options = {}) {
+  declare onApprovalAsked: any;
+  declare onApprovalDecided: any;
+  declare service: any;
+  declare executorWorkingTicket: any;
+  declare state: any;
+  declare withExecutorLock: any;
+  declare hijackedTurns: any;
+  declare latestExecutorReport: any;
+  declare supersedeTicketApprovals: any;
+  declare resumeAfterApproval: any;
+  declare pendingNativeSteers: any;
+  declare hasPendingSteer: any;
+  declare routerEvent: any;
+  declare pendingApprovals: any;
+  declare ctx: any;
+  declare chatModelFor: any;
+  declare log: any;
+  declare deliverSteerInbox: any;
+  declare releaseExecutorForTicket: any;
+  declare notifyTicketStatus: any;
+  declare notifySageResearchResult: any;
+  declare recordTicketFailure: any;
+  declare recordSteerUndelivered: any;
+  async settleTicketFromExecutorEvent(sessionId, event: Record<string, any> = {}, options: Record<string, any> = {}) {
     const sid = String(sessionId || '')
     if (!sid) return { ok: false, code: 'invalid_event', message: 'sessionId is required' }
     const type = String(event && event.type || '')
@@ -44,11 +66,11 @@ class Mixin {
     return await this.settleCompletedTurn(ticket, sid, event)
   }
 
-  async settleCompletedTurn(ticket, sessionId, event = {}) {
+  async settleCompletedTurn(ticket, sessionId, event: Record<string, any> = {}) {
     return await this.withExecutorLock(sessionId, () => this.settleCompletedTurnLocked(ticket, sessionId, event))
   }
 
-  async settleCompletedTurnLocked(ticket, sessionId, event = {}) {
+  async settleCompletedTurnLocked(ticket, sessionId, event: Record<string, any> = {}) {
     const turn = Number.isSafeInteger(event && event.data && event.data.turn) && event.data.turn >= 0 ? event.data.turn : null
     if (turn !== null && this.hijackedTurns.get(String(sessionId)) === turn) {
       this.hijackedTurns.delete(String(sessionId))
@@ -150,7 +172,7 @@ class Mixin {
    * null when LLM/model is unavailable, times out, or returns unparseable
    * output so settlement never stalls.
    */
-  async runTurnVerdict(ticket, sessionId, { report = null, assistantText = '', turn = null } = {}) {
+  async runTurnVerdict(ticket, sessionId, { report = null, assistantText = '', turn = null }: Record<string, any> = {}) {
     const llm = this.service && (this.service.routerLlm || (this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('llm') : null))
     if (!llm || typeof llm.stream !== 'function') return null
     let selection
@@ -165,7 +187,7 @@ class Mixin {
     const timeoutOpt = this.service && this.service.options && Number(this.service.options.turnVerdictTimeoutMs)
     const timeoutMs = Number.isFinite(timeoutOpt) && timeoutOpt > 0 ? timeoutOpt : TURN_VERDICT_TIMEOUT_MS
     try {
-      const verdict = await judgeTurnOutcome({
+      const verdict: any = await judgeTurnOutcome({
         llm,
         provider: selection.provider,
         model: selection.model,
@@ -206,7 +228,7 @@ class Mixin {
   }
 
   /** Final assistant text of one turn, used only by the no-report fallback. */
-  async finalAssistantTextForTurn(sessionId, turn, { afterSeq = null } = {}) {
+  async finalAssistantTextForTurn(sessionId, turn, { afterSeq = null }: Record<string, any> = {}) {
     const wanted = Number.isSafeInteger(turn) ? turn : null
     const minSeq = Number.isSafeInteger(afterSeq) ? afterSeq : null
     let records = []
@@ -255,7 +277,7 @@ class Mixin {
    * completion autoTags stay on the normal path). recordCoManagedReport only
    * records progress evidence; this method is the settlement authority.
    */
-  async settleCompletedTurnFallback(ticket, sessionId, turn = null, options = {}) {
+  async settleCompletedTurnFallback(ticket, sessionId, turn = null, options: Record<string, any> = {}) {
     const ticketId = ticket.ticketId
     const executorId = String(ticket.executor || sessionId)
     const textValue = await this.finalAssistantTextForTurn(sessionId, turn, options)
@@ -503,7 +525,7 @@ class Mixin {
    * ticket-done path and the co-managed observation path call this method; no
    * other code writes autoTags. Idempotent per ticket through the ledger.
    */
-  recordExecutorAutoTags(executorId, rawTags, { turn = null, at = now(), ticketId = null, trigger = 'executor.auto-tags', recentTopics = null } = {}) {
+  recordExecutorAutoTags(executorId, rawTags, { turn = null, at = now(), ticketId = null, trigger = 'executor.auto-tags', recentTopics = null }: Record<string, any> = {}) {
     try {
       const id = String(executorId || '')
       const tid = text(ticketId)
@@ -585,11 +607,11 @@ class Mixin {
    * matched against the known tag vocabulary (topic tags + Executor explicit/
    * learned tags); arbitrary words are never invented as tags.
    */
-  observeCoManagedAutoTags(sessionId, textValue, event = {}) {
+  observeCoManagedAutoTags(sessionId, textValue, event: Record<string, any> = {}) {
     const id = String(sessionId || '')
     const executor = id ? this.state.executor(id) : null
     if (!executor || !isCoManaged(executor)) return { ok: false, applied: false, reason: 'not_co_managed' }
-    const vocab = new Set()
+    const vocab = new Set<string>()
     try {
       for (const topic of this.service.store.topics()) {
         for (const tag of Array.isArray(topic && topic.tags) ? topic.tags : []) vocab.add(String(tag))

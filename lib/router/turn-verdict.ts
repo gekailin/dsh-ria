@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Stateless LLM verdict for executor turn/end settlement.
 //
 // Both managed and co-managed Executors finish turns with a final assistant
@@ -62,7 +61,7 @@ export function parseTurnVerdict(raw) {
   return { verdict, consistent, question, reason }
 }
 
-export function buildTurnVerdictPrompt({ ticket, report = null, assistantText = '' } = {}) {
+export function buildTurnVerdictPrompt({ ticket, report = null, assistantText = '' }: Record<string, any> = {}) {
   const lines = []
   lines.push('【工单目标】')
   lines.push(clip(String(ticket && ticket.goal || ''), 1200) || '（无）')
@@ -96,7 +95,7 @@ export async function judgeTurnOutcome({
   report = null,
   assistantText = '',
   timeoutMs = TURN_VERDICT_TIMEOUT_MS,
-} = {}) {
+}: Record<string, any> = {}) {
   const user = buildTurnVerdictPrompt({ ticket, report, assistantText })
   const client = createLlmModel({
     llm,

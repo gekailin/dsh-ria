@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { join } from 'node:path'
 import { advisorPrompt, chatPrompt, executorPrompt } from '../core/prompts.ts'
 import { isChatRole } from '../roles/roles.ts'
@@ -35,6 +34,7 @@ export function isDeprecatedToolAlias(name) {
 }
 
 export class ToolRegistry extends ToolGuard {
+  [key: string]: any;
   /**
    * Read-only retrospective tools for reflection Executors. They live here (not
    * in the Advisor branch) because reviewing past sessions is execution work:

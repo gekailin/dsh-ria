@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { projectKey } from './cognition.ts'
 
 const text = value => typeof value === 'string' ? value.trim() : ''
@@ -10,7 +9,7 @@ const charSlice = (value, max) => [...String(value == null ? '' : value)].slice(
  * Ordering: SQLite searchEntries returns updated_at DESC/id ASC. Keep at most 5 entries
  * and truncate each text to 200 characters (code points, not bytes).
  */
-export function selectAdvisorExperience({ cognition, workspace = '', topic = '', tags = [], goal = '', limit = 5, maxChars = 200 } = {}) {
+export function selectAdvisorExperience({ cognition, workspace = '', topic = '', tags = [], goal = '', limit = 5, maxChars = 200 }: Record<string, any> = {}) {
   if (!cognition) return []
   const max = Math.min(5, Number.isSafeInteger(limit) ? Math.max(1, limit) : 5)
   const tagsList = Array.isArray(tags) ? tags.map(text).filter(Boolean).slice(0, 5) : []

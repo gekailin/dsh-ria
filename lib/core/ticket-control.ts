@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Steer, manager inbox delivery, stop, resume, and redispatch control plane.
 import { createHash, randomUUID } from 'node:crypto'
 import { RIA_REQUEST_PREFIX } from '../channels/request-ids.ts'
@@ -15,6 +14,33 @@ const PROGRESS_NOTE_LIMIT = 20
 const CONTEXT_ASSIST_PREFIX = '[Ria 辅助参考] 以下是补充的背景信息，你可以参考，也可以忽略：\n'
 
 class Mixin {
+  declare state: any;
+  declare ctx: any;
+  declare service: any;
+  declare routerEvent: any;
+  declare notifyChat: any;
+  declare notifyTicketStatus: any;
+  declare log: any;
+  declare releaseExecutorForTicket: any;
+  declare steerDeliveryLocks: any;
+  declare turnStartedAt: any;
+  declare deliveringInbox: any;
+  declare promptSession: any;
+  declare withExecutorLock: any;
+  declare injectUserMessage: any;
+  declare withTicketLock: any;
+  declare executorTicketId: any;
+  declare stoppingExecutors: any;
+  declare notifySageResearchResult: any;
+  declare clearExecutorRuntimeState: any;
+  declare roleFor: any;
+  declare chatRequest: any;
+  declare clearApprovalsForTicket: any;
+  declare createAdvisorForTicket: any;
+  declare dispatchExecutorSelection: any;
+  declare archivedSessionIds: any;
+  declare dispatchTicket: any;
+  declare ticketBundle: any;
   steerSummary(message) {
     return clip(String(message == null ? '' : message), 120)
   }
@@ -215,7 +241,7 @@ class Mixin {
   }
 
   /** @param {'immediate' | 'pre-step' | 'done-retry'} deliveryMode */
-  async deliverSteerInbox(ticketId, executorId, trigger, deliveryMode = 'done-retry', options = {}) {
+  async deliverSteerInbox(ticketId, executorId, trigger, deliveryMode = 'done-retry', options: Record<string, any> = {}) {
     if (!INBOX_DELIVERY_MODES.has(deliveryMode)) throw new TypeError('Unsupported manager inbox delivery mode: ' + deliveryMode)
     // Resume and steer share one delivery owner; a pre-step cannot
     // consume the same ids while an immediate/done prompt is being admitted.
@@ -443,7 +469,7 @@ class Mixin {
       || (ticket.executor !== 'advisor' && ticket.executor !== 'self' ? text(ticket.executor) : '')
     const previousStatus = ticket.status
     const by = String(exec && exec.agent ? exec.agent.id : '')
-    let resolution = {
+    let resolution: Record<string, any> = {
       kind: 'cancelled',
       reason,
       by: 'chat',
@@ -596,7 +622,7 @@ class Mixin {
     return list
   }
 
-  recordTicketFailure(ticketId, failure = {}) {
+  recordTicketFailure(ticketId, failure: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return false
     const attempt = Number.isSafeInteger(ticket.attempt && ticket.attempt.count) ? ticket.attempt.count : null
@@ -632,7 +658,7 @@ class Mixin {
    * Retry must never stall in an intermediate state: a failed ticket is moved
    * to open first (legal edge), then parked as blocked with the real reason.
    */
-  async blockRetry(ticketId, { code, message, attempt = null, executorId = '', waitingOn = 'executor' } = {}) {
+  async blockRetry(ticketId, { code, message, attempt = null, executorId = '', waitingOn = 'executor' }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId, ticketId }
     if (ticket.status === 'failed') {
@@ -661,7 +687,7 @@ class Mixin {
     return { ok: false, code, message: text(message), ticketId, attempt, status: 'blocked', waitingOn }
   }
 
-  async retryFailedTicket(ticketId, { message = '', by = '' } = {}) {
+  async retryFailedTicket(ticketId, { message = '', by = '' }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket || ticket.status !== 'failed') {
       return { ok: false, code: 'ticket_not_failed', message: 'ticket is ' + (ticket ? ticket.status : 'missing'), ticketId }
@@ -718,7 +744,7 @@ class Mixin {
    * (chatResume / chatSteer / chatStopTicket / chatRequest), so migration
    * constraints and audit events stay single-sourced.
    */
-  async boardTicketAction({ ticketId, action, message = '', target = '', reopen = false } = {}) {
+  async boardTicketAction({ ticketId, action, message = '', target = '', reopen = false }: Record<string, any> = {}) {
     const id = text(ticketId)
     const act = text(action) || 'say'
     if (!id) return { ok: false, action: act, code: 'invalid_input', message: 'ticketId is required' }
@@ -940,7 +966,7 @@ class Mixin {
    * every other failure ends blocked with a durable failure record instead of
    * leaving the ticket silently open/planned.
    */
-  async redispatch(ticketId, options = {}) {
+  async redispatch(ticketId, options: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId, ticketId }
     if (ticket.status !== 'open') return { ok: false, code: 'ticket_not_open', message: 'ticket is ' + ticket.status, ticketId }
@@ -983,7 +1009,7 @@ class Mixin {
 
   async blockResumeExecutor(ticketId, executorId, failure, {
     code = 'resume_executor_unavailable', event = 'resume.executor_unavailable', executorSeq,
-  } = {}) {
+  }: Record<string, any> = {}) {
     let ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId, ticketId }
     // A stop/report can win while host resolution was in flight. Preserve it.
@@ -1022,7 +1048,7 @@ class Mixin {
       status: 'blocked', waitingOn: 'user', message: reason }
   }
 
-  async tryDispatch(ticketId, executorId, message, by, options = {}) {
+  async tryDispatch(ticketId, executorId, message, by, options: Record<string, any> = {}) {
     try {
       // Resume has its own same-ticket re-arm path before it blocks on failure.
       return await this.dispatchTicket(ticketId, executorId, message, {
@@ -1069,7 +1095,7 @@ class Mixin {
     this.state.setTicketMeta(ticketId, { phase: 'working', executorId })
     this.state.addExecutor(executorId, { status: 'working', currentTicketId: ticketId }, { trigger: 'ticket.rearmed' })
     if (message) this.addManagerInbox(ticketId, executorId, message, by, 'resume')
-    const delivery = message
+    const delivery: Record<string, any> = message
       ? await this.deliverManagerInboxIfIdle(ticketId, executorId, 'resume-rearm')
       : { ok: true, queued: false }
     if (!delivery.ok) return { ...delivery, ticketId, executorSessionId: executorId, rearmed: true }
@@ -1088,7 +1114,7 @@ class Mixin {
     }
   }
 
-  async blockRedispatch(ticketId, failure, options = {}) {
+  async blockRedispatch(ticketId, failure, options: Record<string, any> = {}) {
     const waitingOn = options.waitingOn === 'executor' ? 'executor' : 'environment'
     const message = text(failure && failure.message) || '重新派发失败'
     const reason = '重新派发失败：' + message

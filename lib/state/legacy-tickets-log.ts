@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { closeSync, copyFileSync, existsSync, fsyncSync, openSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { RouterEventLog } from '../router-events.ts'
@@ -38,7 +37,7 @@ function uniqueTarget(stateDir, at) {
  * an old tickets.log.jsonl can still be detected/archived on startup. Keep the
  * startup call until a later ticket removes the compatibility read entirely.
  */
-export function archiveLegacyTicketsLog(stateDir, { now = Date.now, log = defaultLog } = {}) {
+export function archiveLegacyTicketsLog(stateDir, { now = Date.now, log = defaultLog }: Record<string, any> = {}) {
   const from = join(String(stateDir), LEGACY_TICKETS_LOG)
   if (!existsSync(from)) return { archived: false, reason: 'missing' }
   const to = uniqueTarget(stateDir, now())

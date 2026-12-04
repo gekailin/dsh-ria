@@ -1,4 +1,3 @@
-// @ts-nocheck
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min
   return Math.min(max, Math.max(min, value))
@@ -54,7 +53,14 @@ export function normalizeRouterScores(candidates, parsed) {
   })
 }
 
-export function decideRoute({ mode, candidates, parsed, options = {} }) {
+export interface RouterDecisionOptions {
+  threshold?: number
+  strong?: number
+  margin?: number
+  newSessionPenalty?: number
+}
+
+export function decideRoute({ mode, candidates, parsed, options = {} as RouterDecisionOptions }) {
   const threshold = options.threshold ?? 5
   const strong = options.strong ?? 7
   const margin = options.margin ?? 1

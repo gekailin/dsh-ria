@@ -29,7 +29,7 @@ export function publishState(target, source, mapped = new WeakMap()) {
     return target
   }
   for (const key of Object.keys(target)) if (!Object.hasOwn(source, key)) delete target[key]
-  for (const [key, value] of Object.entries(source)) target[key] = publishState(target[key], value, mapped)
+  for (const [key, value] of Object.entries<any>(source)) target[key] = publishState(target[key], value, mapped)
   return target
 }
 
@@ -42,6 +42,6 @@ export function mapPublishedResult(value, mapped, seen = new WeakMap()) {
   if (!Array.isArray(value) && Object.getPrototypeOf(value) !== Object.prototype) return value
   const result = Array.isArray(value) ? [] : {}
   seen.set(value, result)
-  for (const [key, item] of Object.entries(value)) result[key] = mapPublishedResult(item, mapped, seen)
+  for (const [key, item] of Object.entries<any>(value)) result[key] = mapPublishedResult(item, mapped, seen)
   return result
 }

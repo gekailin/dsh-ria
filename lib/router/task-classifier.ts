@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Stateless LLM classifier for observed co-managed user messages.
 //
 // When a user speaks directly to a co-managed session (or via ria_chat_forward),
@@ -50,7 +49,7 @@ export function parseTaskClassification(raw) {
   return { isTask: obj.isTask, goal, reason }
 }
 
-export function buildTaskClassifyPrompt({ message = '', sessionTitle = '', sessionCwd = '' } = {}) {
+export function buildTaskClassifyPrompt({ message = '', sessionTitle = '', sessionCwd = '' }: Record<string, any> = {}) {
   const lines = []
   if (sessionTitle) lines.push('【协管会话】' + clip(String(sessionTitle), 120))
   if (sessionCwd) lines.push('【工作目录】' + clip(String(sessionCwd), 240))
@@ -68,7 +67,7 @@ export async function classifyObservedUserMessage({
   sessionTitle = '',
   sessionCwd = '',
   timeoutMs = TASK_CLASSIFY_TIMEOUT_MS,
-} = {}) {
+}: Record<string, any> = {}) {
   const user = buildTaskClassifyPrompt({ message, sessionTitle, sessionCwd })
   const client = createLlmModel({
     llm,

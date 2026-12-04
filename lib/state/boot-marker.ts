@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Process-lifetime boot marker: the durable evidence that separates a restart
 // from a first boot, and a clean stop from a crash.
 //
@@ -49,7 +48,7 @@ export function readBootMarker(stateDir) {
  * @param {{pid?: number, now?: () => number}} options - test seams.
  * @returns {{pid: number, startedAt: number, cleanExit: boolean} | null} the written marker, null on failure.
  */
-export function writeBootMarker(stateDir, marker = {}, options = {}) {
+export function writeBootMarker(stateDir, marker: Record<string, any> = {}, options: Record<string, any> = {}) {
   if (!stateDir) return null
   const fallbackPid = Number.isSafeInteger(options.pid) && options.pid > 0 ? options.pid : process.pid
   const requestedPid = Number(marker.pid === undefined ? fallbackPid : marker.pid)
@@ -74,7 +73,7 @@ export function writeBootMarker(stateDir, marker = {}, options = {}) {
  * @param {{pid?: number}} options - test seam.
  * @returns {boolean} whether the marker now says cleanExit=true.
  */
-export function markCleanExit(stateDir, options = {}) {
+export function markCleanExit(stateDir, options: Record<string, any> = {}) {
   const pid = Number.isSafeInteger(options.pid) && options.pid > 0 ? options.pid : process.pid
   const prev = readBootMarker(stateDir)
   if (!prev) return false
@@ -102,7 +101,7 @@ export function classifyBoot(prev, pid = process.pid) {
  * @param {{prevPid: number, newPid: number, reason: string, recoveredTickets?: number, startupMs?: number}} details - notice facts.
  * @returns {string} the notice text.
  */
-export function formatRestartNotice(details = {}) {
+export function formatRestartNotice(details: Record<string, any> = {}) {
   const prevPid = Number.isSafeInteger(details.prevPid) ? details.prevPid : '?'
   const newPid = Number.isSafeInteger(details.newPid) ? details.newPid : '?'
   const label = details.reason === 'abnormal_exit' ? '异常退出' : '正常重启'
@@ -123,7 +122,7 @@ export function formatRestartNotice(details = {}) {
  * @param {{pid?: number, now?: () => number}} options - test seams.
  * @returns {{prev: object | null, current: object | null, classification: object, capturedAt: number}} boot record.
  */
-export function captureBoot(stateDir, options = {}) {
+export function captureBoot(stateDir, options: Record<string, any> = {}) {
   const pid = Number.isSafeInteger(options.pid) && options.pid > 0 ? options.pid : process.pid
   const now = typeof options.now === 'function' ? options.now : Date.now
   const prev = readBootMarker(stateDir)
@@ -155,7 +154,7 @@ const runCleanExit = () => {
  * @param {{proc?: NodeJS.Process, logger?: (level: string, message: string) => void}} options - test seams.
  * @returns {() => void} idempotent disposer (removes the hooks only if this call installed them).
  */
-export function installBootExitHooks(stateDir, options = {}) {
+export function installBootExitHooks(stateDir, options: Record<string, any> = {}) {
   activeStateDir = String(stateDir || '')
   const proc = options.proc || process
   if (hooksInstalled) return () => {}

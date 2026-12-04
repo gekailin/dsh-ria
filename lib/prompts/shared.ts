@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { clip } from '../shared/text.ts'
 
 export { clip }
@@ -117,7 +116,7 @@ export function advisorPrompt() {
   ].join('\n')
 }
 
-export function executorPrompt(meta = {}) {
+export function executorPrompt(meta: Record<string, any> = {}) {
   const cwd = meta.cwd || '(见 ticket brief)'
   const artifactDir = meta.artifactDir || '(见 ticket brief)'
   const reflection = meta.executorType === 'reflection'
@@ -164,7 +163,7 @@ export function executorPrompt(meta = {}) {
 
 export const SAGE_PRINCIPLES_MAX_CHARS = 800
 
-export function sagePrompt({ principles = '' } = {}) {
+export function sagePrompt({ principles = '' }: Record<string, any> = {}) {
   return [
     RIA_SHARED_HEAD,
     '',
@@ -212,7 +211,7 @@ export function sagePrompt({ principles = '' } = {}) {
   ].join('\n')
 }
 
-export function ticketBrief(ticket, request, meta = {}) {
+export function ticketBrief(ticket, request, meta: Record<string, any> = {}) {
   const lines = [
     '[Ticket brief]',
     'ticketId: ' + ticket.ticketId,
@@ -280,7 +279,7 @@ export function lessonsBrief(lessons, maxChars = 800) {
   return lines.length > 1 ? lines.join('\n') : ''
 }
 
-export function executorBrief(ticket, workOrder, meta = {}, lessons = []) {
+export function executorBrief(ticket, workOrder, meta: Record<string, any> = {}, lessons = []) {
   const lessonsBlock = lessonsBrief(lessons, 1000)
   return [
     '[Executor brief]',

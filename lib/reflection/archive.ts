@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Read persisted DSH session archives (.zstd) for daily reflection.
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -23,7 +22,7 @@ export function normalizeEvents(records) {
 // Locate a persisted session log without decompressing it. Callers that only
 // need to know whether a log could contain a window event can use mtimeMs as a
 // cheap necessary condition before paying for a decompression.
-export function sessionArchiveInfo(sessionId, options = {}) {
+export function sessionArchiveInfo(sessionId, options: Record<string, any> = {}) {
   const id = String(sessionId || '')
   const empty = { file: undefined, mtimeMs: undefined }
   if (!id) return empty
@@ -43,7 +42,7 @@ export function sessionArchiveInfo(sessionId, options = {}) {
   return empty
 }
 
-export function readArchiveSession(sessionId, options = {}) {
+export function readArchiveSession(sessionId, options: Record<string, any> = {}) {
   const id = String(sessionId || '')
   if (!id) return { events: [], corruptFrames: 0, file: undefined, compressedBytes: 0, decompressedBytes: 0 }
   const info = sessionArchiveInfo(id, options)

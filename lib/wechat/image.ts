@@ -1,4 +1,3 @@
-// @ts-nocheck
 // WeChat image support (outbound + inbound).
 //
 // Outbound lives in wxweb.mjs (uploadMedia/sendImage). Inbound lives here plus
@@ -37,6 +36,9 @@ export const DEFAULT_INBOUND_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 export const INBOUND_IMAGE_DIR = 'wechat-inbound'
 
 export class InboundImageError extends Error {
+  declare name: string;
+  declare code: any;
+  declare reason: any;
   constructor(message, code, reason) {
     super(message)
     this.name = 'InboundImageError'
@@ -72,7 +74,7 @@ function decodeXml(value) {
 
 /** Parse the attributes of the <img> tag in an inbound image Content field. */
 export function parseImageContent(content) {
-  const attrs = {}
+  const attrs: Record<string, any> = {}
   const text = String(content == null ? '' : content)
   const tag = /<img\b([^>]*)>/i.exec(text)
   if (tag) {
@@ -172,7 +174,7 @@ export async function receiveInboundImage(message, {
   retentionDays = DEFAULT_INBOUND_IMAGE_RETENTION_DAYS,
   maxFiles = DEFAULT_INBOUND_IMAGE_MAX_FILES,
   log = () => {},
-} = {}) {
+}: Record<string, any> = {}) {
   if (!isImageMessage(message)) {
     throw new InboundImageError('not a WeChat image message', 'image_invalid', '不是微信图片消息')
   }
@@ -250,7 +252,7 @@ export async function receiveInboundImage(message, {
  * Kept as a small wrapper for callers that only need the part; the service
  * uses receiveInboundImage so it can also deliver the saved path as text.
  */
-export async function imagePartFromMessage(message, options = {}) {
+export async function imagePartFromMessage(message, options: Record<string, any> = {}) {
   if (!isImageMessage(message)) throw new Error('not a WeChat image message')
   const received = await receiveInboundImage(message, options)
   return received.part

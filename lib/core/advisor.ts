@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Pure prompt/parse helpers for the stateless Advisor. The controller owns the
 // LLM call, persistence and dispatch; this module has no session/IO state.
 
@@ -19,7 +18,7 @@ export function isAdvisorTruncatedFinish(reason) {
 export { advisorPlanSystemPrompt } from '../prompts/advisor.ts'
 
 
-export function buildAdvisorPlanInput({ ticket, request, meta = {}, extra = '', snapshot = null, degraded = false, experience = [] } = {}) {
+export function buildAdvisorPlanInput({ ticket, request, meta = {}, extra = '', snapshot = null, degraded = false, experience = [] }: Record<string, any> = {}) {
   const lines = [ticketBrief(ticket, request, meta)]
   if (extra) lines.push('', extra)
   lines.push('', '[认知快照]', snapshot && snapshot.snapshot ? snapshot.snapshot : '（无可用认知）')

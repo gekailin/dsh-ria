@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Read-only evidence tools for one daily-reflection run.
 //
 // A reflection executor gets these six tools only while it is bound to a run.
@@ -149,7 +148,7 @@ function argumentPreview(argumentsText) {
       for (const key of ['description', 'goal', 'prompt', 'summary', 'file_path', 'path']) {
         if (typeof value[key] === 'string' && value[key].trim()) return value[key]
       }
-      for (const item of Object.values(value)) if (typeof item === 'string' && item.trim()) return item
+      for (const item of Object.values<any>(value)) if (typeof item === 'string' && item.trim()) return item
     }
   } catch {
     // Arguments are often truncated or not JSON; the raw text is still useful.
@@ -198,7 +197,7 @@ export function reflectionTitle(forDate, ordinal = 1) {
   return '反思 ' + forDate + suffix
 }
 
-export function makeReflectionRun(input = {}, options = {}) {
+export function makeReflectionRun(input: Record<string, any> = {}, options: Record<string, any> = {}) {
   const stateDir = String(options.stateDir || '')
   if (!stateDir) throw new Error('stateDir is required')
   const createdAt = Number.isFinite(input.createdAt) ? input.createdAt : (options.now ? options.now() : Date.now())
@@ -573,7 +572,7 @@ export function querySession(input) {
         const preview = budgetText(entry.preview, 80, budget)
         if (!preview.text) { budget.truncated = true; omitted.chars += entry.chars; return false }
         const at = eventTime(selected.find(item => item.index === entry.start)?.event)
-        const item = { ref: refOf(entry.start, entry.end), role: entry.kind === 'thinking' ? 'thinking' : 'tool', ...(at === undefined ? {} : { at }), ...(entry.turn === undefined ? {} : { turn: entry.turn }), brief: { chars: entry.chars, preview: preview.text } }
+        const item: Record<string, any> = { ref: refOf(entry.start, entry.end), role: entry.kind === 'thinking' ? 'thinking' : 'tool', ...(at === undefined ? {} : { at }), ...(entry.turn === undefined ? {} : { turn: entry.turn }), brief: { chars: entry.chars, preview: preview.text } }
         if (entry.kind === 'tool') { item.brief.name = entry.name; item.brief.ok = entry.ok }
         if (entry.count > 1) item.brief.count = entry.count
         messages.push(item)
@@ -581,7 +580,7 @@ export function querySession(input) {
       } else {
         const text = budgetText(entry.text, 1000, budget)
         if (!text.text) { budget.truncated = true; omitted.chars += entry.chars || charsOf(entry.text); return false }
-        const item = { ref: refOf(entry.start, entry.end), role: entry.kind, ...(entry.at === undefined ? {} : { at: entry.at }), ...(entry.turn === undefined ? {} : { turn: entry.turn }), text: text.text }
+        const item: Record<string, any> = { ref: refOf(entry.start, entry.end), role: entry.kind, ...(entry.at === undefined ? {} : { at: entry.at }), ...(entry.turn === undefined ? {} : { turn: entry.turn }), text: text.text }
         if (entry.kind === 'user') {
           if (entry.sourceKind) item.source = entry.sourceKind
           if (entry.injected) item.injected = true
@@ -658,7 +657,7 @@ export function querySession(input) {
   }
 
   const returnedMessages = messages.filter(item => item.role === 'user' || item.role === 'assistant').length
-  const result = {
+  const result: Record<string, any> = {
     ok: true,
     mode,
     messages,
@@ -679,7 +678,7 @@ export function querySession(input) {
   return result
 }
 
-export function reflectionStatusView(run, options = {}) {
+export function reflectionStatusView(run, options: Record<string, any> = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now()
   const sessions = Array.isArray(options.sessions) ? options.sessions : []
   const byId = new Map(sessions.map(item => [String(item.sessionId), item]))
@@ -783,7 +782,7 @@ export function readMemoryContext(stateDir) {
   }
 }
 
-export function readOutboxContext(entries, run, options = {}) {
+export function readOutboxContext(entries, run, options: Record<string, any> = {}) {
   const list = (Array.isArray(entries) ? entries : [])
     .filter(entry => entry && (entry.status !== 'delivered' || (Number.isFinite(entry.createdAt) && entry.createdAt >= run.windowStart && entry.createdAt < run.windowEnd)))
     .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
@@ -802,7 +801,7 @@ export function readOutboxContext(entries, run, options = {}) {
   return { text, bytes: measureText(text).bytes, truncated: list.length > limit }
 }
 
-export function ticketView(ticket, options = {}) {
+export function ticketView(ticket, options: Record<string, any> = {}) {
   const limit = Number.isSafeInteger(options.limit) ? options.limit : REFLECTION_DEFAULTS.ticketChars
   const clip = value => clipChars(redact(value == null ? '' : String(value)), limit)
   if (options.detail !== 'full') {

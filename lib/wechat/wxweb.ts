@@ -1,4 +1,3 @@
-// @ts-nocheck
 // 微信「文件传输助手网页版」协议客户端（wenjian.weixin.qq.com）。
 // 它在协议上和 wx.qq.com 同源同构，但独立 appid：wx_webfilehelper，
 // 且不受「网页版微信」的登录限制——只做 filehelper 一个会话。
@@ -18,7 +17,9 @@ export const REQUEST_TIMEOUT_MS = 20_000;
 export const SYNCCHECK_TIMEOUT_MS = 45_000;
 
 export class WebWxError extends Error {
-  constructor(message, code) {
+  declare name: string;
+  declare code: any;
+  constructor(message, code?: any) {
     super(message);
     this.name = 'WebWxError';
     this.code = code;
@@ -86,7 +87,14 @@ function parseAppMsgTitle(content) {
 }
 
 export class WebWxClient {
-  constructor(creds, opts = {}) {
+  declare creds: Record<string, any>;
+  declare syncBase: any;
+  declare opts: any;
+  declare log: any;
+  declare syncKey: any;
+  declare self: any;
+  declare sentIds: Set<any>;
+  constructor(creds, opts: Record<string, any> = {}) {
     const base = (creds.base || FILEHELPER_BASE).replace(/\/$/, '');
     this.creds = {
       appId: FILEHELPER_APPID,
@@ -115,7 +123,7 @@ export class WebWxClient {
     };
   }
 
-  headers(extra = {}) {
+  headers(extra: Record<string, any> = {}) {
     return {
       'User-Agent': UA,
       Referer: this.creds.base + '/',
@@ -125,9 +133,9 @@ export class WebWxClient {
     };
   }
 
-  async request(path, { method = 'GET', query, body, base, raw = false, signal, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  async request(path, { method = 'GET', query, body, base, raw = false, signal, timeoutMs = REQUEST_TIMEOUT_MS }: Record<string, any> = {}) {
     const url = new URL(path, base || this.creds.base);
-    for (const [k, v] of Object.entries(query || {})) {
+    for (const [k, v] of Object.entries<any>(query || {})) {
       if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     }
     const headers = this.headers();
@@ -151,9 +159,9 @@ export class WebWxClient {
   }
 
   /** Fetch raw bytes (images) instead of parsing JSON/text. */
-  async requestBuffer(path, { query, base, signal, timeoutMs = REQUEST_TIMEOUT_MS * 3, maxBytes = 20 * 1024 * 1024 } = {}) {
+  async requestBuffer(path, { query, base, signal, timeoutMs = REQUEST_TIMEOUT_MS * 3, maxBytes = 20 * 1024 * 1024 }: Record<string, any> = {}) {
     const url = new URL(path, base || this.creds.base);
-    for (const [k, v] of Object.entries(query || {})) {
+    for (const [k, v] of Object.entries<any>(query || {})) {
       if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     }
     this.log('GET ' + url.pathname);
@@ -233,7 +241,7 @@ export class WebWxClient {
     });
   }
 
-  async syncCheck({ signal } = {}) {
+  async syncCheck({ signal }: Record<string, any> = {}) {
     const text = await this.request('/cgi-bin/mmwebwx-bin/synccheck', {
       base: this.syncBase,
       raw: true,
@@ -254,7 +262,7 @@ export class WebWxClient {
     return { retcode: m[1], selector: m[2] };
   }
 
-  async sync({ signal } = {}) {
+  async sync({ signal }: Record<string, any> = {}) {
     const r = await this.request('/cgi-bin/mmwebwx-bin/webwxsync', {
       method: 'POST',
       signal,
@@ -279,7 +287,7 @@ export class WebWxClient {
   async sendText(to, content) {
     if (!this.self) throw new WebWxError('先 init()');
     const clientMsgId = String(Date.now()) + String(Math.floor(Math.random() * 1e4)).padStart(4, '0');
-    const body = {
+    const body: Record<string, any> = {
       BaseRequest: this.baseRequest(),
       Msg: {
         Type: 1,
@@ -310,7 +318,7 @@ export class WebWxClient {
    * Upload one small media object (file or image) to file.wx.qq.com.
    * Mirrors the web client's WebUploader request: one chunk, one multipart POST.
    */
-  async uploadMedia(to, { name, buffer, mime, formMediaType, uploadMediaType, signal } = {}) {
+  async uploadMedia(to, { name, buffer, mime, formMediaType, uploadMediaType, signal }: Record<string, any> = {}) {
     if (!this.self) throw new WebWxError('先 init()');
     if (!Buffer.isBuffer(buffer) && !(buffer instanceof Uint8Array)) {
       throw new WebWxError('uploadMedia 需要 Buffer');
@@ -343,7 +351,7 @@ export class WebWxClient {
     form.append('webwx_data_ticket', cookieValue(this.creds.cookie, 'webwx_data_ticket'));
     form.append('pass_ticket', safeDecode(this.creds.passTicket));
     form.append('uploadmediarequest', JSON.stringify(uploadRequest));
-    form.append('filename', new Blob([bytes], { type: mime }), fileName);
+    form.append('filename', new Blob([bytes as any], { type: mime }), fileName);
 
     const uploadUrl = new URL('/cgi-bin/mmwebwx-bin/webwxuploadmedia?f=json', fileBaseFor(this.creds.base));
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS * 3);
@@ -373,7 +381,7 @@ export class WebWxClient {
   /**
    * Upload one file and send it as an app message.
    */
-  async sendFile(to, { name, buffer, mime = 'application/octet-stream', signal } = {}) {
+  async sendFile(to, { name, buffer, mime = 'application/octet-stream', signal }: Record<string, any> = {}) {
     const { upload, fileName, bytes } = await this.uploadMedia(to, {
       name,
       buffer,
@@ -392,7 +400,7 @@ export class WebWxClient {
       '<appattach><totallen>' + bytes.length + '</totallen><attachid>' + escapeXml(mediaId) + '</attachid>' +
       '<fileext>' + escapeXml(fileExt) + '</fileext></appattach><extinfo></extinfo></appmsg>';
     const clientMsgId = String(Date.now()) + String(Math.floor(Math.random() * 1e4)).padStart(4, '0');
-    const msg = {
+    const msg: Record<string, any> = {
       Type: 6,
       Content: content,
       FromUserName: this.self.UserName,
@@ -401,7 +409,7 @@ export class WebWxClient {
       ClientMsgId: clientMsgId,
     };
     if (upload.Signature) msg.Signature = upload.Signature;
-    const body = { BaseRequest: this.baseRequest(), Msg: msg };
+    const body: Record<string, any> = { BaseRequest: this.baseRequest(), Msg: msg };
     if (this.creds.appId === FILEHELPER_APPID) body.Scene = 0;
     const r = await this.request('/cgi-bin/mmwebwx-bin/webwxsendappmsg', {
       method: 'POST',
@@ -424,7 +432,7 @@ export class WebWxClient {
    * webwxsendmsgimg. The web client sends the uploaded MediaId and lets the
    * server attach the CDN URLs; no appmsg wrapper is involved.
    */
-  async sendImage(to, { name, buffer, mime = 'image/png', signal } = {}) {
+  async sendImage(to, { name, buffer, mime = 'image/png', signal }: Record<string, any> = {}) {
     if (!this.self) throw new WebWxError('先 init()');
     if (!Buffer.isBuffer(buffer) && !(buffer instanceof Uint8Array)) {
       throw new WebWxError('sendImage 需要 Buffer');
@@ -438,7 +446,7 @@ export class WebWxClient {
       signal,
     });
     const clientMsgId = String(Date.now()) + String(Math.floor(Math.random() * 1e4)).padStart(4, '0');
-    const body = {
+    const body: Record<string, any> = {
       BaseRequest: this.baseRequest(),
       Msg: {
         Type: 3,
@@ -477,7 +485,7 @@ export class WebWxClient {
    * server refuses that, fall back to webwxgetmedia on the file host with the
    * message's MediaId.
    */
-  async downloadImage({ msgId, mediaId, sender, encryFilename, filename, signal, maxBytes = 20 * 1024 * 1024 } = {}) {
+  async downloadImage({ msgId, mediaId, sender, encryFilename, filename, signal, maxBytes = 20 * 1024 * 1024 }: Record<string, any> = {}) {
     const id = msgId === undefined || msgId === null ? '' : String(msgId);
     const media = mediaId === undefined || mediaId === null ? '' : String(mediaId);
     const attempts = [];
@@ -552,7 +560,7 @@ export class WebWxClient {
     }
   }
 
-  async run({ signal, onMessage, onError } = {}) {
+  async run({ signal, onMessage, onError }: Record<string, any> = {}) {
     let backoff = 1000;
     let nonZeroCount = 0;
     while (!signal?.aborted) {
@@ -562,7 +570,7 @@ export class WebWxClient {
       } catch (e) {
         if (signal?.aborted) return;
         onError?.(e);
-        await sleep(backoff);
+        await sleep(backoff, undefined);
         backoff = Math.min(backoff * 2, 15000);
         continue;
       }
@@ -589,7 +597,7 @@ export class WebWxClient {
             throw new WebWxError('微信同步恢复失败: ' + e.message, e.code || c.retcode);
           }
         }
-        await sleep(800);
+        await sleep(800, undefined);
         continue;
       }
       nonZeroCount = 0;
@@ -600,7 +608,7 @@ export class WebWxClient {
       } catch (e) {
         if (signal?.aborted) return;
         onError?.(e);
-        await sleep(800);
+        await sleep(800, undefined);
         continue;
       }
       for (const raw of msgs) await onMessage?.(normalize(raw));

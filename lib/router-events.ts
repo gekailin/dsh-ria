@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Router/control-plane event stream.
 //
 // Append-only daily JSONL under stateDir/logs/YYYY-MM-DD/router-events.jsonl.
@@ -54,7 +53,11 @@ function readLines(file) {
  *   stateDir/logs/YYYY-MM-DD/router-events.jsonl
  */
 export class RouterEventLog {
-  constructor({ stateDir, now = Date.now, log = () => {}, retentionDays = ROUTER_EVENTS_RETENTION_DAYS } = {}) {
+  declare stateDir: any;
+  declare now: any;
+  declare log: any;
+  declare retentionDays: any;
+  constructor({ stateDir, now = Date.now, log = () => {}, retentionDays = ROUTER_EVENTS_RETENTION_DAYS }: Record<string, any> = {}) {
     if (!stateDir) throw new Error('RouterEventLog requires stateDir')
     this.stateDir = stateDir
     this.now = now
@@ -74,7 +77,7 @@ export class RouterEventLog {
    * Append one event. Failures are logged, never thrown: observability must not
    * break dispatch or approval.
    */
-  append(input = {}) {
+  append(input: Record<string, any> = {}) {
     const ts = Number.isFinite(input.ts) ? input.ts : this.time()
     const record = {
       ts,
@@ -109,7 +112,7 @@ export class RouterEventLog {
    * Read-only query over daily files. Returns newest first.
    * limit is capped at ROUTER_EVENTS_MAX_QUERY_LIMIT.
    */
-  query(input = {}) {
+  query(input: Record<string, any> = {}) {
     const limit = Number.isSafeInteger(input.limit)
       ? Math.max(1, Math.min(ROUTER_EVENTS_MAX_QUERY_LIMIT, input.limit))
       : 100

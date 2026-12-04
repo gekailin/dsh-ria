@@ -1,7 +1,6 @@
-// @ts-nocheck
 import { AsyncLocalStorage } from 'node:async_hooks'
 
-const scope = new AsyncLocalStorage()
+const scope = new AsyncLocalStorage<any>()
 const error = (code, message) => Object.assign(new Error(message), { code })
 
 /** FIFO single writer. Jobs are deliberately synchronous, short state operations.
@@ -9,7 +8,15 @@ const error = (code, message) => Object.assign(new Error(message), { code })
  * runSync preserves the existing store API; run supplies a Promise to async callers.
  */
 export class StateWriter {
-  constructor({ transaction = task => task(), onError = () => {} } = {}) {
+  declare transaction: any;
+  declare onError: any;
+  declare queue: any[];
+  declare running: boolean;
+  declare closed: boolean;
+  declare sequence: number;
+  declare committed: number;
+  declare failed: number;
+  constructor({ transaction = task => task(), onError = () => {} }: Record<string, any> = {}) {
     this.transaction = transaction
     this.onError = onError
     this.queue = []

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Channel bridge methods for RiaService: WeChat / WeChat Claw / QQ Bot resume,
 // note routing, file sending, auto-pause notices, and assistant fallback folding.
 import { randomUUID } from 'node:crypto'
@@ -31,7 +30,7 @@ export const channelBridgeMethods = {
    * Anything created before the user's latest message is suppressed because
    * the user has already read it. No fold summary is generated.
    */
-  handleWechatResume(status, info = {}) {
+  handleWechatResume(status, info: Record<string, any> = {}) {
     const at = now()
     const anchor = this.store.lastHumanMessageAt
     this.collapseAssistantBacklog(5)
@@ -108,7 +107,7 @@ export const channelBridgeMethods = {
     const id = noteId || newId('note_')
     const linked = this.outbox.all().find(entry => entry.kind === 'dispatch_note' && entry.payload && entry.payload.noteId === id)
     const turn = linked && Number.isSafeInteger(linked.payload.turn) ? linked.payload.turn : undefined
-    const payload = { note, isTicket: Boolean(isTicket), noteId: id }
+    const payload: any = { note, isTicket: Boolean(isTicket), noteId: id }
     if (ticketId) payload.ticketId = String(ticketId)
     try {
       this.outbox.enqueue({ kind: 'wechat_dispatch_note', dedupeKey: sideEffectKey(ticketId, note, turn), payload })
@@ -350,7 +349,7 @@ export const channelBridgeMethods = {
     const key = Number.isFinite(info.eventSeq)
       ? sessionId + ':' + info.eventSeq
       : sessionId + ':' + eventAt + ':' + chars.length
-    const payload = {
+    const payload: any = {
       text: clipped,
       reason: asString(info.reason),
       chars: chars.length,

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Ticket planning, dispatch reservation/execution, session review tools, and executor reporting.
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
@@ -17,6 +16,46 @@ import { appendRoleContextAsync } from '../role-context.ts'
 import { TERMINAL, TERMINAL_REPORT_STATUSES, arrayOfText, eventOf, eventSummary, eventTimeOf, eventTypeMatches, newId, parseTimeArg } from './controller-helpers.ts'
 
 class Mixin {
+  declare advisorCaller: any;
+  declare service: any;
+  declare state: any;
+  declare warnUnknownWorkOrderTools: any;
+  declare cognition: any;
+  declare notifySageProposal: any;
+  declare routerEvent: any;
+  declare findExecutor: any;
+  declare coManagement: any;
+  declare roleFor: any;
+  declare independentSessionById: any;
+  declare dispatchingTickets: any;
+  declare blockResumeExecutor: any;
+  declare releaseExecutorReservations: any;
+  declare executorTurnMap: any;
+  declare autoTagTurnThreshold: any;
+  declare isExecutorSelectable: any;
+  declare log: any;
+  declare archivedSessionIds: any;
+  declare stoppingExecutors: any;
+  declare reserveExecutor: any;
+  declare install: any;
+  declare ensureReflectionExecutor: any;
+  declare ensureExecutor: any;
+  declare withExecutorLock: any;
+  declare attachTicketWatch: any;
+  declare stateDir: any;
+  declare queueChatNotice: any;
+  declare markRiaTaskTurn: any;
+  declare clearRiaTaskTurn: any;
+  declare addManagerInbox: any;
+  declare deliverSteerInbox: any;
+  declare promptSession: any;
+  declare releaseExecutorForTicket: any;
+  declare notifyTicketStatus: any;
+  declare reflectionCaller: any;
+  declare ctx: any;
+  declare sessionTitle: any;
+  declare settleTicketFromExecutorEvent: any;
+  declare executorCaller: any;
   async ticketPlan(args, exec) {
     if (!this.advisorCaller(exec)) return { ok: false, code: 'forbidden', message: 'only an Advisor may plan' }
     const ticketId = text(args.ticketId)
@@ -31,7 +70,7 @@ class Mixin {
       return { ok: false, code: 'invalid_escalation_policy', message: 'escalationPolicy must be one of ' + ESCALATION_POLICIES.join(', ') }
     }
     const ticketMeta = this.state.ticketMeta(ticketId)
-    const workOrder = {
+    const workOrder: Record<string, any> = {
       ticketId,
       summary,
       steps: arrayOfText(args.steps),
@@ -44,7 +83,7 @@ class Mixin {
       createdAt: now(),
     }
     if (Array.isArray(args.experience) && args.experience.length) workOrder.experience = args.experience
-    const ticketPatch = {}
+    const ticketPatch: Record<string, any> = {}
     const planDepends = args.depends !== undefined ? args.depends : args.dependsOn
     if (planDepends !== undefined) ticketPatch.dependsOn = planDepends
     if (args.follows !== undefined) ticketPatch.follows = args.follows
@@ -94,7 +133,7 @@ class Mixin {
    * Lessons for one dispatch: the WorkOrder can pin ids, otherwise the ticket's
    * own features are matched against the inverted index (max 3).
    */
-  resolveLessonsForDispatch(ticket, workOrder = null) {
+  resolveLessonsForDispatch(ticket, workOrder = null, meta = null) {
     const selected = Array.isArray(workOrder && workOrder.experience) ? workOrder.experience : []
     const lessons = selected.map(item => ({
       id: text(item && item.id),
@@ -111,7 +150,7 @@ class Mixin {
     return await this.dispatchTicket(ticketId, text(args.executorSessionId))
   }
 
-  dispatchExecutorSelection(ticketId, requestedExecutorId, { ignoreBinding = false } = {}) {
+  dispatchExecutorSelection(ticketId, requestedExecutorId, { ignoreBinding = false }: Record<string, any> = {}) {
     const meta = this.state.ticketMeta(ticketId)
     // A tool-supplied id is an explicit reassignment, not an automatic fallback.
     // Otherwise the ticket's fixed binding wins over automatic selection.
@@ -140,7 +179,7 @@ class Mixin {
    * back. Never change managed/executor/role semantics and never make the
    * dispatch depend on this side effect.
    */
-  async autoTrackExplicitExecutor(sessionId, ticketId, { by = 'chat', source = 'dispatch', reason = 'explicit dispatch' } = {}) {
+  async autoTrackExplicitExecutor(sessionId, ticketId, { by = 'chat', source = 'dispatch', reason = 'explicit dispatch' }: Record<string, any> = {}) {
     const id = text(sessionId)
     const ticket = text(ticketId)
     if (!id || !ticket) return { ok: false, skipped: 'missing_id' }
@@ -219,7 +258,7 @@ class Mixin {
     return current === String(requestId)
   }
 
-  async dispatchTicket(ticketId, requestedExecutorId, managerNote = '', { blockSpecifiedFailure = true, inboxSource, by, progressNote = '', ignoreBinding = false, retryWaitingOn = '' } = {}) {
+  async dispatchTicket(ticketId, requestedExecutorId, managerNote = '', { blockSpecifiedFailure = true, inboxSource, by, progressNote = '', ignoreBinding = false, retryWaitingOn = '' }: Record<string, any> = {}) {
     if (this.dispatchingTickets.has(ticketId)) return { ok: false, code: 'dispatch_in_progress', message: 'ticket is already being dispatched', ticketId }
     const reservation = Symbol('dispatchTicket')
     this.dispatchingTickets.add(ticketId)
@@ -286,7 +325,7 @@ class Mixin {
    * with the real code/message, write dispatch.blocked, and clear a reflection
    * run's activeRunId so the scheduler can try again.
    */
-  async parkDispatchFailure(ticketId, failure, { requestedExecutorId = '', by = '', waitingOn = 'environment' } = {}) {
+  async parkDispatchFailure(ticketId, failure, { requestedExecutorId = '', by = '', waitingOn = 'environment' }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket || ticket.status !== 'open') return false
     const ignored = new Set(['ticket_missing', 'ticket_not_open', 'work_order_missing', 'dispatch_in_progress', 'invalid_executor_selector', 'stale_revision'])
@@ -328,7 +367,7 @@ class Mixin {
     return true
   }
 
-  async dispatchTicketReserved(ticketId, requestedExecutorId, managerNote, reservation, { inboxSource, by, avoidExecutorIds, progressNote = '' } = {}) {
+  async dispatchTicketReserved(ticketId, requestedExecutorId, managerNote, reservation, { inboxSource, by, avoidExecutorIds, progressNote = '' }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId }
     if (ticket.status !== 'open') return { ok: false, code: 'ticket_not_open', message: 'ticket is ' + ticket.status }
@@ -960,7 +999,7 @@ class Mixin {
     const reportAttempt = ticket.attempt
     const reportRequestId = text(reportAttempt && reportAttempt.lastRequestId)
     const reportTurn = reportAttempt && Number.isSafeInteger(reportAttempt.turn) ? reportAttempt.turn : null
-    const report = {
+    const report: Record<string, any> = {
       reportId: newId('report_'), ticketId, executorId, status, summary, evidence, question,
       next: text(args.next), at: now(),
       ...(reportRequestId ? { requestId: reportRequestId } : {}),
@@ -1011,7 +1050,7 @@ class Mixin {
    * wins regardless of status; pass { terminalOnly: true } to skip trailing
    * progress reports and return the newest terminal report (done/blocked/failed).
    */
-  latestExecutorReport(ticketId, executorId, { terminalOnly = false, turn = null, requestId = '' } = {}) {
+  latestExecutorReport(ticketId, executorId, { terminalOnly = false, turn = null, requestId = '' }: Record<string, any> = {}) {
     const reports = this.state.reportsFor(ticketId, 100)
     const wantedTurn = Number.isSafeInteger(turn) ? turn : null
     const wantedRequestId = text(requestId)

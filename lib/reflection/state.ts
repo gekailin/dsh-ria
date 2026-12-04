@@ -1,6 +1,5 @@
-// @ts-nocheck
 // Daily-reflection state files, file lock, phase derivation, and Shanghai date windows.
-import { accessSync, constants as fsConstants, existsSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { accessSync, closeSync, constants as fsConstants, existsSync, fsyncSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { ensureDir, writeAtomic } from '../shared/fs.ts'
 
@@ -97,7 +96,7 @@ export const REFLECTION_PHASES = Object.freeze(['idle', 'due', 'starting', 'runn
  * when it belongs to the requested day; old state without phase is inferred.
  * A different day never inherits yesterday's completed/failed phase.
  */
-export function deriveReflectionPhase(state, { forDate, today, dueAt, nowMs, enabled, activeRunId } = {}) {
+export function deriveReflectionPhase(state, { forDate, today, dueAt, nowMs, enabled, activeRunId }: Record<string, any> = {}) {
   const targetDate = String(forDate || today || '')
   const raw = state && typeof state === 'object' ? state : {}
   const phase = REFLECTION_PHASES.includes(raw.phase) ? raw.phase : null
@@ -250,7 +249,7 @@ export function reflectionDate(ms = Date.now()) {
     month: '2-digit',
     day: '2-digit',
   }).formatToParts(new Date(ms))
-  const value = {}
+  const value: Record<string, any> = {}
   for (const part of parts) value[part.type] = part.value
   return String(value.year) + '-' + String(value.month) + '-' + String(value.day)
 }
@@ -280,7 +279,7 @@ export const REFLECTION_WINDOW_MAX_MS = 14 * 24 * 60 * 60 * 1000
  * @param {string|null} [input.lastCompletedDate] - YYYY-MM-DD fallback when no exact time exists.
  * @returns {{start:number,end:number,truncatedByCap:boolean,source:string,dataQuality:string|null,capReason?:string}}
  */
-export function reflectionLookbackWindow({ now, lastSuccessAt = null, lastCompletedDate = null } = {}) {
+export function reflectionLookbackWindow({ now, lastSuccessAt = null, lastCompletedDate = null }: Record<string, any> = {}) {
   const end = Number.isFinite(now) ? now : Date.now()
   const floor = end - REFLECTION_WINDOW_MAX_MS
   let candidate = null
@@ -330,7 +329,7 @@ export function reflectionManualPath(stateDir, forDate, nowMs = Date.now()) {
     minute: '2-digit',
     hour12: false,
   }).formatToParts(new Date(nowMs))
-  const value = {}
+  const value: Record<string, any> = {}
   for (const part of parts) value[part.type] = part.value
   const hhmm = String(value.hour).padStart(2, '0') + String(value.minute).padStart(2, '0')
   const base = reflectionPaths(stateDir, forDate).manualPrefix + hhmm
@@ -350,7 +349,7 @@ export function reflectionFileNames(forDate) {
   }
 }
 
-export function reflectionPaths(stateDir, forDate, options = {}) {
+export function reflectionPaths(stateDir, forDate, options: Record<string, any> = {}) {
   if (!stateDir) throw new Error('stateDir is required')
   const names = reflectionFileNames(forDate)
   const root = reflectionsDir(stateDir)

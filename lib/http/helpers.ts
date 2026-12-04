@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared HTTP helpers for RiaService routes.
 export function jsonSend(res, status, value) {
   const body = JSON.stringify(value)
@@ -38,7 +37,7 @@ export function sameOrigin(req) {
 export async function readJsonBody(req, limit = 65536) {
   const raw = await readBody(req, limit)
   try {
-    return JSON.parse(raw || '{}')
+    return JSON.parse(String(raw || '{}'))
   } catch {
     throw Object.assign(new Error('invalid JSON body'), { code: 'invalid_json', status: 400 })
   }

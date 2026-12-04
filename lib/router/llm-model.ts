@@ -6,7 +6,7 @@ function failureText(failure) {
   return String(failure.message || failure.code || 'model request failed')
 }
 
-export function createLlmModel({ llm, provider, model, maxTokens = 1000, temperature = 0, timeoutMs = 120000, reasoningEffort }) {
+export function createLlmModel({ llm, provider, model, maxTokens = 1000, temperature = 0, timeoutMs = 120000, reasoningEffort = undefined }) {
   if (!llm || typeof llm.stream !== 'function') {
     throw new RouterError('llm_unavailable', 'llm service is unavailable')
   }

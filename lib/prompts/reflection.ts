@@ -1,9 +1,8 @@
-// @ts-nocheck
 // Reflection executor prompts and run instructions.
 export const PROMPT_VERSION = '2026-11-24'
 export const REFLECTION_SCHEDULE_PROMPT = '[RIA_REFLECTION_SCHEDULE] 这是 Ria 的定期反思提醒。宿主会尝试自动发起这次反思；若未成功发起，仅需告知用户，不要自行调用 ria_chat_reflect 的 run，也不要重试。'
 export const REFLECTION_CATCHUP_PROMPT = date => '[REFLECTION CATCHUP] forDate=' + date + ' — 宿主会尝试自动补跑这次定期反思；若未成功发起，仅需告知用户，不要自行调用 ria_chat_reflect 的 run，也不要重试。'
-export function reflectionInstruction(run, options = {}) {
+export function reflectionInstruction(run, options: Record<string, any> = {}) {
   const deadlineAt = Number(options.deadlineAt) || run.deadlineAt
   const lines = [
     '你是一次定期反思（daily reflection）的只读 executor。你的任务是阅读证据、写一份反思报告，然后结束。',

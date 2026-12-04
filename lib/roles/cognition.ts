@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { realpathSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -35,7 +34,7 @@ export function normalizeCognitionSettings(value) {
 }
 
 /** Normalize the proposal author to the documented source vocabulary. */
-export function normalizeProposalAuthor(value, { warn = null } = {}) {
+export function normalizeProposalAuthor(value, { warn = null }: Record<string, any> = {}) {
   const raw = typeof value === 'string' ? value.trim() : ''
   if (raw === 'reflection' || raw === 'sage' || raw === 'user' || raw === 'advisor') return raw
   if (raw.startsWith('executor:') && raw.slice('executor:'.length).trim()) return 'executor:' + raw.slice('executor:'.length).trim()
@@ -74,7 +73,7 @@ function affectedEntriesOf(row) {
   return target ? [target] : []
 }
 
-function normalizeEntryInput(raw = {}) {
+function normalizeEntryInput(raw: Record<string, any> = {}) {
   const scope = entryText(raw.scope).trim()
   const body = entryText(raw.body)
   const cause = entryText(raw.cause)
@@ -108,7 +107,16 @@ function normalizeEntryInput(raw = {}) {
 }
 
 export class CognitionStore {
-  constructor({ stateDir, dbPath = null, db = null, log = () => {}, audit = () => {} } = {}) {
+  declare stateDir: any;
+  declare base: any;
+  declare dbPath: any;
+  declare db: any;
+  declare ownsDb: any;
+  declare dbFailed: boolean;
+  declare dbError: any;
+  declare log: any;
+  declare audit: any;
+  constructor({ stateDir, dbPath = null, db = null, log = () => {}, audit = () => {} }: Record<string, any> = {}) {
     if (!stateDir) throw new Error('CognitionStore requires stateDir')
     this.stateDir = stateDir
     this.base = join(stateDir, 'cognition')
@@ -275,8 +283,8 @@ export class CognitionStore {
     return { ok: true, entry: this.entryRow(db.prepare('SELECT ' + ENTRY_COLUMNS + ' FROM cognition_entries WHERE id=?').get(id)), created: true }
   }
 
-  upsertEntry(input = {}) {
-    const valid = normalizeEntryInput(input)
+  upsertEntry(input: Record<string, any> = {}) {
+    const valid: any = normalizeEntryInput(input)
     if (!valid.ok) return valid
     const db = this.openDb()
     if (!db) return { ok: false, code: 'cognition_db_unavailable', message: 'cognition database unavailable: ' + this.dbPath }
@@ -288,7 +296,7 @@ export class CognitionStore {
     }
   }
 
-  searchEntries({ scopes, scope, tag, text: query, tags, limit = 8 } = {}) {
+  searchEntries({ scopes, scope, tag, text: query, tags, limit = 8 }: Record<string, any> = {}) {
     const db = this.openDb()
     if (!db) return []
     try {
@@ -338,7 +346,7 @@ export class CognitionStore {
    * @param {{query?: string, scope?: string, status?: string, limit?: number, offset?: number}} [input]
    * @returns {{ok: true, items: object[], total: number, truncated: boolean, limit: number, offset: number}|{ok: false, code: string, message: string, field?: string}}
    */
-  searchEntriesForTool({ query = '', scope = '', status = '', limit = 10, offset = 0 } = {}) {
+  searchEntriesForTool({ query = '', scope = '', status = '', limit = 10, offset = 0 }: Record<string, any> = {}) {
     const wantedQuery = entryText(query).trim()
     const wantedScope = entryText(scope).trim()
     const wantedStatus = entryText(status).trim()
@@ -385,7 +393,7 @@ export class CognitionStore {
     }
   }
 
-  setEntryStatus(id, { status, reason = '', supersededBy = null } = {}) {
+  setEntryStatus(id, { status, reason = '', supersededBy = null }: Record<string, any> = {}) {
     const entryId = entryText(id).trim()
     const next = entryText(status).trim()
     if (!entryId) return { ok: false, code: 'cognition_invalid', field: 'id', message: 'id is required' }
@@ -404,7 +412,7 @@ export class CognitionStore {
     }
   }
 
-  upsertProject({ projectId, name, workspaces = [], overview = '', status = 'active' } = {}) {
+  upsertProject({ projectId, name, workspaces = [], overview = '', status = 'active' }: Record<string, any> = {}) {
     const id = entryText(projectId).trim()
     const title = entryText(name).trim()
     if (!id || !title) return { ok: false, code: 'cognition_invalid', field: !id ? 'projectId' : 'name', message: 'projectId and name are required' }
@@ -428,7 +436,7 @@ export class CognitionStore {
     const db = this.openDb()
     if (!db) return { ok: false, code: 'cognition_db_unavailable', message: 'cognition database unavailable: ' + this.dbPath }
     const rows = db.prepare('SELECT scope,status,COUNT(*) n FROM cognition_entries GROUP BY scope,status').all()
-    const byScope = {}
+    const byScope: Record<string, any> = {}
     for (const row of rows) { byScope[row.scope] = byScope[row.scope] || {}; byScope[row.scope][row.status] = Number(row.n) }
     const projects = this.listProjects({ status: 'active' })
     const pending = Number(db.prepare("SELECT COUNT(*) n FROM cognition_proposals WHERE status='pending'").get().n)
@@ -436,7 +444,7 @@ export class CognitionStore {
     return { ok: true, byScope, projects: projects.length, pendingProposals: pending, disputedEntries: disputed }
   }
 
-  listProjects({ status = 'active', limit = 100 } = {}) {
+  listProjects({ status = 'active', limit = 100 }: Record<string, any> = {}) {
     const db = this.openDb()
     if (!db) return []
     const max = Number.isSafeInteger(limit) ? Math.max(1, Math.min(200, limit)) : 100
@@ -475,7 +483,7 @@ export class CognitionStore {
     }
   }
 
-  decideProposal(proposalId, { decision, decidedBy, rationale, targetEntryId, entry } = {}) {
+  decideProposal(proposalId, { decision, decidedBy, rationale, targetEntryId, entry }: Record<string, any> = {}) {
     const id = entryText(proposalId).trim()
     const state = entryText(decision).trim()
     const who = entryText(decidedBy).trim()
@@ -486,7 +494,7 @@ export class CognitionStore {
     if (!who) return { ok: false, code: 'proposal_decider_required', message: 'decidedBy is required' }
     if (!why) return { ok: false, code: 'proposal_rationale_required', message: 'rationale is required' }
     if (state === 'merged' && !target) return { ok: false, code: 'proposal_target_required', message: 'targetEntryId is required for merged' }
-    const normalizedEntry = entry ? normalizeEntryInput(entry) : null
+    const normalizedEntry: any = entry ? normalizeEntryInput(entry) : null
     if (normalizedEntry && !normalizedEntry.ok) return normalizedEntry
     const db = this.openDb()
     if (!db) return { ok: false, code: 'cognition_db_unavailable', message: 'cognition database unavailable: ' + this.dbPath }
@@ -537,7 +545,7 @@ export class CognitionStore {
     return clip(principles.map(item => '- [' + item.id + '] ' + item.body).join('\n'), maxChars)
   }
 
-  retrieve({ workspace, goal, tags = [] } = {}) {
+  retrieve({ workspace, goal, tags = [] }: Record<string, any> = {}) {
     const db = this.openDb()
     const key = projectKey(workspace)
     if (!db) return { snapshot: '', files: [], degraded: true, code: 'cognition_db_unavailable', budget: { total: MAX_TOTAL }, projectKey: key, goal: text(goal) }
@@ -585,7 +593,7 @@ export class CognitionStore {
     return raw
   }
 
-  propose({ author, source, kind = 'add', targetEntryId = null, ticketId = '', scope = 'global', body: proposalBody, text: bodyText, cause = '', sources = [], evidence = [], priority = 'normal' } = {}) {
+  propose({ author, source, kind = 'add', targetEntryId = null, ticketId = '', scope = 'global', body: proposalBody, text: bodyText, cause = '', sources = [], evidence = [], priority = 'normal' }: Record<string, any> = {}) {
     const who = normalizeProposalAuthor(author, { warn: message => this.log('warn', message) })
     const proposalKind = text(kind) || 'add'
     if (!['add', 'correct', 'retire'].includes(proposalKind)) throw Object.assign(new Error('kind must be add, correct or retire'), { code: 'proposal_kind_invalid' })
@@ -610,7 +618,7 @@ export class CognitionStore {
     const at = Date.now()
     db.prepare('INSERT INTO cognition_proposals(id,author,source,kind,scope,target_entry_id,ticket_id,body,cause,sources,priority,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(id, who, text(source) || who, proposalKind, resolvedScope, target || null, text(ticketId) || null, body, text(cause), JSON.stringify(normalizedSources), resolvedPriority, 'pending', at)
-    const proposal = this.proposalRow(db.prepare('SELECT ' + PROPOSAL_COLUMNS + ' FROM cognition_proposals WHERE id=?').get(id))
+    const proposal: any = this.proposalRow(db.prepare('SELECT ' + PROPOSAL_COLUMNS + ' FROM cognition_proposals WHERE id=?').get(id))
     proposal.text = proposal.body
     proposal.evidence = normalizedSources.map(source => source.ref)
     this.audit({ event: 'cognition.proposal', proposalId: id, author: proposal.author, scope: proposal.scope, priority: proposal.priority, ticketId: proposal.ticketId })
@@ -622,7 +630,7 @@ export class CognitionStore {
    * page query (plus one DISTINCT scope query for the filter menu); no
    * per-row lookups, so the cost does not grow with the page size.
    */
-  listEntriesPage({ scope = '', status = '', q = '', limit = 30, offset = 0 } = {}) {
+  listEntriesPage({ scope = '', status = '', q = '', limit = 30, offset = 0 }: Record<string, any> = {}) {
     const db = this.openDb()
     if (!db) return { ok: false, code: 'cognition_db_unavailable', message: 'cognition database unavailable: ' + this.dbPath }
     try {
@@ -661,7 +669,7 @@ export class CognitionStore {
    * Paged proposal list for the board cognition tab, including decided
    * proposals so the receipt view needs no second request per row.
    */
-  listProposalsPage({ scope = '', status = '', q = '', limit = 30, offset = 0 } = {}) {
+  listProposalsPage({ scope = '', status = '', q = '', limit = 30, offset = 0 }: Record<string, any> = {}) {
     const db = this.openDb()
     if (!db) return { ok: false, code: 'cognition_db_unavailable', message: 'cognition database unavailable: ' + this.dbPath }
     try {

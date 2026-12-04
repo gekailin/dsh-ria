@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Per-ticket health for the Chat's status views.
 //
 // A working ticket is only healthy while its Executor turn is open and that
@@ -68,7 +67,7 @@ const positiveMinutes = value => (Number.isFinite(value) && value > 0 ? value : 
  * @param {number} options.sessionThresholdMinutes session-silence threshold (default 15)
  * @returns {{activeTurn: boolean, lastEventAgeMinutes: number|null, sessionLastEventAgeMinutes: number|null, stuckSuspect: boolean, stuckReason: string|null}}
  */
-export function computeTicketHealth(ticket, options = {}) {
+export function computeTicketHealth(ticket, options: Record<string, any> = {}) {
   const activeTurn = Boolean(options.activeTurn)
   const at = Number.isFinite(options.now) ? options.now : Date.now()
   const thresholdMinutes = positiveMinutes(options.thresholdMinutes) || STUCK_LAST_EVENT_MINUTES

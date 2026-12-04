@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Unified daily log directory layout under stateDir/logs/YYYY-MM-DD/.
 // All pure logs (router-events.jsonl, role-context.jsonl, audit.jsonl) share
 // this date-partitioned layout so backup and retention are uniform.
@@ -27,7 +26,7 @@ export function dailyLogFile(stateDir, name, at = Date.now()) {
   return join(dailyLogDir(stateDir, at), String(name))
 }
 
-export function appendDailyLog(stateDir, name, record, { at = Date.now(), mode = 0o600 } = {}) {
+export function appendDailyLog(stateDir, name, record, { at = Date.now(), mode = 0o600 }: Record<string, any> = {}) {
   const dir = dailyLogDir(stateDir, at)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const file = join(dir, String(name))
@@ -56,7 +55,7 @@ export function listDailyLogFiles(stateDir, name) {
  * Prune expired daily log files for one log name (or all configured names) and
  * remove any empty date directories left behind.
  */
-export function pruneDailyLogs(stateDir, { name = null, retentionDays = null, now = Date.now(), log = () => {} } = {}) {
+export function pruneDailyLogs(stateDir, { name = null, retentionDays = null, now = Date.now(), log = () => {} }: Record<string, any> = {}) {
   const root = join(String(stateDir), LOGS_DIR)
   if (!existsSync(root)) return 0
   const rules = name
@@ -68,7 +67,7 @@ export function pruneDailyLogs(stateDir, { name = null, retentionDays = null, no
   for (const day of days) {
     const dir = join(root, day)
     const dayMs = Date.parse(day + 'T23:59:59.999Z')
-    for (const [fileName, keepDays] of Object.entries(rules)) {
+    for (const [fileName, keepDays] of Object.entries<any>(rules)) {
       const file = join(dir, fileName)
       if (!existsSync(file)) continue
       const cutoff = Number(now) - keepDays * 24 * 60 * 60 * 1000

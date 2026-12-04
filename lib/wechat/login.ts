@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// @ts-nocheck
 // 扫码登录 filehelper.weixin.qq.com，导出 creds.json。
 // 和 wx.qq.com 无关：这是微信官方的「文件传输助手网页版」，独立 appid。
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -41,7 +40,7 @@ export async function beginLogin({
   maxWaitMs = 180000,
   signal,
   onStatus = () => {},
-} = {}) {
+}: Record<string, any> = {}) {
   const headers = { 'User-Agent': UA, Referer: base + '/' };
   const redirect = encodeURIComponent(base + '/cgi-bin/mmwebwx-bin/webwxnewloginpage');
 
@@ -117,7 +116,7 @@ export async function login({
   open = false,
   onQr = () => {},
   ...options
-} = {}) {
+}: Record<string, any> = {}) {
   const flow = await beginLogin(options);
   await mkdir(dirname(qrPath), { recursive: true });
   await writeFile(qrPath, flow.qr);
@@ -161,7 +160,7 @@ async function finishLogin({ redirectUri, base, appId, headers, signal, onStatus
 }
 
 function parseArgs(argv) {
-  const out = {};
+  const out: Record<string, any> = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Decide whether a Ria reply should be delivered to WeChat as a .md file.
 //
 // The rule is deliberately boring and configurable: long text, or Markdown that
@@ -30,7 +29,7 @@ const bool = (value, fallback) => {
 }
 
 /** Normalize plugin config / environment into a stable rule object. */
-export function normalizeMarkdownFileOptions(input = {}, env = process.env) {
+export function normalizeMarkdownFileOptions(input: any = {}, env = process.env) {
   const raw = input === false ? { enabled: false } : (input && typeof input === 'object' ? input : {})
   const fromEnv = (name, value) => value === undefined ? env[name] : value
   return {
@@ -69,7 +68,7 @@ const count = (text, pattern) => (text.match(pattern) || []).length
  * Return { file, reasons, length, options }.
  * reasons: length | code-block | table | headings | links
  */
-export function decideMarkdownFile(text, options = {}) {
+export function decideMarkdownFile(text, options: Record<string, any> = {}) {
   const value = String(text == null ? '' : text)
   const opts = normalizeMarkdownFileOptions(options)
   const reasons = []

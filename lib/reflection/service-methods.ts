@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Daily-reflection orchestration, schedule sync, and reflection tools installed onto RiaService.prototype.
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -78,8 +77,8 @@ function losslessToolValue(value) {
   if (value === null || value === undefined) return value
   if (Array.isArray(value)) return value.map(item => losslessToolValue(item))
   if (typeof value === 'object') {
-    const record = {}
-    for (const [key, item] of Object.entries(value)) {
+    const record: Record<string, any> = {}
+    for (const [key, item] of Object.entries<any>(value)) {
       const cleaned = losslessToolValue(item)
       if (cleaned !== undefined) record[key] = cleaned
     }
@@ -94,7 +93,32 @@ function losslessToolValue(value) {
 }
 
 class ReflectionServiceMethods {
-  openReflectionRun(input = {}) {
+  declare _startingReflectionRun: any;
+  declare _reflectionScheduleQueue: any;
+  declare reflectionScheduleError: any;
+  declare stateDir: any;
+  declare reflections: any;
+  declare log: any;
+  declare listSessions: any;
+  declare currentRiaTurn: any;
+  declare tickets: any;
+  declare store: any;
+  declare controller: any;
+  declare reflectionBindings: any;
+  declare reflectionSeenRefs: any;
+  declare reflectionActivity: any;
+  declare routerEvents: any;
+  declare executorBusy: any;
+  declare schedule: any;
+  declare resolve: any;
+  declare ensure: any;
+  declare routerEvent: any;
+  declare grants: any;
+  declare ctx: any;
+  declare reflectionDisposers: any;
+  declare outbox: any;
+  declare reflectionInstalled: any;
+  openReflectionRun(input: Record<string, any> = {}) {
     const next = { ...input }
     if (!Number.isSafeInteger(next.ordinal) || next.ordinal < 1) {
       const forDate = String(next.forDate || reflectionDate(Number.isFinite(next.createdAt) ? next.createdAt : Date.now()))
@@ -316,7 +340,7 @@ class ReflectionServiceMethods {
     })
   }
 
-  updateReflectionState({ runId, forDate = null, status, error = null } = {}) {
+  updateReflectionState({ runId, forDate = null, status, error = null }: Record<string, any> = {}) {
     const id = String(runId || '')
     const normalized = status === 'completed' || status === 'done' ? 'done'
       : status === 'cancelled' ? 'cancelled'
@@ -388,7 +412,7 @@ class ReflectionServiceMethods {
     } catch { return null }
   }
 
-  async endReflectionRun(run, status, error, busy) {
+  async endReflectionRun(run, status, error, busy = null) {
     if (!run) return undefined
     const at = now()
     run.status = status
@@ -453,7 +477,7 @@ class ReflectionServiceMethods {
       if (lock) {
         const started = Number(lock.startedAt) || 0
         if (started && now() < started + REFLECTION_LOCK_TTL_MS) return { run: null, lock, live: true, busy: { running: false, unknown: true, queued: 0 }, partial: false }
-        removeReflectionLock(this.stateDir)
+        removeReflectionLock(this.stateDir, null)
       }
       return { run: null, lock: null, live: false, busy: null, partial: false }
     }
@@ -591,7 +615,7 @@ class ReflectionServiceMethods {
    * it. Never overwrites a different canonical report: it writes the executor copy
    * beside it instead.
    */
-  writeReflectionCanonicalFromTicket(ticketId, report = {}, { ioWrite = writeAtomic, force } = {}) {
+  writeReflectionCanonicalFromTicket(ticketId, report: Record<string, any> = {}, { ioWrite = writeAtomic, force }: Record<string, any> = {}) {
     const meta = this.controller && this.controller.state ? this.controller.state.ticketMeta(ticketId) : null
     if (!meta || meta.mode !== 'reflection' || !isReflectionDate(meta.reflectionForDate)) return { skipped: true, reason: 'not_reflection' }
     const effectiveForce = force !== undefined ? Boolean(force) : Boolean(meta.reflectionForce)
@@ -709,7 +733,7 @@ class ReflectionServiceMethods {
     } catch { /* audit must not change the trigger result */ }
   }
 
-  async startReflectionRun({ forDate, force = false, trigger = 'manual', source = '' } = {}) {
+  async startReflectionRun({ forDate, force = false, trigger = 'manual', source = '' }: Record<string, any> = {}) {
     // In-process single-flight gate: turn/start (reflectionDueCheck) and
     // user/message (maybeTriggerScheduledReflection) fire back-to-back on the
     // same tick; without serialization both pass the activeRunId check before
@@ -726,7 +750,7 @@ class ReflectionServiceMethods {
     }
   }
 
-  async _startReflectionRunUnlocked({ forDate, force = false, trigger = 'manual', source = '' } = {}) {
+  async _startReflectionRunUnlocked({ forDate, force = false, trigger = 'manual', source = '' }: Record<string, any> = {}) {
     const date = asString(forDate) || reflectionDate(now())
     if (!isReflectionDate(date)) return { ok: false, code: 'invalid_forDate', message: 'forDate must be YYYY-MM-DD' }
     const resolvedTrigger = trigger === 'schedule' || trigger === 'catchup' ? trigger : 'manual'
@@ -855,7 +879,7 @@ class ReflectionServiceMethods {
     const attempt = ticket && ticket.attempt && Number.isSafeInteger(ticket.attempt.count) && ticket.attempt.count > 0
       ? ticket.attempt.count : 1
     let candidates = []
-    try { candidates = await this.reflectionCandidates() } catch { candidates = [] }
+    try { candidates = await this.reflectionCandidates(undefined) } catch { candidates = [] }
     const window = this.reflectionWindowFor(at)
     this.logReflectionWindow(window)
     const run = makeReflectionRun({
@@ -1422,7 +1446,7 @@ class ReflectionServiceMethods {
     }
   }
 
-  async closeReflectionWatch(run, outcome, detail = {}) {
+  async closeReflectionWatch(run, outcome, detail: Record<string, any> = {}) {
     const ticketId = asString(run && run.watchTicketId)
     if (!ticketId) return undefined
     const ticket = this.tickets.ticket(ticketId)
@@ -1614,7 +1638,7 @@ class ReflectionServiceMethods {
     }
     const at = now()
     // Cost fields belong to the host. Overwrite whatever the model wrote.
-    const stats = this.reflectionStats(run)
+    const stats: Record<string, any> = this.reflectionStats(run)
     const startedAt = Number.isFinite(run.dispatchedAt) ? run.dispatchedAt : run.createdAt
     stats.durationMs = Math.max(0, at - (Number.isFinite(startedAt) ? startedAt : at))
     markdown = applyReflectionReportStats(markdown, stats)
@@ -1781,7 +1805,7 @@ class ReflectionServiceMethods {
    * sessionController.events is the normal cold path. The raw archive is a
    * fallback for a window older than the host's page, and is never rewritten.
    */
-  async reflectionSessionEvents(sessionId, run, signal, options = {}) {
+  async reflectionSessionEvents(sessionId, run, signal, options: Record<string, any> = {}) {
     let records = []
     let source = 'events'
     try {
@@ -1885,11 +1909,11 @@ class ReflectionServiceMethods {
 
   async reflectionSessions(run, scope, limit) {
     const items = await this.listSessions()
-    const byId = new Map(items.map(item => [String(item.sessionId), item]))
+    const byId = new Map<string, any>(items.map((item: any) => [String(item.sessionId), item]))
     const view = sessionId => {
-      const summary = byId.get(String(sessionId))
+      const summary: any = byId.get(String(sessionId))
       const used = this.store.recentExecutor(sessionId)
-      const item = {
+      const item: Record<string, any> = {
         sessionId: String(sessionId),
         title: sessionTitle(summary),
         running: Boolean(summary && summary.running),
@@ -1902,7 +1926,7 @@ class ReflectionServiceMethods {
     const cap = Math.max(1, Math.min(50, Number.isSafeInteger(limit) ? limit : 50))
     if (scope === 'recent') {
       const cutoff = now() - RECENT_EXECUTOR_WINDOW_MS
-      const records = Object.entries(this.store.recentExecutors())
+      const records = Object.entries<any>(this.store.recentExecutors())
         .filter(([sessionId, record]) => record && record.lastUsedAt >= cutoff && byId.has(sessionId))
         .sort((a, b) => b[1].lastUsedAt - a[1].lastUsedAt)
       const selected = records.slice(0, Math.min(20, cap))
@@ -1972,7 +1996,7 @@ class ReflectionServiceMethods {
     return { detail, tickets: list.slice(0, limit).map(ticket => ticketView(ticket, { detail })), total: list.length, truncated: list.length > limit }
   }
 
-  async toolReflectSessionStatus(sessionId, runId, args = {}) {
+  async toolReflectSessionStatus(sessionId, runId, args: Record<string, any> = {}) {
     const run = this.reflectionRunFor(sessionId, runId)
     if (!run) return this.reflectionClosed()
     const scope = args && args.scope === 'all' ? 'all' : 'candidates'
@@ -2044,7 +2068,7 @@ class ReflectionServiceMethods {
     return rawSince
   }
 
-  toolReflectReadRoleContext(sessionId, runId, args = {}) {
+  toolReflectReadRoleContext(sessionId, runId, args: Record<string, any> = {}) {
     const run = this.reflectionRunFor(sessionId, runId)
     if (!run) return this.reflectionClosed()
     const resolvedSince = args.ticketId && (args.since === undefined || args.since === null || args.since === '')
@@ -2062,7 +2086,7 @@ class ReflectionServiceMethods {
     })
   }
 
-  async toolReflectReadSageContext(sessionId, runId, args = {}, exec) {
+  async toolReflectReadSageContext(sessionId, runId, args: Record<string, any> = {}, exec) {
     const run = this.reflectionRunFor(sessionId, runId)
     if (!run) return this.reflectionClosed()
     if (!run.sageContextRead) {
@@ -2144,7 +2168,7 @@ class ReflectionServiceMethods {
     }
   }
 
-  installReflectionTools(agent, runId, options = {}) {
+  installReflectionTools(agent, runId, options: Record<string, any> = {}) {
     if (this.reflectionInstalled.has(agent)) return
     const run = this.reflections.get(String(runId))
     if (!run || (run.status !== 'running' && run.status !== 'starting')) return

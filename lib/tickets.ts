@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Ticket state machines for Ria's task model.
 //
 // A ticket is the durable unit of work a user request turns into. This module
@@ -65,7 +64,7 @@ export function canTransition(from, to) {
   return Boolean(TICKET_TRANSITIONS[from] && TICKET_TRANSITIONS[from].includes(to))
 }
 
-export function transitionError(code, message, extra = {}) {
+export function transitionError(code, message, extra: Record<string, any> = {}) {
   const error = new Error(message)
   error.code = code
   Object.assign(error, extra)
@@ -166,7 +165,7 @@ function parseDropIndexes(drop, length) {
  * removes indexes from the old list before appending. replaceAll rebuilds the
  * list but keeps the tick for an unchanged text unless done was explicit.
  */
-export function applyChecklistUpdate(current, incoming, options = {}) {
+export function applyChecklistUpdate(current, incoming, options: Record<string, any> = {}) {
   const existing = normalizeChecklist(current)
   const nextItems = parseChecklistInput(incoming || [])
   if (options.replaceAll && options.drop !== undefined) {
@@ -255,7 +254,7 @@ export function normalizeAttention(raw, at = Date.now()) {
   const question = [...asString(raw.question)].slice(0, ATTENTION_TEXT_LIMIT).join('')
   if (!question) return null
   const kind = ATTENTION_KINDS.includes(raw.kind) ? raw.kind : 'question'
-  const attention = {
+  const attention: { kind: string; question: string; askedAt: number; askedBy: string; options?: string[]; ref?: string } = {
     kind,
     question,
     askedAt: Number.isFinite(raw.askedAt) ? raw.askedAt : at,
@@ -342,7 +341,7 @@ export function normalizeDependencyAlerts(raw, at = Date.now()) {
 function normalizeOrigin(raw, ticket, at) {
   const origin = raw && typeof raw === 'object' ? raw : {}
   const text = asString(origin.text) || asString(ticket.goal)
-  const result = {
+  const result: { kind: string; text: string; at: number; turn?: number } = {
     kind: asString(origin.kind) || 'legacy',
     text: [...text].slice(0, 500).join(''),
     at: Number.isFinite(origin.at) ? origin.at : (Number.isFinite(ticket.createdAt) ? ticket.createdAt : at),

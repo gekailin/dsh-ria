@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeAtomic } from './atomic-file.ts'
@@ -9,13 +8,13 @@ export const RIA_CONTROL_KEYS = ['settings', 'grants', 'recentExecutors', 'ticke
 /** Move the remaining control-plane fields out of ria.json into state.json.
  * ria.json stays on disk as a read-only rollback copy; the migration is
  * idempotent and only fills keys that are missing from state.json. */
-export function migrateRiaControl({ stateDir, now = Date.now() } = {}) {
+export function migrateRiaControl({ stateDir, now = Date.now() }: Record<string, any> = {}) {
   const riaPath = join(stateDir, 'ria.json')
   const statePath = join(stateDir, 'state.json')
   if (!existsSync(riaPath)) return { ok: true, mode: 'noop', moved: [], backup: null }
   let ria
   try { ria = JSON.parse(readFileSync(riaPath, 'utf8')) } catch { return { ok: true, mode: 'noop', moved: [], backup: null } }
-  let state = {}
+  let state: Record<string, any> = {}
   if (existsSync(statePath)) {
     try { state = JSON.parse(readFileSync(statePath, 'utf8')) } catch { state = {} }
   }

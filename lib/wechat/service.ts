@@ -1,4 +1,3 @@
-// @ts-nocheck
 // In-process WeChat File Transfer Helper connection for Ria.
 //
 // There is no bridge process and no port: the DSH host owns the WebWax client,
@@ -81,6 +80,8 @@ function readJson(file) {
 
 /** Small persisted state: inbound dedupe, failed outbound text, and push pause. */
 class WechatState {
+  declare file: any;
+  declare data: Record<string, any>;
   constructor(file) {
     this.file = file
     this.data = {
@@ -146,6 +147,10 @@ class WechatState {
 
 /** Serial inbound message handling: one WeChat message at a time. Exported for tests. */
 export class InboundBridge {
+  declare service: any;
+  declare chain: any;
+  declare inFlight: Set<any>;
+  declare lastUnsupportedAt: any;
   constructor(service) {
     this.service = service
     this.chain = Promise.resolve()
@@ -200,7 +205,41 @@ export class InboundBridge {
 }
 
 export class WechatService {
-  constructor({ ctx, stateDir, ensureRia, getRiaId, log = () => {}, isRiaBusy, markdownFile, wechatImage, imageBufferOptions, imageBufferClock, onChannelEvent, autoPauseEnabled, onAutoPause, onAutoPauseEvent, onResume, onHumanMessage, getOutboxStats } = {}) {
+  declare ctx: any;
+  declare stateDir: any;
+  declare ensureRia: any;
+  declare getRiaId: any;
+  declare _log: any;
+  declare isRiaBusy: any;
+  declare autoPauseEnabled: any;
+  declare onAutoPause: any;
+  declare onAutoPauseEvent: any;
+  declare onResume: any;
+  declare onHumanMessage: any;
+  declare getOutboxStats: any;
+  declare markdownOptions: any;
+  declare image: any;
+  declare inboundImageMaxBytes: any;
+  declare workspaceRoots: any[];
+  declare dir: any;
+  declare imageBuffer: any;
+  declare credsFile: any;
+  declare state: any;
+  declare session: any;
+  declare bridge: any;
+  declare outbound: any;
+  declare loginNonce: number;
+  declare loginAbort: any;
+  declare deliveryAbort: AbortController;
+  declare login: Record<string, any>;
+  declare lastError: any;
+  declare lastInboundAt: any;
+  declare lastFileSend: any;
+  declare started: boolean;
+  declare timer: any;
+  declare flushing: boolean;
+  declare seenUserSources: Set<any>;
+  constructor({ ctx, stateDir, ensureRia, getRiaId, log = () => {}, isRiaBusy, markdownFile, wechatImage, imageBufferOptions, imageBufferClock, onChannelEvent, autoPauseEnabled, onAutoPause, onAutoPauseEvent, onResume, onHumanMessage, getOutboxStats }: Record<string, any> = {}) {
     this.ctx = ctx
     this.stateDir = stateDir
     this.ensureRia = ensureRia
@@ -412,7 +451,7 @@ export class WechatService {
     }
   }
 
-  async stopSession({ notify = false } = {}) {
+  async stopSession({ notify = false }: Record<string, any> = {}) {
     this.imageBuffer.suspend()
     const current = this.session
     if (!current) return { notified: null }
@@ -474,7 +513,7 @@ export class WechatService {
     }
   }
 
-  async deliverFromWechat(text, message = {}) {
+  async deliverFromWechat(text, message: Record<string, any> = {}) {
     this.onHumanMessage?.(Date.now())
     this.setPaused(false, { by: PAUSE_BY_CHANNEL, reason: '微信消息' })
     if (!this.ensureRia) throw new Error('Ria service is unavailable')
@@ -578,7 +617,7 @@ export class WechatService {
    * Manual or automatic pause/resume. Persist first, then gate the outbound queue:
    * queued messages are dropped with a log, an in-flight message finishes.
    */
-  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' } = {}) {
+  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' }: Record<string, any> = {}) {
     const nextBy = by === PAUSE_BY_CHANNEL ? PAUSE_BY_CHANNEL : PAUSE_BY_MANUAL
     if (paused) {
       if (this.state.paused && this.state.data.pausedBy === PAUSE_BY_MANUAL && nextBy === PAUSE_BY_CHANNEL) {
@@ -676,7 +715,7 @@ export class WechatService {
   }
 
   /** One short note before a file; paused channels return false. */
-  async sendNote(text, { kind, prefix } = {}) {
+  async sendNote(text, { kind, prefix }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     if (this.state.paused) return false
@@ -712,7 +751,7 @@ export class WechatService {
    * bypasses the pause gate (allowPaused), so exactly this message can go out
    * while every ordinary push stays blocked.
    */
-  async sendPauseNotice(text, { durable = false } = {}) {
+  async sendPauseNotice(text, { durable = false }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     const outbound = this.outbound
@@ -736,7 +775,7 @@ export class WechatService {
   }
 
   /** One summary after a resume folded a backlog; sent as a system message. */
-  async sendRecoveryNotice(text, { durable = false } = {}) {
+  async sendRecoveryNotice(text, { durable = false }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     const outbound = this.outbound
@@ -767,7 +806,7 @@ export class WechatService {
    * a failed notification is only logged and must not delay the dispatch.
    * Durable callers distinguish a paused/offline deferral from a send failure.
    */
-  async sendDispatchNote(note, { isTask = true, durable = false } = {}) {
+  async sendDispatchNote(note, { isTask = true, durable = false }: Record<string, any> = {}) {
     const value = String(note == null ? '' : note).trim()
     if (!value) return false
     const message = (isTask ? '📌 任务已派发：' : '📌 消息已转交：') + value
@@ -799,7 +838,7 @@ export class WechatService {
    * Send a executor approval notice. It uses the same queue and pause rules as a
    * dispatch note, but a distinct prefix so the user can tell it apart.
    */
-  async sendApprovalNote(note, { durable = false } = {}) {
+  async sendApprovalNote(note, { durable = false }: Record<string, any> = {}) {
     const value = String(note == null ? '' : note).trim()
     if (!value) return false
     const message = '🔐 等待权限审批：' + value
@@ -851,7 +890,7 @@ export class WechatService {
     return this.lastFileSend
   }
 
-  async deliverAssistant(outbound, text, { kind = 'assistant', prefix } = {}) {
+  async deliverAssistant(outbound, text, { kind = 'assistant', prefix }: Record<string, any> = {}) {
     if (this.state.paused) throw new PauseError()
     const value = String(text == null ? '' : text)
     const extracted = this.image.outbound && typeof outbound.enqueueImage === 'function'
@@ -930,7 +969,7 @@ export class WechatService {
 
   statusView() {
     const session = this.session
-    const login = { phase: this.login.phase, message: this.login.message }
+    const login: Record<string, any> = { phase: this.login.phase, message: this.login.message }
     const folded = this.foldedStatus()
     if (this.login.qr) login.qr = this.login.qr
     return {

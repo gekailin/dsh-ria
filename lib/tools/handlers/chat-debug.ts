@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Chat/Sage debug tool: change the Chat's own or Sage's model/permissions.
 // Every call sits behind four hard guardrails, because prompts are not a
 // security boundary: the settings switch, the explicit confirm token, and the
@@ -12,6 +11,15 @@ export const APPROVAL_LADDER = Object.freeze(['ask', 'never'])
 export const DEBUG_CONFIRM = 'user-requested'
 
 class ChatDebugHandlers {
+  declare service: any;
+  declare store: any;
+  declare state: any;
+  declare stateDir: any;
+  declare ctx: any;
+  declare executorModelOf: any;
+  declare archivedSessionIds: any;
+  declare selectSessionModel: any;
+  declare chatCaller: any;
   /** Declared in settings; false means the tool exists but refuses to run. */
   chatDebugEnabled() {
     try {
@@ -35,7 +43,7 @@ class ChatDebugHandlers {
     return entry
   }
 
-  _chatDebugReject(args, code, message, extra = {}) {
+  _chatDebugReject(args, code, message, extra: Record<string, any> = {}) {
     try {
       this.chatDebugAudit({ action: text(args.action) || 'get', target: text(args.target) || null, field: text(args.field) || null, oldValue: null, newValue: args.value === undefined ? null : args.value, reason: text(args.reason), source: { role: 'chat', tool: 'ria_chat_debug' }, confirmProvided: text(args.confirm) === DEBUG_CONFIRM, outcome: 'rejected', error: code })
     } catch { /* a rejected call must keep its original rejection reason */ }
@@ -196,7 +204,7 @@ class ChatDebugHandlers {
   // Permission TTL/auto-restore was removed. Only the explicit set value
   // persists; reset remains an explicit operation.
 
-  async chatDebug(args = {}, exec) {
+  async chatDebug(args: Record<string, any> = {}, exec) {
     if (!this.chatCaller(exec)) return { ok: false, code: 'forbidden', message: 'only the Chat may call ria_chat_debug' }
     if (!this.chatDebugEnabled()) return this._chatDebugReject(args, 'debug_disabled', 'chat debug tools are disabled; set settings.chatDebugTools.enabled=true first')
     const action = text(args.action) || 'get'

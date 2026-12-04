@@ -1,4 +1,3 @@
-// @ts-nocheck
 // QQ bot channel: Tencent QQ Open Platform.
 //
 // Pairing uses the same QR bind flow as the official openclaw-qqbot plugin:
@@ -55,8 +54,8 @@ function typingMs(value, fallback) {
 }
 
 /** Normalize the channels.qq-bot.typing config block. */
-export function normalizeQqBotTypingOptions(value) {
-  const raw = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+export function normalizeQqBotTypingOptions(value = {}) {
+  const raw: any = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_QQ_BOT_TYPING_OPTIONS.enabled
   const durationSec = typingDuration(raw.durationSec, DEFAULT_QQ_BOT_TYPING_OPTIONS.durationSec)
   // QQ shows the indicator for input_second; refreshing faster than that only
@@ -101,6 +100,42 @@ function bindStatusOf(data) {
 }
 
 export class QqBotService {
+  declare ctx: any;
+  declare ensureRia: any;
+  declare getRiaId: any;
+  declare log: any;
+  declare isRiaBusy: any;
+  declare onAutoPause: any;
+  declare onAutoPauseEvent: any;
+  declare onHumanMessage: any;
+  declare autoPauseEnabled: any;
+  declare typingOptions: any;
+  declare typingTargets: Map<any, any>;
+  declare typingLocks: Map<any, any>;
+  declare typingSeq: any;
+  declare dir: any;
+  declare credsFile: any;
+  declare stateFile: any;
+  declare login: Record<string, any>;
+  declare loginNonce: number;
+  declare loginAbort: any;
+  declare session: any;
+  declare outbound: any;
+  declare peer: any;
+  declare lastInboundAt: any;
+  declare lastFileSend: any;
+  declare lastError: any;
+  declare started: boolean;
+  declare timer: any;
+  declare paused: any;
+  declare pausedBy: any;
+  declare pauseReason: any;
+  declare pausedAt: any;
+  declare resumedAt: any;
+  declare resumedBy: any;
+  declare seenUserSources: Set<any>;
+  declare seenMessages: Set<any>;
+  declare deliveryAbort: AbortController;
   constructor({ ctx, stateDir, ensureRia, getRiaId, log, isRiaBusy, typingOptions, onAutoPause, onAutoPauseEvent, onHumanMessage, autoPauseEnabled }) {
     this.ctx = ctx
     this.ensureRia = ensureRia
@@ -249,7 +284,7 @@ export class QqBotService {
     if (this.pausedBy === PAUSE_BY_CHANNEL) this.setPaused(false, { by: PAUSE_BY_CHANNEL, reason })
   }
 
-  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' } = {}) {
+  setPaused(paused, { by = PAUSE_BY_MANUAL, reason = '' }: Record<string, any> = {}) {
     const next = Boolean(paused)
     this.paused = next
     this.pausedBy = next ? by : ''
@@ -414,7 +449,7 @@ export class QqBotService {
     const token = await bot.tokenManager.getAccessToken(bot.creds.appId, bot.creds.clientSecret)
     this.typingSeq = (this.typingSeq + 1) % 65536
     if (!this.typingSeq) this.typingSeq = 1
-    const body = {
+    const body: any = {
       msg_type: 6,
       input_notify: { input_type: 1, input_second: durationSec },
       msg_seq: this.typingSeq,
@@ -668,7 +703,7 @@ export class QqBotService {
   }
 
   /** One short note before a file; no reply target means nothing to do. */
-  async sendNote(text, { kind, prefix } = {}) {
+  async sendNote(text, { kind, prefix }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     if (!this.noteTarget()) {
@@ -685,7 +720,7 @@ export class QqBotService {
     return Boolean(this.session && this.outbound && this.peer && this.peer.targetId)
   }
 
-  async sendPauseNotice(text, { durable = false } = {}) {
+  async sendPauseNotice(text, { durable = false }: Record<string, any> = {}) {
     const value = String(text == null ? '' : text).trim()
     if (!value) return false
     if (!this.noteTarget()) {

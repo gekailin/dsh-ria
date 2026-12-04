@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Durable outbox for user-visible side effects that must not be lost when no
 // turn is active. Each entry is attempted at least once; transient failures
 // back off and are retried, and exhausted entries stay as failed records so
@@ -42,7 +41,7 @@ const DEFAULT_LOG = () => {}
 function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue)
   if (!value || typeof value !== 'object') return value
-  const result = {}
+  const result: Record<string, any> = {}
   for (const key of Object.keys(value).sort()) {
     if (value[key] !== undefined) result[key] = stableValue(value[key])
   }
@@ -68,7 +67,13 @@ function isEntry(value) {
  * constructed before the rest of the plugin and reloaded independently.
  */
 export class Outbox {
-  constructor(file, options = {}) {
+  declare file: any;
+  declare now: any;
+  declare log: any;
+  declare entries: any;
+  declare stats: Record<string, any>;
+  declare loaded: boolean;
+  constructor(file, options: Record<string, any> = {}) {
     this.file = file
     this.now = typeof options.now === 'function' ? options.now : () => Date.now()
     this.log = typeof options.log === 'function' ? options.log : DEFAULT_LOG
@@ -296,7 +301,7 @@ export class Outbox {
   }
 
   /** Keep delivered records for a day, then drop the oldest if the queue is too big. */
-  prune(at = this.now(), options = {}) {
+  prune(at = this.now(), options: Record<string, any> = {}) {
     const before = this.entries.length
     this.entries = this.entries.filter(entry => {
       if (entry.status !== 'delivered') return true
@@ -335,7 +340,7 @@ export class Outbox {
     return changed
   }
 
-  summary({ ticketId, limit = 20 } = {}) {
+  summary({ ticketId, limit = 20 }: Record<string, any> = {}) {
     const scoped = ticketId
       ? this.entries.filter(entry => entry.payload && entry.payload.ticketId === ticketId)
       : this.entries
@@ -348,7 +353,7 @@ export class Outbox {
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, limit)
       .map(entry => {
-        const item = {
+        const item: { id: any; kind: any; status: any; attempts: any; due: any; updatedAt: any; ticketId?: string; lastError?: any; note?: string } = {
           id: entry.id,
           kind: entry.kind,
           status: entry.status,

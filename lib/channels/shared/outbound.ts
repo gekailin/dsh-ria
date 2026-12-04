@@ -1,4 +1,3 @@
-// @ts-nocheck
 // 串行发送队列：命令回复、agent 转发、未读提示都走这里。
 // 负责加前缀、分片、限速；发送失败时 reject，让调用方（poller）保留游标重试。
 import { STATUS_NOTICE_PREFIX } from '../../core/notifications.ts';
@@ -23,6 +22,8 @@ const resolvePrefix = (job, defaultPrefix) => {
 
 /** Rejection used when a queued send is dropped because WeChat pushes are paused. */
 export class PauseError extends Error {
+  declare name: string;
+  declare code: string;
   constructor(message = '微信推送已暂停') {
     super(message)
     this.name = 'PauseError'
@@ -82,7 +83,20 @@ export function chunk(text, max = MAX_CHUNK, maxChunks = MAX_CHUNKS) {
 }
 
 export class Outbound {
-  constructor({ send, sendFile, sendImage, log = () => {}, gapMs = DEFAULT_GAP_MS, prefix = DEFAULT_PREFIX, maxChunk = MAX_CHUNK, maxChunks = MAX_CHUNKS } = {}) {
+  declare send: any;
+  declare sendFile: any;
+  declare sendImage: any;
+  declare log: any;
+  declare gapMs: any;
+  declare prefix: any;
+  declare maxChunk: any;
+  declare maxChunks: any;
+  declare queue: any;
+  declare running: boolean;
+  declare paused: any;
+  declare onDrop: any;
+  declare current: any;
+  constructor({ send, sendFile, sendImage, log = () => {}, gapMs = DEFAULT_GAP_MS, prefix = DEFAULT_PREFIX, maxChunk = MAX_CHUNK, maxChunks = MAX_CHUNKS }: Record<string, any> = {}) {
     this.send = send;
     this.sendFile = sendFile;
     this.sendImage = sendImage;
@@ -99,7 +113,7 @@ export class Outbound {
   }
 
   /** 入队并返回发送完成的 promise；resolve 值是最后一次 webwxsendmsg 的 MsgID。 */
-  enqueue(text, { ref, kind = 'assistant', prefix, allowPaused = false } = {}) {
+  enqueue(text, { ref, kind = 'assistant', prefix, allowPaused = false }: Record<string, any> = {}) {
     if (this.paused && !allowPaused) return Promise.reject(new PauseError());
     const resolvedKind = OUTBOUND_KINDS.includes(kind) ? kind : 'assistant';
     return new Promise((resolve, reject) => {
@@ -113,12 +127,12 @@ export class Outbound {
    * marked allowPaused and keep their place when the queue is dropped; normal
    * messages and files are unaffected.
    */
-  enqueueSystem(text, { ref, kind = 'raw', prefix } = {}) {
+  enqueueSystem(text, { ref, kind = 'raw', prefix }: Record<string, any> = {}) {
     return this.enqueue(text, { ref, kind, prefix, allowPaused: true });
   }
 
   /** 入队一张图片；和文本、文件共用同一条串行队列。 */
-  enqueueImage({ name, buffer, mime = 'image/png', ref } = {}) {
+  enqueueImage({ name, buffer, mime = 'image/png', ref }: Record<string, any> = {}) {
     if (this.paused) return Promise.reject(new PauseError());
     return new Promise((resolve, reject) => {
       this.queue.push({ image: true, name, buffer, mime, ref, resolve, reject });
@@ -127,7 +141,7 @@ export class Outbound {
   }
 
   /** 入队一个文件；和文本共用同一条串行队列。 */
-  enqueueFile({ name, buffer, mime = 'text/markdown', ref } = {}) {
+  enqueueFile({ name, buffer, mime = 'text/markdown', ref }: Record<string, any> = {}) {
     if (this.paused) return Promise.reject(new PauseError());
     return new Promise((resolve, reject) => {
       this.queue.push({ file: true, name, buffer, mime, ref, resolve, reject });
@@ -140,7 +154,7 @@ export class Outbound {
    * reports each through onDrop, and leaves the in-flight job to finish its
    * current message. Resuming restarts the queue.
    */
-  setPaused(paused, { onDrop } = {}) {
+  setPaused(paused, { onDrop }: Record<string, any> = {}) {
     this.paused = Boolean(paused);
     if (!this.paused) {
       this.onDrop = undefined;

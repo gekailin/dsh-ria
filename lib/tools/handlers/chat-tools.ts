@@ -1,6 +1,5 @@
-// @ts-nocheck
 // Chat and Sage role tool handlers installed onto Controller.prototype.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, createReadStream, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
 import { RIA_REQUEST_PREFIX } from '../../channels/request-ids.ts'
@@ -31,6 +30,7 @@ import {
   chatFileErrorMessage,
   chatFileErrorCode,
   executorDisplayLabel,
+  DEFAULT_EXECUTOR_PRESET,
   arrayOfText,
   newId,
   contentText,
@@ -41,7 +41,46 @@ import {
 } from '../../core/controller-helpers.ts'
 
 class ChatToolHandlers {
-  async chatReflect(args = {}, exec) {
+  declare newSessionCreatedAt: any;
+  declare chatCurrentImages: any;
+  declare chatRecentImageMessages: any;
+  declare chatCaller: any;
+  declare service: any;
+  declare cognition: any;
+  declare routerEvent: any;
+  declare state: any;
+  declare promptSession: any;
+  declare log: any;
+  declare roleFor: any;
+  declare ctx: any;
+  declare coManagement: any;
+  declare resolveIndependentTarget: any;
+  declare independentSessionById: any;
+  declare independentSessions: any;
+  declare resolveSessionConfigTarget: any;
+  declare sessionConfigView: any;
+  declare resolveSessionModel: any;
+  declare applySessionModel: any;
+  declare sessionTitle: any;
+  declare stateDir: any;
+  declare createSession: any;
+  declare selectSessionModel: any;
+  declare executorModelOf: any;
+  declare prepareChatImages: any;
+  declare executorPresets: any;
+  declare createAdvisorForTicket: any;
+  declare notifyTicketStatus: any;
+  declare settleApprovalByChat: any;
+  declare liveQuestionSettlerFor: any;
+  declare buildQuestionAnswerPayload: any;
+  declare closeQuestionSettler: any;
+  declare ticketBundle: any;
+  declare ticketView: any;
+  declare ticketHasActiveExecutor: any;
+  declare executorConfigView: any;
+  declare auditToolParamDeprecated: any;
+  declare recreateExecutor: any;
+  async chatReflect(args: Record<string, any> = {}, exec) {
     if (!this.chatCaller(exec)) return { ok: false, code: 'forbidden', message: 'only the Chat may run or inspect reflections via ria_chat_reflect' }
     const action = text(args.action)
     if (action === 'status') {
@@ -192,7 +231,7 @@ class ChatToolHandlers {
     return result
   }
 
-  notifySageResearchResult(ticket, status, detail = {}) {
+  notifySageResearchResult(ticket, status, detail: Record<string, any> = {}) {
     const meta = this.state.ticketMeta(ticket && ticket.ticketId)
     if (!meta || meta.origin !== 'sage' || !this.state.sageSessionId) return false
     const summary = text(detail.summary) || text(detail.message) || ''
@@ -243,7 +282,7 @@ class ChatToolHandlers {
     try {
       if (action === 'update') {
         if (!topicId) return { ok: false, code: 'topic_id_required', message: 'topicId is required for update' }
-        const patch = {}
+        const patch: Record<string, any> = {}
         if (args.title !== undefined) patch.title = text(args.title)
         if (args.brief !== undefined) patch.brief = text(args.brief)
         if (!Object.keys(patch).length) return { ok: false, code: 'patch_required', message: 'pass title and/or brief' }
@@ -298,7 +337,7 @@ class ChatToolHandlers {
    *  2) known vocabulary matched against session title + recent session messages,
    *  3) compact keywords extracted from session title and cwd basename.
    */
-  async deriveCoManagedTags(sessionId, { title = '', cwd = '' } = {}) {
+  async deriveCoManagedTags(sessionId, { title = '', cwd = '' }: Record<string, any> = {}) {
     const id = String(sessionId || '')
     const candidates = []
     const pushTags = list => {
@@ -426,7 +465,7 @@ class ChatToolHandlers {
       return { ok: true, action: 'remove', removed: Boolean(removed.removed), count: changed.length, entries: changed }
     }
     if (!sessionId) return { ok: false, code: 'session_required', message: 'sessionId is required' }
-    const patch = {}
+    const patch: Record<string, any> = {}
     if (args.title !== undefined) patch.title = text(args.title)
     if (args.cwd !== undefined) {
       if (!text(args.cwd) || !isAbsolute(text(args.cwd))) return { ok: false, code: 'invalid_cwd', message: 'cwd must be an absolute path' }
@@ -1031,7 +1070,7 @@ class ChatToolHandlers {
     return Number.isInteger(value) && value >= 0 ? value : 1
   }
 
-  async resolveImageRef(ref) {
+  async resolveImageRef(ref): Promise<Record<string, any> | null> {
     if (!ref || typeof ref !== 'object') return null
     const attachmentId = String(ref.attachmentId || '')
     const shaMatch = /^sha256:([a-f0-9]{64})$/i.exec(attachmentId)
@@ -1044,7 +1083,7 @@ class ChatToolHandlers {
     try { stat = statSync(path) } catch { return { error: 'attachment missing: ' + path } }
     if (!stat.isFile() || stat.size <= 0) return { error: 'attachment is not a file: ' + path }
     if (!sha256) {
-      sha256 = await new Promise((resolve, reject) => {
+      sha256 = await new Promise<string>((resolve, reject) => {
         const hash = createHash('sha256')
         const stream = createReadStream(path)
         stream.on('data', chunk => hash.update(chunk))
@@ -1098,7 +1137,7 @@ class ChatToolHandlers {
    * Internal ticket creation shared by ria_chat_request (always work),
    * ria_sage_request (work|reflection) and internal reflection tickets.
    */
-  async requestTicket(args, exec, options = {}) {
+  async requestTicket(args, exec, options: Record<string, any> = {}) {
     const goal = text(args.goal)
     if (!goal) return { ok: false, code: 'goal_required', message: 'goal must not be empty' }
     const acceptance = text(args.acceptance)
@@ -1125,7 +1164,7 @@ class ChatToolHandlers {
     if (hasExecutorId && hasExecutorSeq) {
       return { ok: false, code: 'invalid_executor_selector', message: 'pass only one of executorId or executorSeq' }
     }
-    const executorSelection = {}
+    const executorSelection: Record<string, any> = {}
     if (hasExecutorId) {
       if (!text(args.executorId)) return { ok: false, code: 'invalid_executor_selector', message: 'executorId must be a non-empty string' }
       executorSelection.executorId = text(args.executorId)
@@ -1337,7 +1376,7 @@ class ChatToolHandlers {
    * digest, so no clipping may happen here.
    * @param {{query?: string, scope?: string, status?: string, limit?: number, offset?: number}} args
    */
-  chatCognitionSearch(args = {}) {
+  chatCognitionSearch(args: Record<string, any> = {}) {
     const result = this.cognition.searchEntriesForTool({
       query: args.query,
       scope: args.scope,
@@ -1373,7 +1412,7 @@ class ChatToolHandlers {
    * never goes through the grant path.
    * @param {{approvalId?: string, decision?: string, reason?: string}} args
    */
-  async chatApprovalDecide(args = {}, exec = null) {
+  async chatApprovalDecide(args: Record<string, any> = {}, exec = null) {
     if (!this.chatCaller(exec)) return { ok: false, code: 'forbidden', message: 'only the Chat may decide an approval' }
     const approvalId = text(args.approvalId)
     const decision = text(args.decision)
@@ -1404,7 +1443,7 @@ class ChatToolHandlers {
    * the current state instead of guessing.
    * @param {{sessionId?: string, title?: string, answer?: string, requestId?: string}} args
    */
-  async chatAnswer(args = {}, exec = null) {
+  async chatAnswer(args: Record<string, any> = {}, exec = null) {
     if (!this.chatCaller(exec)) return { ok: false, code: 'forbidden', message: 'only the Chat may answer a waiting session' }
     const answer = typeof args.answer === 'string' ? args.answer : ''
     if (!answer.trim()) return { ok: false, code: 'invalid_argument', field: 'answer', message: 'answer must be a non-empty string' }
@@ -1686,7 +1725,7 @@ class ChatToolHandlers {
     if (autoDispatch && autoDispatch.ok === false) return autoDispatch
     let identity = null
     if (hasIdentity) {
-      const patch = {}
+      const patch: Record<string, any> = {}
       if (hasTags) patch.tags = normalizeTags(args.tags, TAG_LIMIT)
       if (hasRoleNote) patch.roleNote = [...args.roleNote].join('')
       this.state.addExecutor(executor.sessionId, patch, { trigger: 'executor.config' })
@@ -1734,7 +1773,7 @@ class ChatToolHandlers {
     })
   }
 
-  findExecutor(args = {}, { executorType } = {}) {
+  findExecutor(args: Record<string, any> = {}, { executorType }: Record<string, any> = {}) {
     const id = text(args.executorId)
     const seq = Number.isSafeInteger(args.seq) ? args.seq : null
     const executors = this.state.executors().filter(item => !executorType || item.executorType === executorType)

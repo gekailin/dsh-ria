@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { resolve } from 'node:path'
 import { acceptsProjectCwd, isCoManaged } from '../roles/co-managed.ts'
 import { EXECUTOR_RESELECT_LIMIT, now } from './shared.ts'
@@ -17,7 +16,7 @@ function executorTags(executor) {
   return normalizeTags(executor && executor.tags, TAG_LIMIT)
 }
 
-function autoTagTurnFor(executor, context = {}) {
+function autoTagTurnFor(executor, context: Record<string, any> = {}) {
   const id = String(executor && executor.sessionId || '')
   const bySession = context.currentTurnBySession && typeof context.currentTurnBySession === 'object' ? context.currentTurnBySession[id] : undefined
   if (Number.isSafeInteger(Number(bySession)) && Number(bySession) >= 0) return Number(bySession)
@@ -26,11 +25,11 @@ function autoTagTurnFor(executor, context = {}) {
   return Number.isSafeInteger(lastTurn) && lastTurn >= 0 ? lastTurn : 0
 }
 
-function autoTagThreshold(context = {}) {
+function autoTagThreshold(context: Record<string, any> = {}) {
   return normalizeAutoTagTurnThreshold(context && context.autoTagTurnThreshold, AUTO_TAG_TURN_THRESHOLD)
 }
 
-function executorAutoTags(executor, context = {}) {
+function executorAutoTags(executor, context: Record<string, any> = {}) {
   return activeAutoTags(executor && executor.autoTags, autoTagTurnFor(executor, context), autoTagThreshold(context))
 }
 
@@ -47,7 +46,7 @@ function recencyBonus(executor, now) {
 }
 
 /** Hard-filter one Executor snapshot. Optional onReject reports the exact branch. */
-export function isExecutorEligible(executor, context = {}) {
+export function isExecutorEligible(executor, context: Record<string, any> = {}) {
   const reject = reason => {
     if (typeof context.onReject === 'function') context.onReject(reason)
     return false
@@ -73,7 +72,7 @@ export function isExecutorEligible(executor, context = {}) {
 }
 
 /** Score one already-eligible Executor. */
-export function scoreExecutor(executor, context = {}) {
+export function scoreExecutor(executor, context: Record<string, any> = {}) {
   const ticketTags = normalizeTags(context.ticketTags, TAG_LIMIT)
   const explicit = executorTags(executor)
   const auto = executorAutoTags(executor, context)
@@ -99,7 +98,7 @@ export function scoreExecutor(executor, context = {}) {
 }
 
 /** Rank eligible Executors: score desc, seq asc, sessionId. */
-export function rankCandidateExecutors(executors, context = {}) {
+export function rankCandidateExecutors(executors, context: Record<string, any> = {}) {
   const ranked = []
   for (const executor of Array.isArray(executors) ? executors : []) {
     if (!isExecutorEligible(executor, context)) continue
@@ -126,6 +125,12 @@ export function rankCandidateExecutors(executors, context = {}) {
 // the controller (via this) and keeps their exact behaviour.
 
 export class ExecutorPool {
+  [key: string]: any;
+  declare state: any;
+  declare executorReservations: any;
+  declare turnStartedAt: any;
+  declare stoppingExecutors: any;
+  declare service: any;
   /**
    * Busy is derived from ticket metadata, never from co-management watches. A
    * session is busy while any sub-ticket it executes still has executing=true.
@@ -144,7 +149,7 @@ export class ExecutorPool {
    * the UI and the host gate rejects its steps, so handing it work can only
    * block.
    */
-  isExecutorSelectable(item, { scope, projectId, projectCwd, executorType = 'work', archived, reservation, automatic = true, onReject } = {}) {
+  isExecutorSelectable(item, { scope, projectId, projectCwd, executorType = 'work', archived, reservation, automatic = true, onReject }: Record<string, any> = {}) {
     const reject = reason => {
       if (typeof onReject === 'function') onReject(reason)
       return false
@@ -189,7 +194,7 @@ export class ExecutorPool {
    * longer resolves. One dead binding must not fail the dispatch when another
    * idle Executor is available.
    */
-  async selectResolvableExecutor(candidates, ticketId = null, reservation, desiredProjectCwd = null, context = {}) {
+  async selectResolvableExecutor(candidates, ticketId = null, reservation, desiredProjectCwd = null, context: Record<string, any> = {}) {
     const limit = Math.min(EXECUTOR_RESELECT_LIMIT, Array.isArray(candidates) ? candidates.length : 0)
     for (let index = 0; index < limit; index += 1) {
       const item = candidates[index]

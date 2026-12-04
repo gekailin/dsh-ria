@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Read-only model catalog support for the Chat's ria_chat_models tool.
 // The DSH llm registry is the source of truth; this module only normalizes its
 // entries, applies the tool's filters, and supplies the last-resort bundled
@@ -41,7 +40,7 @@ export function normalizeModelEntry(provider, item, source = 'catalog') {
   const raw = item && typeof item === 'object' ? item : {}
   const id = text(raw.id) || text(raw.model)
   if (!id) return undefined
-  const entry = {
+  const entry: Record<string, any> = {
     provider: text(raw.provider) || text(provider),
     model: id,
     displayName: text(raw.name) || text(raw.displayName) || id,
@@ -54,7 +53,7 @@ export function normalizeModelEntry(provider, item, source = 'catalog') {
 }
 
 /** Apply provider/query filters (case-insensitive substring over id and displayName). */
-export function filterModelCatalog(models, { provider = '', query = '' } = {}) {
+export function filterModelCatalog(models, { provider = '', query = '' }: Record<string, any> = {}) {
   const providerFilter = text(provider)
   const queryFilter = text(query).toLowerCase()
   return (Array.isArray(models) ? models : []).filter(item => {

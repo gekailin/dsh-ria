@@ -1,4 +1,3 @@
-// @ts-nocheck
 // SQLite persistence for execution state previously stored in events.jsonl:
 // work_orders, ticket_reports, executor_inbox, ticket_requests, ticket_feedback.
 import { EventLog } from '../event-log.ts'
@@ -38,11 +37,11 @@ export function syncTicketFeedback(db, next = [], previous = null) {
 }
 
 export function loadExecutionState(db) {
-  const workOrders = {}
+  const workOrders: Record<string, any> = {}
   for (const row of db.prepare('SELECT ticket_id, payload_json FROM work_orders ORDER BY updated_at ASC, ticket_id ASC').all()) {
     try { workOrders[row.ticket_id] = JSON.parse(row.payload_json) } catch { /* skip corrupt */ }
   }
-  const requests = {}
+  const requests: Record<string, any> = {}
   for (const row of db.prepare('SELECT id, payload_json FROM ticket_requests ORDER BY created_at ASC, id ASC').all()) {
     try { requests[row.id] = JSON.parse(row.payload_json) } catch { /* skip corrupt */ }
   }
@@ -66,7 +65,7 @@ export function syncExecutionState(db, data, previous = null) {
   const nextWork = data?.workOrders || {}
   const upsertWork = db.prepare('INSERT INTO work_orders(ticket_id,updated_at,payload_json) VALUES(?,?,?) ON CONFLICT(ticket_id) DO UPDATE SET updated_at=excluded.updated_at,payload_json=excluded.payload_json')
   const deleteWork = db.prepare('DELETE FROM work_orders WHERE ticket_id=?')
-  for (const [ticketId, item] of Object.entries(nextWork)) {
+  for (const [ticketId, item] of Object.entries<any>(nextWork)) {
     if (!previous || !same(prevWork[ticketId], item)) {
       upsertWork.run(String(ticketId), num(item?.updatedAt || item?.at || item?.createdAt, Date.now()), json(item))
     }
@@ -82,7 +81,7 @@ export function syncExecutionState(db, data, previous = null) {
   const nextReq = data?.requests || {}
   const upsertReq = db.prepare('INSERT INTO ticket_requests(id,ticket_id,created_at,payload_json) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET ticket_id=excluded.ticket_id,created_at=excluded.created_at,payload_json=excluded.payload_json')
   const deleteReq = db.prepare('DELETE FROM ticket_requests WHERE id=?')
-  for (const [id, item] of Object.entries(nextReq)) {
+  for (const [id, item] of Object.entries<any>(nextReq)) {
     if (!previous || !same(prevReq[id], item)) {
       upsertReq.run(String(id), item?.ticketId ? String(item.ticketId) : null, num(item?.createdAt || item?.at, Date.now()), json(item))
     }
@@ -155,7 +154,7 @@ function syncArrayTable({ db, prev, next, keyOf, upsertSql, deleteSql, paramsOf,
  * One-shot import of legacy events.jsonl into the 5 execution tables.
  * Idempotent via schema_meta marker; does not delete events.jsonl.
  */
-export function importLegacyEventsJsonl({ db, stateDir, warn = () => {} } = {}) {
+export function importLegacyEventsJsonl({ db, stateDir, warn = () => {} }: Record<string, any> = {}) {
   const marker = db.prepare('SELECT value FROM schema_meta WHERE key=?').get(EVENTS_SQLITE_IMPORT_MARKER)
   if (marker) return { skipped: true }
   const log = new EventLog({ stateDir, warn })
@@ -164,7 +163,7 @@ export function importLegacyEventsJsonl({ db, stateDir, warn = () => {} } = {}) 
       .run(EVENTS_SQLITE_IMPORT_MARKER, JSON.stringify({ at: Date.now(), imported: 0 }), Date.now())
     return { skipped: false, imported: 0 }
   }
-  const { data } = log.rebuild({ requests: Infinity, reports: Infinity, workOrders: Infinity, ticketFeedback: Infinity, inbox: Infinity })
+  const { data } = log.rebuild({ requests: Infinity, reports: Infinity, workOrders: Infinity, ticketFeedback: Infinity, inbox: Infinity } as any)
   syncExecutionState(db, data, null)
   const counts = {
     workOrders: Object.keys(data.workOrders || {}).length,

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -20,7 +19,7 @@ function readJson(stateDir, name, fallback) {
  * the JSON fallback is only for seeding a fresh test/migration DB and no
  * longer reads the retired tickets.log.jsonl archive.
  */
-export function readStateSource(stateDir, { preferSqlite = true } = {}) {
+export function readStateSource(stateDir, { preferSqlite = true }: Record<string, any> = {}) {
   const dbPath = join(stateDir, 'ria.sqlite')
   if (preferSqlite && existsSync(dbPath)) return readSqliteSource(stateDir, dbPath)
 
@@ -67,7 +66,7 @@ function readSqliteSource(stateDir, dbPath) {
       return { name, bytes: raw.length, sha256: sha256(raw), raw }
     })
     const dbRaw = readFileSync(dbPath)
-    files.push({ name: 'ria.sqlite', bytes: dbRaw.length, sha256: sha256(dbRaw) })
+    files.push({ name: 'ria.sqlite', bytes: dbRaw.length, sha256: sha256(dbRaw), raw: dbRaw })
     const ria = readJson(stateDir, 'ria.json', {
       schemaVersion: 5,
       tickets: records.filter(record => record.archivedAt === null).map(record => clone(record.ticket)),

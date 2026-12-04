@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Durable store for Ria tickets, topics, links, grants, deliveries, and settings.
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -70,7 +69,19 @@ function readText(file) {
 }
 
 export class RiaStore {
-  constructor(stateDir, options = {}) {
+  declare stateDir: any;
+  declare file: any;
+  declare runtime: any;
+  declare storage: any;
+  declare data: any;
+  declare onControlSaved: any;
+  declare onStateSaved: any;
+  declare onTicketsCommitted: any;
+  declare afterCommit: any;
+  declare onQueueEvent: any;
+  declare onRouterEvent: any;
+  declare onTicketTransition: any;
+  constructor(stateDir, options: Record<string, any> = {}) {
     this.stateDir = stateDir
     this.file = join(stateDir, 'ria.json')
     // storage=sqlite keeps the DB authoritative; the JSON file is only a mirror.
@@ -144,7 +155,7 @@ export class RiaStore {
   load() {
     ensureDir(this.stateDir)
     const raw = readText(this.file)
-    let data = {}
+    let data: Record<string, any> = {}
     if (raw.trim()) {
       try {
         const parsed = JSON.parse(raw)
@@ -185,11 +196,11 @@ export class RiaStore {
         : 0
       const recent = data.recentExecutors && typeof data.recentExecutors === 'object' ? data.recentExecutors : {}
       this.data.recentExecutors = {}
-      for (const [id, value] of Object.entries(recent)) {
+      for (const [id, value] of Object.entries<any>(recent)) {
         if (!id || !value || typeof value !== 'object') continue
         const lastUsedAt = typeof value.lastUsedAt === 'number' && Number.isFinite(value.lastUsedAt) ? value.lastUsedAt : 0
         if (lastUsedAt <= 0) continue
-        const record = { lastUsedAt }
+        const record: Record<string, any> = { lastUsedAt }
         const lastTicketId = typeof value.lastTicketId === 'string' ? value.lastTicketId : (typeof value.lastTaskId === 'string' ? value.lastTaskId : '')
         if (lastTicketId) record.lastTicketId = lastTicketId
         this.data.recentExecutors[id] = record
@@ -241,7 +252,7 @@ export class RiaStore {
     try { if (typeof this.onTicketsCommitted === 'function') this.onTicketsCommitted() } catch { /* notification is best effort */ }
   }
 
-  postCommit(callback, key) {
+  postCommit(callback, key?) {
     const notify = () => {
       if (typeof this.afterCommit === 'function') this.afterCommit(callback, key)
       else callback()
@@ -309,7 +320,7 @@ export class RiaStore {
       chatDebugTools: { enabled: this.data.settings.chatDebugTools && this.data.settings.chatDebugTools.enabled === true },
     }
     const cognition = normalizeCognitionSettings(this.data.settings.cognition)
-    if (Object.keys(cognition).length) settings.cognition = cognition
+    if (Object.keys(cognition).length) (settings as Record<string, any>).cognition = cognition
     return settings
   }
 
@@ -326,7 +337,7 @@ export class RiaStore {
     return voicePrompt(value)
   }
 
-  setSettings(patch = {}) {
+  setSettings(patch: Record<string, any> = {}) {
     if (typeof patch.wechatAutoPause === 'boolean') this.data.settings.wechatAutoPause = patch.wechatAutoPause
     if (typeof patch.contextAssist === 'boolean') this.data.settings.contextAssist = patch.contextAssist
     if (typeof patch.approvalAutomation === 'boolean') this.data.settings.approvalAutomation = patch.approvalAutomation
@@ -407,7 +418,7 @@ export class RiaStore {
     return this.ticket(id) || this.findArchivedTicket(id)
   }
 
-  addTopic(input = {}) {
+  addTopic(input: Record<string, any> = {}) {
     if (this.runtime) return this.addTopicSql(input)
     const at = now()
     const title = [...asString(input.title)].slice(0, TOPIC_TITLE_LIMIT).join('')
@@ -428,7 +439,7 @@ export class RiaStore {
     return { ...topic }
   }
 
-  updateTopic(topicId, patch = {}) {
+  updateTopic(topicId, patch: Record<string, any> = {}) {
     if (this.runtime) return this.updateTopicSql(topicId, patch)
     const topic = this.topic(topicId)
     if (!topic) throw transitionError('topic_missing', 'topic not found: ' + String(topicId))
@@ -521,7 +532,7 @@ export class RiaStore {
   }
 
 
-  addTopicSql(input = {}) {
+  addTopicSql(input: Record<string, any> = {}) {
     const at = now()
     const title = [...asString(input.title)].slice(0, TOPIC_TITLE_LIMIT).join('')
     if (!title) throw transitionError('topic_invalid', 'topic title must not be empty')
@@ -536,7 +547,7 @@ export class RiaStore {
     return { ...topic }
   }
 
-  updateTopicSql(topicId, patch = {}) {
+  updateTopicSql(topicId, patch: Record<string, any> = {}) {
     const topic = this.topic(topicId)
     if (!topic) throw transitionError('topic_missing', 'topic not found: ' + String(topicId))
     if (topic.archivedAt) throw transitionError('topic_archived', 'topic is archived: ' + topic.topicId)
@@ -660,7 +671,7 @@ export class RiaStore {
     if (ticketId) record.lastTicketId = String(ticketId)
     this.data.recentExecutors[id] = record
     const cutoff = record.lastUsedAt - RECENT_EXECUTOR_RETENTION_MS
-    for (const [key, value] of Object.entries(this.data.recentExecutors)) {
+    for (const [key, value] of Object.entries<any>(this.data.recentExecutors)) {
       if (!value || typeof value.lastUsedAt !== 'number' || value.lastUsedAt < cutoff) delete this.data.recentExecutors[key]
     }
     this.save()
@@ -679,7 +690,7 @@ export class RiaStore {
     // duplicate the card in the transcript.
     const existing = this.data.dispatchNotes.find(item => item && item.noteId === noteId)
     if (existing) return existing
-    const record = {
+    const record: Record<string, any> = {
       noteId,
       sessionId,
       turn,
@@ -703,7 +714,7 @@ export class RiaStore {
     return notes
       .filter(item => item.sessionId === id && Number.isSafeInteger(item.turn))
       .map(item => {
-        const result = {
+        const result: Record<string, any> = {
           noteId: item.noteId,
           sessionId: item.sessionId,
           turn: item.turn,
@@ -822,7 +833,7 @@ export class RiaStore {
    * readyAt; forceWake is used by the boot reconciler with a boot-scoped
    * dedupe key.
    */
-  syncTicketDependencies(ticketId, options = {}) {
+  syncTicketDependencies(ticketId, options: Record<string, any> = {}) {
     const ticket = this.ticket(String(ticketId))
     if (!ticket) return undefined
     const at = Number.isFinite(options.at) ? options.at : now()
@@ -883,7 +894,7 @@ export class RiaStore {
   }
 
   /** Re-evaluate every hot ticket that directly depends on the changed one. */
-  syncDependents(sourceTicketId, options = {}) {
+  syncDependents(sourceTicketId, options: Record<string, any> = {}) {
     const id = String(sourceTicketId || '')
     if (!id) return []
     const affected = this.data.tickets.filter(ticket => ticket.status === 'open' && ticket.dependsOn.includes(id))
@@ -900,7 +911,7 @@ export class RiaStore {
    * park the ticket for the user; valid edges cross T29/T30/T33; every ready
    * ticket gets one boot-scoped wake so a wake lost to a crash is re-delivered.
    */
-  reconcileDependencies(options = {}) {
+  reconcileDependencies(options: Record<string, any> = {}) {
     const at = Number.isFinite(options.at) ? options.at : now()
     const bootId = options.bootId ? String(options.bootId) : ('boot_' + at.toString(36))
     const invalid = []
@@ -1044,9 +1055,9 @@ export class RiaStore {
    * snapshot so a multi-step disposition (merge/control) cannot leave half a
    * change behind.
    */
-  resolveIntake(ticketId, disposition = {}) {
+  resolveIntake(ticketId, disposition: Record<string, any> = {}) {
     const snapshot = JSON.parse(JSON.stringify(this.data))
-    const restore = (code, message, extra) => {
+    const restore = (code, message, extra?) => {
       this.data = snapshot
       try { this.save() } catch { /* keep the in-memory state authoritative */ }
       return { ok: false, code, message, ...(extra || {}) }
@@ -1104,7 +1115,7 @@ export class RiaStore {
         const reopened = this.transitionTicket(targetId, 'open', { actor: 'user', reason: 'user message merged into this ticket' })
         if (!reopened.ok) return restore(reopened.code, reopened.message)
       }
-      const patch = {}
+      const patch: Record<string, any> = {}
       if (disposition.goal !== undefined) patch.goal = String(disposition.goal)
       if (disposition.acceptance !== undefined) patch.acceptance = String(disposition.acceptance)
       if (Object.keys(patch).length > 0) {
@@ -1177,7 +1188,7 @@ export class RiaStore {
    * history/attempt summary. Validation happens before any write; a later
    * failure restores the state snapshot.
    */
-  mergeTicket(sourceId, targetId, options = {}) {
+  mergeTicket(sourceId, targetId, options: Record<string, any> = {}) {
     const source = this.ticket(sourceId)
     const target = this.ticket(targetId)
     if (sourceId === targetId) return { ok: false, code: 'merge_self', message: '不能把工单合并到自己' }
@@ -1215,7 +1226,7 @@ export class RiaStore {
       return { ok: false, code: 'target_busy', message: '目标工单的子工单会超过 ' + MAX_CHILDREN + ' 个' }
     }
     const snapshot = JSON.parse(JSON.stringify(this.data))
-    const restore = (code, message, extra) => {
+    const restore = (code, message, extra?) => {
       this.data = snapshot
       try { this.save() } catch { /* keep the in-memory state authoritative */ }
       return { ok: false, code, message, ...(extra || {}) }
@@ -1342,7 +1353,7 @@ export class RiaStore {
 
   // The design document calls this mergeTask; keep the old name working while
   // the public tool surface is renamed.
-  mergeTask(sourceId, targetId, options = {}) {
+  mergeTask(sourceId, targetId, options: Record<string, any> = {}) {
     return this.mergeTicket(sourceId, targetId, options)
   }
 
@@ -1352,7 +1363,7 @@ export class RiaStore {
    * ticket is deferred because its executor already owns the work. Terminal
    * tickets are skipped.
    */
-  cascadeCancel(ticketId, options = {}) {
+  cascadeCancel(ticketId, options: Record<string, any> = {}) {
     const root = this.ticket(String(ticketId))
     if (!root) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId }
     if (isTerminal(root.status)) return { ok: false, code: 'ticket_closed', message: 'ticket ' + ticketId + ' is already ' + root.status }
@@ -1489,7 +1500,7 @@ export class RiaStore {
     return ticket
   }
 
-  updateTicket(ticketId, patch, options = {}) {
+  updateTicket(ticketId, patch, options: Record<string, any> = {}) {
     const ticket = this.ticket(ticketId)
     if (!ticket) return undefined
     if (options.expectedRevision !== undefined && options.expectedRevision !== ticket.revision) {
@@ -1567,7 +1578,7 @@ export class RiaStore {
     })
   }
 
-  transitionTicket(ticketId, to, options = {}) {
+  transitionTicket(ticketId, to, options: Record<string, any> = {}) {
     const ticket = this.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId }
     if (options.expectedRevision !== undefined && options.expectedRevision !== ticket.revision) {
@@ -1801,7 +1812,7 @@ export class RiaStore {
       .filter(item => item.ticketId === input.ticketId && item.kind === input.kind && (item.code || '') === (input.code || '') && (item.executorTurn || 0) === (input.executorTurn || 0))
       .sort((a, b) => b.at - a.at)[0]
     if (recent && at - recent.at < FEEDBACK_DEDUPE_MS) return recent
-    const record = {
+    const record: Record<string, any> = {
       feedbackId: newId('fb_'),
       ticketId: input.ticketId,
       kind: input.kind,
@@ -1899,7 +1910,7 @@ export class RiaStore {
     return { archived: movedIds.size }
   }
 
-  historyRecords(options = {}) {
+  historyRecords(options: Record<string, any> = {}) {
     return this.runtime ? this.runtime.archivedRecords(options) : []
   }
 

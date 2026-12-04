@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { isDeepStrictEqual } from 'node:util'
 
 const json = value => JSON.stringify(value === undefined ? null : value)
@@ -19,7 +18,7 @@ const TICKET_COLUMNS = [
   'attempt_json', 'failure_json', 'resolution_json', 'meta', 'archived_at',
 ].join(', ')
 
-export function ticketToRow(ticket, { meta = null, archivedAt = null } = {}) {
+export function ticketToRow(ticket, { meta = null, archivedAt = null }: Record<string, any> = {}) {
   if (!ticket || typeof ticket.ticketId !== 'string' || !ticket.ticketId) throw fail('invalid_ticket', 'ticketId is required')
   const extra = clone(ticket)
   delete extra.history
@@ -43,7 +42,7 @@ export function rowToTicket(row, history = [], parsedEnvelope = null) {
   const envelope = parsedEnvelope || JSON.parse(row.meta)
   const ticket = { ...envelope.ticket }
   const fields = new Set(envelope.fields || [])
-  for (const [name, column] of Object.entries(CORE)) {
+  for (const [name, column] of Object.entries<any>(CORE)) {
     if (fields.has(name)) ticket[name] = row[column]
   }
   for (const [name, column] of [['attempt', 'attempt_json'], ['failure', 'failure_json'], ['resolution', 'resolution_json']]) {
@@ -62,7 +61,9 @@ function archiveRecordView(ticket, meta, archivedAt) {
 
 /** SQL stays here. Caller owns the short synchronous transaction. */
 export class SqliteTicketAdapter {
-  constructor(db, { reader = db } = {}) {
+  declare db: any;
+  declare reader: any;
+  constructor(db, { reader = db }: Record<string, any> = {}) {
     this.db = db
     this.reader = reader
   }
@@ -80,12 +81,12 @@ export class SqliteTicketAdapter {
     return archiveRecordView(rowToTicket(row, this.history(ticketId), envelope), meta, row.archived_at)
   }
 
-  get(ticketId, { includeArchived = false } = {}) {
+  get(ticketId, { includeArchived = false }: Record<string, any> = {}) {
     const record = this.record(ticketId)
     return record && (includeArchived || record.archivedAt === null) ? record.ticket : undefined
   }
 
-  records({ includeArchived = true, includeHistory = true } = {}) {
+  records({ includeArchived = true, includeHistory = true }: Record<string, any> = {}) {
     const rows = this.reader.prepare('SELECT ' + TICKET_COLUMNS + ' FROM tickets' + (includeArchived ? '' : ' WHERE archived_at IS NULL') + ' ORDER BY created_at, id').all()
     if (!rows.length) return []
     const historyByTicket = new Map()
@@ -106,7 +107,7 @@ export class SqliteTicketAdapter {
     })
   }
 
-  list(options = {}) { return this.records({ includeArchived: false, ...options }).map(record => record.ticket) }
+  list(options: Record<string, any> = {}) { return this.records({ includeArchived: false, ...options }).map(record => record.ticket) }
 
   counts() {
     const tickets = Number(this.reader.prepare('SELECT COUNT(*) n FROM tickets').get().n)
@@ -123,7 +124,7 @@ export class SqliteTicketAdapter {
 
   getSchemaMeta(key) { return this.reader.prepare('SELECT value FROM schema_meta WHERE key=?').get(key)?.value }
 
-  save(ticket, options = {}) {
+  save(ticket, options: Record<string, any> = {}) {
     const previousRow = this.db.prepare('SELECT ' + TICKET_COLUMNS + ' FROM tickets WHERE id=?').get(ticket.ticketId)
     if (options.expectedRevision !== undefined && previousRow?.revision !== options.expectedRevision) {
       throw fail('stale_revision', 'ticket ' + ticket.ticketId + ' changed since revision ' + options.expectedRevision)
@@ -151,7 +152,7 @@ export class SqliteTicketAdapter {
     return ticket
   }
 
-  setMeta(ticketId, patch, options = {}) {
+  setMeta(ticketId, patch, options: Record<string, any> = {}) {
     const row = this.db.prepare('SELECT ' + TICKET_COLUMNS + ' FROM tickets WHERE id=?').get(ticketId)
     if (!row) throw fail('ticket_missing', 'ticket not found: ' + ticketId)
     const envelope = JSON.parse(row.meta)

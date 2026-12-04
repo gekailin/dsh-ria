@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Reflection schedule spec + diff.
 //
 // The reflection settings are the source of truth for cadence/time/weekday, but
@@ -58,7 +57,7 @@ export function diffReflectionSchedule(item, spec) {
  * applyReflectionSettings when the reflection settings actually change, and
  * scheduleSyncedAt is written after every successful create/update.
  */
-export function decideReflectionScheduleSync({ item, spec, state, settingsChangedAt = 0, at = Date.now() } = {}) {
+export function decideReflectionScheduleSync({ item, spec, state, settingsChangedAt = 0, at = Date.now() }: Record<string, any> = {}) {
   const diff = diffReflectionSchedule(item, spec)
   if (!item) return { action: 'create', fields: diff.fields, reason: 'missing' }
   if (!diff.changed) return { action: 'none', fields: [], reason: 'in-sync' }

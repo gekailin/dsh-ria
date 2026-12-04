@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared inbound-image batching for phone channels. The first image fixes the
 // deadline; later images never postpone it. Every fallback is one prompt batch.
 import { readFileSync } from 'node:fs'
@@ -30,7 +29,21 @@ const clone = value => JSON.parse(JSON.stringify(value))
  * Optional persistence stores saved paths/metadata, not a second copy of bytes.
  */
 export class InboundImageBuffer {
-  constructor({ channel, deliver, requestId, options, file, event = () => {}, log = () => {}, onDelivered = () => {}, clock = {} }) {
+  declare channel: any;
+  declare deliver: any;
+  declare requestId: any;
+  declare options: any;
+  declare file: any;
+  declare event: any;
+  declare log: any;
+  declare onDelivered: any;
+  declare now: any;
+  declare setTimer: any;
+  declare clearTimer: any;
+  declare states: Map<any, any>;
+  declare locks: Map<any, any>;
+  declare active: boolean;
+  constructor({ channel, deliver, requestId, options, file, event = () => {}, log = () => {}, onDelivered = () => {}, clock = {} }: Record<string, any>) {
     this.channel = channel
     this.deliver = deliver
     this.requestId = requestId
@@ -78,7 +91,7 @@ export class InboundImageBuffer {
       ({ fileName, size, mime, timestamp, receivedAt, sourceMessageId, path }))
   }
 
-  emit(name, state, reason, count, extra = {}) {
+  emit(name, state, reason, count, extra: Record<string, any> = {}) {
     const payload = { channel: this.channel, peerId: state.peerId, sessionId: state.sessionId, count, reason, ...extra }
     try { this.event({ event: name, actor: 'channel:' + this.channel, sessionId: state.sessionId, reason, payload }) }
     catch (error) { this.log('warn', '[image buffer] event failed: ' + messageOf(error)) }
@@ -180,7 +193,7 @@ export class InboundImageBuffer {
     }
   }
 
-  async flush(state, reason, content, count = state.images.length, messageId = '') {
+  async flush(state, reason, content = undefined, count = state.images.length, messageId = '') {
     if (!count && !Array.isArray(content)) return
     this.cancel(state)
     const images = state.images.splice(0, count)

@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Process-local keyed mutex used to serialize work on one Ticket or Executor.
 //
 // A lock is an in-memory async chain: callers with the same key run one at a
@@ -8,6 +7,7 @@
 // never survives a restart and never schedules background work.
 
 export class KeyedLock {
+  declare tails: Map<any, any>;
   constructor() {
     this.tails = new Map()
   }

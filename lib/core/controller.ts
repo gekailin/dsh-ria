@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join, resolve, sep } from 'node:path'
@@ -81,6 +80,103 @@ import {
 } from './risk.ts'
 
 export class Controller extends ToolRegistry {
+  declare service: any;
+  declare ctx: any;
+  declare stateDir: any;
+  declare state: any;
+  declare advisorSlots: Map<any, any>;
+  declare executorReservations: Map<any, any>;
+  declare reflectionArchiveTasks: Map<any, any>;
+  declare pendingReflectionArchives: Set<any>;
+  declare dispatchingTickets: Set<any>;
+  declare stoppingExecutors: Set<any>;
+  declare riaTaskTurnOrigins: Map<any, any>;
+  declare executorLock: any;
+  declare ticketLock: any;
+  declare modelCatalogCache: any;
+  declare installed: WeakSet<object>;
+  declare installedRoles: Map<any, any>;
+  declare pendingRestrictions: Map<any, any>;
+  declare disposers: any[];
+  declare ensuringChat: any;
+  declare blockedNotices: Map<any, any>;
+  declare pendingNotices: any;
+  declare noticeDrain: any;
+  declare lastBlockedNoticeAt: Map<any, any>;
+  declare turnStartedAt: Map<any, any>;
+  declare steerDeliveryLocks: Map<any, any>;
+  declare deliveringInbox: Set<any>;
+  declare blockedNoticeWindowMs: any;
+  declare blockedNoticeMinIntervalMs: any;
+  declare sessionApprovalNotices: Map<any, any>;
+  declare stuckThresholdMinutes: any;
+  declare stuckSessionThresholdMinutes: any;
+  declare sessionLastEventAt: Map<any, any>;
+  declare pendingApprovals: Map<any, any>;
+  declare pendingSettlers: Map<any, any>;
+  declare pendingQuestionSettlers: Map<any, any>;
+  declare approvalTerminals: Map<any, any>;
+  declare chatDecidedApprovals: Map<any, any>;
+  declare chatCurrentImages: any[];
+  declare chatRecentImageMessages: any[];
+  declare approvalToolCalls: Map<any, any>;
+  declare approvalRisks: Map<any, any>;
+  declare approvalAskedRisks: Map<any, any>;
+  declare watchRelayLog: any[];
+  declare bootAnnounced: boolean;
+  declare relaySkipNotices: Map<any, any>;
+  declare turnOutputSeen: Map<any, any>;
+  declare abnormalEndNotices: Map<any, any>;
+  declare lifecycleNoticeAt: Map<any, any>;
+  declare hijackedTurns: Map<any, any>;
+  declare cognition: any;
+  declare coManagement: any;
+  declare executorPresets: any;
+  declare autoTagTurnThreshold: any;
+  declare noticeRerun: boolean;
+  declare ensuringSage: any;
+  declare executingTicketsFor: any;
+  declare selectSessionModel: any;
+  declare install: any;
+  declare trackApprovalTicket: any;
+  declare recordSuccessfulApprovalOperation: any;
+  declare captureChatImages: any;
+  declare settleTicketFromExecutorEvent: any;
+  declare retryManagerInboxAtTurnEnd: any;
+  declare workingTicketFor: any;
+  declare retryRestriction: any;
+  declare stripStaleSteers: any;
+  declare managerInboxSource: any;
+  declare managerInboxText: any;
+  declare recordInboxDelivered: any;
+  declare notifySageProposal: any;
+  declare dispatchTicket: any;
+  declare isExecutorSelectable: any;
+  declare selectResolvableExecutor: any;
+  declare executorModelOf: any;
+  declare rememberApprovalToolCall: any;
+  declare forgetApprovalToolCall: any;
+  declare approvalBlockedTicketFor: any;
+  declare approvalKey: any;
+  declare evaluateApprovalRisk: any;
+  declare auditApprovalRisk: any;
+  declare approvalRiskLabel: any;
+  declare riskArgv: any;
+  declare riskPaths: any;
+  declare approvalToolDisplay: any;
+  declare pendingApprovalFor: any;
+  declare createApprovalSettler: any;
+  declare closeApprovalSettler: any;
+  declare chatCaller: any;
+  declare chatCoManage: any;
+  declare ticketForApproval: any;
+  declare settleApprovalsForGrant: any;
+  declare finalizeSavedDone: any;
+  declare classifyTransportRisk: any;
+  declare observeCoManagedAutoTags: any;
+  declare settleCompletedTurnFallback: any;
+  declare redispatch: any;
+  declare backfillCoManagedExecutorStats: any;
   constructor(service) {
     super()
     this.service = service
@@ -323,7 +419,7 @@ export class Controller extends ToolRegistry {
 
   /** Current turn per candidate session for autoTag recency scoring. */
   executorTurnMap(executors) {
-    const map = {}
+    const map: Record<string, any> = {}
     for (const item of Array.isArray(executors) ? executors : []) {
       const id = String(item && item.sessionId || '')
       if (!id) continue
@@ -358,7 +454,7 @@ export class Controller extends ToolRegistry {
    * registration (preserveStats:false) and never releases dispatch reservations
    * (the caller still owns its reservation token).
    */
-  clearExecutorRuntimeState(sessionId, reason = 'executor.runtime.cleared', { ticketId = null, discardInbox = false, preserveStats = false, clearTurn = false } = {}) {
+  clearExecutorRuntimeState(sessionId, reason = 'executor.runtime.cleared', { ticketId = null, discardInbox = false, preserveStats = false, clearTurn = false }: Record<string, any> = {}) {
     const id = String(sessionId || '')
     if (!id) return { ok: false, cleared: false, reason: 'executor_required' }
     // Only a genuine turn/end (or a closed Session) may drop the live-turn
@@ -416,7 +512,7 @@ export class Controller extends ToolRegistry {
     return Boolean(this.coManagement && typeof this.coManagement.active === 'function' && this.coManagement.active(id))
   }
 
-  suppressChatNotice(sessionId, kind, detail = {}) {
+  suppressChatNotice(sessionId, kind, detail: Record<string, any> = {}) {
     this.routerEvent({
       event: 'notice.suppressed', ticketId: null, sessionId: String(sessionId || ''), actor: 'router',
       reason: 'unwatched', payload: { kind, ...detail, at: now() },
@@ -431,7 +527,7 @@ export class Controller extends ToolRegistry {
     return !(watch && watch.status !== 'active')
   }
 
-  onTicketTransition(ticket, { from, to, reason } = {}) {
+  onTicketTransition(ticket, { from, to, reason }: Record<string, any> = {}) {
     // A ticket waiting on the user is a dead end unless the Chat is told; this
     // hook runs after every committed transition (including ria_executor_report).
     if (to === 'blocked' && from !== 'blocked') {
@@ -482,7 +578,7 @@ export class Controller extends ToolRegistry {
     return renderNotice(this.blockedUserNotice(ticket))
   }
 
-  emitTicketNotice(ticket, edge, extra = {}) {
+  emitTicketNotice(ticket, edge, extra: Record<string, any> = {}) {
     if (!ticket || !ticket.ticketId) return null
     const tick = {
       ticketId: String(ticket.ticketId),
@@ -720,7 +816,7 @@ export class Controller extends ToolRegistry {
     return this.advisorSlots.get(scope) || null
   }
 
-  setAdvisor(scope, sessionId, extra = {}) {
+  setAdvisor(scope, sessionId, extra: Record<string, any> = {}) {
     this.advisorSlots.set(scope, { scope, sessionId: String(sessionId), createdAt: Date.now(), ...extra })
   }
 
@@ -1168,9 +1264,9 @@ export class Controller extends ToolRegistry {
     if (assist) sections.push(assist)
     const voice = this.chatVoiceSummary()
     if (voice) sections.push(voice)
-    const projects = this.chatProjectSummary(context)
+    const projects = this.chatProjectSummary()
     if (projects) sections.push(projects)
-    sections.push(this.chatMemorySummary(context))
+    sections.push(this.chatMemorySummary())
     return sections.join('\n\n')
   }
 
@@ -1270,7 +1366,7 @@ export class Controller extends ToolRegistry {
         return { blocked: false, role, reason: 'co-managed', hint: '', riaSessionId }
       }
     }
-    let settings = {}
+    let settings: Record<string, any> = {}
     try { settings = this.service.store.settings() } catch { settings = {} }
     if (settings.blockDirectUserMessages === false) {
       return { blocked: false, role, reason: 'disabled', hint: '', riaSessionId }
@@ -1298,7 +1394,7 @@ export class Controller extends ToolRegistry {
    */
   directUserGuardsSnapshot() {
     const riaSessionId = String((this.state && this.state.chatSessionId) || (this.service && this.service.store && this.service.store.riaSessionId) || '') || null
-    const candidates = new Set()
+    const candidates = new Set<string>()
     if (this.state && this.state.sageSessionId) candidates.add(String(this.state.sageSessionId))
     for (const advisor of this.advisors()) {
       if (advisor && advisor.sessionId) candidates.add(String(advisor.sessionId))
@@ -1308,7 +1404,7 @@ export class Controller extends ToolRegistry {
         if (executor && executor.sessionId && !isCoManaged(executor)) candidates.add(String(executor.sessionId))
       }
     }
-    const sessions = {}
+    const sessions: Record<string, any> = {}
     for (const id of candidates) {
       const guard = this.directUserGuardFor(id)
       if (guard.blocked) sessions[id] = { role: guard.role, hint: guard.hint }
@@ -1513,7 +1609,7 @@ export class Controller extends ToolRegistry {
    * if the target has no live steering API, fall back to a normal prompt with
    * a ria_ request id, which the direct-user guard still recognizes as injected.
    */
-  async injectUserMessage(sessionId, content, kind, requestId, sourceExtra = {}) {
+  async injectUserMessage(sessionId, content, kind, requestId, sourceExtra: Record<string, any> = {}) {
     const id = String(sessionId)
     const rpcId = requestId || (RIA_REQUEST_PREFIX + randomUUID())
     const parts = Array.isArray(content) ? content : [{ type: 'text', text: String(content) }]
@@ -1544,7 +1640,7 @@ export class Controller extends ToolRegistry {
   /** Only explicit pre-admission image rejections may be retried as text. A
    * timeout/unknown send failure might have been accepted: never double-send it.
    */
-  async promptWithImageFallback(sessionId, content, body, { mode = 'queue', requestId, labels = [], probe = false } = {}) {
+  async promptWithImageFallback(sessionId, content, body, { mode = 'queue', requestId, labels = [], probe = false }: Record<string, any> = {}) {
     const id = requestId || RIA_REQUEST_PREFIX + randomUUID()
     let reason
     if (probe && content.some(part => part && part.type === 'image')) {
@@ -1598,7 +1694,7 @@ export class Controller extends ToolRegistry {
     } finally { if (fd !== undefined) closeSync(fd) }
   }
 
-  async prepareChatImages({ images, attachments } = {}, { partial = false, hostValidation = true } = {}) {
+  async prepareChatImages({ images, attachments }: Record<string, any> = {}, { partial = false, hostValidation = true }: Record<string, any> = {}) {
     for (const [label, input] of [['images', images], ['attachments', attachments]]) {
       if (input !== undefined && !Array.isArray(input)) return { ok: false, code: 'images_invalid', message: label + ' 必须是数组' }
     }
@@ -1764,7 +1860,7 @@ export class Controller extends ToolRegistry {
   async createSageSession() {
     const sessionId = 'session-' + randomUUID()
     this.state.setSage(sessionId)
-    this.sageSystemPrompt(sessionId)
+    this.sageSystemPrompt()
     try {
       const result = await this.createSession({ sessionId, cwd: this.stateDir, agentPreset: 'standard', title: roleSessionTitle('sage') })
       this.install(result.agent, 'sage')
@@ -1775,7 +1871,7 @@ export class Controller extends ToolRegistry {
     }
   }
 
-  advisorSnapshot(ticket, meta = {}) {
+  advisorSnapshot(ticket, meta: Record<string, any> = {}) {
     let snapshot
     let degraded = false
     let experience = []
@@ -1845,7 +1941,7 @@ export class Controller extends ToolRegistry {
    * nothing usable.
    */
   advisorLimits() {
-    let settings = {}
+    let settings: Record<string, any> = {}
     try {
       settings = this.service && this.service.store && typeof this.service.store.settings === 'function'
         ? this.service.store.settings()
@@ -1857,7 +1953,7 @@ export class Controller extends ToolRegistry {
     }
   }
 
-  async callAdvisorModel({ system, user, sessionId, timeoutMs, maxTokens } = {}) {
+  async callAdvisorModel({ system, user, sessionId, timeoutMs, maxTokens }: Record<string, any> = {}) {
     const llm = this.service.routerLlm || this.ctx.get('llm')
     if (!llm || typeof llm.stream !== 'function') {
       const error = new Error('Advisor llm service is unavailable')
@@ -1887,7 +1983,7 @@ export class Controller extends ToolRegistry {
             reject(error)
           }, remaining)
         })
-        const result = await Promise.race([pending, timeout])
+        const result: any = await Promise.race([pending, timeout])
         totalLatency += Number(result.latencyMs) || (Date.now() - started)
         const finishReason = typeof result.finish?.reason === 'string'
           ? result.finish.reason
@@ -1921,7 +2017,7 @@ export class Controller extends ToolRegistry {
     throw failure
   }
 
-  async createAdvisorForTicket(ticket, meta = {}, request = null, extra = '') {
+  async createAdvisorForTicket(ticket, meta: Record<string, any> = {}, request = null, extra = '') {
     return await this.planTicketStateless(ticket, meta, request, extra)
   }
 
@@ -1948,10 +2044,10 @@ export class Controller extends ToolRegistry {
     return unknown
   }
 
-  persistWorkOrder(ticketId, plan, { by = 'advisor', sessionId = '', reason = 'stateless llm' } = {}) {
+  persistWorkOrder(ticketId, plan, { by = 'advisor', sessionId = '', reason = 'stateless llm' }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId }
-    const workOrder = {
+    const workOrder: Record<string, any> = {
       ticketId,
       summary: text(plan.summary),
       steps: arrayOfText(plan.steps),
@@ -2013,7 +2109,7 @@ export class Controller extends ToolRegistry {
     return { ok: true, workOrder, ...(escalationPolicy ? { escalationPolicy } : {}), ...(proposal ? { cognitionProposal: proposal } : {}) }
   }
 
-  async blockTicketInternal(ticketId, { reason, question } = {}) {
+  async blockTicketInternal(ticketId, { reason, question }: Record<string, any> = {}) {
     const ticket = this.service.tickets.ticket(ticketId)
     if (!ticket) return { ok: false, code: 'ticket_missing', message: 'ticket not found: ' + ticketId }
     const message = text(reason)
@@ -2029,7 +2125,7 @@ export class Controller extends ToolRegistry {
   }
 
   /** Project key for a ticket: workspace-derived, null for a global ticket. */
-  ticketProjectKey(meta = {}) {
+  ticketProjectKey(meta: Record<string, any> = {}) {
     const cwd = text(meta && meta.projectCwd)
     return cwd ? projectKey(cwd) : null
   }
@@ -2039,7 +2135,7 @@ export class Controller extends ToolRegistry {
    * Executor tag vocabulary. Any failure degrades to an empty hint; planning
    * itself never depends on it.
    */
-  advisorRoutingHints(ticket, meta = {}) {
+  advisorRoutingHints(ticket, meta: Record<string, any> = {}) {
     try {
       const projectKeyValue = this.ticketProjectKey(meta)
       const store = this.service.store
@@ -2081,10 +2177,10 @@ export class Controller extends ToolRegistry {
    * Explicit meta.topicId wins; otherwise reuse/create with same-project dedupe.
    * Every failure is a degraded router event, never a dispatch blocker.
    */
-  async assignTicketTopic(ticket, meta = {}, workOrder = null) {
+  async assignTicketTopic(ticket, meta: Record<string, any> = {}, workOrder = null) {
     const ticketId = String(ticket && ticket.ticketId ? ticket.ticketId : '')
     const store = this.service.store
-    const degrade = (code, message, extra = {}) => {
+    const degrade = (code, message, extra: Record<string, any> = {}) => {
       try {
         this.routerEvent({
           event: 'topic.auto_assign.degraded', ticketId, sessionId: '', actor: 'router', reason: 'advisor topic',
@@ -2192,7 +2288,7 @@ export class Controller extends ToolRegistry {
     return lines.length > 1 ? lines.join('\n') : ''
   }
 
-  async planTicketStateless(ticket, meta = {}, request = null, extra = '') {
+  async planTicketStateless(ticket, meta: Record<string, any> = {}, request = null, extra = '') {
     const ticketId = String(ticket.ticketId)
     const started = Date.now()
     if (this.state.workOrder(ticketId)) {
@@ -2334,12 +2430,12 @@ export class Controller extends ToolRegistry {
         payload: {
           briefSummary: clip(ticket.goal, 300), cognitionIds: snapshot.files || [], degraded, latencyMs, attempts, usage,
           ...advisorMetrics(),
-          workOrderSummary: clip(persisted.workOrder.summary, 200), steps: persisted.workOrder.steps.length,
-          ...(persisted.escalationPolicy ? { escalationPolicy: persisted.escalationPolicy } : {}),
+          workOrderSummary: clip(/* persisted */ (persisted as any).workOrder.summary, 200), steps: /* persisted */ (persisted as any).workOrder.steps.length,
+          ...((persisted as any).escalationPolicy ? { escalationPolicy: (persisted as any).escalationPolicy } : {}),
           dispatched: { ok: Boolean(dispatched && dispatched.ok), ...(dispatched && dispatched.executorSessionId ? { executorSessionId: dispatched.executorSessionId } : {}) },
         },
       })
-      return { ...dispatched, ticketId, stateless: true, degraded, workOrder: persisted.workOrder }
+      return { ...dispatched, ticketId, stateless: true, degraded, workOrder: /* persisted */ (persisted as any).workOrder }
     }
     logAdvisorContext(parsed, null)
     const blocked = await this.blockTicketInternal(ticketId, parsed.block)
@@ -2348,7 +2444,7 @@ export class Controller extends ToolRegistry {
   }
 
 
-  async ensureExecutor(scope = 'global', projectId = null, projectCwd = undefined, ticketId = null, preset = null, reservation = null, routing = {}) {
+  async ensureExecutor(scope = 'global', projectId = null, projectCwd = undefined, ticketId = null, preset = null, reservation = null, routing: Record<string, any> = {}) {
     const held = reservation || Symbol('ensureExecutor')
     try {
       const workspaceCwd = text(projectCwd)
@@ -2632,7 +2728,7 @@ export class Controller extends ToolRegistry {
    * concurrent duplicate call, or a missing registry never throws. Removes the
    * binding only after the host accepted the archive.
    */
-  async archiveReflectionExecutor(sessionId, { runId = null, ticketId = null, reason = '' } = {}) {
+  async archiveReflectionExecutor(sessionId, { runId = null, ticketId = null, reason = '' }: Record<string, any> = {}) {
     const id = text(sessionId)
     if (!id) return { archived: false, reason: 'executor_required' }
     if (this.reflectionArchiveTasks.has(id)) return await this.reflectionArchiveTasks.get(id)
@@ -2785,7 +2881,7 @@ export class Controller extends ToolRegistry {
     }
   }
 
-  async notifyChat(message, { raw = false, requestId } = {}) {
+  async notifyChat(message, { raw = false, requestId }: Record<string, any> = {}) {
     const chat = this.state.chatSessionId
     if (!chat) return false
     // Structured notices render at this boundary; plain strings stay supported
@@ -2827,8 +2923,8 @@ export class Controller extends ToolRegistry {
    * No post-hoc deduplication map is kept here: ticket transitions and the
    * co-managed dual-track split guarantee at-most-once delivery by mechanism.
    */
-  async notifyTicketStatus(ticketId, status, summary, options = {}) {
-    let settings = {}
+  async notifyTicketStatus(ticketId, status, summary, options: Record<string, any> = {}) {
+    let settings: Record<string, any> = {}
     try { settings = this.service.store.settings() } catch { settings = {} }
     const relayedSummary = formatRelayBody(summary, settings.relay && settings.relay.maxChars, { ticketId })
     const notice = formatStatusNotice({
@@ -2926,7 +3022,7 @@ export class Controller extends ToolRegistry {
       acc[item.reason] = (acc[item.reason] || 0) + 1
       return acc
     }, {})
-    this.log('info', 'role-session rename: renamed ' + renamed.length + ', skipped ' + skipped.length + ' (' + Object.entries(counts).map(([key, value]) => key + ' ' + value).join(', ') + ')')
+    this.log('info', 'role-session rename: renamed ' + renamed.length + ', skipped ' + skipped.length + ' (' + Object.entries<any>(counts).map(([key, value]) => key + ' ' + value).join(', ') + ')')
     return { renamed, skipped }
   }
 
@@ -2955,8 +3051,8 @@ export class Controller extends ToolRegistry {
    * unavailable titles keep the existing label/generated fallback. This writes
    * only state.json; events.jsonl history is never touched.
    */
-  async syncExecutorLabels({ persist = true } = {}) {
-    const labels = {}
+  async syncExecutorLabels({ persist = true }: Record<string, any> = {}) {
+    const labels: Record<string, any> = {}
     let checked = 0
     let skipped = 0
     for (const executor of this.state.executors()) {
@@ -3185,7 +3281,7 @@ export class Controller extends ToolRegistry {
     const key = sid + '|' + (callId || newId('q_'))
     let resolveFn
     const promise = new Promise(resolve => { resolveFn = resolve })
-    const entry = {
+    const entry: any = {
       key,
       sessionId: sid,
       callId,
@@ -3385,7 +3481,7 @@ export class Controller extends ToolRegistry {
   }
 
   /** Session-level approval notice: one immediate event-driven notice. */
-  notifySessionApproval(sessionId, detail = {}) {
+  notifySessionApproval(sessionId, detail: Record<string, any> = {}) {
     const id = String(sessionId || '')
     if (!id) return false
     const toolName = this.clipNotice(detail.toolName || 'unknown', 40)
@@ -3396,7 +3492,7 @@ export class Controller extends ToolRegistry {
     const ticket = this.workingTicketFor(id)
     const role = this.roleFor(id) || 'session'
     const affected = ticket ? 'ticket ' + ticket.ticketId : role + ' session ' + id
-    const entry = {
+    const entry: any = {
       key,
       sessionId: id,
       toolName,
@@ -3689,7 +3785,7 @@ export class Controller extends ToolRegistry {
       this.recordWatchRelaySkipped(watch, working, event)
       return
     }
-    let settings = {}
+    let settings: Record<string, any> = {}
     try { settings = this.service.store.settings() } catch { settings = {} }
     const maxChars = normalizeRelayMaxChars(settings.relay && settings.relay.maxChars)
     const taskTriggered = Boolean(event && event.riaTaskTurn === true)
@@ -3830,7 +3926,7 @@ export class Controller extends ToolRegistry {
     const args = cached && cached.toolName === toolName ? cached.args : {}
     const cwd = await this.sessionCwdFor(sessionId)
     const workspace = cwd
-    let settings = {}
+    let settings: Record<string, any> = {}
     try { settings = this.service.store.settings() } catch { settings = {} }
     const resolved = resolveEscalationPolicy({ ticket: {}, settings })
     const justification = text(request.reason) || text(args.justification)
@@ -3994,7 +4090,7 @@ export class Controller extends ToolRegistry {
    *   create a regular ticket with noWorkOrder=true, bind it to this session
    *   as working (without sending any dispatch prompt), and notify Chat.
    */
-  async observeCoManagedTaskMessage(sessionId, watch, message, { seq, isForward = false, rpcId = '', turn = null } = {}) {
+  async observeCoManagedTaskMessage(sessionId, watch, message, { seq, isForward = false, rpcId = '', turn = null }: Record<string, any> = {}) {
     // Bind the trigger turn before the async classification: by the time the
     // ticket exists the turn may already be over, and settlement must use this
     // turn's reply, never whatever prose happens to be last in the session.
@@ -4084,7 +4180,7 @@ export class Controller extends ToolRegistry {
     let createdForFallback = null
     const outcome = await this.withExecutorLock(sid, async () => {
       if (this.executorWorkingTicket(sid)) return { ok: true, skipped: 'already_working' }
-      let busy = { running: false, busy: false, queued: 0 }
+      let busy: Record<string, any> = { running: false, busy: false, queued: 0 }
       try {
         if (this.service && typeof this.service.executorBusy === 'function') busy = await this.service.executorBusy(sid)
       } catch (error) {
@@ -4430,7 +4526,7 @@ export class Controller extends ToolRegistry {
    * @param {{recoveredTickets?: number, startupMs?: number}} details - recovery count and elapsed startup time.
    * @returns {object | null} the ria.restarted payload, or null when nothing was sent.
    */
-  announceRiaRestart(details = {}) {
+  announceRiaRestart(details: Record<string, any> = {}) {
     try {
       if (this.bootAnnounced) return null
       const boot = this.service && this.service.boot

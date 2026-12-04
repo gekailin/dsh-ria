@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { join } from 'node:path'
 import { openDatabase, transaction, transactionContext } from './db.ts'
 import { SqliteTicketAdapter } from './adapter.ts'
@@ -35,6 +34,20 @@ const STORE_WRITES = [
  * boot, and every committed write is upserted inside the writer transaction.
  */
 export class SqliteTicketRuntime {
+  declare stateDir: any;
+  declare dbPath: any;
+  declare log: any;
+  declare db: any;
+  declare adapter: any;
+  declare persisted: any;
+  declare closed: boolean;
+  declare closing: boolean;
+  declare transactions: WeakMap<object, any>;
+  declare storeSlot: any;
+  declare stateSlot: any;
+  declare store: any;
+  declare state: any;
+  declare metaPersisted: any;
   constructor({ stateDir, dbPath = join(stateDir, 'ria.sqlite'), log = () => {} }) {
     this.stateDir = stateDir
     this.dbPath = dbPath
@@ -98,7 +111,7 @@ export class SqliteTicketRuntime {
     // mirror; even a newer-looking JSON timestamp cannot import ticket data.
     store.data.tickets = Object.fromEntries(records.filter(record => record.meta != null)
       .map(record => [record.ticket.ticketId, cloneState(record.meta)]))
-    this.metaPersisted = new Map(Object.entries(store.data.tickets).map(([id, meta]) => [id, JSON.stringify(meta)]))
+    this.metaPersisted = new Map(Object.entries<any>(store.data.tickets).map(([id, meta]) => [id, JSON.stringify(meta)]))
     this.stateSlot = { data: store.data }
     Object.defineProperty(store, 'data', {
       configurable: true, enumerable: true,
@@ -128,7 +141,7 @@ export class SqliteTicketRuntime {
     this.draft().saveRequested = true
   }
 
-  setTicketMeta(ticketId, patch = {}, options = {}) {
+  setTicketMeta(ticketId, patch: Record<string, any> = {}, options: Record<string, any> = {}) {
     const draft = this.draft()
     const id = String(ticketId)
     const ticket = (draft.hasStoreDraft ? draft.data?.tickets : this.storeSlot?.data?.tickets)?.find(item => item.ticketId === id)
@@ -210,7 +223,7 @@ export class SqliteTicketRuntime {
         syncTicketFeedback(this.db, draft.data.ticketFeedback, this.storeSlot?.data?.ticketFeedback || null)
       }
       if (draft.hasStateDraft && draft.stateData) {
-        for (const [id, meta] of Object.entries(draft.stateData.tickets || {})) {
+        for (const [id, meta] of Object.entries<any>(draft.stateData.tickets || {})) {
           const next = JSON.stringify(meta)
           if (draft.metaSignatures.get(id) === next) continue
           const record = this.adapter.record(id)
@@ -266,7 +279,7 @@ export class SqliteTicketRuntime {
   }
 
   /** Archived snapshots, newest first, as historyRecords() expects them. */
-  archivedRecords(options = {}) {
+  archivedRecords(options: Record<string, any> = {}) {
     return this.adapter.records({ includeArchived: true, includeHistory: options.includeHistory !== false })
       .filter(record => record.archivedAt !== null)
       .map(record => record.archiveRecords?.at(-1) || { ticket: record.ticket, ticketId: record.ticket.ticketId, closedAt: record.ticket.closedAt || record.archivedAt, schema: 1 })
@@ -322,7 +335,7 @@ export class SqliteTicketRuntime {
   }
 
   prepareMetaDraft(draft) {
-    for (const [id, value] of Object.entries(draft.stateData?.tickets || {})) {
+    for (const [id, value] of Object.entries<any>(draft.stateData?.tickets || {})) {
       if (draft.metaSignatures.get(id) === JSON.stringify(value)) continue
       const previous = this.stateSlot?.data.tickets[id] || this.adapter.record(id)?.meta || {}
       const previousRevision = Number.isSafeInteger(previous.metaRevision) ? previous.metaRevision : 0

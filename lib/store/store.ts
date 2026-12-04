@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
@@ -35,7 +34,19 @@ const LEGACY_STATE_KEYS = ['recentWorkers', 'riaSessionId', 'eventsMigratedAt', 
  * Chat/Advisor/Executor sessions, WorkOrders, reports and manager inbox.
  */
 export class StateStore {
-  constructor(stateDir, options = {}) {
+  declare stateDir: any;
+  declare path: any;
+  declare metaAuthority: any;
+  declare onWarn: any;
+  declare eventLog: any;
+  declare lastSnapshot: any;
+  declare hasLegacyEvents: any;
+  declare data: any;
+  declare _lastControlPayload: any;
+  declare pendingSave: boolean;
+  declare sqliteRuntime: any;
+  declare onExecutorStateChanged: any;
+  constructor(stateDir, options: Record<string, any> = {}) {
     this.stateDir = stateDir
     this.path = join(stateDir, 'state.json')
     // In sqlite mode ticket metadata lives in tickets.meta; state.json only
@@ -74,7 +85,7 @@ export class StateStore {
     if (!this.eventLog) return
     const ids = item => item && (item.requestId || item.reportId || item.feedbackId || item.id || item.ticketId)
     const mapDiff = (kind, before, after) => {
-      for (const [id, item] of Object.entries(after || {})) {
+      for (const [id, item] of Object.entries<any>(after || {})) {
         if (!before || JSON.stringify(before[id]) !== JSON.stringify(item)) this.appendEvent(kind + (before && before[id] ? '.updated' : '.created'), id, item)
       }
       for (const id of Object.keys(before || {})) if (!after || !Object.hasOwn(after, id)) this.appendEvent(kind + '.removed', id, { id })
@@ -149,7 +160,7 @@ export class StateStore {
    * completion tagging and the one-off backfill; unknown relay counters in the
    * same stats object are preserved.
    */
-  patchCoManagedStats(sessionId, patch = {}, { save = true } = {}) {
+  patchCoManagedStats(sessionId, patch: Record<string, any> = {}, { save = true }: Record<string, any> = {}) {
     const item = this.coManagedItem(sessionId)
     if (!item) return null
     const current = normalizeExecutorStats(item.stats)
@@ -163,8 +174,8 @@ export class StateStore {
   }
 
   syncCoManagedExecutors() {
-    const previousCo = Object.fromEntries(Object.entries(this.data.executors || {}).filter(([, executor]) => executor && executor.kind === 'co-managed'))
-    const managed = Object.fromEntries(Object.entries(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
+    const previousCo = Object.fromEntries(Object.entries<any>(this.data.executors || {}).filter(([, executor]) => executor && executor.kind === 'co-managed'))
+    const managed = Object.fromEntries(Object.entries<any>(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
     const co = Array.isArray(this.data.coManagement) ? this.data.coManagement : []
     for (const item of co) {
       const sessionId = String(item && item.sessionId ? item.sessionId : '')
@@ -207,7 +218,7 @@ export class StateStore {
   controlOutput() {
     const output = { ...this.data }
     if (Array.isArray(this.data.coManagement)) {
-      output.executors = Object.fromEntries(Object.entries(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
+      output.executors = Object.fromEntries(Object.entries<any>(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
     }
     for (const key of ['requests', 'reports', 'workOrders', 'inbox', 'ticketFeedback', 'lessonCandidates']) delete output[key]
     if (this.metaAuthority === 'sqlite') { delete output.tickets; delete output.ticketMirror }
@@ -219,8 +230,8 @@ export class StateStore {
     if (!this.hasLegacyEvents) return
     try { copyFileSync(this.path, this.path + '.bak.' + new Date().toISOString().replace(/[:.]/g, '-')) } catch (error) { this.warn('state.json backup failed: ' + String(error && error.message ? error.message : error)) }
     const at = Date.now()
-    for (const [id, item] of Object.entries(this.data.requests || {})) this.appendEvent('request.created', id, { ...item, migratedAt: at })
-    for (const [id, item] of Object.entries(this.data.workOrders || {})) this.appendEvent('workorder.created', id, { ...item, migratedAt: at })
+    for (const [id, item] of Object.entries<any>(this.data.requests || {})) this.appendEvent('request.created', id, { ...item, migratedAt: at })
+    for (const [id, item] of Object.entries<any>(this.data.workOrders || {})) this.appendEvent('workorder.created', id, { ...item, migratedAt: at })
     for (const item of this.data.reports || []) this.appendEvent('report.created', item.ticketId, { ...item, migratedAt: at })
     for (const item of this.data.inbox || []) this.appendEvent('inbox.created', item.ticketId, { ...item, migratedAt: at })
     for (const item of this.data.ticketFeedback || []) this.appendEvent('feedback.created', item.ticketId, { ...item, migratedAt: at })
@@ -278,7 +289,7 @@ export class StateStore {
       this.data.meta.reflectionSeq = Number.isSafeInteger(this.data.meta.reflectionSeq) && this.data.meta.reflectionSeq >= 0 ? this.data.meta.reflectionSeq : 0
       let executorFloor = 0
       let reflectionFloor = 0
-      for (const executor of Object.values(this.data.executors)) {
+      for (const executor of Object.values<any>(this.data.executors)) {
         if (!executor || typeof executor !== 'object') continue
         if (Number.isSafeInteger(executor.seq) && executor.seq > 0) {
           if (executor.executorType === 'reflection') reflectionFloor = Math.max(reflectionFloor, executor.seq)
@@ -295,7 +306,7 @@ export class StateStore {
         this.data.lastError = null
       }
       // Ticket metadata written before the rename still says phase "thinker".
-      for (const meta of Object.values(this.data.tickets || {})) {
+      for (const meta of Object.values<any>(this.data.tickets || {})) {
         if (meta && typeof meta === 'object' && meta.phase === 'thinker') meta.phase = 'advisor'
       }
     } catch {
@@ -314,7 +325,7 @@ export class StateStore {
     const sessions = new Set()
     const sources = { executors: [], coManagement: [] }
     let changed = false
-    for (const [id, item] of Object.entries(this.data.executors || {})) {
+    for (const [id, item] of Object.entries<any>(this.data.executors || {})) {
       if (!item || typeof item !== 'object' || !Object.hasOwn(item, 'dedicated')) continue
       if (item.dedicated === true) { sessions.add(String(id)); sources.executors.push(String(id)) }
       delete item.dedicated
@@ -380,7 +391,7 @@ export class StateStore {
     }
     const output = { ...this.data }
     if (Array.isArray(this.data.coManagement)) {
-      output.executors = Object.fromEntries(Object.entries(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
+      output.executors = Object.fromEntries(Object.entries<any>(this.data.executors || {}).filter(([, executor]) => executor && executor.kind !== 'co-managed'))
     }
     if (this.metaAuthority === 'sqlite') { delete output.tickets; delete output.ticketMirror }
     writeAtomic(this.path, JSON.stringify(output, null, 2))
@@ -418,7 +429,7 @@ export class StateStore {
    * half-installed session. The stack is kept because the controller's logger
    * is not guaranteed to reach the web log.
    */
-  recordError(scope, error, extra = {}) {
+  recordError(scope, error, extra: Record<string, any> = {}) {
     const value = error && typeof error === 'object' ? error : { message: String(error) }
     this.data.lastError = {
       scope: String(scope),
@@ -486,7 +497,7 @@ export class StateStore {
     return this.normalizeExecutor(this.data.executors[String(sessionId)] || null)
   }
 
-  addExecutor(sessionId, patch = {}, { trigger = 'executor.update', preserveStats = true } = {}) {
+  addExecutor(sessionId, patch: Record<string, any> = {}, { trigger = 'executor.update', preserveStats = true }: Record<string, any> = {}) {
     const id = String(sessionId)
     patch = patch || {}
     const previous = this.data.executors[id]
@@ -524,7 +535,7 @@ export class StateStore {
   }
 
   executors() {
-    return Object.values(this.data.executors).map(item => this.normalizeExecutor(item))
+    return Object.values<any>(this.data.executors).map(item => this.normalizeExecutor(item))
   }
 
   /**
@@ -532,9 +543,9 @@ export class StateStore {
    * changes; status, seq and routing fields are left untouched. Used by the
    * title-derived label sync and the one-off alignment script.
    */
-  setExecutorLabels(labels = {}) {
+  setExecutorLabels(labels: Record<string, any> = {}) {
     let changed = 0
-    for (const [sessionId, title] of Object.entries(labels || {})) {
+    for (const [sessionId, title] of Object.entries<any>(labels || {})) {
       const executor = this.data.executors[String(sessionId)]
       if (!executor) continue
       const label = typeof title === 'string' ? title.trim() : ''
@@ -561,7 +572,7 @@ export class StateStore {
   }
 
   /** Persist one-off migration markers next to the role counters. */
-  setMeta(patch = {}) {
+  setMeta(patch: Record<string, any> = {}) {
     if (!this.data.meta || typeof this.data.meta !== 'object') this.data.meta = { executorSeq: 0, reflectionSeq: 0 }
     Object.assign(this.data.meta, patch || {})
     this.save()
@@ -608,7 +619,7 @@ export class StateStore {
       return this.sqliteRuntime.adapter.records({ includeArchived: true })
         .map(record => record.meta).filter(Boolean)
     }
-    return Object.values(this.data.tickets)
+    return Object.values<any>(this.data.tickets)
   }
 
   addRequest(request) {
@@ -668,7 +679,7 @@ export class StateStore {
    * answers "was anything queued when the ticket was stopped?". pendingInbox
    * filters them out, so a stopped ticket can never receive a late steer.
    */
-  discardInboxForTicket(ticketId, { reason = 'ticket cancelled', by = '', at = Date.now() } = {}) {
+  discardInboxForTicket(ticketId, { reason = 'ticket cancelled', by = '', at = Date.now() }: Record<string, any> = {}) {
     const id = String(ticketId)
     let changed = 0
     for (const item of this.data.inbox) {
@@ -683,7 +694,7 @@ export class StateStore {
   }
 
   /** Persist a soft-stop request so the executor's next pre-step can end it. */
-  requestExecutorStop(sessionId, stop = {}) {
+  requestExecutorStop(sessionId, stop: Record<string, any> = {}) {
     const id = String(sessionId)
     const executor = this.data.executors[id]
     if (!executor) return null
@@ -719,7 +730,7 @@ export class StateStore {
     return true
   }
 
-  markInboxDelivered(ids, at = Date.now(), delivery = {}) {
+  markInboxDelivered(ids, at = Date.now(), delivery: Record<string, any> = {}) {
     const set = new Set((ids || []).map(String))
     let changed = false
     for (const item of this.data.inbox) {

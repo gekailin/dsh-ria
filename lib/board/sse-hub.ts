@@ -1,15 +1,17 @@
-// @ts-nocheck
 // Server-Sent Events hub for board revision updates.
 // Tracks connected clients, heartbeats, and broadcasts revision notifications.
 
 export class BoardSseHub {
+  declare streams: Set<any>;
+  declare revision: number;
+  declare changedAt: any;
   constructor() {
     this.streams = new Set()
     this.revision = 0
     this.changedAt = 0
   }
 
-  bump(reason = 'change', detail = {}) {
+  bump(reason = 'change', detail: Record<string, any> = {}) {
     this.revision += 1
     this.changedAt = Date.now()
     if (!this.streams.size) return

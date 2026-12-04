@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Risk classification for one escalation request.
 //
 // Pure functions: no IO, no timers, no host services. The controller feeds the
@@ -44,7 +43,7 @@ export function normalizeEscalationPolicy(value) {
 }
 
 /** Priority: ticket meta > global settings > built-in default. */
-export function resolveEscalationPolicy({ ticket, settings } = {}) {
+export function resolveEscalationPolicy({ ticket, settings }: Record<string, any> = {}) {
   const ticketValue = ticket && (ticket.escalationPolicy || (ticket.meta && ticket.meta.escalationPolicy))
   const fromTicket = normalizeEscalationPolicy(ticketValue)
   if (fromTicket) return { policy: fromTicket, source: 'ticket' }
@@ -512,7 +511,7 @@ function transportCodeMask(code) {
  * Parse only a bounded, literal subset. Any unrecognized call/property is
  * incomplete; partial findings remain available for audit but cannot auto-allow.
  */
-export function parseTransportCall(toolName, args = {}) {
+export function parseTransportCall(toolName, args: Record<string, any> = {}) {
   const transport = String(toolName || '')
   const result = { parsed: false, complete: false, calls: [], commands: [], paths: [], cwd: '', workdir: '', sandboxPermissions: '', justification: '', reason: '', transport }
   const incomplete = reason => ({ ...result, parsed: result.calls.length > 0, reason })
@@ -617,7 +616,7 @@ function classifyTool(toolName, args, workspace, cwd, hit, signals) {
  * Reasons are formatted as "[rule-id] readable Chinese" and signals.ruleIds is
  * the same ids without prose, so an audit line can be filtered by rule.
  */
-export function classify(input = {}) {
+export function classify(input: Record<string, any> = {}) {
   const toolName = String(input.toolName || '').trim()
   const args = input.args && typeof input.args === 'object' && !Array.isArray(input.args) ? input.args : {}
   const workspace = absolutePath(input.workspace, '', '') || absolutePath(input.cwd, '', '') || ''
@@ -627,7 +626,7 @@ export function classify(input = {}) {
     : (typeof declaredCwd === 'string' && !hasShellMeta(declaredCwd) ? absolutePath(declaredCwd, baseCwd, workspace) : '')
   const hits = []
   const hit = (level, id, reason) => hits.push({ level, id, reason })
-  const signals = {
+  const signals: any = {
     toolName,
     command: '',
     argv: Array.isArray(input.argv) ? input.argv.map(String) : [],

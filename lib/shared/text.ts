@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared text helpers for new code.
 /** Unicode code-point safe truncation with an optional suffix. */
 export function clip(value, maxChars, suffix = '…') {
@@ -21,7 +20,7 @@ export function clip(value, maxChars, suffix = '…') {
  * @param {{head?: number, tail?: number}} [options] - character budgets.
  * @returns {string} the original text, or head + marker + tail.
  */
-export function clipHeadTail(value, { head = 3000, tail = 1500 } = {}) {
+export function clipHeadTail(value, { head = 3000, tail = 1500 }: Record<string, any> = {}) {
   const text = String(value === null || value === undefined ? '' : value)
   const chars = [...text]
   const h = Number.isSafeInteger(head) && head > 0 ? head : 0
@@ -69,7 +68,7 @@ export function cloneJson(value) {
 }
 
 /** Redact common API tokens, keys, and credential assignments from free text. */
-export function redactSecrets(value, { replacement = '[redacted]' } = {}) {
+export function redactSecrets(value, { replacement = '[redacted]' }: Record<string, any> = {}) {
   return String(value == null ? '' : value)
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer ' + replacement)
     .replace(/\b(?:sk-|ghp_|xox[bap]-)[A-Za-z0-9_-]{8,}/g, replacement)
@@ -78,8 +77,8 @@ export function redactSecrets(value, { replacement = '[redacted]' } = {}) {
 }
 
 /** Abort-aware sleep helper shared across channels and transport loops. */
-export function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
+export function sleep(ms, signal = null) {
+  return new Promise<void>((resolve, reject) => {
     if (signal && signal.aborted) {
       reject(signal.reason || new Error('aborted'))
       return

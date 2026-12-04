@@ -1,4 +1,3 @@
-// @ts-nocheck
 // The repository preserves RiaStore's synchronous API and state machine. The
 // compatibility methods installed on RiaStore ensure old internal integrations
 // cannot bypass the single writer; asynchronous boundaries still remain outside.
@@ -15,7 +14,15 @@ export const TICKET_WRITES = [
 ]
 
 export class TicketRepository {
-  constructor(store, writer, options = {}) {
+  declare store: any;
+  declare writer: any;
+  declare wrap: any;
+  declare original: Map<any, any>;
+  declare depth: number;
+  declare storage: string;
+  declare state: any;
+  declare originalState: Map<any, any>;
+  constructor(store, writer, options: Record<string, any> = {}) {
     this.store = store
     this.writer = writer
     // storage=sqlite passes the DB transaction so one writer job == one DB txn.
@@ -81,14 +88,14 @@ export class TicketRepository {
     if (this.store.runtime) this.store.runtime.attachState(store)
     this.state = store
     this.originalState = new Map(['ticketMeta', 'setTicketMeta', 'ticketMetas'].map(name => [name, store[name].bind(store)]))
-    store.ticketMeta = (...args) => this.ticketMeta(...args)
-    store.setTicketMeta = (...args) => this.setTicketMeta(...args)
-    store.ticketMetas = (...args) => this.ticketMetas(...args)
+    store.ticketMeta = (...args) => this.ticketMeta.apply(this, args)
+    store.setTicketMeta = (...args) => this.setTicketMeta.apply(this, args)
+    store.ticketMetas = (...args) => this.ticketMetas.apply(this, args)
   }
 
   ticketMeta(ticketId) { return this.originalState.get('ticketMeta')(ticketId) }
   ticketMetas() { return this.originalState.get('ticketMetas')() }
-  setTicketMeta(ticketId, patch, options = {}) {
+  setTicketMeta(ticketId, patch, options: Record<string, any> = {}) {
     const execute = () => this.originalState.get('setTicketMeta')(ticketId, patch, options)
     return this.depth ? execute() : this.writer.runSync('tickets.setTicketMeta', execute)
   }

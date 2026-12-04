@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { cases, decisionMatches, routeWithModel } from './index.ts'
@@ -86,6 +85,7 @@ async function main() {
         model,
         mode: item.mode,
         request: item.request,
+        candidates: undefined,
         options: {
           maxTokens: values['max-tokens'] === undefined ? 1000 : Number(values['max-tokens']),
           timeoutMs: values.timeout === undefined ? 120000 : Number(values.timeout),

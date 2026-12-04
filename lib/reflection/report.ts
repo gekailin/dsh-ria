@@ -223,7 +223,7 @@ export function parseReflectionFrontMatter(markdown) {
   const raw = text.slice(4, close)
   const body = text.slice(close + 5)
   const lines = raw.split('\n')
-  const data = {}
+  const data: Record<string, any> = {}
   let index = 0
   while (index < lines.length) {
     const line = lines[index]
@@ -280,13 +280,13 @@ export function parseReflectionFrontMatter(markdown) {
  * its template, but only the host knows how many bytes were read and how long
  * the run actually took, so the model's numbers are never trusted.
  */
-export function applyReflectionReportStats(markdown, stats = {}) {
+export function applyReflectionReportStats(markdown, stats: Record<string, any> = {}) {
   const text = String(markdown == null ? '' : markdown).replace(/\r\n?/g, '\n')
   if (!text.startsWith('---\n')) return markdown
   const close = text.indexOf('\n---\n', 4)
   if (close < 0) return markdown
   const fields = ['compressedBytesRead', 'decompressedBytesRead', 'durationMs']
-  const values = {}
+  const values: Record<string, any> = {}
   for (const field of fields) {
     const value = Number(stats[field])
     values[field] = Number.isFinite(value) && value >= 0 ? Math.round(value) : 0

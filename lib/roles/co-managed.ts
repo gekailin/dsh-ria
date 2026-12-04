@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { isAbsolute, relative } from 'node:path'
 import { lessonsBrief, executorBrief, workOrderBrief } from '../core/prompts.ts'
 
@@ -46,7 +45,7 @@ const headingOf = line => {
  * 产物/未做项) keep their sections; anything else is archived verbatim and marked
  * unstructured so the Chat can still see what the session said.
  */
-export function parseAssistantReport(value, { limit = 8000 } = {}) {
+export function parseAssistantReport(value, { limit = 8000 }: Record<string, any> = {}) {
   const raw = String(value == null ? '' : value).trim()
   const clipped = raw.length > limit ? raw.slice(0, limit) + '…' : raw
   const sections = { summary: '', evidence: '', artifacts: '', todo: '' }
@@ -86,7 +85,7 @@ export function parseAssistantReport(value, { limit = 8000 } = {}) {
  * WorkOrder, never Chat-authored prose. The ticket id is in the first line so
  * the session can quote it back in replies.
  */
-export function coManagedBrief(ticket, workOrder, executor = {}, lessons = []) {
+export function coManagedBrief(ticket, workOrder, executor: Record<string, any> = {}, lessons = []) {
   if (!ticket || !ticket.ticketId) throw Object.assign(new Error('ticket is required'), { code: 'ticket_missing' })
   if (!workOrder || typeof workOrder !== 'object') throw Object.assign(new Error('co-managed dispatch requires an Advisor WorkOrder'), { code: 'work_order_required' })
   const order = workOrderBrief(ticket, workOrder).split('\n').slice(1).join('\n')

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeAtomic } from '../atomic-file.ts'
@@ -17,7 +16,7 @@ export function inspectArchiveRecords(db) {
   return { rows: rows.length, tickets: total, avgMeta: Number(avg) || 0, bytes: rows.reduce((sum, row) => sum + String(row.meta).length, 0) }
 }
 
-export function cleanupArchiveRecords(db, { apply = false, stateDir, now = Date.now(), runId = null } = {}) {
+export function cleanupArchiveRecords(db, { apply = false, stateDir, now = Date.now(), runId = null }: Record<string, any> = {}) {
   const before = inspectArchiveRecords(db)
   if (!apply || before.rows === 0) return { ok: true, applied: false, before, after: before, runId: null, journal: null }
   const id = runId || 'archive-records-' + new Date(now).toISOString().replace(/[:.]/g, '-')
@@ -44,7 +43,7 @@ export function cleanupArchiveRecords(db, { apply = false, stateDir, now = Date.
   return { ok: true, applied: true, before, after, runId: id, journal, tickets: updates.length, reclaimedBytes: before.bytes - after.bytes }
 }
 
-export function rollbackArchiveRecords(db, { stateDir, runId = null, warn = null } = {}) {
+export function rollbackArchiveRecords(db, { stateDir, runId = null, warn = null }: Record<string, any> = {}) {
   const markerRow = db.prepare('SELECT value FROM schema_meta WHERE key=?').get(ARCHIVE_CLEANUP_META_KEY)
   if (!markerRow) return { ok: false, code: 'archive_cleanup_missing', message: 'no archiveRecords cleanup marker' }
   let marker

@@ -1,6 +1,8 @@
-// @ts-nocheck
 export class RouterError extends Error {
-  constructor(code, message, details = {}) {
+  declare name: string;
+  declare code: any;
+  declare details: any;
+  constructor(code, message, details: Record<string, any> = {}) {
     super(message)
     this.name = 'RouterError'
     this.code = code

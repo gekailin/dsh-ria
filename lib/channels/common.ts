@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared helpers for the Ria chat channels.
 //
 // A channel is a chat transport that turns inbound chat messages into
@@ -55,7 +54,7 @@ export async function qrDataUrl(text) {
 // requestJson performs one HTTP request and parses a JSON response. Timeouts
 // are composed with the channel abort signal so shutdown never waits for a
 // long poll.
-export async function requestJson(url, options = {}) {
+export async function requestJson(url, options: Record<string, any> = {}) {
   const { method = 'GET', headers = {}, body, signal, timeoutMs = 20000 } = options
   const signals = []
   if (signal) signals.push(signal)

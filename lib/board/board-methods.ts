@@ -1,7 +1,6 @@
-// @ts-nocheck
 // Board projection, ticket review, topic detail, upload, and ask methods installed onto RiaService.prototype.
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 import { ACTIVE_STATUSES, TERMINAL_STATUSES, checklistProgress, isTerminal, normalizeChecklist, normalizeTicket, transitionError } from '../tickets.ts'
 import { normalizeProjectKey, normalizeTopicTags, topicProgressCounts, topicSummaryInfo } from '../topics.ts'
@@ -35,11 +34,11 @@ function textOfContent(content) {
   }).filter(Boolean).join('\n')
 }
 
-function lastAssistantResult(records, options = {}) {
+function lastAssistantResult(records, options: Record<string, any> = {}) {
   const maxChars = Number.isFinite(options.maxChars) && options.maxChars > 0 ? options.maxChars : Infinity
   const list = Array.isArray(records) ? records : []
   const explicitTurn = Number.isSafeInteger(options.turn) ? options.turn : undefined
-  const lastTurn = explicitTurn === undefined ? lastTurnEnd(list) : null
+  const lastTurn: any = explicitTurn === undefined ? lastTurnEnd(list) : null
   const turn = explicitTurn !== undefined ? explicitTurn : (lastTurn && Number.isSafeInteger(lastTurn.turn) ? lastTurn.turn : undefined)
   let found
   for (let index = list.length - 1; index >= 0; index -= 1) {
@@ -64,7 +63,7 @@ function lastAssistantResult(records, options = {}) {
   }
   if (!found) return null
   const chars = [...found.text]
-  const result = { text: chars.length > maxChars ? clipText(found.text, maxChars) : found.text }
+  const result: Record<string, any> = { text: chars.length > maxChars ? clipText(found.text, maxChars) : found.text }
   if (found.turn !== undefined) result.turn = found.turn
   else if (turn !== undefined) result.turn = turn
   if (found.at !== undefined) result.at = found.at
@@ -122,7 +121,20 @@ function ticketListTitle(goal) {
 }
 
 class BoardMethods {
-  async boardUpload(body = {}) {
+  declare sessionListCache: any;
+  declare sessionListCacheAt: any;
+  declare cleanupBoardUploads: any;
+  declare boardUploadRoot: any;
+  declare store: any;
+  declare ensure: any;
+  declare ctx: any;
+  declare sessionListCacheTtlMs: any;
+  declare tickets: any;
+  declare controller: any;
+  declare publishBoardChange: any;
+  declare ticketsRepo: any;
+  declare log: any;
+  async boardUpload(body: Record<string, any> = {}) {
     const name = basename(asString(body.name) || '').replace(/[^\w.\-() \u4e00-\u9fff]+/g, '_').slice(0, 120)
     const mime = asString(body.mime).toLowerCase()
     if (!name) throw transitionError('upload_name_required', '文件名不能为空')
@@ -142,7 +154,7 @@ class BoardMethods {
     return { ok: true, id, name, size: buffer.length, mime, path }
   }
 
-  async askBoardTopic(body = {}) {
+  async askBoardTopic(body: Record<string, any> = {}) {
     const text = asString(body.text)
     if ([...text].length > BOARD_ASK_TEXT_LIMIT) throw transitionError('text_too_long', '消息不能超过 ' + BOARD_ASK_TEXT_LIMIT + ' 字')
     const submitted = Array.isArray(body.attachments) ? body.attachments : []
@@ -230,7 +242,7 @@ class BoardMethods {
         : { ok: true, topicId, source, sessionId, attachments: attachments.map(item => ({ name: item.name, size: item.size, mime: item.mime })) })
   }
 
-  async listSessions(signal) {
+  async listSessions(signal = undefined) {
     const page = await this.ctx.sessionController.list({}, signal)
     return Array.isArray(page && page.items) ? page.items : []
   }
@@ -240,7 +252,7 @@ class BoardMethods {
    * listSessions() so a newly created Session is immediately selectable; this
    * cache is only for the read-only dashboards and is invalidated by rename.
    */
-  async listSessionsCached(signal) {
+  async listSessionsCached(signal = undefined) {
     signal?.throwIfAborted?.()
     const now = Date.now()
     if (this.sessionListCache && now - this.sessionListCacheAt < this.sessionListCacheTtlMs) return this.sessionListCache
@@ -332,7 +344,7 @@ class BoardMethods {
     return !topic || Boolean(topic.mergedInto)
   }
 
-  async reviewTickets({ ticketId = '', topicId = '', projectId = '', reviewed = true } = {}) {
+  async reviewTickets({ ticketId = '', topicId = '', projectId = '', reviewed = true }: Record<string, any> = {}) {
     const state = this.controller && this.controller.state ? this.controller.state : null
     if (!state || typeof state.setTicketMeta !== 'function') {
       return { ok: false, code: 'state_unavailable', error: 'state unavailable' }
@@ -500,7 +512,7 @@ class BoardMethods {
       }
     }
     const depends = Array.isArray(ticket.dependsOn) ? [...ticket.dependsOn] : []
-    const result = {
+    const result: Record<string, any> = {
       ok: true,
       ticketId: ticket.ticketId,
       ticket,
@@ -597,7 +609,7 @@ class BoardMethods {
    * status stays idle/working and sessionController.list does not filter
    * archived sessions.
    */
-  async executorDiagnostics(options = {}) {
+  async executorDiagnostics(options: Record<string, any> = {}) {
     const state = this.controller && this.controller.state
     if (!state) return { ok: false, code: 'executor_state_unavailable', message: 'executor state is unavailable' }
     const boolOption = value => {
@@ -632,7 +644,7 @@ class BoardMethods {
     const coWatches = this.controller && this.controller.coManagement && typeof this.controller.coManagement.watches === 'function'
       ? this.controller.coManagement.watches()
       : []
-    const coBySession = new Map(coWatches.map(item => [String(item && item.sessionId || ''), item]))
+    const coBySession = new Map<string, any>(coWatches.map(item => [String(item && item.sessionId || ''), item]))
     // One registry read for the whole set, and one batched Session listing for
     // every live title. Both are shared across all rows.
     const archived = this.archivedSessions()
@@ -727,13 +739,13 @@ class BoardMethods {
    * the client can derive a quantile pseudo-time axis without a second call.
    * A missing or archived session only downgrades its lane; it never throws.
    */
-  async boardData(options = {}) {
+  async boardData(options: Record<string, any> = {}) {
     const includeSearch = options.search !== false
     const searchOnly = options.searchOnly === true
     const limit = Math.max(1, Math.min(200, Number.isSafeInteger(options.limit) ? options.limit : 60))
     const before = Number.isFinite(options.before) ? options.before : null
     const items = await this.listSessionsCached()
-    const sessions = new Map(items.map(item => [String(item.sessionId), item]))
+    const sessions = new Map<string, any>(items.map(item => [String(item.sessionId), item]))
     const archived = this.archivedSessions()
     let workspaces = []
     try {
@@ -810,7 +822,7 @@ class BoardMethods {
       for (const link of boardLinks) {
         if (link.role === 'primary' && !primaryByTicket.has(link.ticketId)) primaryByTicket.set(link.ticketId, link.topicId)
       }
-      const topicById = new Map(this.store.topics().map(topic => [topic.topicId, topic]))
+      const topicById = new Map<string, any>(this.store.topics().map(topic => [topic.topicId, topic]))
       const searchIndex = all.map(ticket => {
         const lane = laneFor(ticket.executor)
         const summary = sessions.get(String(ticket.executor || ''))
@@ -946,7 +958,7 @@ class BoardMethods {
     // page but do not duplicate the ticket across cards. Tickets without a
     // primary link form one synthetic unclassified topic per project.
     const allViewByTicket = new Map(allViews.map(view => [view.ticketId, view]))
-    const topicById = new Map(this.store.topics().map(topic => [topic.topicId, topic]))
+    const topicById = new Map<string, any>(this.store.topics().map(topic => [topic.topicId, topic]))
     const linkedPrimary = new Map()
     for (const link of boardLinks) {
       if (link.role !== 'primary') continue
@@ -960,7 +972,7 @@ class BoardMethods {
     const projectMap = new Map()
     // Group key priority: the ticket/topic projectKey; the executor lane's
     // cwd-derived projectKey is only a fallback for legacy tickets without one.
-    const projectForGroup = (projectKeyValue, lane, extra = {}) => {
+    const projectForGroup = (projectKeyValue, lane, extra: Record<string, any> = {}) => {
       const key = projectKeyValue ? 'project:' + projectKeyValue : lane.id
       if (!projectMap.has(key)) {
         projectMap.set(key, {
@@ -1006,7 +1018,7 @@ class BoardMethods {
       const working = views
         .filter(view => view.status === 'working')
         .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))
-      const counts = topicProgressCounts(views)
+      const counts: Record<string, any> = topicProgressCounts(views)
       const unreviewed = views
         .filter(view => view.needsReview)
         .sort((left, right) => (Number(right.closedAt || right.updatedAt || 0) - Number(left.closedAt || left.updatedAt || 0))
@@ -1200,7 +1212,7 @@ class BoardMethods {
    * related links), newest first, plus dependency edges. Cross-topic
    * dependencies carry the other topic's title so the UI can point at it.
    */
-  async boardTopic(topicId, options = {}) {
+  async boardTopic(topicId, options: Record<string, any> = {}) {
     const raw = String(topicId || '')
     if (!raw) return { ok: false, code: 'topic_missing', message: 'topicId is required' }
     const unclassified = raw.startsWith('unclassified:')
@@ -1209,11 +1221,11 @@ class BoardMethods {
       : this.store.topic(raw)
     if (!topic) return { ok: false, code: 'topic_missing', message: 'topic not found: ' + raw }
     const items = await this.listSessions()
-    const sessions = new Map(items.map(item => [String(item.sessionId), item]))
+    const sessions = new Map<string, any>(items.map(item => [String(item.sessionId), item]))
     const archived = this.archivedSessions()
     const byId = this.boardTicketMap()
     const hotTicketIds = new Set(this.tickets.tickets().map(ticket => ticket.ticketId))
-    const topicById = new Map(this.store.topics().map(item => [item.topicId, item]))
+    const topicById = new Map<string, any>(this.store.topics().map(item => [item.topicId, item]))
     const primaryByTicket = new Map()
     const roleByTicket = new Map()
     for (const link of this.store.links()) {

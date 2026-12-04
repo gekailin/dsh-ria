@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { ApprovalCoordinator } from '../core/approval-coordinator.ts'
 
 // Tool-permission guard moved verbatim from controller.mjs.

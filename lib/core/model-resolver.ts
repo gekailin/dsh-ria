@@ -1,6 +1,5 @@
-// @ts-nocheck
 // Model catalog caching, session/executor model resolution, and executor recreation.
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { MODEL_CATALOG_TTL_MS, bundledModelCatalog, filterModelCatalog, normalizeModelEntry } from './model-catalog.ts'
 import { EXECUTOR_PRESET_WHITELIST, now, text } from './shared.ts'
 import { isCoManaged } from '../roles/co-managed.ts'
@@ -9,6 +8,26 @@ import { TAG_LIMIT, normalizeTags } from '../store/tags.ts'
 import { DEFAULT_EXECUTOR_PRESET, executorDisplayLabel } from './controller-helpers.ts'
 
 class Mixin {
+  declare modelCatalogCache: Record<string, any>;
+  declare chatCaller: any;
+  declare ctx: any;
+  declare log: any;
+  declare syncExecutorLabel: any;
+  declare service: any;
+  declare state: any;
+  declare executorTicketId: any;
+  declare ticketHealth: any;
+  declare turnStartedAt: any;
+  declare isExecutorSelectable: any;
+  declare routerEvent: any;
+  declare archivedSessionIds: any;
+  declare sessionTitle: any;
+  declare roleFor: any;
+  declare reserveExecutor: any;
+  declare stateDir: any;
+  declare createIdleExecutor: any;
+  declare recordExecutorAutoDispatchChange: any;
+  declare releaseExecutorReservations: any;
   async chatModels(args, exec) {
     if (!this.chatCaller(exec)) return { ok: false, code: 'forbidden', message: 'only the Chat may list models' }
     const provider = text(args.provider)
@@ -20,7 +39,7 @@ class Mixin {
     const snapshot = await this.modelCatalogSnapshot()
     const matched = filterModelCatalog(snapshot.models, { provider, query })
     const models = matched.slice(0, rawLimit)
-    const result = {
+    const result: Record<string, any> = {
       ok: true,
       models,
       count: models.length,
@@ -180,7 +199,7 @@ class Mixin {
     }
   }
 
-  async resolveExecutorModel(options = {}) {
+  async resolveExecutorModel(options: Record<string, any> = {}) {
     return this.resolveSessionModel(options)
   }
 
@@ -189,7 +208,7 @@ class Mixin {
    * only disambiguates the same id under several providers. Invalid/ambiguous
    * input is a tool argument error with the available candidates.
    */
-  async resolveSessionModel({ provider = '', model = '', reasoningEffort = '' } = {}) {
+  async resolveSessionModel({ provider = '', model = '', reasoningEffort = '' }: Record<string, any> = {}) {
     const wanted = text(model)
     if (!wanted) return { ok: false, code: 'model_required', message: 'model must not be empty' }
     const llm = typeof this.ctx.get === 'function' ? this.ctx.get('llm') : undefined
@@ -247,7 +266,7 @@ class Mixin {
         candidates: unique,
       }
     }
-    const selection = { provider: unique[0].provider, model: wanted }
+    const selection: { provider: string; model: string; reasoningEffort?: string } = { provider: unique[0].provider, model: wanted }
     if (text(reasoningEffort)) selection.reasoningEffort = text(reasoningEffort)
     return { ok: true, selection }
   }
@@ -263,7 +282,7 @@ class Mixin {
 
   /** Read a session's current model/sandbox/approval settings through projections. */
   async sessionConfigView(session) {
-    let values = {}
+    let values: Record<string, any> = {}
     try {
       const projection = await this.ctx.sessionController.projections({ sessionId: String(session.sessionId) }, new AbortController().signal)
       values = projection && projection.values ? projection.values : {}
@@ -309,7 +328,7 @@ class Mixin {
   }
 
   /** Audited model selection for ria_chat_session_config set (and deprecated executor_config forwarding). */
-  async applySessionModel(sessionId, selection, { reason = 'ria_chat_session_config set', actor = 'chat' } = {}) {
+  async applySessionModel(sessionId, selection, { reason = 'ria_chat_session_config set', actor = 'chat' }: Record<string, any> = {}) {
     const result = await this.selectSessionModel(sessionId, selection)
     if (!result.ok) return result
     this.routerEvent({
@@ -436,7 +455,7 @@ class Mixin {
    * old binding stops being selectable immediately; its session is archived
    * read-only (kept on disk) rather than deleted.
    */
-  async recreateExecutor(old, { preset, model, allowAutoDispatch } = {}) {
+  async recreateExecutor(old, { preset, model, allowAutoDispatch }: Record<string, any> = {}) {
     const executorType = old.executorType === 'reflection' ? 'reflection' : 'work'
     const reservation = Symbol('recreateExecutor')
     if (this.executorTicketId(old) || !this.reserveExecutor(old.sessionId, reservation)) {

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { AUTO_TAG_LEDGER_LIMIT, normalizeAutoTags } from './tags.ts'
 
 /**
@@ -9,7 +8,7 @@ import { AUTO_TAG_LEDGER_LIMIT, normalizeAutoTags } from './tags.ts'
  * and the completion timestamps must live in `coManagement[].stats` instead.
  * Managed Executors also use the same normalization when they are read back.
  */
-export function normalizeExecutorStats(raw = {}) {
+export function normalizeExecutorStats(raw: Record<string, any> = {}) {
   const stats = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const ledger = Array.isArray(stats.autoTaggedTicketIds)
     ? [...new Set(stats.autoTaggedTicketIds.filter(value => typeof value === 'string' && value))]

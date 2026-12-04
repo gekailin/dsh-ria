@@ -82,7 +82,7 @@ function extractText(json, protocol) {
   return parts.join('')
 }
 
-export function createHttpModel(name, { timeoutMs = 120000, maxTokens = 1000 } = {}) {
+export function createHttpModel(name, { timeoutMs = 120000, maxTokens = 1000 }: Record<string, any> = {}) {
   const config = PROVIDER_CONFIGS[name]
   if (!config) throw new Error('unknown provider: ' + String(name))
   return {

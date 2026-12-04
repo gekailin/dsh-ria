@@ -9,7 +9,7 @@ const scopes = new WeakMap()
 export const transactionContext = db => scopes.get(db) || null
 
 // Lazy loading keeps storage=json working on hosts without node:sqlite.
-export function openDatabase(path, { create = false, readOnly = false, checkpoint = false } = {}) {
+export function openDatabase(path, { create = false, readOnly = false, checkpoint = false }: Record<string, any> = {}) {
   if (path !== ':memory:' && !existsSync(path) && !create) {
     throw error('sqlite_missing', 'SQLite DB is missing: ' + path + '; build it offline or select storage=json explicitly')
   }

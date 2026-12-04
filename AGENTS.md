@@ -15,7 +15,7 @@
 ## TypeScript 源码与构建
 
 - 源码在 `lib/**/*.ts`，`dist/` 是 `npm run build` 的产物，禁止手改。
-- 新增或修改代码必须带类型；`// @ts-nocheck` 是存量迁移债务，只减不增。
+- 新增或修改代码必须带类型；禁止 `// @ts-nocheck` / `// @ts-ignore`，`npm run typecheck` 必须保持 0 错误。
 - 浏览器端暂时保留 `lib/client.js`（构建时复制到 `dist/client.js`），转 TS 另开工单。
 
 ## 靠机制不靠看门狗

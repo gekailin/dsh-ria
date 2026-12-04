@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Structured user-facing notices: ONE object is the source of truth, and every
 // string a channel shows is derived from it by renderNotice().
 //
@@ -190,7 +189,7 @@ function assertJsonValue(value, path) {
     if (proto !== Object.prototype && proto !== null) {
       throw new Error('notice field ' + path + ' must be a plain JSON object')
     }
-    for (const [key, item] of Object.entries(value)) {
+    for (const [key, item] of Object.entries<any>(value)) {
       if (item === undefined) throw new Error('notice field ' + path + '.' + key + ' is undefined')
       assertJsonValue(item, path + '.' + key)
     }
@@ -201,7 +200,7 @@ function assertJsonValue(value, path) {
 
 function deepFreeze(value) {
   if (value && typeof value === 'object') {
-    for (const item of Object.values(value)) deepFreeze(item)
+    for (const item of Object.values<any>(value)) deepFreeze(item)
     Object.freeze(value)
   }
   return value
@@ -213,7 +212,7 @@ function deepFreeze(value) {
  * @returns {object} frozen plain-JSON notice.
  * @throws when the kind is unknown, a required field is missing, or a value is not plain JSON.
  */
-export function makeNotice(input = {}) {
+export function makeNotice(input: Record<string, any> = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new TypeError('notice must be a plain object')
   const kind = typeof input.kind === 'string' ? input.kind : ''
   if (!KIND_SET.has(kind)) throw new Error('unknown notice kind: ' + JSON.stringify(kind))

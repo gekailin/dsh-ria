@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Strict input validation for every Ria tool registration.
 //
 // Tools are invoked by the model, so a misspelled or stale parameter must fail
@@ -81,7 +80,7 @@ function shortValue(value) {
   return text.length > 80 ? text.slice(0, 77) + '...' : text
 }
 
-function invalid(tool, code, field, expected, got, allowed, message, extra = {}) {
+function invalid(tool, code, field, expected, got, allowed, message, extra: Record<string, any> = {}) {
   return {
     ok: false,
     code,
@@ -98,7 +97,7 @@ function invalid(tool, code, field, expected, got, allowed, message, extra = {})
 function unknownParameter(tool, unknown, schema, prefix) {
   const keys = legalKeys(schema)
   const fields = unknown.map(key => joinPath(prefix, key))
-  const replacements = {}
+  const replacements: Record<string, any> = {}
   for (const key of unknown) {
     const replacement = LEGACY_PARAMETER_HINTS[key]
     if (replacement && keys.includes(replacement)) replacements[key] = replacement
@@ -107,11 +106,11 @@ function unknownParameter(tool, unknown, schema, prefix) {
   let message = tool + ': unknown parameter' + (fields.length > 1 ? 's ' : ' ') + names
     + (keys.length ? '; allowed: ' + keys.join(', ') : '; this tool accepts no parameters')
   const hintParts = []
-  for (const [legacy, replacement] of Object.entries(replacements)) {
+  for (const [legacy, replacement] of Object.entries<any>(replacements)) {
     hintParts.push(JSON.stringify(legacy) + ' is a legacy parameter name; use ' + JSON.stringify(replacement))
   }
   if (hintParts.length) message += '. Hint: ' + hintParts.join('; ')
-  const firstReplacement = Object.values(replacements)[0]
+  const firstReplacement = Object.values<any>(replacements)[0]
   return invalid(tool, 'unknown_parameter', fields[0], 'a known parameter', 'unknown', keys, message, {
     fields,
     unknownFields: fields,
@@ -144,7 +143,7 @@ function validateObject(tool, schema, value, prefix) {
     const missing = schema.required.filter(key => !Object.hasOwn(value, key) || value[key] === undefined)
     if (missing.length) return missingRequired(tool, missing, schema, prefix)
   }
-  for (const [key, subschema] of Object.entries(properties)) {
+  for (const [key, subschema] of Object.entries<any>(properties)) {
     if (!Object.hasOwn(value, key) || value[key] === undefined) continue
     const error = validateValue(tool, subschema, value[key], joinPath(prefix, key))
     if (error) return error
@@ -246,7 +245,7 @@ export function validateToolInput(tool, schema, args) {
  * Record a rejected call without copying the input. Only tool/code/field
  * metadata is written to the router event stream.
  */
-export function recordInvalidToolInput({ sessionId, error, routerEvent, log } = {}) {
+export function recordInvalidToolInput({ sessionId, error, routerEvent, log }: Record<string, any> = {}) {
   if (!error || error.ok !== false || !error.code) return
   const fields = Array.isArray(error.fields) && error.fields.length ? error.fields : [error.field]
   const payload = { tool: error.tool, code: error.code, field: error.field, fields }

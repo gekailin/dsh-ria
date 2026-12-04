@@ -1,4 +1,3 @@
-// @ts-nocheck
 // Shared inbound media pruning & constants used by WeChat Web and Claw channels.
 import { readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -20,7 +19,7 @@ export function pruneInboundImages(dir, {
   maxFiles = DEFAULT_INBOUND_IMAGE_MAX_FILES,
   now = Date.now(),
   log = () => {},
-} = {}) {
+}: Record<string, any> = {}) {
   let entries
   try {
     entries = readdirSync(dir, { withFileTypes: true })

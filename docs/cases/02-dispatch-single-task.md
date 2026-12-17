@@ -6,7 +6,7 @@
 > - 「调研一下本地向量检索方案」（发现与已接管 `memory-manager` 领域相关 → 先问一句是否结合现状调研；无关联则直接落 `temp`）
 > - 「跑一下缓存命中率对比实验」（独立实验 → `temp` 临时隔离工作区，会话默认不归档以承接后续强相关任务）
 >
-> **状态**：已对齐定稿（待全部案例定稿后统一回写 [architecture.md](../architecture.md)）
+> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
 > **涉及要点**：统一双桶工单工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（含 `steer / update / cancel / reopen / mark_reviewed` 与自然语言 `chatContext`；原 `ria_chat_debug / ria_chat_grant` 合并为统一调试工具 `ria_chat_debug`）、`dependsOn / follows / Topic` 极简正交设计（`dependsOn` 100% 纯业务依赖、单字段 `follows + followAppliedAt`、极简 `Topic { topicId, title, createdAt, updatedAt }` 随 Phase A / `TurnVerdict` / Gate 顺带更新零额外 LLM 重算）、Gate+Phase A+resolveExecutor 全解析阶段对库零写入、纯函数 `resolveExecutor` 复用实现同步即时单零复杂度「不落脏单」、统一批量落库接口（`commitTicketBatch`）、Phase B 六级确定性优先选人漏斗（`idle/busy` 仅作多候选参考；并发写靠 `concurrentPeers` 提示词与明显撞车 `ask`，不做隐藏 `writeScope` 排队边）、Ticket 子系统极简 6 状态与 `pendingMessageIds` 单调匹配（同执行者排队利用 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`、单票在途不检人类 `idle`、审批留 `working`、双锁零 LLM 持锁、用户直发 `origin='observed'` 经 `observedPending` 槽轻量实时建单 + 事后归因兜底）、`temp` 会话默认不归档且可续接强相关任务、`TaskBrief` 无侵入组装、`TurnVerdict` 结算（去掉每轮 `executorTagPatch` 抖动）+ 末端待阅 + 通用 `autoArchive`。
 
 ---

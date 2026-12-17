@@ -2,7 +2,7 @@
 
 > **主案例原话**：「接管“ticket-system”、“memory-manager”工作区」
 > **复合命令扩展**：「接管 ticket-system 工作区和 sess_x 会话，关注 memory-manager 工作区和阿测会话，取关 sandbox-test」
-> **状态**：已按多轮讨论收口（待全部案例定稿后统一回写 [architecture.md](../architecture.md)）
+> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
 > **涉及要点**：Chat 正交复合工具（`ria_chat_query` vs `ria_chat_scope` + 自然语言 `chatContext`）、先扫描展开到具体 Session 再过 Gate 二元裁决（`approve(resolvedPlan) / reject`）、严格 `exact` cwd 匹配、Ticket 子系统保持纯通用与透明锁事务、Workspace 业务侧通过幂等 `syncWorkspaceProfile` 消除“工单已 `done` 但结论未写入工作区”的临界窗口、多工作区摸底并行 + 同工作区在跑直接 `steer` + 发简报即闭环。
 
 ---

@@ -7,7 +7,7 @@
 > - **失败老单换思路 Follow vs 原单 `reopen`**：「导出别折腾 Excel 了，改做 CSV 分片流式导出」 / 「依赖库我升级好了，把刚才失败的导出单重新跑一遍」
 > - **在跑老单中途弃做换方案**：「停掉阿程正在跑的鉴权单，改成无状态 JWT 鉴权」
 >
-> **状态**：草案（待对齐后统一回写 [architecture.md](../architecture.md)）
+> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
 > **涉及要点**：`blocked` 老单上「补充恢复原单（`actions.update`）」与「另开 Follow 新单（`create + followsHint`）」的清晰分界及 Gate 防误判、`failed` 软终态上「原单 `reopen`」与「开 Follow 新单（保留 `failed` 审计事实 + 关闭 `reopen`）」的精确语义、**执行期原子 Follow（先 `driver.dispatch` 投递成功 → 同事务置 `followAppliedAt = now` + 收口 `blocked → cancelled(superseded_by_follow)` + 上游自动已阅）**、建单期/排队期/投递失败期的「对老单零提前副作用」护栏、老单转 `cancelled` 后直接下游按 `dependsOn` 自动转 `blocked` 与双桶原子重挂对比、以及跨执行者接棒的现场上下文现采与残留代码提示。
 
 ---

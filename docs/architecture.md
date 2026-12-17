@@ -1,7 +1,8 @@
 # dsh-ria 架构设计：Chat / Supervisor / Executor
 
 > **基线**：对齐根目录 [DESIGN.md](../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）。
-> **全新重写**：不承载旧版数据迁移与历史兼容包袱（无 Advisor、无 Sage、无直管工作 Executor、无 `autoTags`、无 `ria.json`/`state.json` 镜像、无旧工具别名）。
+> **全新重写**：不承载旧版数据迁移与历史兼容包袱（无 Advisor、无 Sage、无直管工作 Executor、无 `autoTags`、无 `ria.json`/`state.json` 镜像、无旧工具别名、无 `dsh-mnemon` 外部依赖）。
+> **端到端场景规范**：已与 [案例 01–10](cases/README.md) 及 [Ticket × Executor 联动状态机规范](ticket-executor-state-machine.md) 全部对齐定稿。
 
 ---
 
@@ -17,25 +18,28 @@
 │  1. Chat 层  lib/chat/                                                  │
 │  · 全局唯一面对用户的常驻 DSH 会话（自然语言沟通、澄清、汇报、呈现待拍板项） │
 │  · RecentUserBuffer：内存中实时维护用户近期原话（仅冷启动/重启回填一次）    │
-│  · 所有写操作封装为标准化 Intent 提审；禁止直写 DB、禁止直连 Executor       │
+│  · 收敛为 6 个正交业务工具 + 1 个调试工具；所有写操作提交声明式 Intent，   │
+│    禁止直写 DB、禁止直连 Executor                                        │
 └─────────────────────────────────────┬───────────────────────────────────┘
-                                      │ Intent + 只读投影
+                                      │ 声明式 Intent（含可选 chatContext）+ 只读投影
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  2. Supervisor 层  lib/supervisor/                                      │
-│  ├─ judge/      纯裁决层（无状态、零副作用、纯单测可覆盖）                  │
-│  │   · Intent Gate（读 RecentUserBuffer 独立审核 Chat 提案）              │
-│  │   · Phase A：Workspace 裁决（existing / create / temp / ask_user）     │
-│  │   · Phase B：Executor 裁决（reuse / create_dsh / create_acp / ask）   │
-│  │   · Turn Verdict（回合结算 + 顺带动态维护 Executor tags & Topic desc） │
-│  │   · Approval Risk（轻量级 LLM 风险评估）                               │
-│  ├─ runtime/    确定性控制面与执行局                                       │
-│  │   · Ticket & Topic Thread 状态机、执行期原子 Follow 事务               │
-│  │   · 基于 dependsOn 的 Ticket 层排队与冲突感知调度                       │
-│  │   · TaskBrief 组装（含写入范围与并发提示）、加锁派发、回合结算           │
-│  │   · SQLite 记忆直写（即时偏好/分工规则）与自动已阅推进                  │
-│  └─ inspector/  Inspector 只读专用会话（唯一保留的内部专用会话与看门狗）    │
-│      · onboard（接管工作区/会话摸底）> verify（认知核查）> audit（定期反思）│
+│  ├─ judge/      纯裁决层（无状态、对库 0 写入、纯单测可覆盖）              │
+│  │   · Intent Gate（二元裁决 approve / reject，核验 RecentUserBuffer）   │
+│  │   · Phase A：Workspace 裁决 + 顺带 Topic 归属/标题 & 同仓写冲突识别    │
+│  │   · Phase B：纯函数 resolveExecutor（6 级确定性漏斗，同步/异步共用）   │
+│  │   · Turn Verdict：回合结算 + 顺带 Topic 标题更新 + 事后归因（选项 B）  │
+│  │   · Approval Risk：轻量级 LLM 风险评估（透传 AbortSignal，Fail-closed）│
+│  ├─ runtime/    确定性控制面与纯通用 Ticket 子系统                        │
+│  │   · 6 状态 Ticket 状态机 + 单向毫秒级双锁（0 LLM 持锁）                │
+│  │   · 统一批量事务 commitTicketBatch + 执行期原子 Follow（先投递后提交） │
+│  │   · SQLite 原生同 Executor FIFO 排队（与纯业务 dependsOn 彻底解耦）    │
+│  │   · 实时用户直发建单（observedPending 槽）+ 零定时器审批/问答状态机     │
+│  │   · Workspace 幂等 syncWorkspaceProfile 闭环 + 记忆直写与草稿审查     │
+│  └─ inspector/  一次性只读 Inspector 模板（由通用 Ticket 子系统承载）     │
+│      · onboard（跨工作区并行只读摸底）                                    │
+│      · audit（DSH 原生 scheduler 定期反思：唯一周期任务与看门狗）         │
 └─────────────────────────────────────┬───────────────────────────────────┘
                                       │ ExecutorDriver 统一抽象接口
                                       ▼
@@ -53,11 +57,11 @@
 | 目录 | 定位与职责 | 允许依赖 | 禁止依赖 |
 |---|---|---|---|
 | `lib/storage/` | 统一持久化抽象层（`RiaStorage` 同步事务接口、纯规则不变量、唯一 SQLite 实现 `state.sqlite`） | Node 标准库 | `chat` / `supervisor` / `executor` / DSH sessionController |
-| `lib/executor/` | `ExecutorDriver` 抽象、DSH/ACP transport、事件归一化、单调 seq 捕获、`LiveDecisionSlot` | `lib/storage/`（仅类型）、宿主 sessionController / ACP stdio | `lib/chat/`、`lib/supervisor/`、直接改写工单状态 |
-| `lib/supervisor/` | `judge/`、`runtime/`、`inspector/`、审批协调 | `lib/storage/`（`runtime` 读写、`judge` 只读）、`lib/executor/`（**仅通过抽象接口**） | `lib/chat/`、直接写 SQL、直接触碰 DSH `agent.inbox` 或 ACP 子进程 |
-| `lib/chat/` | Chat 会话装配、`RecentUserBuffer`、工具注册（Intent 入口）、对人通知渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
-| `lib/board/` | 看板投影、Thread 树构建、HTTP/SSE 接口与前端 UI | `lib/supervisor/`（读投影 + 动作入口）、`lib/storage/`（只读） | `lib/executor/` |
-| `lib/bootstrap.ts` | 极薄装配层：依赖注入、插件启停、宿主事件接线 | 装配上述模块 | 业务逻辑 |
+| `lib/executor/` | `ExecutorDriver` 抽象、DSH/ACP transport 封装、事件归一化、单调 seq 捕获、`LiveDecisionSlot` | `lib/storage/`（仅类型）、宿主 sessionController / ACP stdio | `lib/chat/`、`lib/supervisor/`、直接改写工单状态 |
+| `lib/supervisor/` | `judge/`、`runtime/`、`inspector/`、审批协调与工作区摸底同步 | `lib/storage/`（`runtime` 读写、`judge` 只读）、`lib/executor/`（**仅通过抽象接口**） | `lib/chat/`、直接写 SQL、直接触碰 DSH `agent.inbox` 或 ACP 子进程 |
+| `lib/chat/` | Chat 会话装配、`RecentUserBuffer`、6+1 工具注册、对人通知与待批渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
+| `lib/board/` | 看板投影、Thread 树构建、HTTP/SSE 接口与全 TypeScript 前端 UI | `lib/supervisor/`（读投影 + 动作入口）、`lib/storage/`（只读） | `lib/executor/` |
+| `lib/bootstrap.ts` | 极薄装配层：依赖注入、插件启停、宿主事件与 `scheduler` 接线 | 装配上述模块 | 业务逻辑 |
 
 ### 1.2 存储抽象层（`lib/storage/`）
 
@@ -65,35 +69,42 @@
 
 ```text
 lib/storage/
-├─ types.ts              # Ticket / Topic / Executor / Cognition / Grant 等领域类型
-├─ rules.ts              # 纯同步不变量（状态机转移、DAG 环检测、Thread 校验，无 IO）
-├─ storage.ts            # RiaStorage（可写）与 ReadonlyRiaStorage（只读）接口定义
+├─ types.ts              # Ticket / Topic / Workspace / Executor / Cognition / Control 等领域类型
+├─ rules.ts              # 纯同步不变量（6 状态机转移、DAG 检环、needsReview、reopen 护栏，无 IO）
+├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch）与 ReadonlyRiaStorage（只读）
 └─ sqlite/               # 唯一实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
-   ├─ db.ts              # 连接管理、洁净建表 schema、同步 transaction()
-   ├─ ticket-repo.ts     # 工单、历史、依赖/Follow、执行期 Follow 原子事务
-   ├─ topic-repo.ts      # Topic、desc、Thread 树与末端叶节点投影
-   ├─ executor-repo.ts   # Executor 描述符、tags/pinnedTags、lastObservedSeq
-   ├─ cognition-repo.ts  # cognition_entries 与 cognition_projects
-   ├─ control-repo.ts    # settings、grants、chatSessionId、inspectorSessionId
+   ├─ db.ts              # 连接管理、洁净建表 schema、严格同步 transaction()
+   ├─ ticket-repo.ts     # 工单、attempts[]、纯业务 dependsOn、follows+followAppliedAt、执行期 Follow 事务
+   ├─ topic-repo.ts      # 极简 Topic { topicId, title, createdAt, updatedAt } 与 Thread 投影
+   ├─ workspace-repo.ts  # workspaces（exact canonicalCwd、profileStatus、activeProfileTicketId、overview）
+   ├─ executor-repo.ts   # executors（mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
+   ├─ cognition-repo.ts  # 单表 cognition_entries（pending_review / active / retired + structuredRule）
+   ├─ control-repo.ts    # settings、chatSessionId、continued 问答索引等控制状态
    └─ logs.ts            # 只追加日切日志（supervisor-events / audit.jsonl，与事务库分离）
 ```
 
 **关键约束**：
-- **同步事务**：`RiaStorage.transaction(fn)` 严格同步（拒绝 `AsyncFunction`），保证跨表复合操作（如执行期 Follow = 结老单 + 绑新单 + 标已阅 + 更新执行者绑定）天然原子、无 `await` 竞态；
+- **严格同步事务**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`，保证跨表复合操作（如 `commitTicketBatch`、执行期原子 Follow、`dispatch → observe` 降级解绑、记忆替换）天然原子、无 `await` 竞态；
+- **Resolve 零副作用 + 统一 Batch 落库**：预解析 → Gate & Phase A → 同步单 `resolveExecutor` 全程只读、**对库 0 写入、对硬盘 0 副作用**；通过后统一经 `storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })` 单事务落库；
 - **编译期读写隔离**：`Supervisor.runtime` 持有 `RiaStorage`；`Supervisor.judge`、`Chat`、`Board` 仅注入 `ReadonlyRiaStorage`。
 
 ---
 
 ## 2. Executor 抽象层与无遗漏事件捕获（`lib/executor/`）
 
-### 2.1 全无侵入、严格 `exact` 匹配、DSH 与 ACP 完全对称
+### 2.1 全无侵入、严格 `exact` 匹配、三态能力矩阵与 DSH/ACP 对称
 
-所有工作执行体均为无侵入标准会话，以统一描述符建模：
+所有工作执行体均为无侵入标准会话，统一以 `canonicalCwd(p)`（`realpathSync` 优先，目录未建时回退 `path.resolve` 并去尾斜杠）做**严格等值匹配** `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)`，绝不做子目录模糊吞并。
 
-- **`driver`**：`'dsh'` | `'acp'`
-- **`mode`**：`'dispatch'`（接管：可派活 + 观测汇报）| `'observe'`（关注：仅旁听汇报，支持显式原文 `forward`）
-- **`lifecycle`**：`'persistent'`（常驻复用）| `'ephemeral'`（一次性任务会话，如按规则做完 code review 后自动归档）
-- **`cwd` 匹配铁律**：统一经 `canonicalCwd(p)`（`realpathSync` 优先，目录未建时回退 `path.resolve` 并去尾斜杠）做**严格等值匹配** `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)`，不提供子目录模糊匹配。
+| 能力维度 | `mode = 'dispatch'`（接管） | `mode = 'observe'`（仅关注） | 未纳管 / 已取关 |
+|---|---|---|---|
+| **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
+| **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ❌ Gate `reject(need_user_confirm)` 问是否升级 | ❌ Gate `reject(need_user_confirm)` 问是否接管 |
+| **原文直转**（`ria_chat_forward`） | ✅ 允许（`queue` 模式） | ✅ 允许（不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后转发（不触发摸底） |
+| **原生直发建单与回传** | ✅ `observedPending` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致** | ❌ 零监听、零建单 |
+| **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批（Chat 主动询问，经用户明确同意置 `observeAutoApprove=true` 或全局规则后可低风险代批）+ 多端竞速 | ❌ waterfall 首行 O(1) 直接 `return next()`，零干扰 |
+| **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；`forward` 顺手轻量 `observe` 不触发） | ❌ 不摸底 |
+| **退出 / 取关行为** | 降级 `dispatch→observe`：在跑单善始善终，`open` 排队单解绑转 `blocked(executor_mode_changed)` | `unfollow`：标准 DSH 会话**绝不归档/修改/中止**（ACP 释放子进程）；挂起 `LiveDecisionSlot` 撤 Ria 卡片静默交还原生 UI（绝不误拒）；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | — |
 
 ### 2.2 核心接口契约
 
@@ -101,9 +112,9 @@ lib/storage/
 export type ExecutorDriverKind = 'dsh' | 'acp'
 
 export interface ExecutorCapabilities {
-  midTurnSteer: boolean          // DSH: true, ACP v1: false
-  rawForward: boolean            // DSH: true, ACP: false
-  hostSandboxGrant: boolean      // DSH: true, ACP: false
+  midTurnSteer: boolean          // DSH: true, ACP v1: false（传输差异在 Driver 内部封装）
+  rawForward: boolean            // DSH: true, ACP v1: false
+  hostSandboxGrant: boolean      // DSH: true, ACP v1: false
   canArchive: boolean            // DSH: true, ACP: close/dispose
   supportsImages: boolean
 }
@@ -114,43 +125,60 @@ export interface ExecutorDescriptor {
   title: string
   cwd: string                    // canonicalCwd，严格 exact 匹配
   mode: 'dispatch' | 'observe'
+  observeAutoApprove: boolean    // 仅 mode='observe' 生效，默认 false，经用户同意后置 true
   lifecycle: 'persistent' | 'ephemeral'
   createdBy: 'user' | 'ria'
-  tags: string[]                 // Supervisor 动态维护
-  pinnedTags: string[]           // 用户显式锁定，Supervisor 不得覆盖
+  tags: string[]                 // 由 Inspector 摸底初始化，不在每轮 TurnVerdict 抖动修改
+  pinnedTags: string[]           // 用户锁定，任何自动流程禁止覆盖
   roleNote: string
+  profiledAt: number | null
+  lastObservedSeq: number
   model?: { provider?: string; model?: string; reasoningEffort?: string }
   capabilities: ExecutorCapabilities
 }
 
 export interface TaskBrief {
   ticketId: string
+  dispatchMessageId: string      // 嵌入元数据，极端重启可无损认领
   goal: string
   acceptance?: string
   cwd: string
   accessMode: 'read' | 'write'
-  writeScope?: string[]          // 写入任务的大致写入范围（目录/模块/文件模式）
-  concurrentPeers?: Array<{      // 同工作区正在并行的其他工单提示
+  sharedWorkspaceSafety?: boolean // 多会话共享仓库的 write 单默认注入 Git 安全礼仪
+  concurrentPeers?: Array<{       // 同 exact cwd 当前其他活跃工单快照
     ticketId: string
-    summary: string
-    writeScope?: string[]
+    executorTitle: string
+    accessMode: 'read' | 'write'
+    goal: string
   }>
-  cognitionDigest?: string
-  experience?: Array<{ id: string; body: string }>
-  followsContext?: Array<{ ticketId: string; status: string; goal: string; summary: string }>
+  cognitionDigest?: string        // 仅注入目标项目 status='active' 的 overview + 强相关 fact
+  experience?: Array<{ id: string; body: string }> // 仅注入已审查转 status='active' 的 experience
+  followsContext?: Array<{        // 锁外现采；跨执行者接棒自动附最多 3 跳祖先简摘 + 异常残留 git 检查提示
+    ticketId: string
+    status: string
+    goal: string
+    executorTitle?: string
+    summary: string
+    transcriptTail?: string
+    ancestors?: Array<{ ticketId: string; goal: string; summary: string }>
+    checkResidualChanges?: boolean
+  }>
   attachments?: Array<{ path: string; mime: string; name?: string }>
   notes?: string
 }
 
 export type ExecutorEvent =
-  | { seq: number; type: 'turn_start'; executorId: string; turn?: number; at: number }
+  | { seq: number; type: 'message_claimed'; executorId: string; messageId: string; at: number }
+  | { seq: number; type: 'user_message'; executorId: string; messageId?: string; text: string; isRiaDispatch: boolean; isRiaForward: boolean; sourceKind?: string; at: number }
+  | { seq: number; type: 'inbox_discarded'; executorId: string; messageId: string; reason?: string; at: number }
+  | { seq: number; type: 'turn_start'; executorId: string; at: number }
   | { seq: number; type: 'assistant_delta'; executorId: string; text: string; at: number }
   | { seq: number; type: 'tool_activity'; executorId: string; callId: string; name: string; status: string; diff?: { path: string; oldText?: string; newText: string }; at: number }
   | { seq: number; type: 'approval_request'; executorId: string; requestId: string; toolName: string; detail: unknown; options?: Array<{ id: string; kind: string; label: string }>; at: number }
   | { seq: number; type: 'approval_settled'; executorId: string; requestId: string; outcome: 'allowed' | 'rejected' | 'cancelled'; at: number }
-  | { seq: number; type: 'user_question'; executorId: string; requestId: string; question: string; options?: string[]; timed?: boolean; callId?: string; at: number }
-  | { seq: number; type: 'user_question_settled'; executorId: string; requestId: string; outcome: 'answered' | 'continued' | 'cancelled'; at: number }
-  | { seq: number; type: 'turn_end'; executorId: string; turn?: number; stopReason: 'completed' | 'aborted' | 'error' | 'max_tokens' | 'refusal'; finalText: string; error?: string; at: number }
+  | { seq: number; type: 'user_question'; executorId: string; requestId: string; question: string; options?: string[]; kind?: 'question' | 'approval' | 'plan_review'; timed?: boolean; callId?: string; at: number }
+  | { seq: number; type: 'user_question_settled'; executorId: string; requestId: string; outcome: 'answered' | 'continued' | 'cancelled'; callId?: string; at: number }
+  | { seq: number; type: 'turn_end'; executorId: string; stopReason: 'completed' | 'aborted' | 'error' | 'max_tokens' | 'refusal'; finalText: string; error?: string; at: number }
   | { seq: number; type: 'status_anomaly'; executorId: string; reportedStatus: 'idle' | 'error' | 'archived' | 'unreachable'; at: number }
   | { seq: number; type: 'closed'; executorId: string; reason: string; at: number }
 
@@ -159,27 +187,28 @@ export interface ExecutorDriver {
   readonly capabilities: ExecutorCapabilities
 
   listManaged(): Promise<ExecutorDescriptor[]>
-  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number; turn?: number }>
+  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number }>
 
   create(spec: {
     cwd: string
     title?: string
     preset?: string
+    inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: { provider?: string; model?: string; reasoningEffort?: string }
     lifecycle: 'persistent' | 'ephemeral'
     tags?: string[]
     roleNote?: string
   }): Promise<ExecutorDescriptor>
 
-  dispatch(executorId: string, brief: TaskBrief): Promise<{ requestId: string; baseSeq: number; turn?: number }>
-  steer(executorId: string, message: string, meta?: { ticketId?: string }): Promise<{ delivered: boolean; mode: 'immediate' | 'queued' }>
-  forward(executorId: string, rawContent: string): Promise<{ requestId: string }>
-  cancel(executorId: string): Promise<void>
+  dispatch(executorId: string, brief: TaskBrief): Promise<{ messageId: string; baseSeq: number }>
+  steer(executorId: string, message: string, meta: { ticketId: string; messageId: string }): Promise<{ delivered: boolean }>
+  forward(executorId: string, rawContent: string, opts?: { attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
+  cancel(executorId: string, opts?: { removeMessageIds?: string[] }): Promise<{ hardAborted: boolean; removedMessageIds: string[] }>
   archive(executorId: string): Promise<void>
 
-  respondApproval(executorId: string, requestId: string, decision: 'allow_once' | 'reject'): Promise<void>
-  respondQuestion(executorId: string, requestId: string, answers: unknown): Promise<void>
-  readTranscript(executorId: string, opts?: { turn?: number; maxChars?: number }): Promise<{ text: string; turn?: number; at?: number } | null>
+  respondApproval(executorId: string, requestId: string, decision: 'allow_once' | 'reject', note?: string): Promise<void>
+  respondQuestion(executorId: string, requestId: string, answers: unknown, opts?: { continuedCallId?: string }): Promise<void>
+  readTranscript(executorId: string, opts?: { maxChars?: number }): Promise<{ text: string; at?: number } | null>
   replaySince(executorId: string, afterSeq: number): Promise<ExecutorEvent[]>
   subscribe(listener: (event: ExecutorEvent) => void): () => void
 }
@@ -187,273 +216,261 @@ export interface ExecutorDriver {
 
 ### 2.3 无遗漏事件捕获机制（零定时器、五道事件驱动闭环）
 
-为保证工单端对 Executor 的卡住、失败、询问、归档、重启绝不失联，在 Driver 与 Supervisor 交界处建立 5 道闭环：
-
-1. **先绑单、记 `baseSeq`，再投递（消除早到事件竞态）**
-   - 在 `withExecutorLock(executorId)` 内，先记录 `attempt = { requestId, baseSeq, startedAt }` 并切工单为 `working`，再调用 `driver.dispatch()`；
-   - 若 `driver.dispatch()` 抛错或被拒绝，立刻同步结算为派发失败并释放执行者，绝不留下幽灵 `working` 单。
-2. **每执行体单调 `seq` + 严格 FIFO 串行消费（防乱序与吞事件）**
-   - DSH 事件复用持久化日志单调递增 `seq`；ACP 使用会话内单调计数；
-   - Supervisor 按 `executorId` 串行消费事件队列，每处理一条持久化推进 `lastObservedSeq`，杜绝 `turn_start / approval_request / turn_end` 并发交错导致的状态覆盖。
-3. **全信道订阅 + `try/finally` 必出回执（防审批/提问/静默退出失联）**
-   - **`DshSessionDriver` 订阅全部 4 路信号**：
-     - `session/event`：`turn/start`、`turn/end`、`assistant/message`、`tool/*`、`approval/asked`、`approval/decided`、`session/ended`、`session/disposed`、`session/end-seed`；
-     - `approval/request` waterfall（`prepend: true`）：统一经 `LiveDecisionSlot` 桥接，`try/finally` 保证无论谁先结案或取消都必发 `approval_settled`；
-     - `user-questions/request` waterfall（`prepend: true`）：同理经 `LiveDecisionSlot` 桥接并兼容 `wait.timed = true` 前台超时转 `continued`；
-     - `workspace/session-archived` + **`agent/status` 变更**：当宿主将活跃执行者切回 `idle` / `error` / `archived`，而工单仍为 `working` 且无挂起审批/提问时，发出 `status_anomaly` 触发 Supervisor 立即执行一次**事件驱动的 `replaySince(lastObservedSeq)` 回补**：日志里有漏掉的 `turn/end` 就补结算；确实异常掉回 `idle` 且无结束事件则立刻转 `blocked(environment)` 并通知 Chat。
-   - **`AcpDriver`**：硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 的 resolve/reject 以及子进程 `exit / error / stdout close`；进程一旦异常退出立即发出 `closed` 结算工单。
-4. **启动期按 `seq` 增量回放对账（`reconcileOnBoot`，抗 `dsh web` 重启）**
-   - 插件启动时对所有仍处于 `working` 或 `blocked(approval)` 的工单执行一次性确定性对账（非定时轮询）：
-     - 调用 `driver.probe(executorId)` + `driver.replaySince(executorId, lastObservedSeq)`；
-     - 若重启前日志里已落 `turn/end` → 直接按真实 `turn/end` 补结算；
-     - 若确实中途崩断、会话消失/已归档、或挂起审批已随进程失效 → 清理死审批、释放执行者、明确置 `blocked(environment, reason='restart_interrupted')` 并通知 Chat。
-5. **结算层 Fail-closed（防 LLM Verdict 故障导致工单卡死）**
-   - `turn_end` 触发 `TurnVerdict` 若失败或中断，绝不让工单滞留在 `working`，确定性降级为 `blocked(waitingOn='user', reason='verdict_unavailable')` 并附上 Executor 末轮原文，第一时间暴露给用户。
+1. **双锁护航 + 先投递成功再同事务落 `dispatched`（消除早到事件竞态与投递失败污染）**：
+   - 在 `withTicketLock(T) → withExecutorLock(E)`（0 LLM 毫秒级快锁）内，先调用 `driver.dispatch(E, brief)` 确认入队成功，再于同一同步 `RiaStorage.transaction()` 内提交 `dispatched` + `pendingMessageIds = [M_d]` + 执行期原子 Follow（`followAppliedAt = now`）；
+   - 因为整个过程持有 `executorLock(E)`，`onExecutorEvent` 必须在事务提交、释放双锁后才能消费紧随其后的 `claimed(M_d)`；若 `driver.dispatch` 抛错则直接 `open → failed`（或瞬态重试 ≤1 次），对上游零污染。
+2. **每执行体单调 `seq` + 极简 `pendingMessageIds` 匹配（驱动层封装传输差异，不依赖 `turn` 编号）**：
+   - DSH 事件复用持久化日志单调递增 `seq`；ACP 使用会话内单调计数；Supervisor 按 `executorId` 串行消费并持久化推进 `lastObservedSeq`；
+   - Ticket 核心只维护 `dispatchMessageId` 与 `pendingMessageIds: string[]`（`DshSessionDriver` 内部封装 `dispatched` 期 `steer` 排队发送，`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑）；`turn_end` 到达时若 `pendingMessageIds` 非空（且非 `aborted`）则暂缓结算保持 `working` 直至清空；DSH 与 ACP 100% 对称。
+3. **全信道订阅 + `try/finally` 必出回执**：
+   - **`DshSessionDriver` 订阅 4 路信号**：`session/event`（含 `agent/inbox/claimed`、`user/message`、`turn/*`、`approval/*`、`session/ended|disposed`）、`approval/request` waterfall（`prepend: true`）、`user-questions/request` waterfall（`prepend: true`，支持 `wait.timed = true` 转 `continued`）、以及 `workspace/session-archived` + `agent/status` 异常回落（触发事件驱动 `replaySince(lastObservedSeq)` 回补）；
+   - **`AcpDriver`**：硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与子进程 `exit / error / stdout close`。
+4. **启动期一次性对账（`reconcileOnBoot`，非定时轮询）**：
+   - 扫描全部 `dispatched / working` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单、核对仍在队的 `dispatched`、明确标 `blocked(environment)` 暴露真中断或重启丢失的审批、补齐重启漏跑的 `autoArchive`）；
+   - 同步扫描全部 `open` 工单：补唤醒依赖已全 `done` 的就绪单、补阻塞含 `failed / cancelled` 直接依赖的 `open` 单；
+   - 调 `syncWorkspaceProfile` 补写已 `done` 但未落盘的工作区摸底结论；跨重启存活的 `continued` 问答仍经 `ctx.userQuestions.answer` 承接。
+5. **结算层 Fail-closed**：
+   - `TurnVerdict` 失败/超时/JSON 损坏时，绝不滞留 `working`，确定性落 `blocked(waitingOn='user', reason='verdict_unavailable')` 并附末轮原文。
 
 ---
 
-## 3. Chat 层与用户近期原话缓存（`lib/chat/`）
+## 3. Chat 层、原话缓存与收敛工具面（`lib/chat/`）
 
 ### 3.1 `RecentUserBuffer`（内存热更新，仅重启冷启动回填一次）
 
-由 `lib/chat/` 维护 `RecentUserBuffer`，供 `Supervisor.judge` 只读采样：
+- **数据结构**：固定上限环形缓冲（默认最近 **10 条**真实人类用户消息，总字符上限 **12,000**），每条 `{ seq, turn, at, channel: 'web' | 'wechat' | 'qq' | 'board', text, attachments }`，并记录当前 `activeTurn` 与 `isHumanTurn: boolean`（用于硬规则识别系统通知自发回合）。
+- **运行期内存自动更新（0 次日志读）**：实时订阅 Chat 会话 `session/event`，仅采集人类 `user/message`（过滤系统/宿主通知注入），不受 Chat context compaction 影响；仅在重启冷启动首调时通过单例 `hydrationPromise` 从尾部回填一次并按 `seq` 去重。
 
-- **数据结构**：固定上限的环形缓冲（默认保留最近 **10 条**真实用户消息，总字符上限 **12,000**），每条结构：
-  `{ seq, turn, at, channel: 'web' | 'wechat' | 'qq' | 'board', text, attachments: [{ path, mime, name }] }`，并记录当前 `activeTurn`。
-- **运行期内存自动更新（0 次日志读）**：
-  - 订阅 Chat 会话的 `session/event`，仅捕获真实人类发送的 `user/message`（过滤系统/宿主通知注入），按 `seq` 实时追加进内存缓冲；
-  - 即使 Chat 会话发生 context compaction，内存缓冲仍保留完整近期原话；
-  - 仅在 Chat `sessionId` 重建时重置缓冲。
-- **仅重启丢失后回填一次**：
-  - 维护 `hydrated: boolean` 与单例 `hydrationPromise`；
-  - 进程启动后（或首次提审触发时）若 `!hydrated`，调用一次 `sessionController.events()` 从尾部回填最近 10 条用户消息，按 `seq` 与启动期间实时捕获的消息去重合并，置 `hydrated = true`；此后正常运行时不再读日志。
+### 3.2 收敛后的 Chat 工具面（6 核心正交工具 + 1 调试工具）
 
-### 3.2 Chat 工具面（提案 + 只读）
+所有工具参数均为**声明式 Hint**（用户已直呼名称时 Chat 直接提审，**不无谓预调** `ria_chat_query`），并统一支持可选自然语言 **`chatContext?: string`**（≤300 字，传达近期对话约定、别名、目录/归档意向或显式主题命名，由 Gate 结合 `RecentUserBuffer` 独立核实）：
 
-Chat 不直接操作状态机、数据库或会话注入，所有写操作收敛为标准化 Intent 提案：
-- `ria_chat_request` → `Intent(create_ticket)`
-- `ria_chat_forward` → `Intent(forward_message)`
-- `ria_chat_steer` → `Intent(steer_ticket)`
-- `ria_chat_ticket_action` → `Intent(start | cancel | reopen | close)`
-- `ria_chat_memory` → `Intent(memory_upsert | memory_retire)`
-- `ria_chat_session` → `Intent(takeover_workspace | takeover_sessions | observe_sessions | unfollow | config_session)`
-- `ria_chat_approval_decide` / `ria_chat_answer` / `ria_chat_grant` → 对应审批、问答与授权 Intent（经 Gate 校验用户原话授权）
-- 只读查询：`ria_chat_status`、`ria_chat_cognition_search`、`ria_chat_read`、`ria_chat_session_list`、`ria_chat_inspector_status`。
+| 工具 | 职责 | 签名摘要 |
+|---|---|---|
+| **`ria_chat_query`** | Ria 领域多视角只读查询（不过 Gate） | `({ queries: Array<{ view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition', filter?, limit? }> })`<br>*注：宿主原文读取（`transcript`）与模型目录（`models`）属宿主运行时只读能力，不混入本工具，按需放在独立只读工具中* |
+| **`ria_chat_scope`** | 声明式纳管变更（接管 / 仅关注 / 取关 / 关注代批开关） | `({ ops: Array<{ action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve', targetType: 'workspaces' \| 'sessions', targets: string[], enabled?: boolean }>, chatContext? })` |
+| **`ria_chat_tickets`** | **双桶工单统一入口**（建单/多单 DAG + 既有单变更 + 暂停/范围急停） | `({ create?: [{ tempId?, goal, acceptance?, workspaceHint?, executorHint?, dependsHint?, followsHint?, attachments? }], actions?: [{ action: 'update' \| 'steer' \| 'pause' \| 'cancel' \| 'reopen' \| 'mark_reviewed', ticketId?, stopScope?: { kind: 'all' \| 'workspace' \| 'executor', targetHint?, includeQueued? }, message?, reason?, patch? }], chatContext? })` |
+| **`ria_chat_forward`** | 严守逐字忠实的原文直接转发 | `({ target, content, attachments?, chatContext? })` |
+| **`ria_chat_respond`** | 合并远程工具审批 + 提问/续答作答 | `({ responses: [{ targetHint?, kind?, decision?: 'allow_once' \| 'reject', answers?, note? }], chatContext? })` |
+| **`ria_chat_memory`** | 长期记忆与规则直写 + 反思草稿审查 | `({ ops: [{ action: 'upsert' \| 'approve_draft' \| 'retire', ... }], chatContext? })` |
+| **`ria_chat_debug`** | 合并调试与应急授权（原 `debug + grant`） | 仅限用户显式触发的模型/权限/归档/压缩等操作，受插件设置开关 + 显式确认 + `audit.jsonl` 三重门禁保护 |
 
 ---
 
 ## 4. Supervisor 控制面设计（`lib/supervisor/`）
 
-Supervisor 拆分为 **`judge/`（纯裁决，零副作用）**、**`runtime/`（确定性状态机与执行）**、**`inspector/`（只读专用会话）** 三部分。
+Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**`runtime/`（确定性状态机、双锁与纯通用 Ticket 子系统）**、**`inspector/`（一次性只读 Inspector 模板）**。
 
-### 4.1 审核 Gate（`Supervisor.judge.gateIntent`）
+### 4.1 先展开再审核 + 统一二元 Gate（`approve / reject`）
 
-- **独立取证**：直接读取 `RecentUserBuffer.snapshot()` + 活跃 Topic / 近期工单摘要 + 命中的长期记忆 + 运行时开关（如 `contextAssist`）。
-- **两级审核**：
-  1. **硬规则层（零延迟）**：开关拦截（如 `contextAssist=false` 时拒绝辅助 steer 或借 `forward` 夹带背景信息）、参数校验、目标存活检查、看板明确按钮直达快通道；
-  2. **无会话 LLM 裁决**（跟随 Chat 模型）：对照用户原话核验 Chat 操作是否合理（真派活还是口头问答？`forward` 是否确为用户要求的原文直转？目标/验收/延迟条件/写范围是否忠实原话？是否关联已有 Topic 或替代卡住老单？记忆写入是否重复/冲突？审批/授权是否确经用户明示？）。
-- **四种返回**：`approve` | `transform`（修正参数/补全关系）| `reject`（退回 Chat 重做）| `ask_user`（附 `{ question, options[] }` 退回 Chat 由用户拍板）。
+- **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 scope 长期记忆 + 运行时开关（如 `contextAssist`）。
+- **审核前完整展开（对库 0 写入）**：
+  - `ria_chat_scope`：先完成工作区解析、严格 `exact` cwd 会话扫描与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审，Runtime 照单落地不再二次扫描；
+  - `ria_chat_tickets`：先完成声明式 Hint 解析、联合 DAG 检环、`workspace` 判定、下游 `executorHint` 静态合法性校验、以及首层同步即时单的 `resolveExecutor` 纯函数预判；
+    - **跨工作区 DAG 合法性**：允许 `dependsOn / follows` 跨越不同的 `canonicalCwd`（如后端仓加接口 → 前端仓接按钮），静态预检不误拦跨仓依赖；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact canonicalCwd`，跨仓 `followsContext` 自动传递上游交付摘要；
+    - **急停快速放行**：用户原话明确指定范围或全停时直接 `approve` 立刻刹车（不二次确认耽误止损），仅原话模糊才 `reject(need_user_confirm)`；
+  - **看板交互不做免 LLM Gate 快通道**：看板上的「说」与工单交互消息仅附带所在 Topic / Ticket 的位置提示（如 `[来自看板: Topic TP-02 / T-201]`），统一发往 Chat 走标准流程（防止用户点错入口误绑目标，且 Chat 始终知情；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 `LiveDecisionSlot` 竞速槽）；
+  - `ria_chat_forward`：Level 1 硬规则直接拦截系统通知回合、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；
+  - `ria_chat_memory`：预检模型/驱动授权可用性 + 同 `scope` 全量 `active` 条目防重与冲突检测；
+  - `ria_chat_respond`：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批。
+- **统一二元返回**：
+  - **`approve(resolvedPlan)`**：一切明确，Runtime 单事务落地；
+  - **`reject({ ok: false, code, reason, question?, options?, candidates? })`**：零落盘、零脏目录：
+    - `code: 'invalid_intent'`：Chat 调错（误把问答当派活、把补充回答误开 Follow、篡改原文、非法环等）→ Chat 当轮修正重调或直接回复；
+    - `code: 'need_user_confirm'`：用户原话存疑、新项目目录未约定、通用调研与已有项目领域相关、指定 `observe`/未纳管会话、取关在跑单、同仓明显写撞车、或同步单 Phase B 选人分歧 → **禁止 Chat 猜测重调**，原样呈现选项交由用户拍板。
 
-### 4.2 两阶段派活路由（Phase A 建单期 → Phase B 执行期）
+### 4.2 两阶段派活路由（Phase A 建单期 → 纯函数 Phase B 执行期）
 
 ```text
-[Chat 提交 create_ticket Intent]
+[Chat 提交 ria_chat_tickets({ create?, actions?, chatContext? })]
         │
         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│  建单期：Gate 审核 + Phase A（判定 Workspace & 写入范围）      │
-│  （共享同一份上下文，合并为 1 次结构化 LLM 裁决）              │
-│  Workspace 四选一：                                          │
-│   1. existing(projectId, cwd)  命中已有工作区                │
-│   2. create(name, path)        新建正式工作区                │
-│   3. temp(scratchDir)          临时隔离工作区（调研/实验）    │
-│   4. ask_user(candidates, q)   打回用户拍板，不落脏工单       │
-│  同步产出：accessMode ('read'|'write')、粗粒度 writeScope[]、 │
-│           topic 归属意向、plannedFollows / supersedeTarget   │
+│  Resolve 阶段（严格只读，对数据库 0 写入、对硬盘 0 副作用）    │
+│  1. 确定性预解析：Hint 匹配、DAG 检环、下游 executorHint 静态检 │
+│  2. Gate & Phase A（合并 1 次无会话结构化 LLM）：             │
+│     · Workspace 四选一：                                     │
+│       - existing(projectId, cwd)                             │
+│       - create(name, path)  默认先确认目录，有约定直建空目录ready │
+│       - temp(scratchDir)    <riaRoot>/scratch/… 默认不归档   │
+│       - need_user_confirm   含「通用调研与已有项目领域相关」  │
+│     · 产出：accessMode('read'|'write')、acceptance、         │
+│             autoArchive('none'|'on_done'|'on_terminal')、    │
+│             follows[]（语义上游）、Topic 归属 + 可选 topicTitle、│
+│             同仓并发写明显撞车识别 concurrentWriteConflict    │
+│  3. 同步即时单（无 dependsOn）：当场调纯函数 resolveExecutor() │
+│     → 遇 ask 直接整批 reject(need_user_confirm)，零脏单！     │
 └──────────────────────────┬──────────────────────────────────┘
-                           │ Workspace 锁定，落库为 open
+                           │ Gate 返回 approve(resolvedBatchPlan)
                            ▼
-        [若存在显式 dependsOn 或需等用户放行 (waitingOn='user')]
-         → 停在 open，不触发 Follow，不占 Executor
+      [storage.commitTicketBatch() 单事务同步落库 Topics/Tickets/Actions]
                            │
-                           ▼ (依赖满足 / 用户放行，准备实际执行)
-┌─────────────────────────────────────────────────────────────┐
-│  执行期步骤 1：Phase B（判定 Executor + Ticket 层排队决策）    │
-│  输入：已锁定 exact cwd + writeScope + 长期分工/模型规则      │
-│        + 同 cwd 全部接管 Executor 实时状态（含当前在跑工单）  │
-│  输出：                                                      │
-│   1. dispatch_now(executorId)        复用空闲匹配会话立即派发 │
-│   2. create_dsh(spec)                新建标准 DSH 会话立即派发│
-│   3. create_acp(spec)                新建/绑定 ACP 会话派发  │
-│   4. queue_on_ticket(tailTicketId, executorId)               │
-│      → 目标执行者忙 / 写范围高度撞车：追加 dependsOn 排队      │
-│   5. ask_user(candidates, q)         存在分歧→打回用户决策    │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ 确认可立即派发（非排队、非 ask_user）
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│  执行期步骤 2：原子 Follow 结算（仅在真正开跑这一刻触发）       │
-│   · 绑定 parentTicketId & follows                           │
-│   · 若为新命令替代卡住/失败老单 → 原子结老单并清审批           │
-│   · 现采前置单截至此刻的最新结论/卡点/Executor 回复           │
-│   · 将同 Thread 被接棒的过程节点自动标为已阅                  │
-└──────────────────────────┬──────────────────────────────────┘
-                           ▼
-┌─────────────────────────────────────────────────────────────┐
-│  执行期步骤 3：组装 TaskBrief → 加锁复核 → Driver.dispatch    │
-│   · 含 goal、acceptance、认知/经验、followsContext、附件      │
-│   · 若为 write 任务：注入 writeScope 与同工作区并行并发提示    │
-└─────────────────────────────────────────────────────────────┘
+         ┌─────────────────┴─────────────────┐
+         ▼ (有未完业务 dependsOn)            ▼ (无阻塞依赖，立即派发)
+    稳态留在 open                  [执行期：resolveExecutor → 双锁派发]
+  (上游全 done 自动唤醒；           · 同步单沿用预判；异步唤醒单调同一纯函数
+   直接上游 failed/cancelled        resolveExecutor()（异步遇 ask 切 blocked）
+   自动转 blocked(user))           · 锁外现采 followsContext + concurrentPeers
+                                   · withTicketLock → withExecutorLock（0 LLM）：
+                                       - 若 E 有活跃 Ria 单 → 记 executorId=E
+                                         稳态留 open（SQLite 按 createdAt FIFO 排队）
+                                       - 否则不检人类 idle，先 driver.dispatch 成功
+                                         再同事务置 dispatched + followAppliedAt=now
 ```
 
-### 4.3 同 Executor 排队：统一收口到 Ticket 层 `dependsOn`
+**Phase B 确定性优先 6 级选人漏斗（`judge.resolveExecutor` 纯函数）**：
 
-不维护独立内存排队队列，也不用底层会话 `prompt(mode='queue')`，全部复用工单层的 `dependsOn` 触发：
+| 优先级 | 命中条件 | 决策 | 是否调 LLM |
+|---|---|---|---|
+| **P1** | 用户原话、`chatContext` 核实要求或长期记忆 `structuredRule` 明确要求「新建执行者」（可带模型 / ACP / `autoArchive`） | `create_dsh(spec)` 或 `create_acp(spec)` | **否（0 次）** |
+| **P2** | 用户显式指定执行者（且 `exact cwd` 匹配、`mode='dispatch'`） | `dispatch(E)`（即便 `E` 正忙也不变；`observe`/未纳管→`need_user_confirm`） | **否（0 次）** |
+| **P3** | 唯一命中某执行者长期分工规则（`executor:<id>` / `structuredRule`）且无冲突 | `dispatch(E)` | **否（0 次）** |
+| **P4** | 该 `exact cwd` 可派活候选池为空（0 个，如 `create` / 新建 `temp` / 空工作区） | `create_dsh(lifecycle='persistent', autoArchive='none')`（有归档约定除外） | **否（0 次）** |
+| **P5** | 候选池仅 1 个执行者 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突 | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
+| **P6** | 候选池 ≥ 2（或唯一候选存在定位冲突） | 调 **1 次无会话 Phase B LLM**（参考 `tags / pinnedTags / roleNote / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create_dsh` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
 
-- **排队挂载**：目标执行者 `E1` 正忙于 `T1` 时，找到 `E1` 当前任务链的尾单 `T_tail`（自然形成 FIFO 链 `T1 ← T2 ← T3`），将 `T_tail` 写入新单的 `dependsOn`（标记 `scheduleOnly: true`）并记录 `preferredExecutorId = E1`，停在 `open(waitingOn='dependency')`。
-- **唤醒与异常保护**：
-  - `T_tail` 达成 `done` → `dependsOn` 事件自动唤醒下一张单进入执行期 → 现采最新上下文并派发；
-  - `T_tail` 变为 `blocked / failed / cancelled` → 后续单天然暂停并发出 `dependencyAlerts` 通知用户（等解卡、解除依赖或改派），绝不顶着脏现场硬跑；
-  - 排队期间随时可取消、改目标或改派，DSH 与 ACP 完全一致。
-- **与语义 Follow 隔离**：`scheduleOnly: true` 的跨 Topic 排队依赖只控先后顺序，**不**建立 `parentTicketId / follows` 关联，也**不**自动已阅无关 Topic 的前置单。
+### 4.3 同 Executor 排队：SQLite 原生 FIFO（彻底解耦 `dependsOn`）
 
-### 4.4 同项目并发写冲突避免：任务安排 + 提示词约束
+彻底放弃 `dependsOn(scheduleOnly: true)` 隐藏边与底层 `prompt(mode='queue')` 叠单，全面收口到 `tickets` 表原生排队：
 
-不做重型目录锁或自动 Git Worktree，以轻量双层方式减少冲突：
+- **`dependsOn: string[]` 100% 纯业务化**：仅表达用户/业务依赖（等上游 `done`），系统永不注入内部排队边或写冲突边。
+- **物理单票在途 + SQLite FIFO**：
+  - 若目标执行者 `E` 当前已有活跃 Ria 单（`dispatched / working`，含人类直发实质任务建起的 `origin='observed'` 单），新单记录 `executorId = E` 稳态留在 `open`（按 `createdAt ASC` 自然排队）；中途改派其他执行者、改需求或取消只需更新 SQLite 一行，零断链风险；DSH 与 ACP 100% 对称且永不与 `steer` 串台；
+  - 若 `E` 当前无活跃 Ria 单（即使正在跑人类极短 `ignore` 闲聊），不卡 `idle`，直接 `queue` 模式投递。
+- **唤醒与防脏现场保护**：
+  - 前单正常 `done` → 事务提交后依次调用 `wakeDependents(T)` + `wakeExecutorQueue(E)`（跳过业务 `dependsOn` 尚未全 `done` 的单），现采最新上下文派发队头；
+  - 前单在 `working` 期非正常离场（`failed / cancelled / blocked`，含 `turn_aborted`）→ 不自动冲入，将排在 `E` 名下且业务依赖已满足的 `open` 排队单确定性转 **`blocked(waitingOn='user', blockerReason='executor_interrupted')`** 通知用户决定继续、改派还是取消（若前单在 `dispatched` 未领取时被干净取消则直接放行下一单）。
 
-1. **任务安排层（粗粒度 `writeScope`）**：Phase A 对 `write` 工单划定粗粒度写入范围（目录/模块/文件）；Phase B 派发前对照同 `exact cwd` 下在跑 `write` 工单的 `writeScope`——明显撞车时优先通过 `dependsOn` 排队错开（或 `ask_user`），范围可区分时允许并行派发。
-2. **提示词层（`TaskBrief` 并发协作提示）**：对 `write` 工单自动注入本单预期写入范围与同工作区并行工单摘要，提醒执行者**当前仓库可能有其他 Agent 同时在工作**——尽量收敛改动范围、切勿对非本单引起的未暂存改动执行 `git checkout -- .` / `git reset --hard`、不要随意切换分支，遇到直接文件冲突及时停下汇报。
+### 4.4 同项目并发写协作：轻量双层防撞（零重型目录锁）
 
-### 4.5 动态维护 Executor `tags` 与 Topic `desc`
+不做文件目录锁与自动 Git Worktree，以低复杂度双层机制协同：
 
-- **Executor `tags` + `roleNote`**：无 `autoTags` 衰减计数表；仅保留 `tags`（Supervisor 动态维护）、`pinnedTags`（用户锁定，禁止覆盖）与 `roleNote`。写入源：接管摸底（Inspector 初始化）、用户分工规则（Supervisor 写 `pinnedTags`）、工单结算（复用 `TurnVerdict` 同一次 LLM 输出顺带微调 `executorTagPatch`，零额外调用）。
-- **Topic `desc`**：创建时初始化；每次末端工单结算或执行期 Follow 结老建新时，复用 `TurnVerdict` / 结算结果顺带刷新 `desc`（1~2 句概括主题目标与最新结论/卡点）。
+1. **零额外开销的明显撞车识别**：
+   - 读+写直接并行；写+写且模块可区分（如 API 代码 vs OpenAPI 文档）允许并行；
+   - 同步单在 Gate & Phase A（输入已自带同 `cwd` 活跃工单摘要，0 额外 LLM 调用）顺带输出 `concurrentWriteConflict`；异步唤醒单在命中 P6 时顺带识别（命中 P1–P5 直接派发）；
+   - 识别到明显同文件/同核心撞车时**不偷建 `dependsOn`**，同步单返回 `reject(need_user_confirm)`、异步单转 `blocked(waitingOn='user', reason='concurrent_write_conflict')`，由用户决定排队、强行并行或暂缓。
+2. **`TaskBrief` 共享仓库礼仪与 `concurrentPeers`**：
+   - 凡目标工作区存在 ≥2 个已纳管会话（或当前存在活跃同伴单），`write` 单派发时自动注入 `concurrentPeers` 快照与共享仓库 Git 安全礼仪（收敛改动范围、严禁对非本单未暂存改动执行 `git checkout -- . / git reset --hard / git clean -fd` 或随意切分支、遇直接文件冲突停下汇报），**绝不向已在跑的同伴单发系统 `steer` 打扰其思路**。
 
-### 4.6 审批与交互询问机制（零定时器 + DSH 原生超时兼容 + 轻量级 LLM 风险评估）
+### 4.5 Ticket × Executor 6 状态机、用户直发建单与事后归因
 
-#### 4.6.1 红线与统一入口
-- **Ria 内严禁任何定时器**：不设任何 `setTimeout / setInterval`；所有前台倒计时与超时由 **DSH 原生**（或 ACP 侧）提供，Ria 仅通过 `AbortSignal`、waterfall 结案与会话日志事件驱动响应。
-- **三类底层互动由 Driver 单一入口桥接**：
-  1. 一次性工具审批（`approval/request` waterfall，配合 `approval/asked` / `approval/decided`）；
-  2. 结构化审批卡片 / 计划审阅（`user-questions/request`，`intent.kind = 'approval' | 'plan-review'`）；
-  3. 阻塞或带超时的用户询问（`user-questions/request`，含 `wait.timed = true` 超时后返回 `{ pending: true, callId }` 并转 `continued`，不取消当前 Turn）。
+完整状态转移表、双锁边界与对账规则见 [docs/ticket-executor-state-machine.md](ticket-executor-state-machine.md)，核心设计摘要：
 
-#### 4.6.2 轻量级 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`）
-- **极薄硬护栏（仅 2 条）**：① `Inspector` 只读会话任何提权一律 `hard_deny`；② 全局/单工单策略为 `strict` 时跳过代批直接 `ask_human`。
-- **主体走无会话轻量级 LLM**（可配置快速模型，并**绑定请求的 `AbortSignal`**）：
-  - 输入：`toolName` + 实际参数/命令（含 `run_code` 内层拆解）+ `reason / justification` + 工单目标 + `exact cwd` + `writeScope` + 会话模式 + 用户长期约定；
-  - 输出结构化 JSON：`{ risk: 'low' | 'medium' | 'high', verdict: 'auto_allow' | 'ask_human' | 'hard_deny', summary: string, reason: string, affectedTargets: string[] }`；
-  - **Fail-closed**：LLM 不可用、解析失败或判 `high` 一律转 `ask_human`；代批放行**永远只给 `allowed-once`**；
-  - **并发约束**：LLM 评估期间不提前调 `next()`（防止浏览器弹窗闪现又消失）；若评估中 `request.signal` 触发 abort 立即中断 LLM。
+- **极简 6 状态**：`open`、`dispatched`、`working`（审批与提问留驻本态的轻量 `pendingInteraction` 投影，绝不来回切 `blocked`）、`blocked`（纯非终态卡点，必不占活跃 Turn）、`done`（**唯一严格不可变硬终态**，仅代表真正验收交付）、`failed / cancelled`（软终态，在**未被已生效 `follows` 指向**的护栏下允许显式 `reopen → open`，优先复用原存活 Executor；瞬态错误支持零定时器自动重试至多 1 次）。
+- **单向毫秒级双锁（0 LLM 持锁）**：派发/`steer`/取消/归档持 `withTicketLock(T) → withExecutorLock(E)`；入站事件消费仅持 `withExecutorLock(E)`（绝不反向拿 `ticketLock`）；`TurnVerdict` / 实时分类 / 事后归因全在**锁外**执行；结论落库仅持 `withTicketLock(T)` 复核版本。
+- **用户直发任务实时建单（`origin='observed'`）+ 事后归因（选项 B）**：
+  - 已纳管会话（`dispatch` / `observe` 通用）收到非 Ria `user/message`（含 `ria_fwd_` 原文直转）且无活跃单时：经极薄短词预过滤后，先在 `executorLock(E)` 内登记单一内存槽 `observedPending = { msgId, startSeq, endedSnapshot: null }`，锁外调 1 次快速分类（`resume_existing | new_task | ignore`）；若分类期间回合已 `turn_end`，直接暂存快照进 `endedSnapshot` 一次收口，彻底消灭日志回扫切片竞态且永不与事后归因重复调 LLM；
+  - 仅当非 Ria 回合判 `ignore`（含跳过短词）且该会话存在候选老单（全部 `blocked` + 最近 1 张未 Follow `failed`）时，在 `turn_end` 触发锁外事后归因（复用 `TurnVerdict` 扩展 `unrelated` 分支）：无关杂活零触碰，跑通则自动 `done` 并唤醒下游。
+- **上游 `failed / cancelled` 联动下游 `open`**：任一直接 `dependsOn` 上游进入 `failed / cancelled`，直接 `open` 下游自动转 `blocked(waitingOn='user', reason='dependency_failed' | 'dependency_cancelled')`（间接下游留 `open` 防刷屏；不做自动重挂；上游 `reopen` 脱离异常终态时直接下游自动退回 `open`）。
+- **叫停与暂停体系（案例 10）**：
+  - 严格区分 **`pause`（`open / dispatched / working → blocked(waitingOn='user', reason='user_paused')`）** 与 **`cancel`（`cancelled`）**：紧急停止默认一律统一走 **`pause`**（包括一次性只读摸底/反思单也一并 `pause` 不提前归档，零例外；取消或更换方向由用户后续指令决定）；`pause` 保持直接 `dependsOn` 下游稳态在 `open` 不炸红点，一句「继续」经 `actions.update` 原地恢复；
+  - 4 道防跑偏护栏：① `DshSessionDriver.cancel({ removeMessageIds })` 同步清空本单收件箱残留消息防幽灵续跑；② 范围急停「先单事务冻结目标 `open` 单、再逐个双锁刹车」防 `wakeExecutorQueue` 抢跑，并覆盖无工单活跃会话；③ 持双锁直至 `driver.cancel()` 完成消除停止窗误杀新单；④ 异步迟到的 `turn_end(aborted)` 按已收口尝试幂等丢弃防覆写状态。
+- **统一标准工单通知**：每张单派发及结算均走标准工单通知给 Chat（无特殊轻量播报分支）；`TurnVerdict` 不再每轮微调 Executor `tags`（杜绝标签抖动）。
 
-#### 4.6.3 多端审批竞速：`LiveDecisionSlot`
-落入 `ask_human` 的请求封装为**单次性原子竞速槽（`LiveDecisionSlot`：`assessing → waiting_human → settled(winner, outcome)`）**，同步开放目标会话原生 UI（经派生 `downstreamAbort` 包装的 `next()`）、Ria Chat / 微信 / QQ / 看板、以及显式 `ria_chat_grant` 三端入口，同步 CAS 保证唯一胜者：
-- Chat / 看板 / Grant 先赢 → `downstreamAbort.abort()` 自动撤掉目标会话原生 Web UI 弹窗，向宿主返回 outcome；
-- 目标会话原生 UI 先赢 → 槽位锁定 `winner='native_ui'`，撤销 Chat/看板待批状态；Chat 迟到调用仅返回可读的 `already_decided`；
-- 宿主超时 / 取消 / 异常 → `try/finally` 保证必发唯一结算事件。
+### 4.6 审批与带超时提问机制（零定时器 + 多端竞速）
 
-#### 4.6.4 临界情况处理矩阵
-
-| 临界场景 | DSH / 底层实际行为 | Ria 的检测与确定性处理 |
-|---|---|---|
-| **1. LLM 评估期间，宿主超时或用户中止 Turn** | `request.signal` 触发 abort | LLM 透传 `request.signal` 立刻中断，不调 `next()`、不落 `blocked(approval)`，直接收口 `'cancelled'` 并记审计 |
-| **2. Chat 批准与用户在目标会话点击并发发生** | 同微任务竞争 `LiveDecisionSlot` | `slot.trySettle()` 同步 CAS，先入者赢；另一侧收到撤回或 `already_decided`，审计与状态转移严格一次 |
-| **3. 仅在微信/无浏览器连接时触发 `ask_human`** | 无活跃前端客户端时 `dsh-api-remotes` 的 `next()` 会瞬间返回 `'unavailable'` | `next()` 返回 `'unavailable'` 时**不立刻结束槽位**，保持 `LiveDecisionSlot` 挂起等待 Chat/微信/看板批复（直到用户回复或上游 `request.signal` 超时/取消），避免手机端来不及审就被拒 |
-| **4. 带超时的 `ask_user_question`（`wait.timed = true`）前台超时** | DSH 中止前台 waterfall `signal`，工具返回 `{ pending: true, callId }`，问题转 `continued`，**不取消 Turn** | 不把工单误标失败；记录 `continued` 待答项并通知用户“已转后台待答，Agent 仍在继续”；用户经 Chat 迟到作答时改走 **`ctx.userQuestions.answer(agent, callId, batch)`**；用户在目标会话直答时监听 `user/message(source.kind='user-question-reply')` 自动核销 |
-| **5. `approval/asked` 与 `approval/request` 顺序 / 迟到 `decided`** | 先写 `asked`，再走 waterfall，最后写 `decided` | 以 `LiveDecisionSlot` + `approval/decided` 闭合为准；已终结请求记入有界 `settledApprovals`，迟到事件幂等忽略 |
-| **6. 审批被拒后，Agent 换方案继续跑完 Turn** | 工具收到拒绝错误但 Turn 未结束，随后正常 `turn_end(completed)` | 拒绝后工单保持/回到 `working` 继续观测本轮（仅记 `approval_denied` 事件与提示），不提前锁死在 `blocked`；若因此卡住或失败由紧随其后的 `turn_end + TurnVerdict` 收口 |
-| **7. 审批挂起期间，`dsh web` 重启** | 内存中的 waterfall 与 `LiveDecisionSlot` 丢失 | `reconcileOnBoot` 按 `replaySince` 对账：已落 `decided + turn/end` 则补正常结算；否则明确转 `blocked(environment, reason='approval_lost_on_restart')` 并通知 Chat；跨重启存活的 `continued` 问答仍可通过 `ctx.userQuestions.answer` 承接 |
-| **8. 外部 ACP Agent 发起权限请求** | `session/request_permission` 无 DSH 原生弹窗，可能带 `allow_always` | 复用 `LiveDecisionSlot` 与轻量级 LLM 风险评估；批准一律**强制映射 `allow_once`**（绝不选 `allow_always`）；ACP 进程退出或 `$/cancel_request` 自动收口 |
-
----
-
-## 5. Topic 线程化 + 执行期 Follow + 仅末端待阅
-
-### 5.1 数据模型（Thread-first：线性为主，支持树形分叉）
-
-洁净建表 `state.sqlite` 中 `tickets` 关键字段：
-- `parent_ticket_id TEXT`：Topic Thread 中的唯一主父节点（常态线性 `T1 → T2 → T3`；并行拆解或分支探索自然成树 `T1 → {T2a, T2b}`）；
-- `depends_json TEXT`：调度硬依赖列表（元素含 `{ ticketId, scheduleOnly?: boolean }`）；
-- `follows_json TEXT`：已生效的语义前置列表；
-- `planned_follows_json TEXT`：建单期登记的意向前置列表（执行前不生效）；
-- `supersede_target TEXT`：建单期登记的意向替代阻塞/失败老单 ID（执行前不结老单）；
-- `access_mode TEXT` / `write_scope_json TEXT`：读写分级与预期写入范围；
-- `reviewed_at INTEGER` / `reviewed_by TEXT`（`'user' | 'auto_thread' | null`）。
-
-### 5.2 执行期原子 Follow（Execute-time Follow）
-
-> **不变量**：建单只登记意向，**绝不提前结老单、绝不提前已阅、绝不提前冻结上下文**。只有当 `T_new` 确认即将进入 `working` 执行的那一刻，才在单个 `RiaStorage.transaction()` 内原子提交：
-
-1. **绑定主父与 `follows`**：
-   - 有显式 `supersedeTarget` / `plannedFollows` → 写入 `follows` 与 `parent_ticket_id`；
-   - 否则若存在同 Topic 的非 `scheduleOnly` `dependsOn` → 自动纳入 `follows`，主父取最新完成上游；
-   - 否则若同 Topic 已有工单且未显式另起新分支 → 自动挂接该 Topic 当前主干末端节点。
-2. **原子结老单（针对卡住/失败老单的新命令）**：
-   - 若被 follow/supersede 的老单 `T_old` 处于 `blocked` 或 `failed`：
-     - 换方案/取代旧卡点 → `T_old` 转 `cancelled`（`resolution = { outcome: 'superseded', supersededBy: T_new.ticketId, reason }`）；
-     - 采纳旧单已有产出推进下一步 → `T_old` 转 `done`（`resolution = { outcome: 'superseded_done', supersededBy: T_new.ticketId, summary }`）；
-   - 同步清理 `T_old` 遗留审批并释放其执行者，满足「有始有终」。
-3. **现采最新上下文**：
-   - 在此刻读取 `follows` 目标截至当下的最新结论、卡点原因、产物与 `driver.readTranscript()` 末轮回复，注入 `T_new` 的 `TaskBrief.followsContext`。
-4. **过程节点自动已阅**：
-   - 将同 Topic 下被 `T_new` 接棒的前置过程节点及其祖先过程节点统一标记 `reviewedAt = now, reviewedBy = 'auto_thread'`。
-
-> 若 `T_new` 因 `dependsOn` 或 `waitingOn='user'` 暂未执行，或未执行就被取消，`T_old` 始终原封不动、无需回滚。
-
-### 5.3 待阅规则与看板 Thread UI
-
-- **待阅不变量**：仅 **Topic 末端叶节点**（无已执行子节点接棒）处于终态（`done / failed`）或阻塞态时显示待阅；所有中间过程节点均自动已阅。树形分叉 `T1 → {T2a, T2b}` 中 `T1` 自动已阅，`T2a`/`T2b` 各自待阅，汇合出已执行的 `T3` 后 `T2a`/`T2b` 自动已阅。
-- **看板 Topic 弹窗**：改为**纵向线性 Thread 为主视图**（已阅过程节点紧凑折叠可展开，末端节点展开完整目标/结论/Executor 回复与「说」输入框），仅在分叉处局部缩进展示树分支；看板前端代码与后端一样统一使用 TypeScript 构建。
+- **三类底层互动统一桥接**：① `approval/request`（ACP `session/request_permission`）；② `user-questions/request` 结构化审批/计划审阅；③ 阻塞或带超时（`wait.timed = true`）提问。所有倒计时与超时由 DSH 原生（或 ACP）提供，Ria 内严禁任何定时器。
+- **无闪烁评估 + 4 条极薄前置硬护栏**：
+  - `approval/request` 拦截先建 `LiveDecisionSlot(state='assessing')`，**评估期绝不调 `next()`**（防原生弹窗闪现又消失）；
+  - 4 条前置硬护栏：① Inspector 只读会话提权 `hard_deny`；② 全局 `strict` 策略直转 `ask_human`；③ `mode='observe'` 且未获用户代批授权（`observeAutoApprove=false` 且无全局记忆约定）直转 `ask_human`；④ **只读工单硬防线**：当前工单 `accessMode === 'read'` 时，对任何写文件 / 改库 / 破坏性变更类工具调用一律禁止低风险自动代批、强制转 `ask_human`（在不阉割标准会话工具的前提下守住「别改代码」约束）；
+  - 其余走透传 `request.signal` 的无会话轻量 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`）：Fail-closed（报错/超时/`high` 一律 `ask_human`），自动代批**永远只给 `allow_once`**（含 ACP 也强映射 `allow_once`），**静默记入 `audit.jsonl` 不向 Chat/微信刷屏**。
+- **`LiveDecisionSlot` 同步 CAS 多端竞速与临界闭环**：
+  - 同步开放原生 UI（`downstreamAbort` 包装 `next()`）、Chat/微信/QQ、看板三路入口，同步 CAS 保证唯一胜者：Chat/看板先赢立刻 `downstreamAbort.abort()` 撤原生弹窗；原生 UI 先赢撤回卡片并对迟到 `ria_chat_respond` 返回 `already_decided`；
+  - **纯手机保活**：无活跃浏览器时 `next()` 返回 `'unavailable'` 绝不提前结束槽位，静默继续等手机/看板批复或上游 `signal` 超时；
+  - **拒绝透传理由与继续观测**：用户拒绝审批时通过 `note` 优先透传给宿主审批接口返回给执行者（不强发 `steer` 打架），工单保持 `working` 继续观测本轮直至 `turn_end + TurnVerdict`；
+  - **带超时提问转 `continued`**：前台超时不误判失败，保留 `callId` 供用户迟到经 `ctx.userQuestions.answer` 补答，原生直答由 `user-question-reply` 事件核销；
+  - **`cancel` vs `unfollow` 分流**：工单 `cancel` 主动拒绝并撤弹窗中止 Turn；会话 `unfollow` 仅撤 Ria 侧卡片并将槽位静默交给原生 UI，**绝不误拒**。
 
 ---
 
-## 6. 记忆与 `Inspector` 只读专用会话（`lib/supervisor/inspector/`）
+## 5. 极简 Topic 线程化 + 执行期原子 Follow + 仅末端待阅
 
-### 6.1 即时记忆（同步直写 `state.sqlite`）
-- 用户下达偏好、分工规则、快捷口令、项目说明 → Chat 提 `memory_upsert / memory_retire` Intent → `Supervisor.judge` 结合 `RecentUserBuffer` 与同 scope 既有条目审核（防重、覆盖旧规、冲突提示）→ `Supervisor.runtime` 当场原子写入 `state.sqlite` 的 `cognition_entries / cognition_projects`，立刻生效。
+### 5.1 极简正交模型（砍除冗余列与异步标题重算）
 
-### 6.2 `Inspector` 只读专用会话
-- **唯一保留的内部专用 DSH 会话**，独立于工作 Executor 池，模型跟随 Chat（或单独配置）；其定期巡检是全系统**唯一借助 DSH 原生 `scheduler` 的周期任务**，也是唯一的看门狗。
-- **只读工具铁律**：仅挂载 `read`、`glob`、`grep`、`ria_session_list`、`ria_session_events` 与只读认知查询工具；严格禁止 `bash`、`write`、`edit` 与业务代码修改。
-- **串行优先级队列（3 类只读任务）**：`onboard`（接管摸底） > `verify`（认知事实核查） > `audit`（定期巡检反思）。
+- **极简 `Topic`**：`Topic = { topicId, title, createdAt, updatedAt }`（移除 `desc`、`titleLocked` 及异步 `proposals` 重算链路）。Phase A、`TurnVerdict` 与 Gate 在既有 LLM 调用中顺带返回可选 `topicTitle?: string | null`（默认 `null` 不变），同事务原子更新。
+- **两步就地确定 Topic 归属（零自由乱合并）**：
+  1. 无语义上游（`follows.length === 0`）→ 确定性新开 Topic；
+  2. 有语义上游（`follows.length >= 1`）→ 仅在 **`{ 上游所属 Topic } ∪ { 新开 Topic }`** 中择一（允许跨 Topic 保留 `follows`）。
+- **单字段语义拓扑边**：彻底移除 `parent_ticket_id`、`planned_follows_json` 与 `supersede_target`，统一收敛为 **`follows: string[]` + `followAppliedAt: number | null`**（天然支持线性、分叉与汇合；`followAppliedAt === null` 为 `open` 期可修改意向边，看板画虚线；派发成功同事务置 `followAppliedAt = now` 即冻结生效）。
 
-### 6.3 「接管工作区 / 会话」三步摸底能力
+### 5.2 执行期原子 Follow（先投递成功，再同事务提交）
 
-响应 `「接管全部工作区」`、`「接管 "ticket-system" 工作区」`、`「接管 "阿程"、"阿文" 会话」` 等指令，采用**「秒级登记 + Inspector 只读摸底 + 简报确认」**闭环：
+> **不变量**：建单期、排队期、投递失败期均对上游零副作用；且**绝不静默中止 `working` 老单**（老单在跑需用户明示，经双桶 `actions:[cancel] + create:[follow]` 显式顺序执行）。
 
-1. **Step 1 · 秒级登记（同步、仅接管当前已有会话）**
-   - 解析目标工作区（`exact` cwd；“全部工作区”取 DSH `workspaceRegistry` 中所有活跃工作区）；
-   - 扫描该工作区下**当前已存在且未归档**的标准会话，统一登记为 `mode='dispatch', lifecycle='persistent'`（**不**自动接管未来用户新开的会话）；
-   - 在 `cognition_projects` 登记项目档案（`onboardingStatus='scanning'`）；
-   - Chat 立刻回复已接管的工作区与会话清单，并告知正在后台摸底。
-2. **Step 2 · Inspector 只读摸底（异步、有预算控制）**
-   - **项目摸底**：只读查看根目录 `README`、`AGENTS.md`、项目清单（`package.json` 等）、一级目录布局与必要元信息，提炼项目定位、技术栈、模块划分、构建测试命令与约束红线；
-   - **会话摸底**：按预算抽样读取本次接管会话的最近若干轮记录（单批上限 N 个活跃会话、每会话尾部 K 轮），提炼每个会话的长期分工（初始 `tags` + `roleNote`），并识别是否停留在未完结任务或待确认提问上；
-   - **多工作区节流**：接管多个工作区时按最近活跃度排序，逐工作区串行在 `Inspector` 上执行，不阻塞正常工单派发。
-3. **Step 3 · 结构化落库 + 接管简报**
-   - Supervisor 校验 Inspector 的结构化输出，落库 `cognition_projects.overview`、高价值且带精确来源指针的初始 `project:<id>` 认知条目，以及各 Executor 的初始 `tags` 与 `roleNote`（绝不覆盖用户已有的 `pinnedTags`）；
-   - 向 Chat 发送一份简洁的**「接管摸底简报」**：项目概况 + 各会话分工标签 + 发现的未决线索，请用户确认或纠偏（**绝不擅自替用户对旧会话建单或派活**）。
+1. **锁外现采 `followsContext`**：同执行者接棒注直接上游精简结论；跨执行者接棒自动附直接上游详摘 + `readTranscript` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 **3 跳祖先简摘**；若前置为跨执行者 `write` 异常单（`blocked / failed`），额外注入 `git status / git diff` 核查残留未提交改动提示。
+2. **双锁内先 `driver.dispatch` 投递成功 → 同一次同步 `RiaStorage.transaction()` 原子提交**：
+   - `T_new`：`open → dispatched`，写入 `dispatchMessageId / pendingMessageIds=[M_d]` 并置 **`followAppliedAt = now`**；
+   - `T_new.follows` 中全部上游（无论 `done / failed / cancelled / blocked`）：设 `reviewedAt = now, reviewedBy = 'auto_thread'`（分叉互不误伤兄弟分支）；
+   - 若上游处于 **`blocked`**：统一收口为 **`cancelled(superseded_by_follow)`** 并核销可能残留的 `continued` 待答项（**绝不伪造 `done`**，保护下游 `dependsOn` 与 `autoArchive='on_done'` 纯度）；若上游为 `failed` 则保持 `failed` 不变，且因已被已生效 `follows` 指向而永久关闭 `reopen`。
+
+### 5.3 「仅末端待阅」精确不变量与看板 Thread UI
+
+```ts
+needsReview(T) =
+  (T.status === 'done' || T.status === 'failed' || T.status === 'blocked')
+  && T.reviewedAt === null
+  && !existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))
+```
+
+- **已阅写入源仅 3 处**：执行期 Follow 自动推进（`reviewedBy='auto_thread'`）、用户手动已阅 / `mark_reviewed`（`reviewedBy='user'`）、用户显式 `cancel` 工单同步置 `reviewedBy='user'`（防取消单挂红点）。
+- **看板 Topic 弹窗（全 TypeScript 前端）**：纵向线性 Thread 为主视图，实线画已生效 `follows`、虚线预览 `open` 单 `follows` 与 `dependsOn` 胶囊、顶部芯片标注跨 Topic 承接 `↳ 承接自 [旧Topic / T-xxx]`；已阅过程节点默认紧凑折叠，在跑/阻塞/末端待阅节点展开完整结论、审批卡与「说」输入框。
+  - **不做免 LLM Gate 快通道**：「说」输入框提交的消息仅附带当前 Topic/Ticket 位置提示并走 Chat 标准流程，避免用户点错入口造成误绑；审批卡片一键允许/拒绝直连 `LiveDecisionSlot` 竞速槽。
+
+---
+
+## 6. 记忆、工作区摸底与定期反思闭环
+
+### 6.1 单表自持记忆（`cognition_entries`，暂不接入外部插件）
+
+全量保存在 `<riaRoot>/state.sqlite` 的 **`cognition_entries`** 中（零外部图谱/向量库依赖）：
+- **`scope`**：`'user'` | `'project:<id>'` | `'executor:<id>'`
+- **`kind`**：`'preference'` | `'rule'` | `'fact'` | `'experience'`
+- **`source`**：`'user'` | `'inspector_onboard'` | `'inspector_audit'`（优先级铁律：**`source='user'` 与 `pinnedTags` 永远高于 Inspector 自动产出**，任何自动流程禁止覆盖）
+- **`status`**：`'pending_review' | 'active' | 'retired'` + `replacedBy`（软废弃保留审计链）
+- **自然语言 `body` + 可选 `structuredRule` 双轨**：高确定性路由/模型/归档规则（如 `memory-manager` code review 新建执行者 + 指定模型 + `autoArchive='on_done'`）在写入前校验宿主模型授权可用性，并提取 `structuredRule` 供 Phase B **P1 零 LLM 命中**；执行者分工规则同步锁定 `executors.pinned_tags / role_note`；表达偏好与复杂约定靠 `body` 无损生效。
+- **精准按需注入（仅读取 `status='active'`，绝不注入 `pending_review` 草稿）**：
+  - Chat：`user preference` + 活跃工作区规则标题索引；
+  - Gate & Phase A：`user rule` + 候选项目 `overview` 与 `rule / fact`；
+  - Phase B：目标项目 `rule`（含 `structuredRule`）+ 同 `cwd` 候选执行者 `executor:<id>` 规则与 `pinnedTags/roleNote`；
+  - `TaskBrief`：目标项目 `overview` + 强相关 `fact` 与已审查 `experience`（带溯源指针）；
+  - 审批评估：审批/权限相关 `rule`。
+
+### 6.2 工作区 Lazy 摸底与 `syncWorkspaceProfile` 幂等闭环
+
+取消独立 `inspector_queue`，`onboard` 统一由**纯通用 Ticket 子系统**以一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）承载，不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态正常走 Phase B，能定直派、分不清直接 `ask`）：
+
+1. **Workspace 级状态**：`workspaces` 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
+2. **业务侧幂等 `syncWorkspaceProfile(cwd)`**：Ticket 子系统保持 100% 通用不挂回调；`ensureWorkspaceRecon`、Phase B 读前、与 `reconcileOnBoot` 均先调一次幂等 `syncWorkspaceProfile(cwd)`——若 `activeProfileTicketId` 对应工单已 `done`，当场把 `resolution` 写入 `workspaces / cognition_entries / executors`（跳过已取关会话防复活、绝不覆盖 `pinnedTags/手动 roleNote`），完成后才清空 `activeProfileTicketId` 并向 Chat 发「接管摸底简报」（发完即闭环），彻底消除“工单已 `done` 但结论未写回工作区”的崩溃撕裂窗口。
+3. **两态极简入口**：调用 `ensureWorkspaceRecon` 时只分「正在跑（直接 `steer` 给 `activeProfileTicketId` 追加新会话/新范围）」与「没在跑（判定 `skip` / `sessions_only` 增量 / `full` 新建单）」两态；`unfollow` 整个工作区时同步 `cancel(activeProfileTicketId)` 并自动归档 Inspector 会话。
+
+### 6.3 定期反思闭环（`Inspector audit`：唯一 `scheduler` 周期任务）
+
+- 通过 **DSH 原生 `scheduler`** 按配置周期触发（全系统唯一的周期机制与看门狗，严禁 `setTimeout / setInterval`），复用同一一次性只读工单模板（`inspector: true, autoArchive: 'on_terminal'`），不占任何业务 Executor。
+- 只读巡检近期工单、`supervisor-events`、审批审计与活跃记忆，产出三类结果：
+  1. **项目经验草稿（`kind='experience', source='inspector_audit', status='pending_review'`）**：带 `sourceRef` 溯源指针，**一律先落 `pending_review` 草稿，绝不注入任何提示词**；随反思简报逐条呈报用户审查，经用户通过 `ria_chat_memory(approve_draft / retire)` 审查确认（可顺手修改文案）后才正式转 `active` 入库；
+  2. **记忆健康与机制异常暴露**：发现过时 `fact` 提议用户核验/废弃（不碰 `source='user'`）；发现异常卡死或事件漏收时完整记录根因与证据链暴露给用户与开发者，**绝不靠静默热修掩盖机制 bug**；
+  3. **面向用户与 `dsh-ria` 开发者的反思简报**：汇总路由/Gate/审批/状态机改进建议，汇报到 Chat 并可选归档至 `<riaRoot>/reflections/YYYY-MM-DD.md`。
 
 ---
 
 ## 7. 全新重写实施路线图
 
-按模块从底层向上重写，每步独立可测，全程保持 `npm run typecheck` 0 错误与 `npm test` 全部通过（测试通过顶层 `riaRoot` 指向临时目录跑真实 `state.sqlite`）：
+按模块从底层向上重写，每步独立可测，全程保持 `npm run typecheck` 0 错误与 `npm test` 全部通过（测试通过顶层 `riaRoot` 指向临时目录直接验证真实 `<riaRoot>/state.sqlite`）：
 
 ### 阶段 1：底座层 —— `lib/storage/` + `lib/executor/`
-- 从零搭建 `lib/storage/`：洁净 `state.sqlite` schema、同步 `RiaStorage` / `ReadonlyRiaStorage` 接口、`rules.ts` 纯不变量校验、全部 repo（ticket/topic/executor/cognition/control/logs）；
-- 从零搭建 `lib/executor/`：`ExecutorDriver` 契约、`canonicalCwd` 严格 exact 匹配、`DshSessionDriver`（无侵入、5 道事件闭环、`LiveDecisionSlot` 零定时器审批/问答桥接、`reconcileOnBoot`）；
+- 从零搭建 `lib/storage/`：洁净 `state.sqlite` schema（含极简 `Topic`、单字段 `follows + followAppliedAt`、纯业务 `dependsOn`、单表 `cognition_entries` 三态与 `structuredRule`、`workspaces` 与 `executors` 完整字段）、严格同步 `transaction()` 与 `commitTicketBatch`、`rules.ts` 纯不变量校验、全部 repo 与日切日志；
+- 从零搭建 `lib/executor/`：`ExecutorDriver` 契约、`canonicalCwd` 严格 exact 匹配、`DshSessionDriver`（无侵入、4 路事件捕获、驱动内封装 `dispatched` 期 `steer`、零定时器 `LiveDecisionSlot` 同步 CAS 与无前端 `'unavailable'` 保活、`continued` 续答与 `unfollow` 安全脱钩）；
 - 建立静态目录 import 红线单测。
 
 ### 阶段 2：核心控制面 —— `lib/supervisor/`（`judge/` + `runtime/` + `inspector/`）
-- 实现 `Supervisor.judge`（Intent Gate、Phase A Workspace 裁决、Phase B Executor 裁决、Turn Verdict + 动态维护 `tags`/`desc`、轻量级 LLM 风险评估）；
-- 实现 `Supervisor.runtime`（执行期原子 Follow、基于 `dependsOn` 的 Ticket 层排队、`writeScope` + 并发协作提示、零定时器审批状态机、即时记忆直写）；
-- 实现 `Supervisor.inspector`（独立只读专用会话、串行任务队列：`onboard` 接管摸底 / `verify` / `audit` 定期反思）。
+- 实现 `Supervisor.judge`：二元 Intent Gate（含 `forward` 两级防绕过、记忆查重/模型可用性校验、审批/问答原话校验）、Gate & Phase A（含 Workspace 裁决、两步 Topic 归属与顺带标题、零额外成本同仓写冲突识别）、纯函数 Phase B 6 级 `resolveExecutor`、`TurnVerdict`（含事后归因选项 B 与 Fail-closed）、透传 `AbortSignal` 的轻量 LLM 审批风险评估（3 条极薄硬护栏）；
+- 实现 `Supervisor.runtime`：纯通用 6 状态 Ticket 子系统（单向毫秒级双锁、极简 `pendingMessageIds` 单调匹配、先投递后同事务落 `dispatched` + 执行期原子 Follow、SQLite 原生同 Executor FIFO 排队与 `executor_interrupted` 保护、`observedPending` 槽实时用户直发建单、直接依赖失败/取消自动 `blocked` 与 `reopen` 自动解锁、`reconcileOnBoot` 全量对账、通用 `autoArchive` 与一次性只读 `inspector` 模板）、Workspace 幂等 `syncWorkspaceProfile` 与 `ensureWorkspaceRecon` 闭环、单表记忆直写与 `pending_review` 草稿审查；
+- 实现 `Supervisor.inspector`：`onboard`（跨工作区并行只读摸底）与 `audit`（接入 DSH 原生 `scheduler` 的定期反思简报与 `pending_review` 经验草稿产出）。
 
 ### 阶段 3：人机界面层 —— `lib/chat/` + `lib/board/` + `lib/channels/` + `lib/bootstrap.ts`
-- 实现 `lib/chat/`（`RecentUserBuffer` 内存热更新 + 重启冷回填、全量 Intent 提案工具面、对人通知与审批/待拍板渲染）；
-- 重写看板服务端投影、HTTP/SSE 接口与全 TypeScript 看板前端（纵向 Thread 线程视图、仅末端待阅、一键审批卡片）；
-- 接入外部消息通道（微信/QQ）并完成 `lib/bootstrap.ts` 插件入口装配，清理全部旧版残留源码。
+- 实现 `lib/chat/`：`RecentUserBuffer` 内存热更新 + 重启冷回填、收敛后的 6 核心工具（`ria_chat_query`、`ria_chat_scope`、`ria_chat_tickets`、`ria_chat_forward`、`ria_chat_respond`、`ria_chat_memory`）+ `ria_chat_debug`、对人通知与审批/待拍板渲染；
+- 重写看板服务端投影、HTTP/SSE 接口与全 TypeScript 看板前端（纵向 Thread 线程视图、实线/虚线 `follows`、跨 Topic 承接芯片、仅末端待阅、一键审批卡片）；
+- 接入外部消息通道（微信/QQ）并完成 `lib/bootstrap.ts` 极薄插件入口装配，清理全部旧版残留源码。
 
 ### 阶段 4：首个 ACP Executor 驱动
-- 基于 [acp-dsh-executor.md](research/acp-dsh-executor.md) 在 `lib/executor/acp/` 实现 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），打通端到端派单、流式观测、审批 `allow_once / reject` 桥接与崩溃结算。
+- 基于 [acp-dsh-executor.md](research/acp-dsh-executor.md) 在 `lib/executor/acp/` 实现 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），在驱动层内部封装 `pendingSteers[]` 追跑、强制权限 `allow_once` 映射、子进程崩溃 `closed` 结算与 `unfollow` 子进程释放，实现与 DSH 100% 对称调度。

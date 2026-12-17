@@ -5,7 +5,7 @@
 > - **分叉与汇合**：「先重构鉴权模块，完成后同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，等两边都改完后再让阿测跑全量回归」
 > - **跨 Topic 纯调度错峰**：「等刚才工单导出（T-101）做完后，另外帮我把定时脚本的日志格式改成 JSON」
 >
-> **状态**：已对齐定稿（待全部案例定稿后统一回写 [architecture.md](../architecture.md)）
+> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
 > **涉及要点**：双桶合并工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（单次原子支持建单 DAG 与既有单 `update / steer / cancel / reopen / mark_reviewed`，`actions` 可通过 `tempId` 直接引用本批新建单）、`dependsOn` 100% 纯业务依赖（同执行者排队走 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`）、单字段 `follows + followAppliedAt`、Resolve 阶段零写库（首层跑 `resolveExecutor` 预判 + 下游做静态硬预检 + 联合 DAG 检环）、统一 `commitTicketBatch` 原子落库（Topic 标题顺带产出、零额外重算 LLM）、`wakeDependents` + `wakeExecutorQueue` 事件驱动零定时器接力、**「先 `driver.dispatch` 投递成功 → 同事务提交 `dispatched` + `followAppliedAt = now`」**（杜绝投递失败误伤上游已阅或误杀老单）、每张工单统一走标准结算通知、跨执行者接棒的 `followsContext` 现采（直接上游详摘 + 同 Topic 近期祖先简摘）、分叉/汇合下的**仅末端待阅**数学不变量、**上游进入 `failed / cancelled` 时直接 `open` 下游自动转 `blocked(waitingOn='user')` 等用户决策（不做自动重挂）**、以及 `reconcileOnBoot` 一次性补唤醒/补阻塞。
 
 ---

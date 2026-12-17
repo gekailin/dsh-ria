@@ -1,7 +1,7 @@
 # Ticket × Executor 联动状态机设计规范
 
 > **定位**：沉淀最终收口后的 Ticket 子系统状态机、Executor 会话状态机（DSH / ACP 对称）、极简 `pendingMessageIds` 单调匹配协议（驱动层封装传输差异）、SQLite 持久化同执行者排队（与业务 `dependsOn` 彻底解耦）、用户直发任务自动建单（`origin='observed'` 轻量实时建单 + `turn_end` 事后归因）、双锁零 LLM 持锁边界与零定时器异常对账闭环。
-> **依据**：遵循根目录 [DESIGN.md](../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01](cases/01-takeover-workspaces.md)、[案例 02](cases/02-dispatch-single-task.md)、[案例 03](cases/03-serial-deps-and-follow.md) 完全对齐，待全部场景案例定稿后统一回写 [architecture.md](architecture.md)。
+> **依据**：遵循根目录 [DESIGN.md](../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01–10](cases/README.md) 全部对齐，与 [architecture.md](architecture.md) 同步定稿。
 > **可视化参考**：`.archify/architecture-ticket-executor-sm-20261212-225937/ticket-executor-sm.html`
 
 ---
@@ -36,7 +36,7 @@
 | **`open`** | 初始 / 就绪 / 等依赖 / 等执行者槽 | **无冗余子态，不存 `waitingOn='dependency'`**：有未完成业务 `dependsOn` 或已指定 `executorId = E` 且 `E` 正忙时均稳态留在 `open`（FIFO 顺序由 `createdAt` 决定，不污染 `dependsOn`）；一旦任一直接 `dependsOn` 上游进入 `failed / cancelled`，自动转入 `blocked(waitingOn='user')` 等用户决策（间接下游保持 `open` 防刷屏；该上游 `reopen` 脱离异常终态时自动退回 `open`）。自动重试与 `reopen` 均回到本态。 |
 | **`dispatched`** | 消息已入队 · 待会话领取 | **仅在投递同步成功后进入**，记录 `executorId`、`dispatchMessageId`、`attemptNo`、`pendingMessageIds: [M_d]`（投递硬拒直接 `open → failed`，不进 `dispatched`）。此时消息已在 DSH 收件箱等待领取（或 ACP 刚发起前夕），只等单调匹配推进至 `working`。 |
 | **`working`** | 会话已领取 · 执行中 | 单调匹配到 `dispatchMessageId`（或用户直发 `origin='observed'` 建单绑定 `msgId`）后切入。维护极简 `pendingMessageIds: string[]`（待匹配的 `steer` 消息 ID）以及轻量交互投影 `pendingInteraction: { kind: 'approval' \| 'question', requestId, summary, continued? } \| null`（审批/提问期间不切出 `working`）。 |
-| **`blocked`** | 非终态卡点（必不占活跃 Turn） | `waitingOn: 'user' \| 'environment'`，`blockerReason`。涵盖：直接依赖进入 `failed / cancelled`（`dependency_failed / dependency_cancelled`）、同执行者前单运行中异常中断（`executor_interrupted`）、异步唤醒 Phase B 选人分歧、未领消息被清队/会话归档、用户中止 Turn、执行者反问、静默异常、重启中断、TurnVerdict LLM 故障（Fail-closed）。可由用户 `update` 补充/改挂或上游 `reopen` 自动退回 `open`、由后续 Follow 开跑收口为 `cancelled`、或由用户直连原生会话跑完触发事后归因结案。 |
+| **`blocked`** | 非终态卡点（必不占活跃 Turn） | `waitingOn: 'user' \| 'environment'`，`blockerReason`。涵盖：用户显式暂停（`user_paused`，含紧急全停，保留现场与下游 `open` 不炸红点、不触发 `autoArchive`）、直接依赖进入 `failed / cancelled`（`dependency_failed / dependency_cancelled`）、同执行者前单运行中异常中断/暂停（`executor_interrupted`）、异步唤醒 Phase B 选人分歧、未领消息被清队/会话归档、用户中止 Turn、执行者反问、静默异常、重启中断、TurnVerdict LLM 故障（Fail-closed）。可由用户 `update` 补充/改挂或上游 `reopen` 自动退回 `open`、由后续 Follow 开跑收口为 `cancelled`、或由用户直连原生会话跑完触发事后归因结案。 |
 | **`done`** | **唯一严格不可变硬终态** | 仅由 `TurnVerdict` 或事后归因确认通过验收进入：落盘 `resolution`、`finishedAt`，若为 Topic 末端则 `reviewedAt = null`（待阅），唤醒下游 `dependsOn` 与同 Executor 排队单，按 `autoArchive`（`on_done` / `on_terminal`）归档一次性会话。返工/二期一律开 Follow 新单。 |
 | **`failed`** | **软终态（可闭环、可恢复）** | 投递硬败、瞬态自动重试 1 次仍失败、或 `TurnVerdict` / 事后归因判业务失败进入。保留完整 `attempts[]`；未被已生效 `follows` 指向时支持显式 `reopen → open`（优先复用原存活 Executor），且最近 1 张未 Follow `failed` 单参与事后归因。 |
 | **`cancelled`** | **软终态（可闭环、可恢复）** | 用户显式取消、或被后续 Follow 单开跑原子收口原 `blocked` 单（`superseded_by_follow`）进入；清遗留审批并按 `autoArchive='on_terminal'` 归档。未被已生效 `follows` 指向时支持显式 `reopen → open`（已被 Follow 收口者自带指向，天然禁止复活）。 |
@@ -67,7 +67,8 @@
 | `blocked` | 用户直连原生会话回复该卡点（实时分类判 `resume_existing`） | `working` | 绑定该条 `user/message(msgId)` 恢复执行（详见 §5） |
 | `blocked` | 后继 Follow 新单真正进入派发（执行期原子 Follow） | `cancelled` | **统一收口为 `cancelled(superseded_by_follow)`**，旧单产出照常经 `followsContext` 注入新单，并置 `reviewedBy='auto_thread'`（绝不伪造 `done`） |
 | `blocked` / 最近 1 张未 Follow `failed` | 非 Ria 回合 `turn_end` 触发无侵入事后归因（选项 B） | `done` / `failed` / `blocked` | 归因判定已做完 → `done` 并唤醒下游 `dependsOn`；归因判定明确失败 → `failed`；归因仍未完 → 刷新 `blocked`；无关杂活（`unrelated`）零改动 |
-| `open / dispatched / working / blocked` | 用户显式取消 | `cancelled` | `dispatched` 撤回排队消息、`working` 中止活跃 Turn，清遗留审批、同步置 `reviewedBy='user'` 并按 `autoArchive='on_terminal'` 归档；直接 `dependsOn` 下游转 `blocked(dependency_cancelled)`；`open` 期取消释放同 `E` 队列下一单，`working` 期取消将同 `E` 下一单转 `blocked(executor_interrupted)` |
+| `open / dispatched / working` | 用户显式暂停 / 紧急全停（`pause`） | `blocked` | `waitingOn='user', blockerReason='user_paused'`：`dispatched` 撤收件箱、`working` 持双锁调 `driver.cancel({ removeMessageIds })` 中止活跃 Turn 并清本单未领 `steer` + 结挂起审批（`reject` 撤弹窗）；**不触发 `autoArchive`**（含一次性只读摸底/反思单）；直接 `dependsOn` 下游稳态留 `open`；`working` 期暂停将同 `E` 就绪排队单转 `blocked(executor_interrupted)`；迟到 `turn_end(aborted)` 幂等忽略 |
+| `open / dispatched / working / blocked` | 用户显式取消（`cancel`） | `cancelled` | `dispatched` 撤回排队消息、`working` 持双锁调 `driver.cancel({ removeMessageIds })` 中止活跃 Turn 并清未领 `steer` + 结遗留审批，同步置 `reviewedBy='user'` 并按 `autoArchive='on_terminal'` 归档；直接 `dependsOn` 下游转 `blocked(dependency_cancelled)`；`open/dispatched` 期取消安全 `wakeExecutorQueue(E)`，`working` 期取消将同 `E` 就绪排队单转 `blocked(executor_interrupted)`；迟到 `turn_end(aborted)` 幂等忽略 |
 | `failed / cancelled` | 用户显式 `reopen`（**护栏：未被任何已生效 `follows` 指向**） | `open` | 保留历史 `attempts[]`，清当前 `resolution` 与 `reviewedAt`，可附 `retryNote`；**默认优先复用原存活 Executor**（已归档/失联/非 `dispatch`/要求换人时解绑重走 Phase B），因它 `blocked` 的直接下游自动退回 `open` |
 
 ---
@@ -176,12 +177,13 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 |---|---|---|---|
 | **Chat 异步事件插入** | 执行中追加提示（`steer`） | `ria_chat_tickets(actions: [steer])` → Gate 核验 | `ticketLock → executorLock` 将 `M_s` 加入 `pendingMessageIds` 并调用 `driver.steer()`（DSH/ACP 传输差异由驱动层封装）；若本轮已进待结算则干净拒绝提示改开 Follow |
 | **Chat 异步事件插入** | 远程审批 / 回答提问 | `ria_chat_respond`（合并原审批与问答入口） | `LiveDecisionSlot.trySettle()` 同步 CAS；胜出后 `downstreamAbort.abort()` 撤回原生 UI 弹窗，清除 `working.pendingInteraction` 继续执行 |
-| **Chat 异步事件插入** | 取消未终态单 | `ria_chat_tickets(actions: [cancel])` | `open` 直接取消；`dispatched` 移除收件箱消息；`working` 中止活跃 Turn；清遗留审批并落 `cancelled`（直接下游自动转 `blocked`，同 `E` 排队单按前单阶段释放或转 `blocked(executor_interrupted)`） |
+| **Chat 异步事件插入** | 暂停 / 紧急全停（`pause`） | `ria_chat_tickets(actions: [pause])`（支持单单与 `stopScope` 范围批量，含无单活跃会话） | 批量先单事务冻结目标 `open` 单防 `wakeExecutorQueue` 抢跑，再逐个持双锁调 `driver.cancel({ removeMessageIds })` 中止 Turn + 清收件箱残留 + 撤审批弹窗，全量落 `blocked(user_paused)`（含只读摸底/反思单，不归档、不炸下游 `open`）；迟到 `turn_end(aborted)` 幂等忽略 |
+| **Chat 异步事件插入** | 取消未终态单（`cancel`） | `ria_chat_tickets(actions: [cancel])`（支持单单与 `stopScope`） | `open` 直接取消；`dispatched` 移除收件箱消息；`working` 持双锁调 `driver.cancel({ removeMessageIds })` 中止活跃 Turn 并清收件箱残留；清遗留审批并落 `cancelled`（直接下游自动转 `blocked(dependency_cancelled)`，同 `E` 排队单按前单阶段释放或转 `blocked(executor_interrupted)`；迟到 `turn_end(aborted)` 幂等忽略） |
 | **Chat 异步事件插入** | 恢复 `failed / cancelled` 原单 | `ria_chat_tickets(actions: [reopen])` | 护栏：未被已生效 `follows` 指向 → 回 `open`，保留 `attempts[]`，默认优先复用原存活 Executor（因它 `blocked` 的直接下游自动退回 `open`） |
 | **Chat 异步事件插入** | 下达 Follow 新单 / 复合改计划 | `ria_chat_tickets({ create?, actions? })` | 建单期不改老单；新单先 `driver.dispatch` 投递成功再同事务提交 `dispatched` + 执行期原子 Follow：上游统一置已阅（`reviewedBy='auto_thread'`），老 `blocked` 单统一收口为 `cancelled(superseded_by_follow)` |
 | **用户直接介入目标会话** | 在原生会话直发新任务 | 非 Ria `user/message(msgId)` | §5.1 实时分类建 `origin='observed'` 工单直入 `working` 并通知 Chat，后续全流程复用 |
 | **用户直接介入目标会话** | 原生 Web UI 抢先点审批/问答 | `LiveDecisionSlot` 同步 CAS | 原生 UI 胜出锁定 `winner='native_ui'`，撤回 Chat/看板卡片；Chat 迟到调用返回 `already_decided` |
-| **用户直接介入目标会话** | 中止当前 Turn → 插临时杂活 → 说「继续刚才的任务」 | `turn_end(aborted)` + 后续非 Ria `turn_end` | 中止瞬间原单转 `blocked(turn_aborted)`（同执行者排队单停在 `open` 不冲入打扰）；临时杂活归因 `unrelated` 零误触；续跑完成后由 §5.1 / §5.2 事后归因自动推进 `blocked → done` 并唤醒下游 |
+| **用户直接介入目标会话** | 中止当前 Turn → 插临时杂活 → 说「继续刚才的任务」 | `turn_end(aborted)` + 后续非 Ria `turn_end` | 中止瞬间原单转 `blocked(turn_aborted)`（排在同执行者名下已满足业务依赖的 `open` 排队单自动转 `blocked(waitingOn='user', reason='executor_interrupted')` 不冲入打扰）；临时杂活归因 `unrelated` 零误触；续跑完成后由 §5.1 / §5.2 事后归因自动推进 `blocked → done` 并唤醒下游 |
 | **用户直接介入目标会话** | 清空收件箱 / 手工归档会话 | `inbox_discarded` / `workspace/session-archived` | 立即感知并转 `blocked(environment)` 通知 Chat |
 | **系统异常终止** | 会话静默掉回 `idle / error` 且未发 `turn_end` | `agent/status` → `status_anomaly` | 立即事件驱动 `replaySince(lastObservedSeq)` 回补：日志有 `turn_end` 补结算，真中断转 `blocked(environment)` |
 | **系统异常终止** | `dsh web` 进程重启 | 启动期 `reconcileOnBoot`（非定时轮询） | 扫描全部 `dispatched` 与 `working` 工单，按 `lastObservedSeq` 回放日志喂给同一单调匹配器：已落 `turn_end` 补结算，合法在队保持 `dispatched`，真中断或审批丢失转 `blocked(environment)`；同时扫描全部 `open` 单补唤醒全 `done` 就绪单、补阻塞含 `failed/cancelled` 直接依赖的单；跨重启 `continued` 问答继续走 `ctx.userQuestions.answer` 承接 |

@@ -7,7 +7,7 @@
 > - **取关单个会话 / 整个工作区**：「取关 sandbox-test 工作区」 / 「不用再关注“阿测”了」
 > - **复合纳管指令**：「把阿程降为只关注，顺便取关 sandbox-test 工作区」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：完全复用案例 01 的 `ria_chat_scope({ ops, chatContext? })` 先展开到具体 Session 再过二元 Gate、`observe` 与 `dispatch` 的精确能力矩阵（旁听回传 + `origin='observed'` 建单 + 审批/问答桥接且仅在用户明确授权后启用代批 + 允许显式 `forward` + 触发工作区 Lazy 摸底、严禁自动/显式派工单）、`dispatch → observe` 降级时对在跑单与 `open` 排队单的精准处理、`unfollow` 严格无侵入退出（绝不归档/修改/中止用户原生 DSH 会话、审批槽安全脱钩透传、保留工作区认知与历史审计）、在跑 Ria 工单遇到 `unfollow` 时的安全确认闭环、以及未纳管/已取关会话对宿主 waterfall 的零干扰透传。
 
 ---
@@ -200,11 +200,3 @@
 | **10. 取关后用户又对原绑定该会话的 `blocked` 老单点恢复或 `reopen` 软终态老单** | 复核原 `executorId` 已不在纳管 `dispatch` 池中 → 自动解绑旧 `executorId`，重新走 Phase B `resolveExecutor` 选人（或 `ask`） |
 | **11. 对内部角色会话（Chat / Inspector）发 `observe` 或 `unfollow`** | Gate 硬规则拦截 `reject(code='invalid_intent')`，内部会话不在纳管操作范围内 |
 | **12. `observe` 会话触发工具审批，但用户尚未回复是否允许代批** | 严格按默认保守策略处理：跳过轻量 LLM 自动代批，直接进 `LiveDecisionSlot` 同步原生 UI 与 Chat/微信，并在转发审批时顺带询问一次是否允许后续对该会话低风险代批 |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **三态能力矩阵定型**：`observe` 会话完整享受「原生直发与 `forward` 实时建 `origin='observed'` 单 + `turn_end` 回传 + `LiveDecisionSlot` 审批/问答桥接 + 所在工作区 Lazy 摸底」，但严禁自动/显式派工单；其工具审批**默认不自动代批**，由 Chat 询问用户，用户明确同意后（会话级 `observeAutoApprove=true` 或全局长期记忆约定）方可启用轻量 LLM 低风险代批；未纳管/已取关会话对宿主 waterfall 首行 O(1) 透传 `next()`，零干扰。
-2. **`dispatch → observe` 降级保护**：正在跑的活跃单善始善终跑完结算；名下尚未开跑的 `open` 排队单解绑 `executorId=null` 并转 `blocked(waitingOn='user', reason='executor_mode_changed')` 等用户决策。
-3. **`unfollow` 无侵入退出与活跃单确认**：标准 DSH 会话永不归档/修改/中止；ACP 会话显式释放子进程；挂起中的 `LiveDecisionSlot` 撤回 Ria 卡片并静默交还原生 UI（绝不误拒）；保留历史工单、Topic、工作区 `overview` 与长期记忆；若会话正跑活跃单先过 `need_user_confirm`；重新纳管时以最新 `seq` 初始化 `lastObservedSeq` 防止回放取关期旧消息。

@@ -7,7 +7,7 @@
 > - **原生 UI 抢先点击**：用户正好开着阿程的原生会话窗口顺手点了「允许」，随后又在微信里说「允许」→ Chat 明确告知已在原生界面处理完成，不重复下发；
 > - **带超时提问前台转后台（`wait.timed = true`）**：用户 2 分钟没回，DSH 原生倒计时结束、问题转 `continued`、阿程继续跑，5 分钟后用户在微信补答 → 经 `ctx.userQuestions.answer` 精准投递。
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：合并后的正交工具 **`ria_chat_respond`**（统一承接工具审批、结构化审批卡/计划审阅与 `ask_user_question` 作答；拒绝时支持透传 `note` 作为拒绝理由给执行者）、严格**零定时器红线**（所有倒计时与超时均由 DSH 原生或 ACP 提供，Ria 仅消费 `AbortSignal` 与事件）、审批/提问期间工单**始终停留在 `working`（附 `pendingInteraction` 投影，绝不切 `blocked`）**、轻量级 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`，绑定 `request.signal`、永远只放行 `allow_once`、自动放行静默入 `audit.jsonl` 不刷屏 Chat、遵循案例 06 的 `observeAutoApprove` 门控）、单次性原子多端竞速槽 **`LiveDecisionSlot`**（同步 CAS 保证唯一胜者 + 无前端 `'unavailable'` 保活等待手机端）、以及全部 10 类并发/超时/重启/ACP 临界情况的确定性闭环。
 
 ---
@@ -32,7 +32,7 @@
 | **2. 结构化审批 / 计划审阅** | `user-questions/request` waterfall（`intent.kind = 'approval' \| 'plan-review'`） | *(如工具自定义提问)* | `user_question(kind='approval'\|'plan_review')` / `user_question_settled` |
 | **3. 阻塞或带超时提问** | `user-questions/request` waterfall（`wait.timed = false \| true`，超时转 `continued`） | *(同上)* | `user_question(timed?)` / `user_question_settled` |
 
-> **关键状态机约定**（对齐 [ticket-executor-state-machine.md](../ticket-executor-state-machine.md)）：
+> **关键状态机约定**（对齐 [ticket-executor-sm.md](../core/ticket-executor-sm.md)）：
 > - 以上三类交互挂起期间，对应工单**保持 `status = 'working'`**，仅刷新轻量投影 `working.pendingInteraction = { kind: 'approval' | 'question', requestId, callId?, summary, options?, timed?, continued: boolean, createdAt }`；
 > - 交互结算（允许 / 拒绝 / 回答 / 取消 / 前台超时转 `continued`）后，清除（或更新 `continued=true`）投影，**继续观察本轮直至 `turn_end`**——绝不把「一次审批被拒」提前判死为 `blocked` 或 `failed`。
 
@@ -176,16 +176,7 @@ ria_chat_respond({
 | **4** | **带超时提问（`wait.timed=true`）前台超时** | 宿主中止 waterfall `signal`、工具返回 `{ pending: true, callId }`、Turn 不中断 | 登记为 `continued` 待答项、保持 `working` 不标失败；迟到回答走 `ctx.userQuestions.answer(agent, callId, batch)`，原生回复靠 `user-question-reply` 事件核销 |
 | **5** | **`approval/asked` 与 `approval/request` 时序交错 / 迟到 `decided`** | 先写 `asked`，再走 waterfall，最后写 `decided` | 以 `LiveDecisionSlot` + `approval/decided` 闭合为准；已终结请求记入有界 `settledApprovals`（防内存泄漏），迟到事件幂等忽略 |
 | **6** | **审批被拒后 Agent 换方案继续跑完 Turn** | 工具报错但 Turn 继续直至 `turn_end(completed)` | 拒绝后保持 `working` 继续观测，不提前锁死 `blocked`，交由最终 `turn_end + TurnVerdict` 真实结算 |
-| **7** | **审批挂起期间用户取消工单或 `unfollow` 会话** | Chat 提交 `cancel` 或 `unfollow` | **`cancel` 工单**：Slot 主动 `trySettle(winner='system_cancel', outcome='reject')` + `downstreamAbort.abort()` 撤弹窗并中止 Turn；<br>**`unfollow` 会话**（案例 06）：仅撤回 Chat/看板卡片、**绝不误拒**，静默放手交给已打开的原生 UI `next()` 继续处理 |
+| **7** | **审批挂起期间用户暂停/取消工单或 `unfollow` 会话** | Chat 提交 `pause / cancel` 或 `unfollow` | **`pause / cancel` 工单**：Slot 主动 `trySettle(winner='system_cancel', outcome='reject')` + `downstreamAbort.abort()` 撤弹窗并中止 Turn；<br>**`unfollow` 会话**（案例 06）：仅撤回 Chat/看板卡片、**绝不误拒**，静默放手交给已打开的原生 UI `next()` 继续处理 |
 | **8** | **审批或 `continued` 问答挂起期间 `dsh web` 重启** | 内存中 waterfall 与 `LiveDecisionSlot` 丢失 | `reconcileOnBoot` 按 `lastObservedSeq` 回放：已落 `decided + turn/end` 则补正常结算；审批真随进程丢失则明确转 `blocked(environment, reason='approval_lost_on_restart')` 并通知 Chat；跨重启存活的 `continued` 问答仍可由 `ctx.userQuestions.answer` 承接 |
 | **9** | **外部 ACP Agent 发起 `session/request_permission`** | 无 DSH 原生 UI，选项可能含 `allow_always` | 复用同一套 `assessApprovalRisk` + `LiveDecisionSlot`（无 `next()` 分支，由 Chat/微信/看板接单）；批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；ACP 进程退出或 `$/cancel_request` 自动收口 `'cancelled'` |
 | **10** | **同一次 Turn 内出现多个工具审批，或同时存在多个会话待批** | DSH 串行或并行发起不同 `requestId` | 每个 `requestId` 独立持有各自的 `LiveDecisionSlot`；若多会话同时待批而用户未指明对象，Gate `reject(code='need_user_confirm')` 列出清单防止误批给别的会话 |
-
----
-
-## 5. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **合并统一工具 `ria_chat_respond`**：替代原 `ria_chat_approval_decide` + `ria_chat_answer`，支持声明式 `targetHint` 与批量应答；拒绝时支持通过 `note` 透传拒绝理由给执行者（不强发 `steer` 打架）；过 Gate 核验 `RecentUserBuffer` 用户明示授权（系统事件回合硬拦截），永远只支持 `allow_once / reject`（绝不开放 `allow_always`）。
-2. **审批/提问留驻 `working`**：彻底消除 `working ⇄ blocked(approval)` 状态往返环，改由轻量投影 `working.pendingInteraction` 驱动看板与 Chat 展示；`blocked` 100% 保持「无活跃 Turn」。
-3. **硬护栏补齐 `observe` 与只读工单门控 + 自动代批静默审计**：极薄前置硬护栏明确为 4 条——① Inspector 只读会话提权 `hard_deny`；② 全局 `strict` 策略直转 `ask_human`；③ `mode='observe'` 未获用户代批授权直转 `ask_human`；④ 当前工单 `accessMode='read'` 时对一切写/改库/变更类工具调用禁止低风险自动代批、强制转 `ask_human`；其余走透传 `request.signal` 的轻量级 LLM 风险评估（Fail-closed，评估期不调用 `next()` 防弹窗闪烁；自动放行仅静默写 `audit.jsonl`，不向 Chat/微信刷屏）。
-4. **`unfollow` 与 `cancel` 对挂起 `LiveDecisionSlot` 的精确分流**：工单 `cancel` 主动拒绝并撤弹窗中止 Turn；会话 `unfollow` 仅撤 Ria 侧卡片并将槽位静默交还原生 UI，严禁误拒。

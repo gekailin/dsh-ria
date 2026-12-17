@@ -7,7 +7,7 @@
 > - **叫停无工单的在跑会话**（含 `observe` 会话或刚 `forward` 出去的短回合）：「把“前端样式排查”正在跑的那轮停掉」
 > - **暂停后恢复**：「看完了没问题，让阿程接着跑吧」 / 「不用接着做了，直接取消掉吧」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md) 与 [ticket-executor-state-machine.md](../ticket-executor-state-machine.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md)、[ticket-executor-sm.md](../core/ticket-executor-sm.md) 同步）
 > **涉及要点**：严格区分 **`pause`（暂停到 `blocked(user_paused)`，不废单、不炸下游依赖）** 与 **`cancel`（终态 `cancelled`，废单、直接下游转 `dependency_cancelled`）**；**紧急停止一律统一默认走 `pause`（包括一次性只读摸底/反思单也一并 `pause`，零例外；取消或更换方向全靠用户后续指令）**；继续收敛在 **`ria_chat_tickets.actions`**（不新增一堆 `ria_chat_stop_*` 孤立工具），支持单单与声明式范围批量急停（`all | workspace | executor`，连带覆盖无工单活跃回合）；看板不做绕过 LLM Gate 的快通道，统一带上看板位置提示走 Chat 标准流程；以及 4 道底层防跑偏硬护栏（`DshSessionDriver.cancel` 同步清空本单收件箱防残留继续跑、批量先冻结 `open` 再停 `working` 防 `wakeExecutorQueue` 抢跑、单向双锁消除停止窗误杀新单、异步迟到 `turn_end(aborted)` 幂等防状态覆写）。
 
 ---
@@ -186,12 +186,3 @@ actions?: Array<
 | **6. 叫停时目标为外部 ACP Agent（`driver='acp'`）** | `AcpDriver.cancel()` 清空驱动内 `pendingSteers[]` 并发送 ACP `session/cancel` 中止当前 `session/prompt`；若挂起 `session/request_permission` 则同步返回拒绝结案 |
 | **7. 底层工具正卡在不可打断的同步步骤，`cancel()` 无法瞬时返回** | 驱动层标记软停止护栏，回执诚实告知「已请求停止，当前工具步骤结束后立即终止，不会继续下一步」，工单立即收口状态不再派新步 |
 | **8. `pause` 之后用户忘记回复，直接去原生会话接着聊完把任务做完了** | 因为 `pause` 落的是标准 `blocked(waitingOn='user', reason='user_paused')`，无缝兼容状态机 §5.1 / §5.2 事后归因——用户在原生会话做完后自动识别 `done` 并唤醒下游 `T-202`！ |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **`ria_chat_tickets.actions` 补齐 `pause` 与范围急停 `stopScope`**：在不增加核心工具数量的前提下，同时覆盖单单 `pause / cancel`、批量范围急停（`all | workspace | executor`）以及无工单在跑会话的中止；明确紧急停止**默认全部走 `pause`**（含一次性只读摸底/反思单，零例外；取消或更换方向全靠用户后续指令）；原话清晰直接放行不二次确认，模糊才问。
-2. **明确 `pause → blocked(user_paused)` 状态语义**：非终态暂停保留现场与原执行者、不炸下游 `dependsOn` 红点（直接下游留 `open`）、支持一句「继续」经 `actions.update` 恢复或原生续跑事后归因；`working` 期被暂停时同执行者后续排队单仍转 `blocked(executor_interrupted)` 防撞半成品现场。
-3. **看板不做免 LLM Gate 快通道**：看板「说」与工单交互消息统一带上位置提示走 Chat 标准流程，防用户点错入口误操作。
-4. **补齐 4 道底层防跑偏护栏**：`DshSessionDriver.cancel` 同步撤回收件箱残留消息、批量急停「先冻 `open` 再逐个刹车」防 `wakeExecutorQueue` 抢跑、双锁消除停止窗误杀新单、迟到 `turn_end(aborted)` 幂等丢弃防覆写。

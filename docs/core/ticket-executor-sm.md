@@ -1,7 +1,8 @@
-# Ticket × Executor 联动状态机设计规范
+# 核心设计 · Ticket × Executor 联动状态机规范
 
-> **定位**：沉淀最终收口后的 Ticket 子系统状态机、Executor 会话状态机（DSH / ACP 对称）、极简 `pendingMessageIds` 单调匹配协议（驱动层封装传输差异）、SQLite 持久化同执行者排队（与业务 `dependsOn` 彻底解耦）、用户直发任务自动建单（`origin='observed'` 轻量实时建单 + `turn_end` 事后归因）、双锁零 LLM 持锁边界与零定时器异常对账闭环。
-> **依据**：遵循根目录 [DESIGN.md](../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01–10](cases/README.md) 全部对齐，与 [architecture.md](architecture.md) 同步定稿。
+> **隶属**：[总体架构](../architecture.md) · 核心设计
+> **依据**：遵循根目录 [DESIGN.md](../../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01–10](../cases/README.md) 全部对齐。
+> **关联文档**：[存储抽象层与领域模型](storage-and-model.md) · [Executor 抽象层](executor-driver.md) · [Supervisor 控制面](supervisor-control.md)
 > **可视化参考**：`.archify/architecture-ticket-executor-sm-20261212-225937/ticket-executor-sm.html`
 
 ---
@@ -53,7 +54,7 @@
 | `open` | 投递硬拒 / 自动重试已耗尽 | `failed` | 不进入 `dispatched`，直接落 `failed` 与 `resolution` |
 | `open` | 异步唤醒 Phase B `resolveExecutor` 返回 `ask` | `blocked` | `waitingOn='user', reason='choose_executor'`，通知 Chat |
 | `open` | 任一直接 `dependsOn` 上游进入 `failed` 或 `cancelled` | `blocked` | `waitingOn='user', reason='dependency_failed' \| 'dependency_cancelled'`，走标准工单通知等用户决策；间接下游保持 `open` |
-| `open` | 所排 Executor `E` 上在跑 Ria 单落 `failed / cancelled / blocked(turn_aborted)` | `blocked` | `E` 上排队的下一张 `open` 单转 `blocked(waitingOn='user', reason='executor_interrupted')` 防顶着脏现场或人类接手冲入；用户可恢复、取消或改派他人 |
+| `open` | 所排 Executor `E` 上在跑 Ria 单落 `failed / cancelled / blocked(turn_aborted / user_paused)` | `blocked` | `E` 上排队的下一张 `open` 单转 `blocked(waitingOn='user', reason='executor_interrupted')` 防顶着脏现场或人类接手冲入；用户可恢复、取消或改派他人 |
 | `dispatched` | 单调匹配到 `dispatchMessageId`（`claimed / user/message`） | `working` | 标记 `dispatch` 已匹配，记起始 `seq` |
 | `dispatched` | `inbox_discarded(dispatchMessageId)` / 会话归档 / 启动对账丢失 | `blocked` | `waitingOn='environment'`，通知 Chat（若为用户显式取消工单则走 `cancelled`） |
 | `working` | 触发需人审的审批 / 阻塞提问（`LiveDecisionSlot`） | `working` | 挂起 `pendingInteraction` 通知 Chat/看板多端竞速，**不切 `blocked`**；批复、拒绝或带超时提问转 `continued` 后清除投影继续观测本轮 |
@@ -103,7 +104,7 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 ### 3.2 双状态机核心联动流（ASCII 速览）
 
 ```text
-   [Chat 事件插入] (steer / 取消 / 代批 / reopen / Follow)
+   [Chat 事件插入] (steer / pause / 取消 / 代批 / reopen / Follow)
           │
           ▼
   ┌───────── Ticket 子系统状态机（6 稳态 · state.sqlite 唯一事实源） ─────────┐
@@ -142,14 +143,14 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 
 | 临界区 | 持锁方式 | 内部允许的操作 | 持锁时长 |
 |---|---|---|---|
-| **派发 / `steer` / 取消 / 归档** | `ticketLock(T)` → `executorLock(E)` | 复核工单状态、检查 `E` 活跃槽（忙则记 `executorId=E` 留 `open`）、宿主短 RPC（`prompt / steer / cancel / archive`）、同步 SQLite 写入 | 毫秒级（**0 LLM**） |
+| **派发 / `steer` / `pause` / `cancel` / 归档** | `ticketLock(T)` → `executorLock(E)` | 复核工单状态、检查 `E` 活跃槽（忙则记 `executorId=E` 留 `open`）、宿主短 RPC（`prompt / steer / cancel / archive`）、同步 SQLite 写入 | 毫秒级（**0 LLM**） |
 | **Executor 入站事件消费**（`claimed / user/message / turn_end / discarded / status_anomaly / closed`） | 仅 `executorLock(E)`（严禁反向嵌套 `ticketLock`） | 按单调 `seq` 推进 `lastObservedSeq` 与 `pendingMessageIds`；`turn_end` 完结时冻结区间快照、标记本尝试进入待结算并立即释放 `E` 活跃槽 | 毫秒级（**0 LLM**） |
 | **`TurnVerdict` / 实时分类 / 事后归因 LLM** | **无锁** | 对冻结快照异步调用无会话 LLM | 秒级（绝不堵 `E` 上任何事件或审批） |
 | **结算结论 / 归因落库 & `reopen` / `Follow` 收口** | 仅 `ticketLock(T)` | 复核工单当前状态与版本号（防并发 `cancel` 覆写），同步事务落 `done / blocked / failed` 与可选顺带更新 `topic.title`；随后触发 `wakeDependents` + `wakeExecutorQueue(E)`（按需另进 `ticketLock → executorLock` 派发或 `autoArchive`） | 毫秒级（**0 LLM**） |
 
 ---
 
-## 5. 用户直发任务自动建单（`origin='observed'`，原 `noWorkOrder`）与无侵入事后归因
+## 5. 用户直发任务自动建单（`origin='observed'`）与无侵入事后归因
 
 保留**「从非 Ria `user/message` 即刻开始建单」**的产品体验，同时用 **3 条极简规则**把实现复杂度压到最低（零切片竞态、极少废调 LLM）：
 
@@ -202,4 +203,4 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
    - 一旦某张 `failed / cancelled` 工单已被任何已生效 `follows`（`followAppliedAt != null`）指向，其 `reopen` 能力即自动关闭。
 3. **一次性会话自动归档（`autoArchive`）**：
    - `autoArchive: 'none' | 'on_done' | 'on_terminal'` 均严格在 `resolution` 事务提交**之后**经 `ticketLock → executorLock` 执行（重启漏归档由 `reconcileOnBoot` 补齐）；
-   - 只读 Inspector 摸底单用 `autoArchive = 'on_terminal'`；普通业务规则推荐 `autoArchive = 'on_done'`（失败/取消保留现场会话，支持 `reopen` 优先复用原会话）。
+   - 只读 Inspector 摸底/反思单用 `autoArchive = 'on_terminal'`（被 `pause` 落非终态 `blocked(user_paused)` 时不归档）；普通业务规则推荐 `autoArchive = 'on_done'`（失败/取消保留现场会话，支持 `reopen` 优先复用原会话）。

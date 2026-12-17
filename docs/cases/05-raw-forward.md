@@ -9,7 +9,7 @@
 >   - Chat 把用户正常派活（「让阿程把接口契约写出来」）误调成 `ria_chat_forward`（绕过工单与 Phase A/B）
 >   - Chat 擅自改写/润色/扩写用户的原话后再调 `ria_chat_forward`
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `origin='observed'` 实时建单 + `turn_end` 观察回传（零合并窗口定时器）、与在跑工单的无冲突 `queue` 边界、ACP 与 DSH 能力对称、以及全链路审计记录。
 
 ---
@@ -165,12 +165,3 @@ ria_chat_forward({
 | **10. 目标会话转发投递失败（如会话刚被关闭/失联）** | `driver.forward` 报错同步返回给 Chat，记录 `audit.jsonl(outcome='failed')`，绝不假报已送达 |
 | **11. 转发发出后目标会话触发工具审批或 `ask_user_question`** | 因目标会话已挂接统一 `DshSessionDriver` 监听，审批/问答无缝走统一 `LiveDecisionSlot` 多端竞速并通知 Chat |
 | **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileOnBoot` 按 `lastObservedSeq` 统一回放对账；若为 `ignore` 短问答，重启不伪造状态，用户可随时 `ria_chat_query` 读取最新回复 |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **`ria_chat_forward` 纯声明式签名与两级 Gate 防绕过**：`ria_chat_forward({ target, content, attachments?, chatContext? })`；Level 1 硬规则禁止系统事件回合自发调用、禁止内部角色会话与不支持 `rawForward` 的驱动；Level 2 LLM 对照 `RecentUserBuffer` 严格校验「确为用户显式要求直转 + 原文逐字忠实无夹带」，彻底堵死绕过 `contextAssist` 与跳过工单的漏洞。
-2. **与在跑工单及 `origin='observed'` 的清晰协同**：在跑工单纠偏一律走 `ria_chat_tickets(actions: [steer])`；放行的 `forward` 一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds`；投递带 `ria_fwd_` 标记，等价于用户本人发言，复用统一的 `observedPending` 实时分类建 `origin='observed'` 工单 + `turn_end` 回传路径，**取消旧版 `coManagement` 合并窗口定时器**（严守零定时器红线）。
-3. **未纳管普通会话自动轻量 `observe`**：显式 `forward` 唯一命中未归档普通会话时，顺手登记为 `mode='observe'` 挂接监听以便回传回复（不升 `dispatch`、不触发工作区摸底），与案例 02 禁止向未纳管会话派工单形成清晰分工。
-4. **审计落盘**：每次 `forward` 审核拒绝与成功投递均写入 `audit.jsonl`。

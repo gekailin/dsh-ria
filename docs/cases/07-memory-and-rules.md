@@ -7,7 +7,7 @@
 > - **改写 / 废弃旧规则**：「以后不用单发 s 报状态了，改成发 status」 / 「memory-manager 的 code review 改回普通默认模型，也不用自动归档了」
 > - **非规则的普通对话（边界反例）**：「今天有点累，先这样吧」 / 「这次顺手帮我把结果总结短一点」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / approve_draft / retire`，全程对库零副作用预解析 + Gate 防重/冲突裁决 + 同步原子直写 `state.sqlite`）、极简记忆数据模型（**`cognition_entries`** 统一承载 `user / project:<id> / executor:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，不做复杂图谱或额外向量库依赖）、分工规则同时投影到 `executors.pinned_tags / role_note` 供 Phase B 确定性优先命中、规则与偏好的**精准按需注入路径**（Chat 系统提示 / Phase A / Phase B / `TaskBrief` / 审批评估各自只读对应 `active` 子集，防止 prompt 膨胀）、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（自动提取的 `experience` 一律先落 `pending_review` 经用户审查确认后才转 `active` 入库生效 + 死规/机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
 
 ---
@@ -290,12 +290,3 @@ ria_chat_memory({
 | **8. 接管摸底（Inspector `onboard`）或定期反思（`audit`）与用户规则撞车** | 严格优先级：**`source='user'`（及 `pinnedTags`）永远高于 `inspector_onboard / inspector_audit`**；自动巡检只提建议，绝不静默覆盖或废弃用户亲口定下的规则 |
 | **9. 记忆查询（「你都记了我哪些规则 / 关于 memory-manager 记了什么」）** | 纯只读查询走 `ria_chat_query({ queries: [{ view: 'cognition', filter: { scope?, status: 'active' } }] })`，不经过 Gate，毫秒级返回可读列表 |
 | **10. 定期反思产出 3 条候选经验，但用户迟迟未审查或仅采纳其中 1 条** | `pending_review` 草稿**永远不会**被注入 Chat / Phase A / Phase B / `TaskBrief` / 审批评估；被采纳的 1 条转 `active` 立刻生效，被拒绝的转 `retired`，未表态的保持 `pending_review`（不污染任何执行上下文，下次反思时自动清理或合并陈旧未审草稿） |
-
----
-
-## 7. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **极简记忆存储（暂不接入外部插件）**：以 `<riaRoot>/state.sqlite` 内单表 `cognition_entries`（`scope ∈ {'user', 'project:<id>', 'executor:<id>'}`，`kind ∈ {'preference', 'rule', 'fact', 'experience'}`，`source ∈ {'user', 'inspector_onboard', 'inspector_audit'}`，`status ∈ {'pending_review', 'active', 'retired'}` + `replacedBy` + 可选 `structuredRule`）覆盖全部长期记忆与规则，零外部图谱/向量库依赖。
-2. **统一工具与同步直写闭环**：`ria_chat_memory({ ops: [upsert | approve_draft | retire], chatContext? })` 全程声明式预解析（含模型可用性校验、执行者 `pinnedTags/roleNote` 联动、同 scope 查重/冲突检测），过二元 Gate 后单同步事务原子落地并立刻对下一轮生效。
-3. **精准按需注入 + 优先级铁律**：Chat / Phase A / Phase B / `TaskBrief` / 审批评估**只读取 `status='active'` 的最小关联子集**（绝不注入 `pending_review` 草稿）；`source='user'` 与 `pinnedTags` 优先级严格高于 Inspector 自动产出。
-4. **定期反思闭环（经验先审后入库）**：通过 DSH 原生 `scheduler`（全系统唯一定期机制）以通用一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）驱动 `Inspector audit`，产出三类结果：项目经验候选草稿（`status='pending_review'`，必须经用户审查确认后方转 `active` 入库）、陈旧事实/机制异常暴露（不掩盖 bug）、以及面向用户与 `dsh-ria` 开发者的反思改进简报。

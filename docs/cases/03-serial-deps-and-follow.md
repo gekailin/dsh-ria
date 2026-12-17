@@ -5,8 +5,8 @@
 > - **分叉与汇合**：「先重构鉴权模块，完成后同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，等两边都改完后再让阿测跑全量回归」
 > - **跨 Topic 纯调度错峰**：「等刚才工单导出（T-101）做完后，另外帮我把定时脚本的日志格式改成 JSON」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
-> **涉及要点**：双桶合并工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（单次原子支持建单 DAG 与既有单 `update / steer / cancel / reopen / mark_reviewed`，`actions` 可通过 `tempId` 直接引用本批新建单）、`dependsOn` 100% 纯业务依赖（同执行者排队走 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`）、单字段 `follows + followAppliedAt`、Resolve 阶段零写库（首层跑 `resolveExecutor` 预判 + 下游做静态硬预检 + 联合 DAG 检环）、统一 `commitTicketBatch` 原子落库（Topic 标题顺带产出、零额外重算 LLM）、`wakeDependents` + `wakeExecutorQueue` 事件驱动零定时器接力、**「先 `driver.dispatch` 投递成功 → 同事务提交 `dispatched` + `followAppliedAt = now`」**（杜绝投递失败误伤上游已阅或误杀老单）、每张工单统一走标准结算通知、跨执行者接棒的 `followsContext` 现采（直接上游详摘 + 同 Topic 近期祖先简摘）、分叉/汇合下的**仅末端待阅**数学不变量、**上游进入 `failed / cancelled` 时直接 `open` 下游自动转 `blocked(waitingOn='user')` 等用户决策（不做自动重挂）**、以及 `reconcileOnBoot` 一次性补唤醒/补阻塞。
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
+> **涉及要点**：双桶合并工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（单次原子支持建单 DAG 与既有单 `update / steer / pause / cancel / reopen / mark_reviewed`，`actions` 可通过 `tempId` 直接引用本批新建单）、`dependsOn` 100% 纯业务依赖（同执行者排队走 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`）、单字段 `follows + followAppliedAt`、Resolve 阶段零写库（首层跑 `resolveExecutor` 预判 + 下游做静态硬预检 + 联合 DAG 检环；允许跨工作区 DAG）、统一 `commitTicketBatch` 原子落库（Topic 标题顺带产出、零额外重算 LLM）、`wakeDependents` + `wakeExecutorQueue` 事件驱动零定时器接力、**「先 `driver.dispatch` 投递成功 → 同事务提交 `dispatched` + `followAppliedAt = now`」**（杜绝投递失败误伤上游已阅或误杀老单）、每张工单统一走标准结算通知、跨执行者接棒的 `followsContext` 现采（直接上游详摘 + 同 Topic 近期祖先简摘）、分叉/汇合下的**仅末端待阅**数学不变量、**上游进入 `failed / cancelled` 时直接 `open` 下游自动转 `blocked(waitingOn='user')` 等用户决策（不做自动重挂）**、以及 `reconcileOnBoot` 一次性补唤醒/补阻塞。
 
 ---
 
@@ -43,8 +43,9 @@ ria_chat_tickets({
     attachments?: Array<{ path: string; mime: string; name?: string }>
   }>,
   actions?: Array<{
-    action: 'update' | 'steer' | 'cancel' | 'reopen' | 'mark_reviewed'
-    ticketId: string            // 已知 ticketId 或声明式任务指代，由 Resolve 预解析核验
+    action: 'update' | 'steer' | 'pause' | 'cancel' | 'reopen' | 'mark_reviewed'
+    ticketId?: string           // 已知 ticketId 或声明式任务指代（pause/cancel 亦支持 stopScope 范围急停，见案例 10）
+    stopScope?: { kind: 'all' | 'workspace' | 'executor'; targetHint?: string; includeQueued?: boolean }
     message?: string            // 仅 action='steer'（适用于 dispatched / working 的方向补充或上下文提示）
     reason?: string             // cancel 理由 / reopen 或 blocked 恢复时的补充说明（注入 TaskBrief）
     patch?: {                   // 仅 action='update'（适用于 open / blocked）
@@ -285,15 +286,3 @@ ria_chat_tickets({
 | **11. 跨 Topic 纯调度等待（`T-301.dependsOn=[T-101], follows=[]`）** | `T-301` 归入独立新 Topic，`T-101 done` 仅触发唤醒，**不**把 `T-101` 标已阅、**不**把 `T-101` 结论注入 `T-301`；若 `T-101` `failed/cancelled`，`T-301` 同样按 `dependsOn` 标准自动转 `blocked` 等用户决策 |
 | **12. `T-201` 刚落库终态、尚未推进 `T-202` 时 `dsh web` 重启** | 重启后 `reconcileOnBoot` 扫描全部 `open` 单：依赖全 `done` 一次性补唤醒，有 `failed/cancelled` 依赖一次性补转 `blocked`，零漏单、零定时器 |
 | **13. `T-202` 尚未开跑时，用户取消整条待跑链（`T-202`、`T-203`）** | `T-202 / T-203` 均从未执行过 Follow，直接 `open → cancelled`（且 `reviewedBy='user'` 不挂红点），`T-201` 原封不动，无需任何回滚 |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **双桶合并工具 `ria_chat_tickets({ create?, actions?, chatContext? })`**：替代原先分离的 `ria_chat_request`、`ria_chat_ticket_action` 与 `ria_chat_steer`；全面采用纯声明式 Hint（`dependsHint / followsHint / executorHint`），`actions` 支持 `update | steer | cancel | reopen | mark_reviewed` 且可直接引用本批 `create[].tempId`，单次 Gate + 单事务 `commitTicketBatch` 原子落地，消除跨步操作时的误阻塞与脏状态。
-2. **多单 DAG 的两级 Resolve 预检**：首层无依赖单同步跑 `resolveExecutor`（遇 `ask` 整批 `reject` 零脏单）；下游 `dependsOn` 单在 Resolve 阶段提前完成联合 DAG 检环、`workspace` 判定与 `executorHint` 静态合法性校验（查名/重名/`dispatch`/`exact cwd`），多候选选人（P6）延后至依赖满足唤醒后的执行期现场决策。
-3. **「先投递成功 → 同事务提交 `dispatched` + `followAppliedAt = now`」严格顺序**：去掉双列 `plannedFollows` 与 `upstreamVersions` 重采循环；锁外现采 `followsContext` 拼装 `TaskBrief`（元数据带 `ticketId / dispatchMessageId`），在 `ticketLock → executorLock` 内先调 `driver.dispatch` 确认成功，再在同一同步 SQLite 事务内原子写入 `dispatched`、`followAppliedAt = now`、上游 `reviewedBy='auto_thread'` 及 `blocked` 上游收口 `cancelled(superseded_by_follow)`；投递失败对上游零污染，且持有 `executorLock` 天然消除早到 `claimed` 竞态。
-4. **上游 `failed / cancelled` → 直接 `open` 下游自动转 `blocked`（取消 `dependencyAlerts` 投影，不做自动重挂）**：直接下游按标准 `dependsOn` 语义自动转 `blocked(waitingOn='user', blockerReason='dependency_failed' | 'dependency_cancelled')` 并走标准工单通知等用户决策（间接下游留 `open` 防刷屏；上游 `reopen` 脱离异常终态时自动退回 `open`）。每张工单统一走标准结算/派发通知，不设专门轻量播报分支。
-5. **跨执行者接棒的 `followsContext` 溯源**：保持 `follows` 拓扑简洁不冗余；同会话接棒仅注直接上游精简摘要，跨会话接棒自动附带直接上游详摘 + 同 Topic 沿 `follows` 近期最多 3 跳祖先简摘。
-6. **仅末端待阅精确公式 + 用户显式取消默认已阅**：`needsReview(T) = status ∈ {done, failed, blocked} && reviewedAt === null && !exists(X => X.followAppliedAt != null && X.follows.includes(T.ticketId))`；`cancel` 同步置 `reviewedBy='user'` 避免多余红点。
-7. **`reconcileOnBoot` 增加 `open` 单一次性依赖对账**：补唤醒已全 `done` 的就绪单、补阻塞含 `failed/cancelled` 直接依赖的 `open` 单，全程严格零定时器。

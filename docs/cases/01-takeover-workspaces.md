@@ -2,7 +2,7 @@
 
 > **主案例原话**：「接管“ticket-system”、“memory-manager”工作区」
 > **复合命令扩展**：「接管 ticket-system 工作区和 sess_x 会话，关注 memory-manager 工作区和阿测会话，取关 sandbox-test」
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：Chat 正交复合工具（`ria_chat_query` vs `ria_chat_scope` + 自然语言 `chatContext`）、先扫描展开到具体 Session 再过 Gate 二元裁决（`approve(resolvedPlan) / reject`）、严格 `exact` cwd 匹配、Ticket 子系统保持纯通用与透明锁事务、Workspace 业务侧通过幂等 `syncWorkspaceProfile` 消除“工单已 `done` 但结论未写入工作区”的临界窗口、多工作区摸底并行 + 同工作区在跑直接 `steer` + 发简报即闭环。
 
 ---
@@ -26,7 +26,7 @@
 | 工具 | 定位 | 签名与防误用规则 |
 |---|---|---|
 | `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition', filter?, limit? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
-| `ria_chat_scope` | **声明式批量纳管 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow', targetType: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean }`<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
+| `ria_chat_scope` | **声明式批量纳管 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve', targetType: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean }`<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
 
 ### 先展开到具体 Session 再过 Gate 二元裁决（`approve / reject`）
 - **先解析、扫描并算净变更（Approve 之前）**：
@@ -188,14 +188,3 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 | **11. 摸底期间 `dsh web` 重启** | 复用工单统一的 `reconcileOnBoot` 按 `seq` 回放对账 + 业务侧 `syncWorkspaceProfile` 补写已 `done` 未落盘的结论 |
 | **12. 子目录会话与未来新开会话** | 严格 `exact` cwd 不自动吞子目录（仅回复提示）；仅纳管当前已有会话，未来用户新开会话不自动收编 |
 | **13. 用户用口头别名/简称指代会话** | Chat 在 `chatContext`（自然语言，≤300 字）说明线索；Gate 结合 `RecentUserBuffer`、长期记忆与真实会话列表核实，合理则 `approve`，模糊/无据/多义则 `reject(code='need_user_confirm')` |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **Gate 审核前展开到具体 Session + 二元裁决（`approve / reject`）**：在 `approve` 之前先完成工作区解析、严格 `exact` cwd 会话扫描与 Net Diff，使 Gate 审核并批准的 `ResolvedScopePlan` 精确到具体 `workspace + sessionId + targetMode`，Runtime 严格照单落地、不再二次扫描；Gate 只返回 `approve` / `reject`（通过 `code` 区分 Chat 调错可重试 `invalid_intent` 与用户原话存疑禁止猜 `need_user_confirm`），任一项有误暂缓整体。异步执行期（如 `dependsOn` 唤醒后 Phase B 需拍板）仍走工单 `blocked(waitingOn='user')`。
-2. **Ticket 子系统保持纯通用 + 事务与双锁透明 + 通用 `autoArchive` / `inspector`**：事务边界与 `withTicketLock` → `withExecutorLock` 封装在 Ticket 子系统内部，不挂跨领域业务回调；`steer` 与 `turn/end` 等竞态在 Ticket 子系统内统一解决；一次性会话归档（`autoArchive: 'none' | 'on_done' | 'on_terminal'`，先落 `resolution` 再归档，重启期 `reconcileOnBoot` 补归档）与 `inspector?: boolean` 专用只读模板均下沉至 Ticket 子系统（不设普通会话 `readOnly` 硬开关，普通调研/评审靠 `TaskBrief` 提示词约束）。
-3. **Workspace 级 `profileStatus` + 业务侧幂等 `syncWorkspaceProfile` 闭环**：Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`，会话仅记 `profiledAt`；摸底结论由业务侧通过幂等 `syncWorkspaceProfile(cwd)` 写回后再释放 `activeProfileTicketId`（增量判定、Phase B、启动对账入口读前统一调一次），彻底消除“工单已 `done` 但结论未写回工作区”的窗口；摸底入口只分「正在跑（`steer`）/ 没在跑（`skip / create`）」两态。
-4. **取消独立 `inspector_queue`，摸底工单跨工作区并行 + 发简报即闭环**：`onboard` 统一为只读工单，不同工作区用一次性只读 Inspector 会话直接并行执行（做完归档）；发完简报即闭环，用户后续异议走新工单/新指令修正。
-5. **Chat 正交复合工具 + 统一自然语言 `chatContext`**：`ria_chat_query({ queries })` 与 `ria_chat_scope({ ops, chatContext? })`；所有提审 Intent 统一支持可选自然语言 `chatContext`（≤300 字）。
-6. **摸底期业务单零特判**：工作区尚在摸底时收到业务单，Supervisor 不做特殊 `dependsOn(T_onb)` 自动排队，直接按当前已知状态走正常 Phase B 决策——能确定就立即派发，分不清派给谁就正常返回 ask（列出候选并提示用户可直接指定或稍等摸底完成）。

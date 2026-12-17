@@ -6,7 +6,7 @@
 > - **同项目不同执行者并行写（可区分模块）**（阿程正改 `src/api/export.ts` 时）：「让阿文把 `docs/openapi.yaml` 的导出接口文档也同步补一下」
 > - **同项目不同执行者明显撞车**（阿程正重构数据库迁移与 `schema.sql` 时）：「再开个新会话把 `schema.sql` 里的索引也一起改了」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：彻底取消 `dependsOn` 的 `scheduleOnly` 隐藏排队边，改为 **SQLite `tickets` 表原生同执行者排队**（`status='open' AND executor_id=E ORDER BY created_at ASC`）；物理在途**每执行者至多 1 张活跃 Ria 单**（DSH 与 ACP 100% 对称、绝不与 `steer` 串台、人类手发非建单回合不阻断派发）；前单异常离场（`failed / cancelled / blocked`）时防脏现场自动将同执行者已排队 `open` 单转 `blocked(executor_interrupted)`；以及**轻量双层同项目并发写协作**（复用既有 Phase A / Phase B LLM 顺带识别明显撞车主动 `ask`、零额外复杂调用，并由 `TaskBrief.concurrentPeers` + 共享仓库 Git 安全礼仪提示词兜底，不做重型目录锁或自动 Worktree）。
 
 ---
@@ -129,11 +129,3 @@
 | **6. 并发写时，两张原本模块不重叠的工单中途意外改到了同一个公共文件（如 `package.json` / `index.ts`）** | 执行者遵循 `TaskBrief` 礼仪停下回报冲突 → `TurnVerdict` 判 `blocked(waitingOn='user')` 并附上冲突详情，绝不强行 `git reset --hard` 毁掉同伴产出 |
 | **7. 外部 ACP 执行者（`driver='acp'`）正忙时再派新单** | 与 DSH 100% 走完全相同的 SQLite `open + executorId` 排队与 `wakeExecutorQueue` 唤醒，无任何驱动层特判 |
 | **8. 用户显式说「不管撞不撞车，就让阿文和阿程同时改」** | 用户在 `need_user_confirm` 后明确确认并行（或原话显式要求强行并行）→ Gate 放行，仍完整注入 `concurrentPeers` 与 Git 安全礼仪提示 |
-
----
-
-## 5. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **全面替换 §4.3「同 Executor 排队」**：移除原 `dependsOn(scheduleOnly: true)` 链式排队方案，改为 **SQLite `tickets` 表原生排队（`status='open' AND executor_id=E ORDER BY created_at ASC`）** + `wakeExecutorQueue(E)`；物理在途每执行者至多 1 张活跃 Ria 单（DSH/ACP 对称、不与 `steer` 串台、人类 `origin='observed'` 任务自然占位防打扰）；前单在 `working` 期非 `done` 离场时自动将已排队 `open` 单转 `blocked(waitingOn='user', reason='executor_interrupted')` 防脏现场。
-2. **全面精简 §4.4「同项目并发写协作」**：移除 `writeScope` glob 自动 `queue_on_ticket` 隐藏边；收敛为「Phase B 明显撞车主动 `ask`（同步单 `reject(need_user_confirm)` / 异步单 `blocked(concurrent_write_conflict)`）+ 所有共享工作区 `write` 单默认注入 Git 安全礼仪与动态 `TaskBrief.concurrentPeers`（绝不向已在跑的同伴单发系统 `steer` 打扰）」。
-3. **同步微调 `docs/ticket-executor-state-machine.md` 表格措辞**：将 §6 表格第 184 行“中止瞬间同执行者排队单停在 `open`”与 §2.2 第 56 行统一为「前单在 `working` 期落 `failed / cancelled / blocked`（含 `turn_aborted`），已排在同执行者名下的就绪 `open` 单统一转 `blocked(waitingOn='user', reason='executor_interrupted')`」。

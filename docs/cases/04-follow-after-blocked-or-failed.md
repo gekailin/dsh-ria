@@ -7,7 +7,7 @@
 > - **失败老单换思路 Follow vs 原单 `reopen`**：「导出别折腾 Excel 了，改做 CSV 分片流式导出」 / 「依赖库我升级好了，把刚才失败的导出单重新跑一遍」
 > - **在跑老单中途弃做换方案**：「停掉阿程正在跑的鉴权单，改成无状态 JWT 鉴权」
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
 > **涉及要点**：`blocked` 老单上「补充恢复原单（`actions.update`）」与「另开 Follow 新单（`create + followsHint`）」的清晰分界及 Gate 防误判、`failed` 软终态上「原单 `reopen`」与「开 Follow 新单（保留 `failed` 审计事实 + 关闭 `reopen`）」的精确语义、**执行期原子 Follow（先 `driver.dispatch` 投递成功 → 同事务置 `followAppliedAt = now` + 收口 `blocked → cancelled(superseded_by_follow)` + 上游自动已阅）**、建单期/排队期/投递失败期的「对老单零提前副作用」护栏、老单转 `cancelled` 后直接下游按 `dependsOn` 自动转 `blocked` 与双桶原子重挂对比、以及跨执行者接棒的现场上下文现采与残留代码提示。
 
 ---
@@ -206,18 +206,3 @@ ria_chat_tickets({
 | **9. 跨 Topic 建 Follow（老单卡住后演化成全新大需求，Phase A 判新开 Topic `TP-05`）** | `T-204` 归入 `TP-05` 且保留跨 Topic `follows=['T-201']`；投递成功时同样原子把 `TP-02` 里的 `T-201` 收口为 `cancelled(superseded_by_follow)` 并置 `reviewedBy='auto_thread'`，看板在 `T-204` 顶部显示 `↳ 承接自 [TP-02 / T-201]` |
 | **10. `T-201` 处于 `blocked` 期间，用户其实已直连原生会话把 `T-201` 跑通触发事后归因转为 `done`，而同一瞬间用户在 Chat 提了 Follow 新单** | Resolve 阶段重读最新 `T-201.status === 'done'`：若用户原话基于「以为它卡住了换方案」→ Gate 及时发现已 `done` 并 `reject(code='need_user_confirm')` 告知最新结果；若用户在派发前瞬间才刚变 `done` → `T-204` 仅对 `blocked` 老单做收口，对已 `done` 的 `T-201` 绝不改状态（`done` 严格不可变），仅正常置已阅并现采最新 `done` 结论 |
 | **11. `T-201(blocked)` 残留过期的 `continued` 带超时提问，被 `T-204` Follow 收口** | 同事务收口 `T-201 → cancelled(superseded_by_follow)` 时一并核销 `T-201` 遗留的 `continued` 待答记录，避免看板/Chat 残存死问答卡片 |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **明确 `blocked` / `failed` 老单后的四象限动作边界（全收敛于 `ria_chat_tickets`）**：
-   - `blocked` 补充回答/选人/解除依赖/确认继续 → `actions.update` 原地 `blocked → open`；
-   - `blocked` 换方案/改目标 → `create + followsHint`（执行期原子收口 `blocked → cancelled(superseded_by_follow)`，绝不伪造 `done`）；
-   - `failed`（无已生效 Follower）原目标重试 → `actions.reopen`（原 `blocked(dependency_failed)` 直接下游自动退回 `open`）；
-   - `failed` 换方案 → `create + followsHint`（老单保持 `failed` 不变、置 `reviewedBy='auto_thread'`、永久关闭 `reopen`）；
-   - Gate 独立校验防误判（如把补充回答误建 Follow 新单）。
-2. **执行期 Follow 绝不静默中止 `working` 老单**：老单仍在 `working` 时，需用户明示取消并通过双桶 `actions:[cancel] + create:[follow]` 显式顺序执行；原话模糊时 Gate 返回 `need_user_confirm`。
-3. **跨执行者 Follow 异常老单的残留现场提示**：当 `write` 任务的前置异常老单（`blocked / failed`）与新单执行者不同时，锁外 `followsContext` 除注入摘要与裁剪末轮回复外，额外提示新执行者先以 `git status / git diff` 核查工作区可能残留的未提交改动。
-4. **收口 `blocked` 老单时清理可能残留的 `continued` 后台待答项**（与简化后「审批/阻塞提问留驻 `working`、`blocked` 必不占活跃 Turn」的状态机完全一致）。
-5. **合并调试工具**：原 `ria_chat_debug` 与 `ria_chat_grant` 合并为单一 `ria_chat_debug`（仅限用户显式触发，受开关、显式确认与审计门禁保护）。

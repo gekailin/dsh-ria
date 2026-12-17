@@ -6,8 +6,8 @@
 > - 「调研一下本地向量检索方案」（发现与已接管 `memory-manager` 领域相关 → 先问一句是否结合现状调研；无关联则直接落 `temp`）
 > - 「跑一下缓存命中率对比实验」（独立实验 → `temp` 临时隔离工作区，会话默认不归档以承接后续强相关任务）
 >
-> **状态**：已对齐定稿（已统一回写至 [architecture.md](../architecture.md)）
-> **涉及要点**：统一双桶工单工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（含 `steer / update / cancel / reopen / mark_reviewed` 与自然语言 `chatContext`；原 `ria_chat_debug / ria_chat_grant` 合并为统一调试工具 `ria_chat_debug`）、`dependsOn / follows / Topic` 极简正交设计（`dependsOn` 100% 纯业务依赖、单字段 `follows + followAppliedAt`、极简 `Topic { topicId, title, createdAt, updatedAt }` 随 Phase A / `TurnVerdict` / Gate 顺带更新零额外 LLM 重算）、Gate+Phase A+resolveExecutor 全解析阶段对库零写入、纯函数 `resolveExecutor` 复用实现同步即时单零复杂度「不落脏单」、统一批量落库接口（`commitTicketBatch`）、Phase B 六级确定性优先选人漏斗（`idle/busy` 仅作多候选参考；并发写靠 `concurrentPeers` 提示词与明显撞车 `ask`，不做隐藏 `writeScope` 排队边）、Ticket 子系统极简 6 状态与 `pendingMessageIds` 单调匹配（同执行者排队利用 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`、单票在途不检人类 `idle`、审批留 `working`、双锁零 LLM 持锁、用户直发 `origin='observed'` 经 `observedPending` 槽轻量实时建单 + 事后归因兜底）、`temp` 会话默认不归档且可续接强相关任务、`TaskBrief` 无侵入组装、`TurnVerdict` 结算（去掉每轮 `executorTagPatch` 抖动）+ 末端待阅 + 通用 `autoArchive`。
+> **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
+> **涉及要点**：统一双桶工单工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（含 `update / steer / pause / cancel / reopen / mark_reviewed` 与自然语言 `chatContext`；原 `ria_chat_debug / ria_chat_grant` 合并为统一调试工具 `ria_chat_debug`）、`dependsOn / follows / Topic` 极简正交设计（`dependsOn` 100% 纯业务依赖、单字段 `follows + followAppliedAt`、极简 `Topic { topicId, title, createdAt, updatedAt }` 随 Phase A / `TurnVerdict` / Gate 顺带更新零额外 LLM 重算）、Gate+Phase A+resolveExecutor 全解析阶段对库零写入、纯函数 `resolveExecutor` 复用实现同步即时单零复杂度「不落脏单」、统一批量落库接口（`commitTicketBatch`）、Phase B 六级确定性优先选人漏斗（`idle/busy` 仅作多候选参考；并发写靠 `concurrentPeers` 提示词与明显撞车 `ask`，不做隐藏 `writeScope` 排队边）、Ticket 子系统极简 6 状态与 `pendingMessageIds` 单调匹配（同执行者排队利用 SQLite `open + executorId` 按 `createdAt` 排队不污染 `dependsOn`、单票在途不检人类 `idle`、审批留 `working`、双锁零 LLM 持锁、用户直发 `origin='observed'` 经 `observedPending` 槽轻量实时建单 + 事后归因兜底）、`temp` 会话默认不归档且可续接强相关任务、`TaskBrief` 无侵入组装、`TurnVerdict` 结算（去掉每轮 `executorTagPatch` 抖动）+ 末端待阅 + 通用 `autoArchive`。
 
 ---
 
@@ -44,7 +44,7 @@ ria_chat_tickets({
     followsHint?: string[]      // 语义接棒线索（强绑定 Topic 归属，前置可处 done/failed/blocked 或同批上游）：已知 ticketId / 同批 tempId / 任务或主题描述
     attachments?: Array<{ path: string; mime: string; name?: string }>
   }>,
-  actions?: Array<{ action: 'update' | 'steer' | 'cancel' | 'reopen' | 'mark_reviewed'; ticketId: string; message?: string; reason?: string; patch?: { goal?: string; acceptance?: string; executorHint?: string; dependsHint?: string[]; followsHint?: string[] } }>,
+  actions?: Array<{ action: 'update' | 'steer' | 'pause' | 'cancel' | 'reopen' | 'mark_reviewed'; ticketId?: string; stopScope?: { kind: 'all' | 'workspace' | 'executor'; targetHint?: string; includeQueued?: boolean }; message?: string; reason?: string; patch?: { goal?: string; acceptance?: string; executorHint?: string; dependsHint?: string[]; followsHint?: string[] } }>,
   chatContext?: string          // 统一可选自然语言背景线索（≤300 字：目录约定、归档要求、别名、显式主题命名/改名、对话背景）
 })
 ```
@@ -236,7 +236,7 @@ ria_chat_tickets({
 
 ### 4.4 Ticket 子系统极简状态机：单票在途 + `pendingMessageIds` 匹配 + 双锁零 LLM（`open → dispatched → working`）
 
-完整规范见 [ticket-executor-state-machine.md](../ticket-executor-state-machine.md)，核心契约如下（严守零定时器）：
+完整规范见 [ticket-executor-sm.md](../core/ticket-executor-sm.md)，核心契约如下（严守零定时器）：
 1. **双锁毫秒级快锁（严格零 LLM）**：保留单向嵌套 `withTicketLock(ticketId)` → `withExecutorLock(executorId)`（`onExecutorEvent` 仅持 `executorLock`），两把锁内严禁任何 LLM 调用（`TurnVerdict`、任务分类与事后归因全在锁外跑，落库时仅拿 `ticketLock` 复核版本号提交）。
 2. **同执行者 SQLite 持久化排队（与 `dependsOn` 彻底解耦），单票在途不检人类 `idle`**：
    - 若目标 Executor `E` 已有活跃 Ria 工单（`dispatched / working`），记 `executorId = E` 稳态留在 **`open`**（SQLite 按 `createdAt` 自然 FIFO 排队，**绝不写入 `dependsOn`**；改派他人零残留）；前单 `done` 释放槽位时唤醒下一单，前单运行中 `failed / cancelled / blocked(turn_aborted)` 时下一单转 `blocked(waitingOn='user', reason='executor_interrupted')`；
@@ -309,26 +309,3 @@ ria_chat_tickets({
 | **18. 一次请求包含多件无语义接棒关系的任务**（如「让阿程做导出功能，顺便帮我跑一下缓存对比实验」） | 单次 `ria_chat_tickets({ create: [t1, t2] })` 提交；因两者彼此无 `follows`，确定性分别归入独立 Topic（绝不乱合并），各自独立派发与待阅 |
 | **19. 用户明确要求「先记着、暂不执行，等我发令再做」** | 在无独立轻量 todo 系统之前，不建工单、不调用 `ria_chat_tickets`，由 Chat 先记着（必要时记入轻量待办记忆），等用户明确发令后再正式提单派发；若 Chat 误提单，Gate 对照 `RecentUserBuffer` 返回 `reject(code='invalid_intent')` 拦截 |
 | **20. 瞬态故障自动重试与 `failed / cancelled` 原单恢复** | 明确瞬态故障（投递瞬态失败、网络/API 429/5xx 导致的 `turn_end(error)` 等）在 `autoRetryCount < 1` 时零定时器自动重试 1 次（记入 `attempts[]`），仍失败则定格 `failed`；未被已生效 `follows` 指向的 `failed / cancelled` 支持用户显式 `reopen` 回到 `open`（默认优先复用原存活 Executor，已归档/失联或用户要求换人时重走 Phase B），保住下游 `dependsOn` 拓扑；`done` 严格不可变 |
-
----
-
-## 6. 待后续统一回写 `docs/architecture.md` 的增量变更备忘
-
-1. **Chat 工具面收敛（核心 6 工具 + 合并后的 `ria_chat_debug`），且 `dependsOn / follows / Topic` 彻底正交极简**：
-   - 核心业务工具收敛为 6 个正交入口：`ria_chat_query`、`ria_chat_scope`、`ria_chat_tickets`（双桶 `{ create?, actions?, chatContext? }`，覆盖建单与 `update / steer / cancel / reopen / mark_reviewed`）、`ria_chat_forward`、`ria_chat_respond`（合并审批/问答）、`ria_chat_memory`；原 `ria_chat_debug` 与 `ria_chat_grant` 合并为单一调试工具 **`ria_chat_debug`**（统一承接模型/权限/归档/压缩等仅限用户显式触发的调试与应急操作，受开关、显式确认与审计日志保护）；取消 Chat 自由 `topicHint`、单独的 `supersedeTicketId` 与延迟放行 `holdForUser`；
-   - **`dependsOn: string[]` 100% 回归纯粹的业务/用户依赖**（彻底移除 `scheduleOnly` 标志位；系统永不将同执行者排队或写冲突塞进 `dependsOn`）；
-   - **单字段 `follows: string[]` + `followAppliedAt: number | null` 成为唯一语义拓扑边**：去掉冗余 `parent_ticket_id` 与双列 `plannedFollows`，天然支持线性、分叉与汇合；末端叶节点 = 无已生效 `follows`（`followAppliedAt != null`）指向它的工单；先投递成功再同事务置 `followAppliedAt = now`，上游统一置已阅，仅 `blocked` 统一收口为 `cancelled(superseded_by_follow)`（绝不伪造 `done`）；
-   - **极简 Topic 归属与同步更新（零额外重算 LLM）**：`Topic = { topicId, title, createdAt, updatedAt }`（去掉 `desc`、`titleLocked` 及异步 `proposals` 重算链路）；Phase A、`TurnVerdict` 与 Gate 在既有 LLM 调用中直接顺带输出 `topicTitle?: string | null`（默认 `null` 不改）；建单期两步就地定 Topic——无语义上游必新开，有语义上游仅在 `{ 上游所属 Topic } ∪ { 新开 Topic }` 中择一；整个 resolve 阶段严格对库 0 写入，落库统一走 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`**。
-2. **纯函数 `judge.resolveExecutor` 实现同步即时单零复杂度「不落脏单」**：Phase B 选执行者抽为无副作用纯函数，同步即时单与异步唤醒单完全共用；同步即时单遇 `ask` 直接 `reject(code='need_user_confirm')` 不落库，异步唤醒单遇 `ask` 切 `blocked(waitingOn='user')`。
-3. **Phase B 确定性优先 6 级漏斗（P1–P6）+ 简化并发写防撞 + 去掉每轮 tag 抖动**：规则/要求新建 / 显式指定 / 唯一分工规则 / 空候选池 / 无冲突单候选均走零 LLM 快路径，仅多候选或明显同仓写撞车场景调 1 次 Phase B LLM（去掉 `writeScope` glob 自动 `queue_on_ticket`，保留 `TaskBrief.concurrentPeers` 提示词防撞与极明显撞车 `ask`）；执行者 `idle / busy` 仅作多候选参考；Executor `tags / roleNote` 仅由 Inspector 摸底/反思与用户指令维护，不再在每轮 `TurnVerdict` 微调。
-4. **Ticket × Executor 极简 6 状态联动规范（详见 [ticket-executor-state-machine.md](../ticket-executor-state-machine.md)）**：
-   - 保留单向双锁 `withTicketLock → withExecutorLock` 且**两把锁内严禁任何 LLM 调用（毫秒级快锁）**；
-   - 同执行者排队直接利用 SQLite `status='open' AND executor_id=E ORDER BY created_at ASC`（彻底不碰业务 `dependsOn`，改派零残留；前单异常中断时同 `E` 下一单转 `blocked(executor_interrupted)`）；直接 `dependsOn` 上游落 `failed / cancelled` 时下游自动转 `blocked(waitingOn='user')` 等用户决策；物理单票在途，无活跃 Ria 单时不检人类 `idle` 直接 `queue` 投递，**先投递成功再同事务提交 `dispatched` + `followAppliedAt = now`**（硬败直接 `open → failed`）；
-   - 传输差异下沉至 `ExecutorDriver`，Ticket 核心仅维护 `pendingMessageIds` 单调匹配（不依赖 `turn` 编号，DSH / ACP 100% 对称）：匹配领取切 `working`，审批/提问留驻 `working.pendingInteraction`，`turn_end` 遇未清空 `pendingMessageIds` 自动延缓结算；
-   - 保留用户直发任务从非 Ria `user/message` 即刻建单（`origin='observed'`）：通过极薄规则预过滤 + 单一内存 `observedPending` 槽位无缝承接「分类期间已 `turn_end`」并防止与 `turn_end` 事后归因（选项 B）重复调 LLM；`reconcileOnBoot` 扫描 `dispatched / working` 回放对账并补对账 `open` 单。
-5. **新建工作区与临时工作区规则细化**：
-   - 独立新项目 `create` **默认先向用户确认目录名与落盘方式**，除非本次原话明确、命中长期约定或经 `chatContext` 核实的近期约定；新建空目录直接 `profileStatus='ready'` 不白跑空摸底；
-   - `temp` 临时工作区落 `<riaRoot>/scratch/<YYYYMMDD>-<slug>-<shortId>`、不注册正式 DSH 工作区、不跑摸底；其会话**默认不归档（`lifecycle='persistent', autoArchive='none'`）以承接后续强相关任务**，仅在用户有长期约定或单独要求（由原话/`chatContext` 经 Gate 核实）时自动归档；
-   - 通用调研主题若与已接管工作区存在明显领域相关性，Phase A 主动 `reject(code='need_user_confirm')` 问一句是否结合该项目现状调研。
-6. **不越权派活给 `observe` / 未接管会话**：显式点名 `observe` 或未接管会话时，统一 `reject(code='need_user_confirm')` 征求升级/接管确认。
-7. **终态分层、瞬态自动重试（≤1 次）与 `failed / cancelled` 原单恢复**：`done` 为唯一严格不可变终态；`failed / cancelled` 为软终态，支持在**未被任何已生效 `follows` 指向**的护栏下显式 `reopen` 回到 `open`（保留 `attempts[]` 历史、保住下游 `dependsOn` 拓扑，默认优先复用原存活 Executor，已归档/失联或用户指定换人时重走 Phase B）；明确瞬态故障支持零定时器自动重试至多 1 次（`autoRetryCount < 1`），业务失败/中止/反问不自动重试。

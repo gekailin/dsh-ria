@@ -1,29 +1,33 @@
-# 核心设计 · Executor 抽象层与事件捕获（`lib/executor/`）
+# 核心设计 · Executor 极薄传输抽象层与事件捕获（`lib/executor/`）
 
 > **隶属**：[总体架构](../architecture.md) · 核心设计
 > **关联文档**：[Ticket × Executor 状态机](ticket-executor-sm.md) · [Supervisor 控制面](supervisor-control.md) · [看板 / 通道 / ACP 扩展](../peripheral/board-channels-acp.md)
 
 ---
 
-## 1. 设计原则与三态能力矩阵
+## 1. 设计原则：彻底“脱业务”的纯传输层
 
 所有工作执行体均为**无侵入标准会话**（不篡改系统提示词、工具集与用户配置），DSH 与 ACP 保持 100% 接口对称。
 
+**职责边界硬红线**：
+- **`lib/executor/` 严禁持有任何业务概念**：不感知 `Ticket`、`TaskBrief`（文本渲染归 `lib/supervisor/runtime/brief-builder.ts`）、`LiveDecisionSlot`（多端竞速与风险评估归 `lib/supervisor/runtime/`）、`mode / observeAutoApprove / tags / pinnedTags / roleNote / cognition`。它只负责把 DSH 会话或 ACP 子进程封装为统一的纯传输驱动；
 - **`cwd` 匹配铁律**：统一经 `canonicalCwd(p)`（`realpathSync` 优先，目录未建时回退 `path.resolve` 并去尾斜杠）做**严格等值匹配** `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)`，绝不做子目录模糊吞并。
+
+### 纳管三态业务能力矩阵（由 Supervisor 基于 `executors.mode` 施加于传输层之上）
 
 | 能力维度 | `mode = 'dispatch'`（接管） | `mode = 'observe'`（仅关注） | 未纳管 / 已取关 |
 |---|---|---|---|
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ❌ Gate `reject(need_user_confirm)` 问是否升级 | ❌ Gate `reject(need_user_confirm)` 问是否接管 |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许（`queue` 模式） | ✅ 允许（不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后转发（不触发摸底） |
-| **原生直发建单与回传** | ✅ `observedPending` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致** | ❌ 零监听、零建单 |
-| **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批（Chat 主动询问，经用户明确同意置 `observeAutoApprove=true` 或全局规则后可低风险代批）+ 多端竞速 | ❌ waterfall 首行 O(1) 直接 `return next()`，零干扰 |
+| **原生直发建单与回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致** | ❌ 零监听、零建单 |
+| **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批（Chat 主动询问，经用户明确同意置 `observeAutoApprove=true` 或开启全局默认开关后可低风险代批）+ 多端竞速 | ❌ `isManaged(id)` O(1) 返回 `false`，waterfall 首行直接 `return next()`，零干扰 |
 | **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；`forward` 顺手轻量 `observe` 不触发） | ❌ 不摸底 |
 | **退出 / 取关行为** | 降级 `dispatch→observe`：在跑单善始善终，`open` 排队单解绑转 `blocked(executor_mode_changed)` | `unfollow`：在跑活跃单先过 `need_user_confirm`；标准 DSH 会话**绝不归档/修改/中止**（ACP 释放子进程）；挂起 `LiveDecisionSlot` 撤 Ria 卡片静默交还原生 UI（绝不误拒）；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | — |
 
 ---
 
-## 2. 核心 TypeScript 接口契约
+## 2. 核心 TypeScript 接口契约（纯传输、零业务耦合）
 
 ```ts
 export type ExecutorDriverKind = 'dsh' | 'acp'
@@ -36,53 +40,51 @@ export interface ExecutorCapabilities {
   supportsImages: boolean
 }
 
-export interface ExecutorDescriptor {
+export interface SessionSnapshot {
   executorId: string             // DSH 为 sessionId；ACP 为 acp:<id>
   driver: ExecutorDriverKind
   title: string
   cwd: string                    // canonicalCwd，严格 exact 匹配
-  mode: 'dispatch' | 'observe'
-  observeAutoApprove: boolean    // 仅 mode='observe' 生效，默认 false，经用户同意后置 true
-  lifecycle: 'persistent' | 'ephemeral'
-  createdBy: 'user' | 'ria'
-  tags: string[]                 // 由 Inspector 摸底初始化，不在每轮 TurnVerdict 抖动修改
-  pinnedTags: string[]           // 用户锁定，任何自动流程禁止覆盖
-  roleNote: string
-  profiledAt: number | null
-  lastObservedSeq: number
+  archived: boolean
   model?: { provider?: string; model?: string; reasoningEffort?: string }
   capabilities: ExecutorCapabilities
 }
 
-export interface TaskBrief {
-  ticketId: string
-  dispatchMessageId: string      // 嵌入元数据，极端重启可无损认领
-  goal: string
-  acceptance?: string
-  cwd: string
-  accessMode: 'read' | 'write'
-  sharedWorkspaceSafety?: boolean // 多会话共享仓库的 write 单默认注入 Git 安全礼仪
-  concurrentPeers?: Array<{       // 同 exact cwd 当前其他活跃工单快照
-    ticketId: string
-    executorTitle: string
-    accessMode: 'read' | 'write'
-    goal: string
-  }>
-  cognitionDigest?: string        // 仅注入目标项目 status='active' 的 overview + 强相关 fact
-  experience?: Array<{ id: string; body: string }> // 仅注入已审查转 status='active' 的 experience
-  followsContext?: Array<{        // 锁外现采；跨执行者接棒自动附最多 3 跳祖先简摘 + 异常残留 git 检查提示
-    ticketId: string
-    status: string
-    goal: string
-    executorTitle?: string
-    summary: string
-    transcriptTail?: string
-    ancestors?: Array<{ ticketId: string; goal: string; summary: string }>
-    checkResidualChanges?: boolean
-  }>
+export interface DispatchPayload {
+  ticketId: string               // 仅用于嵌入元数据，供重启无损认领
+  messageId: string              // dispatchMessageId
+  text: string                   // 由 Supervisor brief-builder 渲染好的纯文本（含 TaskBrief 或极简续跑句）
   attachments?: Array<{ path: string; mime: string; name?: string }>
-  notes?: string
 }
+
+export type NativeInteractionOutcome =
+  | { status: 'allowed_once' }
+  | { status: 'rejected' }
+  | { status: 'answered'; answers: unknown }
+  | { status: 'unavailable' }    // 无活跃前端浏览器（如纯手机在线），Supervisor Slot 忽略并保活等待
+  | { status: 'cancelled' }
+
+export interface ExecutorInteractionRequest {
+  requestId: string
+  executorId: string
+  kind: 'approval' | 'question'
+  subKind?: 'question' | 'approval' | 'plan_review'
+  toolName?: string
+  detail?: unknown
+  question?: string
+  options?: Array<{ id: string; kind?: string; label: string }>
+  timed?: boolean                // DSH ask_user_question wait.timed=true
+  callId?: string                // continued 迟到续答标识
+  signal: AbortSignal            // 宿主原生超时 / Turn 中止信号
+  fallbackToNativeUi?: (opts: { signal: AbortSignal }) => Promise<NativeInteractionOutcome>
+}
+
+export type InteractionDecision =
+  | { kind: 'allow_once' }
+  | { kind: 'reject'; note?: string }
+  | { kind: 'answer'; answers: unknown }
+  | { kind: 'passthrough_to_native' } // unfollow 时静默脱钩交还原生 UI
+  | { kind: 'cancelled' }
 
 export type ExecutorEvent =
   | { seq: number; type: 'message_claimed'; executorId: string; messageId: string; at: number }
@@ -91,9 +93,7 @@ export type ExecutorEvent =
   | { seq: number; type: 'turn_start'; executorId: string; at: number }
   | { seq: number; type: 'assistant_delta'; executorId: string; text: string; at: number }
   | { seq: number; type: 'tool_activity'; executorId: string; callId: string; name: string; status: string; diff?: { path: string; oldText?: string; newText: string }; at: number }
-  | { seq: number; type: 'approval_request'; executorId: string; requestId: string; toolName: string; detail: unknown; options?: Array<{ id: string; kind: string; label: string }>; at: number }
   | { seq: number; type: 'approval_settled'; executorId: string; requestId: string; outcome: 'allowed' | 'rejected' | 'cancelled'; at: number }
-  | { seq: number; type: 'user_question'; executorId: string; requestId: string; question: string; options?: string[]; kind?: 'question' | 'approval' | 'plan_review'; timed?: boolean; callId?: string; at: number }
   | { seq: number; type: 'user_question_settled'; executorId: string; requestId: string; outcome: 'answered' | 'continued' | 'cancelled'; callId?: string; at: number }
   | { seq: number; type: 'turn_end'; executorId: string; stopReason: 'completed' | 'aborted' | 'error' | 'max_tokens' | 'refusal'; finalText: string; error?: string; at: number }
   | { seq: number; type: 'status_anomaly'; executorId: string; reportedStatus: 'idle' | 'error' | 'archived' | 'unreachable'; at: number }
@@ -103,8 +103,8 @@ export interface ExecutorDriver {
   readonly kind: ExecutorDriverKind
   readonly capabilities: ExecutorCapabilities
 
-  listManaged(): Promise<ExecutorDescriptor[]>
-  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number }>
+  listSessions(): Promise<SessionSnapshot[]>
+  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number; queuedMessageIds?: string[] }>
 
   create(spec: {
     cwd: string
@@ -112,22 +112,25 @@ export interface ExecutorDriver {
     preset?: string
     inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: { provider?: string; model?: string; reasoningEffort?: string }
-    lifecycle: 'persistent' | 'ephemeral'
-    tags?: string[]
-    roleNote?: string
-  }): Promise<ExecutorDescriptor>
+  }): Promise<SessionSnapshot>
 
-  dispatch(executorId: string, brief: TaskBrief): Promise<{ messageId: string; baseSeq: number }>
-  steer(executorId: string, message: string, meta: { ticketId: string; messageId: string }): Promise<{ delivered: boolean }>
-  forward(executorId: string, rawContent: string, opts?: { attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
-  cancel(executorId: string, opts?: { removeMessageIds?: string[] }): Promise<{ hardAborted: boolean; removedMessageIds: string[] }>
+  dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }>
+  // mode 由 Supervisor 按 claimedAt === null ? 'queue' : 'steer' 传入，保持 DshSessionDriver 无业务状态
+  steer(executorId: string, message: string, meta: { ticketId: string; messageId: string; mode: 'queue' | 'steer' }): Promise<{ delivered: boolean }>
+  forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
+
+  // 严格非阻塞：立即发射中止信号 + 同步摘除收件箱残留即返回，绝不 await 不可中断工具结束
+  cancel(executorId: string, opts?: { removeMessageIds?: string[] }): Promise<{ signalSent: boolean; removedMessageIds: string[]; softGuardActive?: boolean }>
   archive(executorId: string): Promise<void>
 
-  respondApproval(executorId: string, requestId: string, decision: 'allow_once' | 'reject', note?: string): Promise<void>
-  respondQuestion(executorId: string, requestId: string, answers: unknown, opts?: { continuedCallId?: string }): Promise<void>
+  answerContinuedQuestion?(executorId: string, callId: string, answers: unknown): Promise<void>
   readTranscript(executorId: string, opts?: { maxChars?: number }): Promise<{ text: string; at?: number } | null>
   replaySince(executorId: string, afterSeq: number): Promise<ExecutorEvent[]>
   subscribe(listener: (event: ExecutorEvent) => void): () => void
+  setInteractionBridge(bridge: {
+    isManaged: (executorId: string) => boolean
+    onInteraction: (req: ExecutorInteractionRequest) => Promise<InteractionDecision>
+  }): () => void
 }
 ```
 
@@ -135,19 +138,20 @@ export interface ExecutorDriver {
 
 ## 3. 五道无遗漏事件捕获闭环（严格零定时器）
 
-1. **双锁护航 + 先投递成功再同事务落 `dispatched`**：
-   - 在 `withTicketLock(T) → withExecutorLock(E)`（0 LLM 毫秒级快锁）内，先调 `driver.dispatch(E, brief)` 确认入队成功，再于同一同步 `RiaStorage.transaction()` 内提交 `dispatched` + `pendingMessageIds = [M_d]` + 执行期原子 Follow（`followAppliedAt = now`）；
+1. **单向双锁护航 + 先投递成功再同事务落 `running`**：
+   - 在 `withTicketLock(T) → withExecutorLock(E)`（0 LLM 毫秒级快锁）内，先调 `driver.dispatch(E, payload)` 确认入队成功，再于同一同步 `RiaStorage.transaction()` 内提交 `running(claimedAt=null)` + `pendingMessageIds = [M_d]` + 执行期原子 Follow（`followAppliedAt = now`）；
    - 持有 `executorLock(E)` 保证 `onExecutorEvent` 在事务提交并释放锁后才能消费紧随其后的 `claimed(M_d)`；投递抛错直接 `open → failed`（或瞬态重试 ≤1 次），对上游零污染。
 2. **每执行体单调 `seq` + 驱动层封装传输差异（不依赖 `turn` 编号）**：
    - DSH 事件复用持久化日志单调递增 `seq`，ACP 使用会话内单调计数；Supervisor 按 `executorId` 串行消费并持久化推进 `lastObservedSeq`；
-   - `DshSessionDriver` 内部封装 `dispatched` 期 `steer` 排队发送（绝不打断人类前置回合）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`。
-3. **全信道订阅 + `cancel` 同步清理收件箱 + `try/finally` 必出回执**：
+   - `steer` 显式传入纯传输 `mode: 'queue' | 'steer'`（由 Supervisor 按 `claimedAt === null` 判定），`DshSessionDriver` 零内部状态直译（`queue` 不打断人类前置回合，`steer` 走 `agent.steer`）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`。
+3. **全信道订阅 + 非阻塞 `cancel` 同步清理收件箱 + 底层审批句柄透明上抛**：
    - **`DshSessionDriver` 订阅 4 路信号**：`session/event`、`approval/request` waterfall（`prepend: true`）、`user-questions/request` waterfall（`prepend: true`，兼容 `wait.timed = true` 转 `continued`）、以及 `workspace/session-archived` + `agent/status` 异常回落（触发事件驱动 `replaySince(lastObservedSeq)` 回补）；
-   - **`DshSessionDriver.cancel({ removeMessageIds })`**：中止活跃 Turn 的同时按 `messageId` 摘除本单残留的收件箱消息（`dispatchMessageId` 及未领 `steer`）；底层工具若暂不可中断，保留一次性软停止护栏确保下一步前终止；
+   - **waterfall 极薄桥接**：首行调 `bridge.isManaged(sessionId)` O(1) 判断，非纳管立即 `return next()` 零干扰；已纳管则构造 `ExecutorInteractionRequest`（包装 `fallbackToNativeUi`）上抛给 Supervisor 的 `LiveDecisionSlot`；
+   - **`DshSessionDriver.cancel({ removeMessageIds })`**：非阻塞发射中止信号的同时按 `messageId` 同步摘除本单残留的收件箱消息（`dispatchMessageId` 及未领 `steer`）后**立即返回**；若底层工具暂不可中断，记录一次性 `softGuardActive` 软停止护栏确保下一步前终止，**绝不阻塞 `executorLock(E)`**；
    - **`AcpDriver`**：硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与子进程 `exit / error / stdout close`。
 4. **启动期一次性对账（`reconcileOnBoot`，非定时轮询）**：
-   - 扫描全部 `dispatched / working` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单、核对仍在队的 `dispatched`、明确标 `blocked(environment)` 暴露真中断或重启丢失的审批、补齐重启漏跑的 `autoArchive`）；
+   - 扫描全部 `running` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单含 `verdictPending` 中断补跑、对照 `probe().queuedMessageIds` 确定性核对 `claimedAt === null` 仍在队的单、明确标 `blocked(environment, 'environment_lost')` 暴露真中断或重启丢失的审批、补齐重启漏跑的 `autoArchive`）；
    - 同步扫描全部 `open` 工单：补唤醒依赖已全 `done` 的就绪单、补阻塞含 `failed / cancelled` 直接依赖的 `open` 单；
-   - 调 `syncWorkspaceProfile` 补写已 `done` 但未落盘的工作区摸底结论；跨重启存活的 `continued` 问答仍经 `ctx.userQuestions.answer` 承接。
+   - 调 `syncWorkspaceProfile` 补写已 `done` 但未落盘的工作区摸底结论；跨重启存活的 `continued` 问答仍经 `driver.answerContinuedQuestion`（底层 `ctx.userQuestions.answer`）承接。
 5. **结算层 Fail-closed**：
-   - `TurnVerdict` 失败/超时/JSON 损坏时，绝不滞留 `working`，确定性落 `blocked(waitingOn='user', reason='verdict_unavailable')` 并附末轮原文。
+   - `TurnVerdict` 失败/超时/JSON 损坏时，绝不滞留 `running(verdictPending=true)`，确定性落 `blocked(waitingOn='user', blockerCode='verdict_unavailable')` 并附末轮原文，同步释放 `E` 活跃槽。

@@ -18,12 +18,12 @@ lib/storage/
 ├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch）与 ReadonlyRiaStorage（只读）
 └─ sqlite/               # 唯一实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
    ├─ db.ts              # 连接管理、洁净建表 schema、严格同步 transaction()
-   ├─ ticket-repo.ts     # 工单、attempts[]、纯业务 dependsOn、follows+followAppliedAt、执行期 Follow 事务
+   ├─ ticket-repo.ts     # 工单（含 version 乐观校验）、attempts[]、纯业务 dependsOn、follows+followAppliedAt、执行期 Follow 事务
    ├─ topic-repo.ts      # 极简 Topic { topicId, title, createdAt, updatedAt } 与 Thread 投影
    ├─ workspace-repo.ts  # workspaces（exact canonicalCwd、profileStatus、activeProfileTicketId、overview）
    ├─ executor-repo.ts   # executors（mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
-   ├─ cognition-repo.ts  # 单表 cognition_entries（pending_review / active / retired + structuredRule）
-   ├─ control-repo.ts    # settings、chatSessionId、continued 问答索引等控制状态
+   ├─ cognition-repo.ts  # 单表纯自然语言 cognition_entries（pending_review / active / retired）
+   ├─ control-repo.ts    # settings（含全局 observeAutoApproveDefault 等开关）、chatSessionId、continued 问答索引
    └─ logs.ts            # 只追加日切日志（supervisor-events / audit.jsonl，与事务库分离）
 ```
 
@@ -31,7 +31,7 @@ lib/storage/
 
 ## 2. 三条硬约束
 
-1. **严格同步事务**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`dispatch → observe` 降级解绑、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
+1. **严格同步事务 + 乐观 `version`**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），配合 `Ticket.version` 单调递增，保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`TurnVerdict` 结算落库、`dispatch → observe` 降级解绑、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
 2. **Resolve 零副作用 + 统一 Batch 落库**：
    - 整个提案解析阶段（确定性预解析 → Gate & Phase A → 同步即时单 `resolveExecutor`）严格只读、**对数据库 0 写入、对硬盘 0 副作用**；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 在单个同步事务中原子落盘。
@@ -53,40 +53,51 @@ lib/storage/
   1. 无语义上游（`follows.length === 0`）→ 确定性新开 Topic；
   2. 有语义上游（`follows.length >= 1`）→ 仅在 **`{ 上游所属 Topic } ∪ { 新开 Topic }`** 中择一（允许跨 Topic 保留 `follows`）。
 
-### 3.2 `Ticket`（6 状态 + 正交 `dependsOn / follows`）
+### 3.2 `Ticket`（真正 6 状态 + 清晰字段解耦）
 
-- **状态集**：`'open' | 'dispatched' | 'working' | 'blocked' | 'done' | 'failed' | 'cancelled'`（其中 `done` 为唯一不可变硬终态，`failed / cancelled` 为软终态；详见 [Ticket × Executor 状态机](ticket-executor-sm.md)）。
+- **状态集（严格 6 状态 = 3 非终态 + 3 终态）**：`'open' | 'running' | 'blocked' | 'done' | 'failed' | 'cancelled'`（其中 `done` 为唯一不可变硬终态，`failed / cancelled` 为软终态；详见 [Ticket × Executor 状态机](ticket-executor-sm.md)）。
+- **`running` 细化字段**：
+  - `claimedAt: number | null`：`null` 表示消息已入队待会话领取（原 `dispatched`）；非 `null` 表示会话已单调匹配并领取执行；
+  - `verdictPending: boolean`：`turn_end` 冻结快照后置 `true`、释放 `executorLock(E)` 但**继续占住 `E` 的业务活跃槽**，直至 `TurnVerdict` 同步事务落地 `done / blocked / failed` 后清 `false` 释放活跃槽。
+- **彻底解耦执行者字段（消除三重重载）**：
+  - `preferredExecutorId: string | null`：用户显式点名或规则预绑定的静态偏好（供异步唤醒 Phase B P2 使用，绝不参与 FIFO 队列查询）；
+  - `executorId: string | null`：**仅在两种状态下非空**——① `status='open'` 且业务 `dependsOn` 已全部 `done`、正排在 `E` 的 FIFO 队列中；② `status='running'` 占用 `E` 的活跃槽。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！`blocked / failed / cancelled` 恢复或 `reopen` 时优先复用原会话直接查 `attempts.at(-1)?.executorId`。
+- **强类型卡点字段解耦**：
+  - `waitingOn: 'user' | 'environment' | null`
+  - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | dependency_failed | dependency_cancelled | executor_interrupted | executor_mode_changed | executor_unfollowed | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；
+  - `blockerMessage: string | null`：面向人类展示的具体卡点说明或用户暂停理由。
 - **`dependsOn: string[]`（100% 纯业务/用户调度依赖）**：
-  - 仅表达业务/用户要求的「必须等指定上游全部 `done` 后才能开跑」，彻底移除 `scheduleOnly` 标志位；
+  - 仅表达业务/用户要求的「必须等指定上游全部 `done` 后才能开跑」；
   - 系统**永不**把同执行者排队或并发写冲突塞进 `dependsOn`；
   - 允许跨工作区（不同 `canonicalCwd`）与跨 Topic 依赖；绝不传导 Topic 归属、不采对方上下文、不标对方已阅。
 - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：
-  - 彻底移除 `parent_ticket_id`、`planned_follows_json` 与 `supersede_target`，单字段统一支持线性、分叉（1 对多）与汇合（多对 1），允许跨工作区与跨 Topic；
+  - 单字段统一支持线性、分叉（1 对多）与汇合（多对 1），允许跨工作区与跨 Topic；
   - `followAppliedAt === null` 为 `open` 期意向边（可修改，看板画虚线）；派发投递成功后同事务置 `followAppliedAt = now` 即冻结生效。
-- **执行与审计字段**：
+- **执行、调度与审计字段**：
+  - `version: number`（每次变更单调 +1，同步事务乐观锁校验）
   - `origin`: `'ria' | 'observed'`（人类原生会话直发任务）
   - `workspaceCwd`: 严格 `canonicalCwd`
   - `accessMode`: `'read' | 'write'`
   - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`
   - `inspector?: boolean`（一次性只读 Inspector 模板标记）
-  - `executorId`: 绑定或排队目标执行者 ID（同执行者原生 FIFO 排队直接查 `status='open' AND executor_id=E ORDER BY created_at ASC`）
+  - `dispatchSpec?: { policy: 'create_dsh' | 'create_acp'; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，供 Phase B P1 零 LLM 照单新建执行者；归档策略统一以顶层 `autoArchive` 为唯一事实源）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
-  - `pendingInteraction`: `working` 态轻量审批/提问投影（审批/提问不切出 `working`）
+  - `pendingInteraction`: `running` 态轻量审批/提问投影（审批/提问不切出 `running`）
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
 
-### 3.3 `Workspace` 与 `Executor`
+### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 `exact canonicalCwd` 唯一索引，维护 `workspaceId`、`name`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`。
-- **`executors`**：维护 `executorId`、`driver ('dsh' | 'acp')`、`title`、`cwd (exact canonicalCwd)`、`mode ('dispatch' | 'observe')`、`observeAutoApprove (boolean)`、`lifecycle ('persistent' | 'ephemeral')`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`。
+- **`executors`**：维护 `executorId`、`driver ('dsh' | 'acp')`、`title`、`cwd (exact canonicalCwd)`、`mode ('dispatch' | 'observe')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`。
 
-### 3.4 `cognition_entries`（单表自持记忆）
+### 3.4 `cognition_entries`（单表纯自然语言自持记忆，零规则 DSL）
 
-暂不接入外部认知插件（如 `dsh-mnemon`），全量自持在单表 `cognition_entries` 中：
+暂不接入外部认知插件（如 `dsh-mnemon`），全量自持在单表 `cognition_entries` 中，**彻底移除 `structuredRule` 及易碎的模式匹配 DSL**（开关型全局配置如 `observeAutoApproveDefault` 直接存放 `settings` 表）：
 - `scope`: `'user' | 'project:<id>' | 'executor:<id>'`
 - `kind`: `'preference' | 'rule' | 'fact' | 'experience'`
 - `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（`source='user'` 与 `pinnedTags` 优先级严格高于自动产出）
 - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy`（软废弃保留审计链；Inspector 反思产出的 `experience` 一律先落 `pending_review`，经用户审查确认后才转 `active`）
-- `title`、`body`、`sourceRef`、`structuredRule?`（供 Phase B **P1** 零 LLM 确定性命中）
+- `title`、`body`、`sourceRef`
 
 ---
 

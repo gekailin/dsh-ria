@@ -8,7 +8,7 @@
 > - **非规则的普通对话（边界反例）**：「今天有点累，先这样吧」 / 「这次顺手帮我把结果总结短一点」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / approve_draft / retire`，全程对库零副作用预解析 + Gate 防重/冲突裁决 + 同步原子直写 `state.sqlite`）、极简记忆数据模型（**`cognition_entries`** 统一承载 `user / project:<id> / executor:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，不做复杂图谱或额外向量库依赖）、分工规则同时投影到 `executors.pinned_tags / role_note` 供 Phase B 确定性优先命中、规则与偏好的**精准按需注入路径**（Chat 系统提示 / Phase A / Phase B / `TaskBrief` / 审批评估各自只读对应 `active` 子集，防止 prompt 膨胀）、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（自动提取的 `experience` 一律先落 `pending_review` 经用户审查确认后才转 `active` 入库生效 + 死规/机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
+> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / approve_draft / retire`，全程对库零副作用预解析 + Gate 防重/冲突裁决 + 同步原子直写 `state.sqlite`）、极简纯自然语言记忆数据模型（**`cognition_entries`** 统一承载 `user / project:<id> / executor:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，彻底砍掉 `structuredRule` 及易碎的规则匹配 DSL，改由 Gate & Phase A 既有 LLM 直接产出本单 `dispatchSpec` 供 Phase B P1 零 LLM 执行）、分工规则同时投影到 `executors.pinned_tags / role_note` 供 Phase B 确定性优先命中、规则与偏好的**精准按需注入路径**（Chat 系统提示 / Phase A / Phase B / `TaskBrief` / 审批评估各自只读对应 `active` 子集，防止 prompt 膨胀）、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（自动提取的 `experience` 一律先落 `pending_review` 经用户审查确认后才转 `active` 入库生效 + 死规/机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
 
 ---
 
@@ -47,15 +47,6 @@ export interface CognitionEntry {
   body: string                // 清晰自包含的自然语言规则/事实正文
   source: 'user' | 'inspector_onboard' | 'inspector_audit'
   sourceRef?: string          // 溯源指针（如 chat seq / 文件路径 / 复盘工单号 T-108）
-  structuredRule?: {          // 可选：面向 Phase B / 审批的确定性结构化钩子（能提则提，不能提纯靠自然语言 body）
-    matchTaskPattern?: string // 如 "code review"
-    workspaceId?: string
-    executorPolicy?: 'create_dsh' | 'create_acp' | 'prefer_executor' | 'avoid_executor'
-    executorId?: string
-    model?: { provider?: string; model?: string; reasoningEffort?: string }
-    autoArchive?: 'none' | 'on_done' | 'on_terminal'
-    observeAutoApprove?: boolean
-  }
   status: 'pending_review' | 'active' | 'retired' // Inspector audit 提炼的 experience 先落 pending_review，经用户审查同意后才转 active 生效
   replacedBy?: string | null  // 被哪条新条目替代（保留审计链，不物理删库）
   createdAt: number
@@ -63,9 +54,9 @@ export interface CognitionEntry {
 }
 ```
 
-> **为什么引入可选的 `structuredRule` + 始终保留自然语言 `body`？**
-> - 对「`memory-manager` 的 code review 新建执行者、模型用 `deepseek v4 pro (max)`、做完归档」这类高确定性调度规则，Phase B 漏斗 **P1** 可零 LLM 直接读取 `structuredRule` 确定性命中（案例 02 §3.4）；
-> - 对无法精确结构化的偏好与复杂约定（如「单发 `s` 报简洁状态」「汇报先给结论再列细节」「不要把前端样式派给阿程」），自然语言 `body` 照常无损生效，不存在 schema 表达不了就丢规则的问题；
+> **为什么砍掉 `structuredRule` DSL，全部保持纯自然语言 `title + body`？**
+> - 字符串模式匹配（如 `matchTaskPattern: "code review"`）很难可靠匹配“代码评审 / 审一下 PR / CR 一下”，反而平添一整套脆性 DSL；而建单期必跑的 **Gate & Phase A 单次 LLM 调用**本身已注入 `project:<id>` 的全部自然语言 `rule`，直接顺带输出本单的 `dispatchSpec`（如 `{ policy: 'create_dsh', model }`）与顶层 `autoArchive = 'on_done'`，Phase B **P1** 仍可零 LLM 照单确定性执行——语义覆盖率更高且零额外调用；
+> - 开关型全局配置（如是否默认允许关注会话低风险代批 `observeAutoApproveDefault`）直接存于 `settings` 表；
 > - 涉及具体执行者分工时（`scope = 'executor:sess_cheng'`），同步把提取的锁定标签写入 `executors.pinned_tags` 与 `role_note`（绝不被后续摸底覆盖）。
 
 ### 2.2 Chat 侧正交工具契约：`ria_chat_memory`
@@ -125,7 +116,7 @@ ria_chat_memory({
   │    · Gate 对照 RecentUserBuffer + 同 scope 既有条目做一次结构化 LLM 核验：
   │        1. 确认确为用户明确表达的**长期**偏好（而非一次性临时要求）；
   │        2. 检查是否与现有 active 条目重复或冲突：无冲突，判定新建 mem_10；
-  │        3. 不涉及路由/模型硬件动作，structuredRule = undefined；
+  │        3. 保留清晰自然语言 title + body，无额外规则 DSL 负担；
   │    · Gate 返回 approve(resolvedMemoryPlan)
   │
   ├─ [Step 3] Runtime 同步事务原子直写 state.sqlite（立即可用，零延迟）
@@ -163,18 +154,11 @@ ria_chat_memory({
   │    · 校验模型可用性（通过宿主模型路由列表检查 `deepseek v4 pro` + `max` 是否已授权可用）：
   │        - 命中具体路由 `{ provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'max' }`；
   │        - （若该模型在当前宿主未配置/不存在 → Gate 返回 reject(code='need_user_confirm') 列出可用模型候选，绝不写一条未来派单必炸的死规则！）
-  │    · Gate 审核同 scope 既有规则（无冲突），同步抽出结构化钩子：
-  │        structuredRule = {
-  │          workspaceId: 'memory-manager',
-  │          matchTaskPattern: 'code review',
-  │          executorPolicy: 'create_dsh',
-  │          model: { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'max' },
-  │          autoArchive: 'on_done'
-  │        }
+  │    · Gate 审核同 scope 既有规则（无冲突），核验规则正文中明确包含模型路由、新建执行者与完成后归档意图（供后续 Gate & Phase A 结合原话直接产出 dispatchSpec）；
   │    · Gate 返回 approve(resolvedMemoryPlan)
   │
   ├─ [Step 3] Runtime 同步事务落地
-  │    · 写入 cognition_entries(mem_11, scope='project:memory-manager', kind='rule', structuredRule=...)
+  │    · 写入 cognition_entries(mem_11, scope='project:memory-manager', kind='rule', body=...)
   │
   └─ [Step 4] Chat 清晰复述落地细节给用户确认
        · 「已记下 `memory-manager` 的长期规则：后续该项目的 code review 任务将自动新建 DSH 执行者，模型固定为 `deepseek-v4-pro (max)`，工单验收完成后自动归档会话（失败或取消会先保留现场以便排查）。」
@@ -248,8 +232,8 @@ ria_chat_memory({
 | 消费方 | 注入哪些 `active` 记忆 | 注入目的 |
 |---|---|---|
 | **Chat 会话（每轮动态上下文）** | `scope='user' AND kind='preference'` + 与当前活跃工作区相关的精简规则索引（仅 `title`） | 响应快捷口令（如 `status`）、沟通风格、汇报习惯；不把大段项目源码事实塞爆 Chat 上下文 |
-| **Gate & Phase A（建单期）** | `scope='user' AND kind='rule'` + 候选工作区的 `workspaces.overview` 与 `kind IN ('rule','fact')` | 判断新项目默认落盘目录、是否归档、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`） |
-| **Phase B（选执行者）** | 目标 `project:<id>` 的 `kind='rule'`（含 `structuredRule`）+ 该 `exact cwd` 下所有候选执行者的 `executor:<id>` 规则与 `pinnedTags/roleNote` | P1 确定性命中新建/模型/归档规则；P5/P6 遵守执行者专长与禁区 |
+| **Gate & Phase A（建单期）** | `scope='user' AND kind='rule'` + 候选工作区的 `workspaces.overview` 与 `kind IN ('rule','fact')` | 判断新项目默认落盘目录、是否归档、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`），并**直接产出本单 `dispatchSpec`（新建/模型/归档）与 `preferredExecutorId`** |
+| **Phase B（选执行者）** | 该 `exact cwd` 下所有候选执行者的 `executor:<id>` 规则与 `pinnedTags/roleNote`（新建/模型/归档规则已由 Phase A 直接带入本单 `dispatchSpec`） | P1 零 LLM 照单执行 `dispatchSpec`；P5/P6 遵守执行者专长与禁区 |
 | **`TaskBrief`（派发给 Executor）** | 目标 `project:<id>` 的 `workspaces.overview` + 高相关 `kind IN ('fact','experience')`（精简摘要 + 来源指针） | 让无侵入标准会话少踩项目历史坑、遵守仓库构建测试与规范红线，**不泄露无关项目的记忆** |
 | **审批风险评估 LLM（案例 08）** | `scope='user' AND kind='rule'` 与目标 `project:<id>` 中与审批/权限/危险操作相关的 `rule` | 遵守用户的审批松紧约定（如「所有关注会话低风险可代批」「绝不自动批准 `git push`」） |
 
@@ -270,7 +254,7 @@ ria_chat_memory({
 3. **三类结构化产出（经 Supervisor 校验后落盘，经验草稿先审后入库）**：
    - **① 任务经验草稿（`kind = 'experience'`, `source = 'inspector_audit'`, `status = 'pending_review'`）**：从反复失败、多次卡住或返工的工单中提炼候选避坑经验（带 `sourceRef = 'T-xxx'` 溯源指针），经防重检查后**一律先落为 `pending_review` 草稿，绝不注入任何 `TaskBrief` / LLM 提示词**；随反思简报逐条呈报给用户审查，用户回复「采纳第 1 条，第 2 条删掉 / 第 1 条改成…」后由 Chat 经 `ria_chat_memory(approve_draft / retire)` 正式转 `active` 或废弃（避免自动提取的不靠谱经验污染后续派单）；
    - **② 记忆健康与机制巡检**：
-     - 发现过时、矛盾或明显被代码变更推翻的 `fact` 条目 → 标记 `needs_verify` 或在反思报告中建议用户确认废弃（**绝不静默篡改用户亲手定下的 `source='user'` 规则**）；
+     - 发现过时、矛盾或明显被代码变更推翻的 `fact` 条目 → 在反思报告中列出证据并提议用户确认废弃（**绝不静默篡改用户亲手定下的 `source='user'` 规则**）；
      - 若发现异常卡死/状态不一致/事件遗漏工单 → **不搞静默热修遮羞**，而是明确记录根因与证据链，暴露给用户与开发者修复机制本身；
    - **③ 向 `dsh-ria` 开发者提出改进建议**：汇总本周期内暴露的路由误判、Gate 过严/过松、审批误拦截、状态机边缘问题，生成一份可读的「定期反思简报」汇报到 Chat（并可选落盘至 `<riaRoot>/reflections/YYYY-MM-DD.md`），供用户采纳或转交开发者改进。
 

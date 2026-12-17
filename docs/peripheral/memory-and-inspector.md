@@ -3,14 +3,15 @@
 > **隶属**：[总体架构](../architecture.md) · 外围设计
 > **关联文档**：[存储抽象层与领域模型](../core/storage-and-model.md) · [Supervisor 控制面](../core/supervisor-control.md) · [案例 01](../cases/01-takeover-workspaces.md) · [案例 07](../cases/07-memory-and-rules.md)
 
-本层围绕 `state.sqlite` 的 `cognition_entries` / `workspaces` 与纯通用 Ticket 子系统的 `inspector: true` 只读工单模板构建，不引入独立队列、外部认知插件（暂不接入 `dsh-mnemon`）或额外向量库依赖。
+本层围绕 `state.sqlite` 的纯自然语言 `cognition_entries` / `workspaces` 与纯通用 Ticket 子系统的 `inspector: true` 只读工单模板构建，不引入独立队列、外部认知插件（暂不接入 `dsh-mnemon`）、复杂规则匹配 DSL 或额外向量库依赖。
 
 ---
 
 ## 1. 长期记忆精准按需注入与优先级铁律
 
 ### 1.1 写入与优先级规则
-- **数据模型**：单表 `cognition_entries`（`scope ∈ {'user', 'project:<id>', 'executor:<id>'}`，`kind ∈ {'preference', 'rule', 'fact', 'experience'}`，`source ∈ {'user', 'inspector_onboard', 'inspector_audit'}`，`status ∈ {'pending_review', 'active', 'retired'}` + `replacedBy` + 可选 `structuredRule`）。
+- **极简纯自然语言数据模型**：单表 `cognition_entries`（`scope ∈ {'user', 'project:<id>', 'executor:<id>'}`，`kind ∈ {'preference', 'rule', 'fact', 'experience'}`，`source ∈ {'user', 'inspector_onboard', 'inspector_audit'}`，`status ∈ {'pending_review', 'active', 'retired'}` + `replacedBy` + `title / body / sourceRef`）。
+  - **彻底砍掉 `structuredRule` 及脆弱的模式匹配 DSL**：全局开关型配置（如 `observeAutoApproveDefault`）直接存于 `settings` 表；涉及「新建执行者 / 模型 / 归档」等业务路由规则直接以清晰自然语言 `body` 存库，在建单必跑的 **Gate & Phase A 单次 LLM 调用**中结合项目规则直接产出本单的 `dispatchSpec`，由 Phase B P1 零 LLM 照单执行——零额外 LLM、语义覆盖率远高于字符串正则、省掉一整套规则 DSL 维护成本。
 - **同步直写**：用户表达持续意图（如快捷口令、分工/模型/归档规则、默认落盘目录）→ `ria_chat_memory` 预检模型授权可用性 + 同 `scope` 全量 `active` 查重/冲突检测 → 二元 Gate 通过后单事务原子直写 `state.sqlite`，下一轮立刻生效；涉及执行者分工时同步写入 `executors.pinned_tags / role_note`。
 - **优先级铁律**：**`source='user'` 与 `pinnedTags` 永远高于 `inspector_onboard / inspector_audit`**，任何自动摸底或反思均禁止覆盖或静默废弃用户规则。
 - **一次性临时要求不入长期库**：仅持续性偏好/约定可入库，一次性口头要求（如「这次简短点」）由 Gate 拦截。
@@ -20,10 +21,10 @@
 | 消费方 | 注入哪些 `active` 条目 | 目的 |
 |---|---|---|
 | **Chat 会话** | `scope='user' AND kind='preference'` + 活跃工作区规则 `title` 索引 | 响应快捷口令与沟通风格，防上下文膨胀 |
-| **Gate & Phase A** | `scope='user' AND kind='rule'` + 候选项目 `overview` 与 `kind IN ('rule','fact')` | 判定新建目录约定、项目相关性与项目级验收命令 |
-| **Phase B** | 目标 `project:<id>` 的 `rule`（含 `structuredRule`）+ 同 `cwd` 候选 `executor:<id>` 规则与 `pinnedTags/roleNote` | P1 零 LLM 命中新建/模型/归档规则；遵守专长与禁区 |
-| **`TaskBrief`** | 目标 `project:<id>` 的 `overview` + 高相关 `fact` 与已审查转 `active` 的 `experience`（带溯源指针） | 让无侵入会话少踩历史坑，不泄露无关项目记忆 |
-| **审批风险评估 LLM** | `user` 与目标 `project:<id>` 中审批/权限相关 `rule` | 遵守审批松紧约定（如关注会话全局代批授权、特定禁令） |
+| **Gate & Phase A** | `scope='user' AND kind='rule'` + 候选项目 `overview` 与 `kind IN ('rule','fact')` | 判定新建目录约定、项目相关性、项目级验收命令，并**直接产出本单 `dispatchSpec`（新建/模型/归档）与指向性 `preferredExecutorId`** |
+| **Phase B** | 同 `cwd` 候选执行者的 `executor:<id>` 规则与 `pinnedTags / roleNote`（`dispatchSpec` 已由 Phase A 直接带入 P1） | P1 零 LLM 照单新建/配模型/设归档；P5/P6 遵守专长与禁区 |
+| **`TaskBrief`（`brief-builder`）** | 目标 `project:<id>` 的 `overview` + 高相关 `fact` 与已审查转 `active` 的 `experience`（带溯源指针） | 让无侵入会话少踩历史坑，不泄露无关项目记忆 |
+| **审批风险评估 LLM** | `user` 与目标 `project:<id>` 中审批/权限相关 `rule`（及 `settings` 全局开关） | 遵守审批松紧约定与特定禁令 |
 
 ---
 
@@ -32,15 +33,19 @@
 取消旧版独立 `inspector_queue`：`onboard` 统一由**纯通用 Ticket 子系统**以一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）承载，不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态走正常 Phase B，能定直派、分不清直接 `ask`）。
 
 1. **Workspace 级状态**：`workspaces` 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
-2. **业务侧幂等 `syncWorkspaceProfile(cwd)`**：
+2. **业务侧幂等 `syncWorkspaceProfile(cwd)`（完整覆盖 6 状态，含 `blocked` 分支）**：
    - Ticket 子系统保持 100% 通用，不挂任何工作区业务回调；
-   - `ensureWorkspaceRecon`、Phase B 读前、与 `reconcileOnBoot` 均先调用一次幂等 `syncWorkspaceProfile(cwd)`：
-     - 若 `activeProfileTicketId` 对应工单已 `done` → 当场把 `resolution` 幂等写入 `workspaces`、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `pinnedTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId` 并向 Chat 发「接管摸底简报」（发完即闭环）；
-     - 若工单已 `failed / cancelled` → 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`；
-     - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口。
+   - `ensureWorkspaceRecon`、Phase B 读前、与 `reconcileOnBoot` 均先调用一次幂等 `syncWorkspaceProfile(cwd)`，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
+     - **`open / running`** → 确实还在跑，直接返回；
+     - **`blocked`**：
+       - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
+       - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`，允许后续正常重开摸底；
+     - **`done`** → 当场把 `T.resolution` 幂等写入 `workspaces`、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `pinnedTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId` 并向 Chat 发「接管摸底简报」（发完即闭环）；
+     - **`failed / cancelled`** → 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`；
+   - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口，也消除「全停暂停后再次触发摸底误调 `steer` 报错」的边缘裂缝。
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
-   - **正在跑**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围；
-   - **没在跑**：按新鲜度（非 Git 仓时间窗 / Git `HEAD === onboardedHead`）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
+   - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
+   - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（非 Git 仓时间窗 / Git `HEAD === onboardedHead`）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
    - `unfollow` 整个工作区时同步 `cancel(activeProfileTicketId)` 并归档 Inspector 会话；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前归档，零特判）。
 
 ---
@@ -55,7 +60,7 @@
      - 从反复失败、卡住或返工的工单中提炼候选避坑经验（带 `sourceRef='T-xxx'` 溯源指针）；
      - **一律先落 `pending_review` 草稿，绝不注入任何 LLM 提示词**；随反思简报逐条呈报用户，仅经用户审查同意后通过 `ria_chat_memory(approve_draft / retire)`（可顺手微调文案）才正式转 `active` 生效；
    - **② 记忆健康与机制异常暴露**：
-     - 发现过时、矛盾的 `fact` 条目 → 提议用户确认废弃（绝不静默修改 `source='user'`）；
+     - 发现过时、矛盾的 `fact` 条目 → 在反思报告中列出证据并提议用户确认废弃（绝不静默修改 `source='user'`）；
      - 发现异常卡死、状态不一致或事件漏收 → **绝不搞静默热修掩盖 bug**，完整输出根因与证据链以修复机制本身；
    - **③ 面向用户与 `dsh-ria` 开发者的反思简报**：
      - 汇总路由/Gate/审批/状态机改进建议，汇报到 Chat 并可选归档至 `<riaRoot>/reflections/YYYY-MM-DD.md`。

@@ -18,17 +18,17 @@
 
 | Topic | 工单 | 状态 | 执行者 | 依赖 / 语义关系 | 现场说明 |
 |---|---|---|---|---|---|
-| `TP-02`「接口鉴权重构、限流中间件与回归测试」 | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerReason='need_auth_scheme'` | `sess_cheng`（阿程） | `dependsOn=[]`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅） |
+| `TP-02`「接口鉴权重构、限流中间件与回归测试」 | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='need_clarification'`<br>`blockerMessage='要继续保留 Cookie 还是切纯无状态方案？'` | `null`（`attempts[-1].executorId='sess_cheng'`） | `dependsOn=[]`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅） |
 | `TP-02` | `T-202`（实现限流中间件） | **`open`** | `null` | `dependsOn=['T-201']`<br>`follows=['T-201']`<br>`followAppliedAt=null` | 因 `T-201` 仅是非终态 `blocked`，`T-202` 稳态留在 `open` |
 | `TP-02` | `T-203`（回归测试） | **`open`** | `null` | `dependsOn=['T-202']`<br>`follows=['T-202']`<br>`followAppliedAt=null` | 间接下游，稳态留在 `open` |
-| `TP-01`「工单导出功能」 | `T-301`（补做 Excel 流式导出） | **`failed`** | `sess_cheng`（阿程） | `dependsOn=[]`<br>`follows=['T-101']`<br>`followAppliedAt=t0` | 因 Excel 导出依赖版本不兼容、测试未通过，经 `TurnVerdict` 落 `failed`；`reviewedAt=null`（末端待阅，尚无任何已生效 Follower） |
-| `TP-01` | `T-302`（补充 Excel 导出文档） | **`blocked`**<br>`waitingOn='user'`<br>`blockerReason='dependency_failed'` | `null` | `dependsOn=['T-301']`<br>`follows=['T-301']`<br>`followAppliedAt=null` | `T-301` 落 `failed` 时，按案例 03 标准规则自动转入 `blocked` 等用户决策 |
+| `TP-01`「工单导出功能」 | `T-301`（补做 Excel 流式导出） | **`failed`** | `null`（`attempts[-1].executorId='sess_cheng'`） | `dependsOn=[]`<br>`follows=['T-101']`<br>`followAppliedAt=t0` | 因 Excel 导出依赖版本不兼容、测试未通过，经 `TurnVerdict` 落 `failed`；`reviewedAt=null`（末端待阅，尚无任何已生效 Follower） |
+| `TP-01` | `T-302`（补充 Excel 导出文档） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='dependency_failed'` | `null` | `dependsOn=['T-301']`<br>`follows=['T-301']`<br>`followAppliedAt=null` | `T-301` 落 `failed` 时，按案例 03 标准规则自动转入 `blocked` 等用户决策 |
 
 ---
 
 ## 2. 决策分界表：遇到 `blocked` / `failed` 老单，该走哪条路？
 
-全部收敛在同一个双桶工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`** 下，但不同意图有**严格、不重叠**的动作选择（由 Gate 对照 `RecentUserBuffer` + 老单 `status / blockerReason` 独立把关）：
+全部收敛在同一个双桶工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`** 下，但不同意图有**严格、不重叠**的动作选择（由 Gate 对照 `RecentUserBuffer` + 老单 `status / blockerCode / blockerMessage` 独立把关）：
 
 | 老单当前状态 | 用户真实意图 | 正确调用 | 老单结局与下游影响 |
 |---|---|---|---|
@@ -36,9 +36,9 @@
 | **`blocked`** | **换方案 / 改目标 / 基于半成品另起新任务** | `create: [{ goal, followsHint: [T_old], ... }]`（若用户同时要求续跑下游，同批 `actions: [update(T_next, ...)]`） | 建单期老单不动；新单投递成功同事务置 `followAppliedAt=now`：老单**收口为 `cancelled(superseded_by_follow)`** + 自动已阅；未重挂的直接 `open` 下游按标准 `dependsOn` 自动转 `blocked(dependency_cancelled)` |
 | **`failed`**（无已生效 Follower） | **外部条件修复 / 原目标再试一次** | `actions: [{ action: 'reopen', ticketId, reason?, patch? }]` | **不开新单**；老单 `failed → open`（保留 `attempts[]`，优先复用原存活 Executor）；原本因它而 `blocked(dependency_failed)` 的直接下游自动退回 `open` |
 | **`failed`** | **换实现思路 / 改方案另做** | `create: [{ goal, followsHint: [T_old], ... }]` | 建单期老单不动；新单投递成功同事务置 `followAppliedAt=now`：**老单保持 `failed` 不变**（如实留存失败审计），自动已阅，且**永久关闭老单 `reopen` 能力**；未重挂的直接下游保持 `blocked(dependency_failed)` |
-| **`working`**（还在跑） | **用户明确要求停掉老单并换方案** | 同一次双桶调用：`actions: [cancel(T_old)]` + `create: [{ ..., followsHint: [T_old] }]` | 执行期 Follow **永不静默中止 `working` 老单**；必须显式 `cancel`（若用户原话模糊未明说是否中止，Gate 返回 `reject(code='need_user_confirm')`） |
+| **`running`**（还在跑） | **用户明确要求停掉老单并换方案** | 同一次双桶调用：`actions: [cancel(T_old)]` + `create: [{ ..., followsHint: [T_old] }]` | 执行期 Follow **永不静默中止 `running` 老单**；必须显式 `cancel`（若用户原话模糊未明说是否中止，Gate 返回 `reject(code='need_user_confirm')`） |
 
-> **Gate 防误判护栏**：若老单因反问具体参数处于 `blocked`，用户只是回复了答案（如「过期时间配 24 小时」），Chat 却误调 `create` 开 Follow 新单 → Gate 对照 `RecentUserBuffer` 与老单 `blockerReason` 返回 `reject(code='invalid_intent', reason='用户是在补充回答 T-201 的卡点，请用 actions.update 恢复原单而非新建 Follow 单')`，避免误杀老单与扯断下游。
+> **Gate 防误判护栏**：若老单因反问具体参数处于 `blocked`，用户只是回复了答案（如「过期时间配 24 小时」），Chat 却误调 `create` 开 Follow 新单 → Gate 对照 `RecentUserBuffer` 与老单 `blockerCode / blockerMessage` 返回 `reject(code='invalid_intent', reason='用户是在补充回答 T-201 的卡点，请用 actions.update 恢复原单而非新建 Follow 单')`，避免误杀老单与扯断下游。
 
 ---
 
@@ -78,27 +78,27 @@
   │        - TP-02.title 更新为 'JWT 鉴权重构、限流中间件与回归测试'
   │    · 护栏校验：此刻 T-201 仍为 blocked（未阅），T-202 仍为 open
   │
-  ├─ [Step 4] 锁外现采 followsContext + 双锁「先投递成功 → 同事务提交 dispatched + 原子收口老单」
+  ├─ [Step 4] 锁外现采 followsContext + 双锁「先投递成功 → 同事务提交 running + 原子收口老单」
   │    · 锁外现采 T-201 上下文：
-  │        - 读取 T-201 的 goal / status='blocked' / blockerReason / resolution.summary
+  │        - 读取 T-201 的 goal / status='blocked' / blockerCode / blockerMessage / resolution.summary
   │        - 若 T-204 换了新执行者（非阿程）：额外调用 driver.readTranscript('sess_cheng') 裁剪末轮回复
   │          + 附同 Topic 近期祖先摘要 + 提示检查工作区可能残留的 T-201 未提交改动
   │        - 若仍由阿程承接：精简注入 followsContext（阿程原会话已有完整上下文）
   │        - 组装无侵入 TaskBrief（含 ticketId='T-204', dispatchMessageId=M_d）
-  │    · 获取毫秒级单向双锁 withTicketLock(T-204) → withExecutorLock(sess_cheng)（零 LLM）：
-  │        - 复核 T-204 仍为 open、sess_cheng 无活跃 Ria 单
-  │          （若 sess_cheng 恰好被别的 Ria 单占用 → 记 T-204.executorId=sess_cheng 留 open 排队，
+  │    · 经 brief-builder 渲染 DispatchPayload 后，获取毫秒级单向双锁 withTicketLock(T-204) → withExecutorLock(sess_cheng)（零 LLM）：
+  │        - 复核 T-204 仍为 open、sess_cheng 无活跃占位
+  │          （若 sess_cheng 恰好已有活跃占位 → 记 T-204.executorId=sess_cheng 留 open 排队，
   │            **不收口 T-201、不标已阅、不触发 Follow**，直接返回！）
   │        - 先调 driver.dispatch(sess_cheng, brief)（queue 投递）：
   │            · 若投递失败 → 瞬态重试 ≤1 或 T-204: open→failed，**T-201 与 T-202 零污染**
   │            · 若投递成功 → 同一次同步 RiaStorage.transaction() 原子提交：
-  │                1. T-204: open → dispatched, followAppliedAt = now, pendingMessageIds = [M_d]
+  │                1. T-204: open → running(claimedAt=null, verdictPending=false), followAppliedAt = now, pendingMessageIds = [M_d]
   │                2. T-201: blocked → cancelled（resolution = { outcome: 'superseded_by_follow',
   │                          supersededBy: 'T-204', reason: '用户改用无状态 JWT 方案，由 T-204 接棒' }）
   │                          并置 reviewedAt = now, reviewedBy = 'auto_thread'
   │                          （若 T-201 残留 continued 后台待答项一并核销）
   │                3. 按标准 dependsOn 规则：T-201 进入 cancelled 终态，其直接 open 下游
-  │                   T-202 自动转入 blocked(waitingOn='user', blockerReason='dependency_cancelled')
+  │                   T-202 自动转入 blocked(waitingOn='user', blockerCode='dependency_cancelled')
   │                   （间接下游 T-203 保持 open 防刷屏）
   │
   └─ [Step 5] 标准工单出站通知 + Chat 回复用户
@@ -150,14 +150,14 @@ ria_chat_tickets({
 
 ---
 
-### 3.4 变体 C：老单尚在 `working` 时用户中途喊停换方案
+### 3.4 变体 C：老单尚在 `running` 时用户中途喊停换方案
 
-- **硬不变量**：执行期原子 Follow **仅收口 `blocked` 老单，绝不静默中止 `working` 或撤回 `dispatched` 老单**。
+- **硬不变量**：执行期原子 Follow **仅收口 `blocked` 老单，绝不静默中止或撤回 `running` 老单**。
 - **用户已明确要求停掉**（「停掉阿程正在跑的鉴权单，改成 JWT 方案」）：
   - Chat 一次双桶提交 `actions: [{ action: 'cancel', ticketId: 'T-201', reason: '用户改用 JWT 方案' }]` + `create: [{ goal: '改用 JWT 方案...', followsHint: ['T-201'] }]`；
   - Runtime 顺序执行：先对 `T-201` 执行标准 `cancel`（中止活跃 Turn、释放阿程活跃槽、置 `T-201 → cancelled` 与 `reviewedBy='user'`），再将新单 `T-204` 投递给阿程（因 `T-201` 已释放槽位，可直接 `queue` 投递），同事务置 `followAppliedAt = now` 承接上下文。
-- **用户原话未明说是否停掉**（`T-201` 仍在 `working`，用户只发「要不鉴权改成 JWT 方案吧」）：
-  - Gate 对照 `T-201` 当前为 `working`，返回 `reject(code='need_user_confirm')` 请用户拍板：「`T-201`（鉴权重构）阿程正在跑，是要**直接停掉老单改做 JWT**，还是**在当前回合用 `steer` 追加调整**，还是**等这轮跑完再改**？」
+- **用户原话未明说是否停掉**（`T-201` 仍在 `running`，用户只发「要不鉴权改成 JWT 方案吧」）：
+  - Gate 对照 `T-201` 当前为 `running`，返回 `reject(code='need_user_confirm')` 请用户拍板：「`T-201`（鉴权重构）阿程正在跑，是要**直接停掉老单改做 JWT**，还是**在当前回合用 `steer` 追加调整**，还是**等这轮跑完再改**？」
 
 ---
 
@@ -169,7 +169,7 @@ ria_chat_tickets({
 3. **防止复活**：`T-201` 被 `T-204`（`followAppliedAt != null`）指向后，虽然 `cancelled` 属软终态，但 `reopen` 护栏会确定性拒绝复活已被 Follow 替代的 `T-201`，避免历史分叉。
 
 ### 4.2 建单期 / 排队期 / 投递失败期的「零提前副作用」
-- 因为执行期 Follow 与老单收口严格绑定在 **「`driver.dispatch` 同步成功 → 同事务写 `dispatched` + `followAppliedAt = now`」** 这一刻：
+- 因为执行期 Follow 与老单收口严格绑定在 **「`driver.dispatch` 同步成功 → 同事务写 `running(claimedAt=null)` + `followAppliedAt = now`」** 这一刻：
   - 若 `T-204` 因业务 `dependsOn` 还在等别的前置单 → `followAppliedAt = null`，老单保持原态；
   - 若 `T-204` 因目标执行者 `E` 正在跑另一张 Ria 单而记 `executorId = E` 留在 `open` 排队 → `followAppliedAt = null`，老单保持原态；
   - 若 `T-204` 派发时 `driver.dispatch` 同步硬拒直接 `open → failed` → `followAppliedAt = null`，老单保持原态；
@@ -177,7 +177,7 @@ ria_chat_tickets({
 
 ### 4.3 `blocked` 原单恢复（`actions.update`）的精确规则
 - 适用全部 `blocked` 原因：
-  - `need_user_clarification` / 执行者反问 / `turn_aborted` / `verdict_unavailable` / 环境故障：用户补充说明放进 `reason`（注入新一轮 `TaskBrief.notes`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（默认优先复用原存活 Executor，除非 `patch.executorHint` 明确要求换人或原会话已归档）；
+  - `need_clarification` / `turn_aborted` / `verdict_unavailable` / `environment_lost`：用户补充说明放进 `reason`（注入新一轮 `TaskBrief.notes`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（默认优先复用 `attempts.at(-1).executorId` 原存活 Executor，除非 `patch.executorHint` 明确要求换人或原会话已归档）；
   - `choose_executor`：用户选定执行者放进 `patch.executorHint`，工单 `blocked → open` 并直派；
   - `dependency_failed` / `dependency_cancelled`：用户通过 `patch.dependsHint` 解除依赖（`[]`）或改挂到新上游（可引用同批 `create[].tempId`），满足新依赖后回到 `open`（若全 `done` 立即唤醒）；
   - `executor_interrupted`（同执行者前单运行中异常中断）：用户确认继续原执行者（仅传 `action: 'update'` 无 `patch`）或通过 `patch.executorHint` 改派其他执行者，工单 `blocked → open` 立即恢复。
@@ -186,8 +186,8 @@ ria_chat_tickets({
 ### 4.4 跨执行者接棒的现场承接与并发安全
 - `blocked` 与 `failed` 老单均**绝不占用任何活跃 Turn**，因此跨执行者 Follow 不存在双会话同时跑同一张旧单的竞争；
 - 锁外现采 `followsContext` 时：
-  - **同执行者接棒**：仅注入精简 `ticketId / status / goal / blockerReason / summary`（会话已有原始上下文）；
-  - **跨执行者接棒**：注入完整 `goal / status / blockerReason / resolution.summary` + `driver.readTranscript(oldExecutorId)` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 3 跳祖先摘要；若老单为 `write` 任务且新老执行者不同，在 `TaskBrief` 显式附加提示：「前置工单 `T-xxx` 在其他会话中因卡点/失败中止，动手前请先用 `git status / git diff` 检查工作区可能残留的未提交改动，按需复用或清理」。
+  - **同执行者接棒**：仅注入精简 `ticketId / status / goal / blockerCode / blockerMessage / summary`（会话已有原始上下文）；
+  - **跨执行者接棒**：注入完整 `goal / status / blockerCode / blockerMessage / resolution.summary` + `driver.readTranscript(oldExecutorId)` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 3 跳祖先摘要；若老单为 `write` 任务且新老执行者不同，在 `TaskBrief` 显式附加提示：「前置工单 `T-xxx` 在其他会话中因卡点/失败中止，动手前请先用 `git status / git diff` 检查工作区可能残留的未提交改动，按需复用或清理」。
 
 ---
 
@@ -195,14 +195,14 @@ ria_chat_tickets({
 
 | 边界场景 | 预期行为 |
 |---|---|
-| **1. `blocked` 老单是在等用户回答具体问题，Chat 误开 Follow 新单** | Gate 对照 `RecentUserBuffer` 与老单 `blockerReason` 返回 `reject(code='invalid_intent')`，要求改为 `actions.update` 原地恢复原单，避免误杀老单与断开下游 |
+| **1. `blocked` 老单是在等用户回答具体问题，Chat 误开 Follow 新单** | Gate 对照 `RecentUserBuffer` 与老单 `blockerCode / blockerMessage` 返回 `reject(code='invalid_intent')`，要求改为 `actions.update` 原地恢复原单，避免误杀老单与断开下游 |
 | **2. `T-201(blocked)` 上先后被建了两张待跑的 Follow 单（如分叉探索方案 A / 方案 B）** | 两张单建单期均记 `follows=['T-201'], followAppliedAt=null`；先投递成功的那张同事务把 `T-201` 收口为 `cancelled(superseded_by_follow)` 并标已阅；第二张投递时见 `T-201` 已是 `cancelled`（非 `blocked`），幂等置 `followAppliedAt=now` 并照常采纳 `T-201` 上下文，两分支各自独立待阅 |
 | **3. 同一批对 `T-201(blocked)` 建 Follow 新单 `T-204`，且 `T-204` 投递给阿程时阿程正忙（跑着另一张 Ria 单）** | `T-204` 记 `executorId=sess_cheng` 稳态留 `open`（`followAppliedAt=null`）；**`T-201` 暂保持 `blocked` 不提前收口**，待阿程空出、`T-204` 真正投递成功那一刻再原子收口 `T-201` |
 | **4. Follow 新单 `T-204` 投递同步硬拒失败，或开跑前被用户取消** | `T-204` 落 `failed` 或 `cancelled`，因 `followAppliedAt` 始终为 `null`，**`T-201`（`blocked` 或 `failed`）原封不动、未标已阅、保留恢复/`reopen` 能力** |
 | **5. `T-301(failed)` 已被 Follow 新单 `T-303` 投递执行后，用户又要求 `reopen(T-301)`** | 触发硬护栏：`exists(X => X.followAppliedAt != null && X.follows.includes('T-301'))` → Gate 返回 `reject(code='invalid_intent')` 拒绝复活，提示改对 `T-303` 操作或新开 Follow |
 | **6. `T-201` 是 `failed`（有已 `blocked(dependency_failed)` 的直接下游 `T-302`），用户选了 `reopen(T-201)`** | `T-201` 回到 `open` 的同事务内，检查所有因 `T-201` 而 `blocked(dependency_failed)` 的直接下游：若已无其他 `failed/cancelled` 直接依赖，自动退回 `open`（零手动解锁） |
 | **7. `T-201(blocked)` 收口转 `cancelled` 时，其 `sess_cheng` 之前还排着一张无关的 `T_other`（因 `turn_aborted` 处于 `blocked(executor_interrupted)`）** | `T-204` 正常派发给 `sess_cheng`；`T_other` 仍保持 `blocked(executor_interrupted)` 等待用户明确决定（恢复、取消或改派他人），绝不擅自唤醒 |
-| **8. `T-201` 仍在 `working` 时用户发「改用 JWT 鉴权吧」（未明说是否停掉老单）** | 执行期 Follow 永不静默中止 `working` 老单；Gate 返回 `reject(code='need_user_confirm')` 请用户确认：中止改做 / `steer` 调整 / 等跑完再改 |
+| **8. `T-201` 仍在 `running` 时用户发「改用 JWT 鉴权吧」（未明说是否停掉老单）** | 执行期 Follow 永不静默中止 `running` 老单；Gate 返回 `reject(code='need_user_confirm')` 请用户确认：中止改做 / `steer` 调整 / 等跑完再改 |
 | **9. 跨 Topic 建 Follow（老单卡住后演化成全新大需求，Phase A 判新开 Topic `TP-05`）** | `T-204` 归入 `TP-05` 且保留跨 Topic `follows=['T-201']`；投递成功时同样原子把 `TP-02` 里的 `T-201` 收口为 `cancelled(superseded_by_follow)` 并置 `reviewedBy='auto_thread'`，看板在 `T-204` 顶部显示 `↳ 承接自 [TP-02 / T-201]` |
 | **10. `T-201` 处于 `blocked` 期间，用户其实已直连原生会话把 `T-201` 跑通触发事后归因转为 `done`，而同一瞬间用户在 Chat 提了 Follow 新单** | Resolve 阶段重读最新 `T-201.status === 'done'`：若用户原话基于「以为它卡住了换方案」→ Gate 及时发现已 `done` 并 `reject(code='need_user_confirm')` 告知最新结果；若用户在派发前瞬间才刚变 `done` → `T-204` 仅对 `blocked` 老单做收口，对已 `done` 的 `T-201` 绝不改状态（`done` 严格不可变），仅正常置已阅并现采最新 `done` 结论 |
 | **11. `T-201(blocked)` 残留过期的 `continued` 带超时提问，被 `T-204` Follow 收口** | 同事务收口 `T-201 → cancelled(superseded_by_follow)` 时一并核销 `T-201` 遗留的 `continued` 待答记录，避免看板/Chat 残存死问答卡片 |

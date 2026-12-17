@@ -8,7 +8,7 @@
 > - **复合纳管指令**：「把阿程降为只关注，顺便取关 sandbox-test 工作区」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：完全复用案例 01 的 `ria_chat_scope({ ops, chatContext? })` 先展开到具体 Session 再过二元 Gate、`observe` 与 `dispatch` 的精确能力矩阵（旁听回传 + `origin='observed'` 建单 + 审批/问答桥接且仅在用户明确授权后启用代批 + 允许显式 `forward` + 触发工作区 Lazy 摸底、严禁自动/显式派工单）、`dispatch → observe` 降级时对在跑单与 `open` 排队单的精准处理、`unfollow` 严格无侵入退出（绝不归档/修改/中止用户原生 DSH 会话、审批槽安全脱钩透传、保留工作区认知与历史审计）、在跑 Ria 工单遇到 `unfollow` 时的安全确认闭环、以及未纳管/已取关会话对宿主 waterfall 的零干扰透传。
+> **涉及要点**：完全复用案例 01 的 `ria_chat_scope({ ops, chatContext? })` 先展开到具体 Session 再过二元 Gate、`observe` 与 `dispatch` 的精确能力矩阵（旁听回传 + `observedSlot` 实时 `origin='observed'` 建单 + 审批/问答桥接且仅在用户明确授权后启用代批 + 允许显式 `forward` + 触发工作区 Lazy 摸底、严禁自动/显式派工单）、`dispatch → observe` 降级时对在跑单与 `open` 排队单的精准处理、`unfollow` 严格无侵入退出（绝不归档/修改/中止用户原生 DSH 会话、审批槽安全脱钩透传、保留工作区认知与历史审计）、在跑 Ria 工单遇到 `unfollow` 时的安全确认闭环、以及未纳管/已取关会话对宿主 waterfall 的零干扰透传。
 
 ---
 
@@ -18,7 +18,7 @@
 
 | 工作区 | `canonicalCwd` | 会话 ID | 标题 | `driver` | 当前 `mode` | 当前任务状态 |
 |---|---|---|---|---|---|---|
-| `ticket-system` | `/home/dev/proj/ticket-system` | `sess_cheng` | 阿程 | `dsh` | `dispatch` | 正在跑 `T-204(working)`，且名下另排着 1 张 `T-205(open, executorId='sess_cheng')` |
+| `ticket-system` | `/home/dev/proj/ticket-system` | `sess_cheng` | 阿程 | `dsh` | `dispatch` | 正在跑 `T-204(running, claimedAt!=null)`，且名下另排着 1 张 `T-205(open, executorId='sess_cheng')` |
 | `ticket-system` | `/home/dev/proj/ticket-system` | `sess_ce` | 阿测 | `dsh` | `dispatch` | 空闲 |
 | `sandbox-test` | `/home/dev/proj/sandbox-test` | `sess_tmp` | 临时压测 | `dsh` | `observe` | 空闲（工作区摸底已 `ready`） |
 | `web-ui` | `/home/dev/proj/web-ui` | `sess_ui` | 前端样式排查 | `dsh` | *(未纳管)* | 宿主已存在且未归档的标准 DSH 会话 |
@@ -35,8 +35,8 @@
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ❌ Gate `reject(code='need_user_confirm')` 问是否升级为 `dispatch` | ❌ Gate `reject(code='need_user_confirm')` 问是否先接管 |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
-| **用户在原生会话直发任务** | ✅ `observedPending` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致**（实时建 `origin='observed'` 单 + 短问答 `turn_end` 摘要回传） | ❌ 零监听、零建单 |
-| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经长期记忆全局约定）方启用轻量 LLM 低风险代批** | ❌ **waterfall 瞬间透传 `next()`，零干预** |
+| **用户在原生会话直发任务** | ✅ `observedSlot` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致**（实时建 `origin='observed'` 单 + 短问答 `turn_end` 摘要回传） | ❌ 零监听、零建单 |
+| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经全局 `settings.observeAutoApproveDefault` 约定）方启用轻量 LLM 低风险代批** | ❌ **driver 调 `bridge.isManaged` 返回 `false`，waterfall 瞬间透传 `next()`，零干预** |
 | **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；`forward` 顺手轻量 `observe` 不触发） | ❌ 不摸底 |
 
 ---
@@ -78,7 +78,7 @@
 
 ### 3.2 接管降级为关注（「把阿程改成只关注，先别给他自动派活了」）
 
-假设此时 `sess_cheng`（阿程）正运行 `T-204(working)`，且 SQLite 里还有 1 张排在阿程名下的 `T-205(open, executorId='sess_cheng')`：
+假设此时 `sess_cheng`（阿程）正运行 `T-204(running)`，且 SQLite 里还有 1 张排在阿程名下的 `T-205(open, executorId='sess_cheng')`：
 
 ```text
 用户发话：「把阿程改成只关注，先别给他自动派活了」
@@ -88,16 +88,16 @@
   ├─ [Step 2] Resolve 展开 + Gate 审核
   │    · 唯一命中 sess_cheng (dispatch → observe)
   │    · 同时扫描出影响面附在 ResolvedScopePlan 中：
-  │        - activeTicket: T-204 (working)   → 不中断，允许其自然跑完结算
+  │        - activeTicket: T-204 (running)   → 不中断，允许其自然跑完结算
   │        - queuedOpen:   [T-205]           → 将解绑 executorId 并转 blocked(executor_mode_changed)
   │    · Gate 对照原话确认无歧义 → approve(resolvedPlan)
   │
-  ├─ [Step 3] Runtime 同步事务落地（毫秒级双锁，零 LLM）
+  ├─ [Step 3] Runtime 同步事务落地（withExecutorLock + 同步乐观事务，零 LLM）
   │    · withExecutorLock('sess_cheng') + RiaStorage.transaction()：
   │        1. sess_cheng.mode: 'dispatch' → 'observe'（继续保留事件/审批监听，不断线！）
-  │        2. T-204(working)：保持原状继续追踪直至 TurnVerdict 正常结算（善始善终）
+  │        2. T-204(running)：保持原状继续追踪直至 TurnVerdict 正常结算（善始善终）
   │        3. T-205(open, executorId='sess_cheng')：清空 executorId=null，
-  │           转 blocked(waitingOn='user', blockerReason='executor_mode_changed')
+  │           转 blocked(waitingOn='user', blockerCode='executor_mode_changed')
   │           （绝不偷偷改派给别人，也不让它死等一个已降级为 observe 的执行者）
   │    · 不重复跑摸底（sess_cheng 已有 profiledAt 且工作区新鲜 → ensureWorkspaceRecon 判定 skip）
   │
@@ -122,7 +122,7 @@
   │
   ├─ [Step 2] Resolve 展开 + 影响面检查 + Gate 审核
   │    · 命中工作区 sandbox-test 下全部已纳管会话：[sess_tmp]
-  │    · 检查是否存在活跃 Ria 工单（dispatched / working）：无
+  │    · 检查是否存在活跃 Ria 工单（running）：无
   │    · Gate 审核通过 → approve(resolvedPlan)
   │
   ├─ [Step 3] Runtime 无侵入退出（严守「不碰用户原生会话」铁律）
@@ -130,7 +130,7 @@
   │        1. 将 sess_tmp 从纳管表移出（或标记 unfollowed），**绝不归档/不修改/不中止原生 DSH 会话**；
   │        2. 若该工作区存在尚未完结的摸底工单 activeProfileTicketId → 同步调用 cancel 取消并自动归档一次性 Inspector 会话；
   │        3. 保留 sandbox-test 的历史工单、Topic、工作区 overview 与长期记忆（不删库、不丢审计）；
-  │        4. 取消该会话上的 `observedPending` 内存槽；
+  │        4. 递增 `observedSlot.epoch`、调用 `abort()` 并清除该会话内存槽（防晚归分类建幽灵单）；
   │    · 摘除 DshSessionDriver 对 sess_tmp 的监听；若此刻恰有挂起审批/问答的 LiveDecisionSlot：
   │        → 撤回 Chat/看板卡片、退出 Ria 侧等待，**直接放行原生 UI 继续处理（绝不误拒！）**；
   │
@@ -138,11 +138,11 @@
        · 「已取关 sandbox-test 工作区及其会话（临时压测）。原生会话本身未受任何改动，历史工单与项目记忆已保留，之后随时可以重新接管或关注。」
 ```
 
-#### 情形 B：待取关会话上正有活跃 Ria 工单（`dispatched / working`）
+#### 情形 B：待取关会话上正有活跃 Ria 工单（`running`）
 
-例如用户对正在跑 `T-204(working)` 的阿程说「取关阿程」：
+例如用户对正在跑 `T-204(running)` 的阿程说「取关阿程」：
 1. **默认先确认，不静默丢单（`reject(code='need_user_confirm')`）**：
-   - Resolve 阶段检测到 `sess_cheng` 正绑定活跃 Ria 工单 `T-204(working)`（且未在用户原话中明说“立刻强行取关/不要管在跑的单”）；
+   - Resolve 阶段检测到 `sess_cheng` 正绑定活跃 Ria 工单 `T-204(running)`（且未在用户原话中明说“立刻强行取关/不要管在跑的单”）；
    - Gate 返回 `reject(code='need_user_confirm')`，由 Chat 清晰告知：「阿程当前正在执行工单 `T-204`，请确认：
      1. **立刻取关**：阿汐停止追踪并把 `T-204` 收口为已取消（原会话本身仍在正常运行，不会中止它）；
      2. **中止并取关**：先停掉 `T-204` 当前回合再取关；
@@ -150,8 +150,8 @@
 2. **用户确认「立刻取关」后落地**：
    - `T-204` 收口为 `cancelled(reason='executor_unfollowed', reviewedBy='user')`（**不向原生会话发 `cancel`，避免破坏用户想自己接手的运行中回合**）；
    - `T-204` 的直接 `dependsOn` 下游按标准规则转 `blocked(dependency_cancelled)`；
-   - `sess_cheng` 名下其他 `open` 排队单（如 `T-205`）解绑 `executorId=null` 并转 `blocked(waitingOn='user', reason='executor_unfollowed')`；
-   - `sess_cheng` 名下既有 `blocked` 老单清空 `executorId`（或标原执行者已取关），保留 `blocked` 历史与结论，后续用户恢复/Follow 时自动重走 Phase B 选人；
+   - `sess_cheng` 名下其他 `open` 排队单（如 `T-205`）解绑 `executorId=null` 并转 `blocked(waitingOn='user', blockerCode='executor_unfollowed')`；
+   - `sess_cheng` 名下既有 `blocked` 老单已无 `executorId` 占用（仅在 `attempts[]` 留存历史），保留 `blocked` 历史与结论，后续用户恢复/Follow 时若见原执行者已取关则自动重走 Phase B 选人；
    - 摘除监听、释放 `LiveDecisionSlot` 交还原生 UI，彻底脱钩。
 
 ---
@@ -162,7 +162,7 @@
 - **默认不代批（Fail-closed）**：`observe` 会话本质是用户亲自操作的原生会话，新建或降级进入 `observe` 时默认 `observeAutoApprove = false`（除非存在用户已批准的全局长期记忆规则明确授权“所有关注会话均允许低风险自动代批”）。
 - **经用户同意后才开代批**：Chat 在确认开始 `observe` 或首次转发该会话审批时询问用户；用户明确同意后：
   - 单会话授权：记录在 `executors.observe_auto_approve = 1`（经 `ria_chat_scope` Gate 核验用户原话落地，也可随时「别再替它代批了」关闭）；
-  - 全局授权：用户若说「以后所有关注会话的低风险审批都直接帮我代批」，写入长期记忆规则（案例 07），对全部 `observe` 会话生效；
+  - 全局授权：用户若说「以后所有关注会话的低风险审批都直接帮我代批」，置 `settings.observeAutoApproveDefault = true`（并在长期记忆留档规则，案例 07），对全部未单独关闭的 `observe` 会话生效；
 - 开启代批后复用与 `dispatch` 相同的轻量 LLM 风险评估引擎（永远只批低风险 `allow_once`，中高风险或 LLM 不可用一律转 `ask_human` 走 `LiveDecisionSlot`；细节见案例 08）。
 
 ### 4.2 严守无侵入退出铁律（DSH vs ACP 差异）
@@ -170,7 +170,7 @@
 - **外部 ACP 会话（`driver='acp'`）**：由于 ACP 子进程是 Ria 自己拉起并持有的 stdio 连接，`unfollow` 时需显式 `driver.archive/close` 释放子进程避免孤儿进程泄漏（若有在跑单同样先过 `need_user_confirm`）。
 - **审批/问答 `LiveDecisionSlot` 安全脱钩**：
   - 摘除监听时若该会话正有 `waiting_human` 的 `LiveDecisionSlot`，Ria **绝不向宿主返回 `reject`**，而是撤销 Chat/看板待批卡片，把控制权静默留给已打开的原生 UI `next()` 分支，直到用户在原生 UI 点击或宿主自然超时；
-  - 对所有未纳管或已取关的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 判定非纳管即直接 `return next()`，零性能与交互开销。
+  - 对所有未纳管或已取关的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 调用 `bridge.isManaged()` 返回 `false` 即直接 `return next()`，零性能与交互开销。
 
 ### 4.3 工作区级取关 vs 会话级取关的精确定义
 - **`unfollow` 单个会话**：仅移出该会话；同工作区下其他已纳管会话照常运行，工作区本身保持纳管与画像可用。
@@ -191,12 +191,12 @@
 | **1. 对已处于 `observe` 的会话再次发「关注 X」** | Net Diff 判定无变更，幂等成功并友好回复“已在仅关注列表中”（若工作区/会话尚未摸底可顺手补 `ensureWorkspaceRecon`） |
 | **2. 对根本未纳管的会话/工作区发「取关 X」** | Net Diff 判定本来就未纳管，幂等回复“当前并未接管或关注该目标”，不报错不落脏日志 |
 | **3. 复合命令「接管 ticket-system，但阿测只关注，且取关 sandbox-test」** | 单次 `ria_chat_scope({ ops: [...] })` 按序叠加算 Net Diff：阿程/阿文 → `dispatch`，阿测 → `observe`，临时压测 → `unfollow`；整批过一次 Gate 后逐工作区独立落地 |
-| **4. 降级 `dispatch → observe` 时，该会话正在跑 `T-204(working)` 且后面排着 `T-205(open)`** | `T-204` 保持运行直至自然结算；`T-205` 解绑 `executorId=null` 转 `blocked(waitingOn='user', reason='executor_mode_changed')` 通知用户改派或取消 |
-| **5. `unfollow` 时目标会话正运行 Ria 活跃单 `T-204(working)`** | 默认 `reject(code='need_user_confirm')` 给出 3 选 1（立刻取关并收口 `T-204` 为 `cancelled` 且不动原生 Turn / 中止 Turn 再取关 / 等跑完再取关）；若为 `origin='observed'` 观察单也同理，默认立刻取关仅收口追踪单、绝不杀用户自己的原生 Turn |
+| **4. 降级 `dispatch → observe` 时，该会话正在跑 `T-204(running)` 且后面排着 `T-205(open)`** | `T-204` 保持运行直至自然结算；`T-205` 解绑 `executorId=null` 转 `blocked(waitingOn='user', blockerCode='executor_mode_changed')` 通知用户改派或取消 |
+| **5. `unfollow` 时目标会话正运行 Ria 活跃单 `T-204(running)`** | 默认 `reject(code='need_user_confirm')` 给出 3 选 1（立刻取关并收口 `T-204` 为 `cancelled` 且不动原生 Turn / 中止 Turn 再取关 / 等跑完再取关）；若为 `origin='observed'` 观察单也同理，默认立刻取关仅收口追踪单、绝不杀用户自己的原生 Turn |
 | **6. `unfollow` 时目标会话恰有挂起中的审批或 `ask_user_question`** | 撤销 Ria 侧 Chat/看板待批卡片，将 `LiveDecisionSlot` 静默交给原生 UI 分支继续等待，**绝不误向宿主返回 `reject`** |
 | **7. `unfollow` 工作区时，该工作区的 `T_onb` 只读摸底单仍在跑** | 同步调用 Ticket 子系统 `cancel(T_onb)` 中止并按 `autoArchive='on_terminal'` 自动归档一次性 Inspector 会话 |
 | **8. `unfollow` 某会话后，用户在原生会话发新消息** | 因监听已彻底摘除，Ria 零响应、零建单、不拦截任何审批/问答 |
 | **9. `unfollow` 某会话几天后重新 `observe` / `takeover`** | 重新挂接监听时以当前最新 `seq` 初始化 `lastObservedSeq`，**绝不回放取关期间的旧对话**去批量补建陈年 `origin='observed'` 工单 |
-| **10. 取关后用户又对原绑定该会话的 `blocked` 老单点恢复或 `reopen` 软终态老单** | 复核原 `executorId` 已不在纳管 `dispatch` 池中 → 自动解绑旧 `executorId`，重新走 Phase B `resolveExecutor` 选人（或 `ask`） |
+| **10. 取关后用户又对原绑定该会话的 `blocked` 老单点恢复或 `reopen` 软终态老单** | 复核 `attempts.at(-1).executorId` 已不在纳管 `dispatch` 池中 → 清除 `preferredExecutorId`（如有），重新走 Phase B `resolveExecutor` 选人（或 `ask`） |
 | **11. 对内部角色会话（Chat / Inspector）发 `observe` 或 `unfollow`** | Gate 硬规则拦截 `reject(code='invalid_intent')`，内部会话不在纳管操作范围内 |
 | **12. `observe` 会话触发工具审批，但用户尚未回复是否允许代批** | 严格按默认保守策略处理：跳过轻量 LLM 自动代批，直接进 `LiveDecisionSlot` 同步原生 UI 与 Chat/微信，并在转发审批时顺带询问一次是否允许后续对该会话低风险代批 |

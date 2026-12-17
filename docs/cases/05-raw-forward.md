@@ -10,7 +10,7 @@
 >   - Chat 擅自改写/润色/扩写用户的原话后再调 `ria_chat_forward`
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `origin='observed'` 实时建单 + `turn_end` 观察回传（零合并窗口定时器）、与在跑工单的无冲突 `queue` 边界、ACP 与 DSH 能力对称、以及全链路审计记录。
+> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `observedSlot` 实时建 `origin='observed'` 工单 + `turn_end` 观察回传（零合并窗口定时器）、与在跑工单的无冲突 `queue` 边界、ACP 与 DSH 能力对称、以及全链路审计记录。
 
 ---
 
@@ -20,7 +20,7 @@
 
 | 会话 ID | 标题 | `driver` | `mode` | 工作区 | 当前状态 |
 |---|---|---|---|---|---|
-| `sess_cheng` | 阿程 | `dsh` | `dispatch` | `ticket-system` | 场景 A：空闲；场景 B：正运行工单 `T-204(working)` |
+| `sess_cheng` | 阿程 | `dsh` | `dispatch` | `ticket-system` | 场景 A：空闲；场景 B：正运行工单 `T-204(running, claimedAt!=null)` |
 | `sess_tmp` | 临时压测 | `dsh` | `observe` | `sandbox-test` | 空闲（不参与自动派活，允许用户显式直转） |
 | `sess_unmanaged` | 前端样式排查 | `dsh` | *(未纳管)* | `/home/dev/proj/web-ui` | 宿主已存在且未归档的标准 DSH 会话 |
 | `acp_opencode_1` | OpenCode-重构 | `acp` | `dispatch` | `ticket-system` | ACP 外部 Agent（`capabilities.rawForward = false`） |
@@ -32,7 +32,7 @@
 
 ## 2. Chat 工具契约：`ria_chat_forward`
 
-在收敛后的 6 个核心业务工具中，`ria_chat_forward` 是唯一面向**具体会话**做「原文透传」的通道（不改写、不包 `TaskBrief`、不走 Phase A/B 选人）：
+在收敛后的 7 个核心业务工具中，`ria_chat_forward` 是唯一面向**具体会话**做「原文透传」的通道（不改写、不包 `TaskBrief`、不走 Phase A/B 选人）：
 
 ```ts
 ria_chat_forward({
@@ -91,11 +91,11 @@ ria_chat_forward({
   │    · Chat 秒级回复用户：「已将你的原话直接转给阿程（ticket-system），收到回复后会第一时间转达给你。」
   │
   └─ [Step 4] 后续观察、自动建单协同与回复回传（零特判，复用统一事件流）
-       · 目标会话消费该条 user/message(rpcId='ria_fwd_<uuid>')：
+       · 目标会话消费该条 user_message(rpcId='ria_fwd_<uuid>')：
            - 因 ria_fwd_ 视为「用户本人发出」的消息（与用户在原生会话直发等价）：
-             · 若该会话无活跃 Ria 工单 → 自动走统一的 §5 用户直发路径（observedPending 轻量分类）：
+             · 若该会话无活跃 Ria 工单 → 自动走统一的 §5 用户直发路径（observedSlot 轻量分类与 6 条防竞态机制）：
                  - 属于实质可交付任务（本例“只把接口契约写出来给我看”）→ 建 origin='observed' 工单
-                   切入 working，享受完整审批桥接、看板追踪与 TurnVerdict 结算汇报；
+                   直接置 running(claimedAt=now)，享受完整审批桥接、看板追踪与 TurnVerdict 结算汇报；
                  - 属于简单问答/短指令 → 判 ignore，回合 turn_end 后由观察通道将阿程的回复摘要转达给 Chat
                    （若命中挂起的 blocked / 最近 1 张未 Follow failed 老单，自然走事后归因结案）！
 ```
@@ -131,9 +131,9 @@ ria_chat_forward({
 | **宿主存在、未归档、但未纳管** | **顺手自动轻量登记为 `mode='observe'` 并立即转发**（仅当在宿主中唯一命中且未归档时；若重名或找不到仍 `reject(code='need_user_confirm', candidates)`）：挂接统一事件与审批监听以便回传回复，**绝不升级为 `dispatch`、绝不触发工作区 Inspector 摸底**，并在回执中如实告知「已顺手加入仅关注并转发」 |
 | **找不到 / 重名 / 已归档 / 内部角色会话 / ACP 外部 Agent** | 找不到或重名 → `reject(code='need_user_confirm', candidates)`；已归档 / 内部会话 / ACP 不支持 → `reject(code='invalid_intent' | 'need_user_confirm', reason)` 明确告知原因（ACP 建议改走 `ria_chat_tickets` 正常派单或 `steer`） |
 
-### 4.3 当目标会话正运行 Ria 活跃工单（`dispatched / working`）时的边界
+### 4.3 当目标会话正运行 Ria 活跃工单（`running`）时的边界
 
-假设阿程此刻正在运行工单 `T-204(working)`，而用户发「把这句话直接转给阿程：先别动数据库 schema，先只把接口契约写出来给我看」：
+假设阿程此刻正在运行工单 `T-204(running)`，而用户发「把这句话直接转给阿程：先别动数据库 schema，先只把接口契约写出来给我看」：
 - **底层投递方式**：`driver.forward()` 使用 DSH **`queue` 模式**（绝不强行 `steer` 打断正在执行中的工具或把非工单消息混入 `T-204.pendingMessageIds`），保证：
   1. `T-204` 的 `pendingMessageIds` 与 `TurnVerdict` 边界保持 100% 干净（绝不串台）；
   2. 如果用户实质上是想给正在跑的 `T-204` 纠偏（如原话直接针对 `T-204` 的改动内容），Gate 在审核时能看到 `sess_cheng` 正跑着相关工单 `T-204`——
@@ -143,8 +143,8 @@ ria_chat_forward({
 ### 4.4 转发后的回复回传（复用统一事件流，零独立轮询）
 
 - **标记来源**：转发消息携带专属 `rpcId = ria_fwd_<uuid>`，在 `onExecutorEvent` 中与「用户在原生会话直发」完全等价处理：
-  - **命中实质任务**（`observedPending` 实时分类为 `new_task` 或 `resume_existing`）→ 自动纳入 `origin='observed'` 工单生命周期，走标准工单结算通知回报 Chat；
-  - **非任务短交互**（`observedPending` 判 `ignore`）→ 在该回合 `turn_end` 时，将本次直转对应的会话最终回复摘要经出站通知推送给 Chat（若同时命中 `blocked` / 最近 1 张 `failed` 老单，先走事后归因），用户无需手动去目标会话翻看，也绝不把无工单短回复漏掉。
+  - **命中实质任务**（`observedSlot` 实时分类为 `new_task` 或 `resume_existing`）→ 自动纳入 `origin='observed'` 工单生命周期，走标准工单结算通知回报 Chat；
+  - **非任务短交互**（`observedSlot` 判 `ignore`）→ 在该回合 `turn_end` 时，将本次直转对应的会话最终回复摘要经出站通知推送给 Chat（若同时命中 `blocked` / 最近 1 张 `failed` 老单，先走事后归因），用户无需手动去目标会话翻看，也绝不把无工单短回复漏掉。
 - **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，取消旧版 `coManagement` 中的合并窗口定时器。
 
 ---
@@ -164,4 +164,4 @@ ria_chat_forward({
 | **9. 转发消息携带图片/文件附件** | 校验 `capabilities.supportsImages` 与路径安全后随原话一并投递；目标不支持图片时提前拒绝并提示 |
 | **10. 目标会话转发投递失败（如会话刚被关闭/失联）** | `driver.forward` 报错同步返回给 Chat，记录 `audit.jsonl(outcome='failed')`，绝不假报已送达 |
 | **11. 转发发出后目标会话触发工具审批或 `ask_user_question`** | 因目标会话已挂接统一 `DshSessionDriver` 监听，审批/问答无缝走统一 `LiveDecisionSlot` 多端竞速并通知 Chat |
-| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileOnBoot` 按 `lastObservedSeq` 统一回放对账；若为 `ignore` 短问答，重启不伪造状态，用户可随时 `ria_chat_query` 读取最新回复 |
+| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileOnBoot` 按 `lastObservedSeq` 统一回放对账；若为 `ignore` 短问答，重启不伪造状态，用户可随时通过 `ria_host_query({ kind: 'transcript' })` 读取最新回复 |

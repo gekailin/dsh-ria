@@ -10,13 +10,14 @@
 ## 1. 看板 UI（`lib/board/`）
 
 ### 1.1 投影与前端工程边界
-- 后端 `lib/board/` 仅依赖 `ReadonlyRiaStorage` 与 `Supervisor` 投影/入口，**禁止依赖 `lib/executor/`**；
+- 后端 `lib/board/` 仅依赖 `ReadonlyRiaStorage` 与 `Supervisor` 投影/审批槽入口，**严格禁止依赖 `lib/executor/`**；
 - 看板前端与后端统一使用全 TypeScript 构建（通过 `npm run build` 产出至 `dist/`，`npm run typecheck` 0 错误），通过 HTTP + SSE 实时订阅工单、Topic、Executor 与挂起审批/提问变化。
 
 ### 1.2 Topic Thread 线程视图与仅末端待阅
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
   - **虚线预览**：尚未开跑的 `open` 单（`followAppliedAt === null`）以虚线挂在预期上游下方，并附 `dependsOn` 等待状态胶囊；
+  - **`running` 阶段细化展示**：通过 `claimedAt === null` 可展示「已入队待领」、`claimedAt != null && !verdictPending` 展示「执行中」、`verdictPending === true` 展示「结算中」，无需额外状态枚举；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
@@ -25,9 +26,9 @@
 - **「说」与工单控制交互统一走 Chat 标准流程**：
   - 由于用户在看板上可能点错某个工单节点的「说」入口，看板**不做绕过 LLM Gate 的快通道**；
   - 提交消息时仅附带当前所在看板锚点提示（如 `[来自看板: Topic TP-02 / T-201]`），直接作为人类消息送入 Chat（记入 `RecentUserBuffer(channel='board')`），走 **Chat → 声明式 Intent → Gate** 标准流程，既防误绑又保证 Chat 绝不失忆。
-- **挂起审批/问答卡片直连 `LiveDecisionSlot`**：
-  - 看板上的「允许一次 / 拒绝」审批卡片与问答提交与目标会话原生 Web UI 等价，直接参与 `LiveDecisionSlot` 同步 CAS 竞速（获胜即自动撤回其他端弹窗与待批态）。
-- **已阅标记**：纯 UI 阅读态（写入 `reviewedAt / reviewedBy='user'`），无任务执行副作用。
+- **挂起审批/问答卡片直连 Supervisor `LiveDecisionSlot`**：
+  - 看板上的「允许一次 / 拒绝」审批卡片与问答提交与目标会话原生 Web UI 等价，直接接入 `Supervisor.runtime` 持有的 `LiveDecisionSlot` 同步 CAS 竞速（获胜即自动撤回其他端弹窗与待批态）。
+- **已阅标记**：纯 UI 阅读态（写入 `reviewedAt / reviewedBy='user'`，0 LLM），无任务执行副作用。
 
 ---
 
@@ -38,7 +39,7 @@
 - **入站桥接**：将微信 / QQ 文本与媒体消息转发至 Chat 会话，标记 `channel: 'wechat' | 'qq'` 进入 `RecentUserBuffer`；支持多图连续发送的入站聚合。
 - **出站与审批保活**：
   - 将 Chat 回复与 `ask_human` 待批/提问卡片镜像推送到活跃通道；
-  - 配合 `LiveDecisionSlot` 的 `'unavailable'` 保活机制（[Supervisor 控制面 §5](../core/supervisor-control.md#5-审批与带超时提问机制零定时器--多端竞速)），即使关闭全部浏览器标签页，仍可在手机微信/QQ 从容远程批复。
+  - 配合 `LiveDecisionSlot` 的 `'unavailable'` 保活机制（[Supervisor 控制面 §5](../core/supervisor-control.md#5-审批与带超时提问机制统一归属-supervisorruntime零定时器--多端竞速)），即使关闭全部浏览器标签页，仍可在手机微信/QQ 从容远程批复。
 - **弱耦合外围能力（阶段 3 按需装配）**：
   - 本地图片/文件主动外发（强制过滤 `.env`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/**`、`credentials*` 等敏感路径）；
   - 通道级暂停/恢复推送开关（不牵动工单 `pause / cancel` 状态机）；
@@ -48,13 +49,14 @@
 
 ## 3. 外部 ACP Agent 驱动扩展（`lib/executor/acp/`，阶段 4）
 
-基于 [acp-dsh-executor.md](../research/acp-dsh-executor.md) 在阶段 4 实现首个外部 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），严格遵守 [Executor 抽象层](../core/executor-driver.md) 契约，实现与 DSH 100% 对称调度：
+基于 [acp-dsh-executor.md](../research/acp-dsh-executor.md) 在阶段 4 实现首个外部 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
 
-- **传输差异封装在 `AcpDriver` 内部**：
+- **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
   - 能力声明：`midTurnSteer = false`、`rawForward = false`、`hostSandboxGrant = false`、`canArchive = true`；
+  - `dispatch`：直接发起 ACP `session/prompt`，无需伪造待领阶段（Ticket 同步置 `running(claimedAt=now)`）；
   - `steer`：写入驱动内 `pendingSteers[]`，当前 `session/prompt` 返回时自动在驱动层内部追跑完所有 `pendingSteers[]` 后再向 Ticket 层发出最终 `turn_end`；
-  - `cancel`：清空 `pendingSteers[]`、发送 ACP `session/cancel` 中止当前 prompt，并结清挂起权限请求。
+  - `cancel`：非阻塞清空 `pendingSteers[]`、发送 ACP `session/cancel` 中止当前 prompt 即返回，绝不阻塞 `executorLock(E)`。
 - **权限与生命周期安全**：
-  - `session/request_permission` 复用统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 DSH 原生 UI 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
-  - 子进程异常 `exit / error / stdout close` 立即发出 `closed` 结算工单（明确无副作用瞬态崩溃可触发 ≤1 次自动重试）；
-  - `unfollow` 时显式 `close / dispose` 释放托管子进程，杜绝孤儿进程泄漏（若有在跑单先过 `need_user_confirm`）。
+  - `session/request_permission` 经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
+  - 子进程异常 `exit / error / stdout close` 立即发出 `closed` 结算工单（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；
+  - `unfollow` 时显式 `archive / close` 释放托管子进程，杜绝孤儿进程泄漏（若有在跑单先过 `need_user_confirm`）。

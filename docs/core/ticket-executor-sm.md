@@ -19,7 +19,7 @@
    - 若 `E` 当前无活跃占位（无 `running` 单且无活跃 `observedSlot`），哪怕此刻正运行人类短闲聊回合，**不检查 `idle`**，直接以 `queue` 模式投递上物理线，**先投递成功再同事务落 `running(claimedAt=null)` + 执行期 Follow**。
 4. **解耦「内存锁」与「业务活跃槽」（`verdictPending` 护栏）**：
    - `turn_end` 到达且 `pendingMessageIds` 为空时，在 `executorLock(E)` 内冻结区间快照、置 **`verdictPending = true`**、**立刻释放 `executorLock(E)`**（不堵任何入站事件或审批），但原单**继续占住 `E` 的业务活跃槽**；
-   - 直到锁外 `TurnVerdict` LLM 返回并在同步事务中真正落地 `done / blocked / failed`（清 `verdictPending = false`）时，才释放活跃槽并决定 `wakeExecutorQueue(E)` 或将排队单转 `blocked(executor_interrupted)`——100% 严守单票在途不变量与防脏现场保护。
+   - 直到锁外 `TurnVerdict` LLM 返回并在单向双锁 `withTicketLock(T) → withExecutorLock(E)` 的同步事务中真正落地 `done / blocked / failed`（清 `verdictPending = false`）或确认仍在跑的 `running(backgroundJobIds)` 时，才释放活跃槽、回补 `verdictPending` 窗内的新事件并决定 `wakeExecutorQueue(E)` 或将排队单转 `blocked(executor_interrupted)`——100% 严守单工单在途不变量与防脏现场保护。
 5. **执行者侧极简 `pendingMessageIds` 单调匹配（驱动层封装传输差异，彻底不依赖 `turn` 编号）**：
    - DSH 待领期（`claimedAt === null`）`steer` 排队发送与 ACP 无 `midTurnSteer` 的回合后追跑均下沉在 `ExecutorDriver` 内部；
    - Ticket 核心只维护 `pendingMessageIds: string[]`：收到 `claimed / user_message(id) / discarded(id)` 即按 `seq` 单调移除；`turn_end` 到达时若 `pendingMessageIds` 非空（且非 `aborted`）则暂缓结算保持 `running` 直至清空；DSH 与 ACP 100% 对称。
@@ -65,11 +65,11 @@
 | `running` | `turn_end` 到达，但 `pendingMessageIds` 非空（非 `aborted`） | `running` | **暂缓 `TurnVerdict` 不结单**，等待已入队的 `steer` 匹配并完成新轮 `turn_end` |
 | `running` | `turn_end(aborted)`（用户直接中止 Turn） | `blocked` | `waitingOn='user', blockerCode='turn_aborted'`，同步释放 `E` 活跃槽，绝不擅自重启（已收口尝试的迟到 `aborted` 幂等忽略） |
 | `running` | `status_anomaly` / 会话归档 / ACP 崩溃 / 重启真中断 | `blocked` | 先事件驱动 `replaySince` 回补：有漏收 `turn_end` 补结算，真中断则转 `blocked(environment, 'environment_lost')`；若明确为 `archived` 同步自动将该执行者置 `mode='unfollowed'`（`unreachable` 不误退管） |
-| `running` | `turn_end(error)` 属明确瞬态错（网络/429/5xx）且 `autoRetryCount < 1` | `open` | **保留 0ms 瞬态重试**：在 `withExecutorLock(E)` 内记 `attempts[]`（`outcome='transient_error', claimedAt`）、`autoRetryCount += 1`、保持 `executorId=E` 退回 `open`（**不触发 `executor_interrupted`**）并立即重派；**同一存活原会话续跑（`attempts.at(-1).claimedAt != null && executorId === E`）时仅发极简续跑消息（如「继续完成工单 T-101」/「继续」）**，绝不重贴完整 `TaskBrief` 污染上下文（换新会话才重发完整 `TaskBrief`） |
-| `running` | `turn_end` 且 `pendingMessageIds` 为空 → 同步采 `probe(E).activeJobs` + 冻结快照 → 设 `verdictPending=true` 释放 `executorLock(E)` → 锁外 `TurnVerdict` | `running(backgroundJobIds)` / `done` / `blocked` / `failed` | `verdictPending=true` 期间保持占槽防后单冲入；LLM 返回后仅拿 `withTicketLock(T)` 复核 `version` 与 `verdictPending=true` 经同步事务落库：<br>· **判 `waiting_background(waitJobIds)`**（`waitJobIds ⊆ live activeJobs`）：清 `verdictPending=false`、写 `backgroundJobIds=waitJobIds` 留驻 `running` 静默占槽等待 DSH `tool-jobs` 唤醒（常驻 Viewer/服务已交付时照常判 `done` 不追踪不杀进程）；<br>· **判 `done / blocked / failed`**：同步将本轮执行者完整末轮回复原文写入 `Ticket.latestReply` 与 `AttemptRecord.finalReply`，落库 `resolution`、`attempts[]`、可选更新 `topic.title` 并释放活跃槽；LLM 故障 Fail-closed 落 `blocked(user, 'verdict_unavailable')`；提交后按结局唤醒下游与同 `E` 队列（或 `executor_interrupted`）并按 `autoArchive` 归档 |
+| `running` | `turn_end(error)` 属明确瞬态错（网络/429/5xx）且 `autoRetryCount < 1` | `running`（无空窗原槽重试） | **零空窗 0ms 瞬态重试**：`onExecutorEvent` 在 `withExecutorLock(E)` 内设 **`verdictPending=true` 继续占槽**（严禁先退 `open` 释放槽位防新单/排队单插队），释放锁后立即进 `withTicketLock(T) → withExecutorLock(E)` 复核 `running && verdictPending`（若期间被 `pause/cancel` 则干净停止），在同槽内直接调 `driver.dispatch(E, 极简续跑句)`（同存活已领会话仅发「继续完成工单 T-101」/「继续」，换新会话发完整 `TaskBrief`）；投递成功则单同步事务追加 `attempts[]`（`outcome='transient_error', claimedAt`）、`autoRetryCount += 1`、置 `running(claimedAt=null, verdictPending=false, dispatchMessageId=M_retry, pendingMessageIds=[M_retry])`（**不触发 `executor_interrupted`**）；投递失败则落 `failed` 清槽并触发 `executor_interrupted` |
+| `running` | `turn_end` 且 `pendingMessageIds` 为空 → 同步采 `probe(E).activeJobs` + 冻结快照 → 设 `verdictPending=true` 释放 `executorLock(E)` → 锁外 `TurnVerdict` | `running(backgroundJobIds)` / `done` / `blocked` / `failed` | `verdictPending=true` 期间保持占槽防后单冲入；LLM 返回后持单向双锁 **`withTicketLock(T) → withExecutorLock(E)`**（0 LLM 毫秒锁）复核 `version` 与 `verdictPending=true`：<br>· **判 `waiting_background(waitJobIds)`**：锁内实时与 `probe(E).activeJobs` 求交集 `liveWaitIds`——① `liveWaitIds` 非空则清 `verdictPending=false`、写 `backgroundJobIds=liveWaitIds` 留驻 `running` 静默占槽等待 DSH `tool-jobs` 唤醒；② `liveWaitIds` 已为空（LLM 期间任务已结）且 `lastObservedSeq > snapshot.endSeq` 已有后续 `turn_end` 则立刻就地触发新一轮 `TurnVerdict`；③ `liveWaitIds` 已为空且 `E` 已 `idle` 无续跑（`quiet` 等）则附已结 job 摘要立刻重跑 `TurnVerdict`（防永久卡死；常驻 Viewer/服务已交付时照常判 `done` 不追踪不杀进程）；<br>· **判 `done / blocked / failed`**：同步将本轮执行者完整末轮回复原文写入 `Ticket.latestReply` 与 `AttemptRecord.finalReply`，落库 `resolution`、`attempts[]`、清 `verdictPending=false / backgroundJobIds=[] / reviewedAt=null / reviewedBy=null`、可选更新 `topic.title` 并释放活跃槽；LLM 故障 Fail-closed 落 `blocked(user, 'verdict_unavailable')`；若 `lastObservedSeq > snapshot.endSeq`，**先在锁内 `replaySince(snapshot.endSeq)` 回补 `verdictPending` 窗内产生的新事件（让 `observedSlot` / 事后归因 / `session_reply` 先占位防吞消息）**，再按结局唤醒下游与 `wakeExecutorQueue(E)`（或 `executor_interrupted`）并按 `autoArchive` 归档 |
 | `running`（`backgroundJobIds` 非空） | 收到 `job_settled(jobId)`（DSH `run_in_background` 任务结束） | `running` / 触发 `TurnVerdict` | 在 `withExecutorLock(E)` 内从 `backgroundJobIds` 移除该 `jobId`：<br>· 默认 `wakeup` 模式由 `dsh-tool-jobs` 同步 `owner.followup(source.kind='tool-jobs')` 唤醒 `E` 开新回合（因 `isHumanDirect=false` 归属本单、不触发 `observedSlot`），待新回合 `turn_end` 照常结算；<br>· 若 `backgroundJobIds` 已清空且 `probe(E)` 显示 `status==='idle'` 且收件箱无唤醒消息（`completionDelivery='quiet'` / `maxConsecutiveWakes` 耗尽 / `teardown`），**零定时器**立刻置 `verdictPending=true` 并附带已结算 job 摘要直接触发 `TurnVerdict`（防静默永久卡死） |
-| `blocked` | 用户 `update` 补充/改挂、恢复重派，或原失败/取消依赖经 `reopen` 脱离异常终态 | `open` | 恢复执行优先复用 `attempts.at(-1).executorId` 原存活 Executor；依赖全 `done` 则顺势唤醒 |
-| `blocked` | 用户直连原生会话回复该卡点（`observedSlot` 实时分类判 `resume_existing`） | `running` | 绑定该条 `user_message(msgId)` 设 `claimedAt=now`、清空 `waitingOn / blockerCode / blockerMessage`、追加 `AttemptRecord(trigger='human_direct')` 原地恢复 `running`（绝不重复建 `origin='observed'` 单，详见 §5） |
+| `blocked` | 用户 `update` 补充/改挂、恢复重派，或原失败/取消依赖经 `reopen` 脱离异常终态 | `open` | 清空 `waitingOn / blockerCode / blockerMessage / reviewedAt / reviewedBy`；恢复执行优先复用 `attempts.at(-1).executorId` 原存活且 `(hostId, cwd)` 匹配的 Executor；依赖全 `done` 则顺势唤醒 |
+| `blocked` | 用户直连原生会话回复该卡点（`observedSlot` 实时分类判 `resume_existing`） | `running` | 绑定该条 `user_message(msgId)` 设 `claimedAt=now`、清空 `waitingOn / blockerCode / blockerMessage / reviewedAt / reviewedBy`、追加 `AttemptRecord(trigger='human_direct')` 原地恢复 `running`（绝不重复建 `origin='observed'` 单，详见 §5） |
 | `blocked` | 后继 Follow 新单真正进入派发（执行期原子 Follow） | `cancelled` | **统一收口为 `cancelled(superseded_by_follow)`**，旧单产出照常经 `followsContext` 注入新单，核销残留 `continued` 待答项并置 `reviewedBy='auto_thread'`（绝不伪造 `done`） |
 | `blocked` / 最近 1 张未 Follow `failed` | 非 Ria 回合 `turn_end` 触发无侵入事后归因（选项 B） | `done` / `failed` / `blocked` | 归因判定已做完 → `done` 并唤醒下游 `dependsOn`；明确失败 → `failed`；仍未完 → 刷新 `blocked`；`unrelated` 零改动 |
 | `open / running` | 用户显式暂停 / 紧急全停（`ria_chat_stop(mode='pause')`） | `blocked` | `waitingOn='user', blockerCode='user_paused'`：`running` 持 `withTicketLock(T) → withExecutorLock(E)` 非阻塞调用 `driver.cancel({ removeMessageIds, killJobIds: T.backgroundJobIds })` 发射中止 + 清本单收件箱残留 + 终止本单追踪后台任务 + 结挂起审批（`reject` 撤弹窗），立即落库释放双锁；**不触发 `autoArchive`**（含只读摸底/反思单）；直接 `dependsOn` 下游留 `open`；`claimedAt != null` 期暂停将同 `E` 就绪排队单转 `blocked(executor_interrupted)`；迟到 `turn_end(aborted)` 幂等忽略 |
@@ -96,7 +96,7 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 
 1. **派发入槽**：`open → running(claimedAt=null)` 时设置 `dispatchMessageId = M_d`、`pendingMessageIds = [M_d]`（ACP 投递即开始，可同步置 `claimedAt = now`、`pendingMessageIds = []`）；
 2. **`steer` 入槽**：在 `withTicketLock(T) → withExecutorLock(E)` 内确认 `verdictPending === false` 后，按 `mode = claimedAt === null ? 'queue' : 'steer'` 调用 `driver.steer(E, message, { ticketId, messageId: M_s, mode })` 并将 `M_s` 追加到 `pendingMessageIds`：
-   - **`DshSessionDriver` 无状态直译**：`mode='queue'` 发入收件箱避免打断人类前置回合；`mode='steer'` 立即调用 `agent.steer(M_s)`；
+   - **`DshSessionDriver` 无状态直译**：统一调用 `sessionController.prompt({ requestId: M_s, mode })`（`mode='queue'` 进 `nextTurn` 不打断人类前置回合；`mode='steer'` 在执行中即时插入、在 `backgroundJobIds` 空闲间隙亦能直接拉起新回合，且自带 `requestId` 幂等去重与冷会话恢复）；
    - **`AcpDriver` 内部封装**：将 `M_s` 记入驱动层 `pendingSteers[]`，当前 `session/prompt` 返回时在驱动内部继续追跑完所有 `pendingSteers[]`，全部完成后才发出最终 `turn_end`；
 3. **按单调 `seq` 消费事件**：
    - `claimed(id) / user_message(id)` 命中 `M_d` → 从 `pendingMessageIds` 移除 `M_d`，置 `claimedAt = now`；
@@ -151,10 +151,10 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 
 | 临界区 | 并发控制方式 | 内部允许的操作 | 持锁时长 |
 |---|---|---|---|
-| **派发 / `steer` / `running` 态 `pause·cancel` / `autoArchive`** | **`withTicketLock(T)` → `withExecutorLock(E)`** | 重读复核 `T.status & T.version`、检查 `E` 活跃占位（有占位则记 `executorId=E` 留 `open`）、宿主非阻塞短 RPC（`dispatch / steer / cancel / archive`）、同步 SQLite 写入 | 毫秒级（**0 LLM、绝不等待不可中断工具**） |
+| **派发 / `steer` / 瞬态原槽重试 / `TurnVerdict` 落库 / `running` 态 `pause·cancel` / `autoArchive`** | **`withTicketLock(T)` → `withExecutorLock(E)`** | 重读复核 `T.status & T.version`、检查 `E` 活跃占位或 `probe(E).activeJobs`、宿主非阻塞短 RPC（`dispatch / steer / cancel / archive`）、同步 SQLite 写入及 `verdictPending` 窗内事件回补 | 毫秒级（**0 LLM、绝不等待不可中断工具**） |
 | **Executor 入站事件消费**（`claimed / user_message / turn_end / discarded / status_anomaly / closed`） | 仅 **`withExecutorLock(E)`**（严禁反向嵌套 `ticketLock`） | 按单调 `seq` 推进 `lastObservedSeq` 与 `pendingMessageIds`；`turn_end` 冻结快照、置 `verdictPending = true`（保槽）并立刻释放锁 | 毫秒级（**0 LLM**） |
 | **`TurnVerdict` / 实时分类 / 事后归因 LLM** | **完全无锁** | 对冻结快照异步调用无会话 LLM | 秒级（绝不堵 `E` 上任何事件或审批） |
-| **结算结论 / 归因落库 & 单单 `open / blocked / failed` 变更与 `reopen`** | 仅 **`withTicketLock(T)`** + 同步事务 `version` 校对 | 复核 `T.status & T.version`（如 `TurnVerdict` 复核 `status='running' && verdictPending=true`），同步事务原子提交并释放活跃槽；释放锁后按需触发 `wakeDependents` + `wakeExecutorQueue(E)`（另进双锁派发或 `autoArchive`） | 毫秒级（**0 LLM**） |
+| **事后归因落库 & 非 `running` 单单变更（`open / blocked / failed / reopen`）** | 仅 **`withTicketLock(T)`** + 同步事务 `version` 校对 | 复核 `T.status & T.version`，同步事务原子提交；释放锁后按需触发 `wakeDependents` + `wakeExecutorQueue(E)`（另进双锁派发或 `autoArchive`） | 毫秒级（**0 LLM**） |
 
 ---
 
@@ -179,7 +179,7 @@ interface ObservedSlot {
 ### 5.2 六条确定性防竞态机制
 
 1. **极薄规则预过滤 + 单回合 `endedSnapshot` 缓存（消除日志切片与重复 LLM 竞态）**：
-   - **严格消息源门控**：仅响应 `isHumanDirect === true` 或 `isRiaForward === true` 且 `E` 当前无 `running` 单的 `user_message(msgId, seq)`；DSH 内部唤醒消息（`tool-jobs / subagent-settled / schedule` 等，`isHumanDirect === false`）直接忽略，100% 免疫误建单；
+   - **严格消息源门控**：仅响应 **`E.mode !== 'unfollowed'`**、(`isHumanDirect === true` 或 `isRiaForward === true`) 且 `E` 当前无 `running` 单的 `user_message(msgId, seq)`（防止已取关但正收尾老单的会话期间误建新 `observed` 单）；DSH 内部唤醒消息（`tool-jobs / subagent-settled / schedule` 等，`isHumanDirect === false`）直接忽略，100% 免疫误建单；
    - **兼顾 `blocked(waitingOn='user')` 原地续跑**：向轻量分类 LLM 一并传入 `E` 当前全部 `blocked(waitingOn='user')` 工单清单（含 `blockerCode`、`blockerMessage` 与卡点问题），输出 **`resume_existing(ticketId) | new_task(goal, topicTitle) | ignore`**；**仅当 `E` 上不存在 `blocked(waitingOn='user')` 工单时**，才跳过极短确认词/纯标点（如「好」「ok」「谢谢」，留给 §5.3 事后归因与统一回复转告）；只要 `E` 上挂着等用户回复的 `blocked` 单，哪怕用户只回「A」「go」「继续」也立即进入实时分类——命中 `resume_existing(ticketId)` 立刻将该老单原地恢复为 `running(claimedAt=now)` 并清空卡点（绝不重复建一张 `origin='observed'` 新单）；
    - 若分类返回前本回合已到 `turn_end`：`onExecutorEvent` 在 `executorLock(E)` 内见 `observedSlot != null`，直接把冻结快照存入 `observedSlot.endedSnapshot` 暂不触发事后归因，待分类返回后一次性收口（若判 `new_task / resume_existing` 则建/恢复单并直接把现成 `endedSnapshot` 交给 `TurnVerdict`；若判 `ignore` 则先尝试 §5.3 事后归因，仍未被任何工单收录时，按统一规则由 `session_reply` 将该轮执行者回复转告 Chat）。
 2. **分类期间占槽保护（防 Ria 并发新单冲入）**：
@@ -231,7 +231,7 @@ interface ObservedSlot {
 1. **0ms 瞬态自动重试（至多 1 次，零定时器，极简续跑不污染上下文）**：
    - 仅限明确瞬态错误（投递瞬态失败、网络/API 429·5xx 导致的 `turn_end(error)`、未产生不可逆副作用的 ACP 进程退出）；业务失败、用户中止、审批拒绝、反问、写操作半截失败绝不自动重试；
    - **极简续跑消息规则**：
-     - 触发重试时在 `withExecutorLock(E)` 内记录本轮 `AttemptRecord`（`outcome='transient_error'`）并保持 `executorId = E` 退回 `open` 立即重派（不触发 `executor_interrupted`）；
+     - 触发重试时在 `withExecutorLock(E)` 内先设 `verdictPending = true` 保持占槽（零空窗防新单/排队单插队），释放锁后立刻进 `withTicketLock(T) → withExecutorLock(E)` 完成原槽重派并在单同步事务中记录 `AttemptRecord`（`outcome='transient_error'`）、`autoRetryCount += 1`、置 `running(claimedAt=null, verdictPending=false)`（不触发 `executor_interrupted`）；
      - **纯派生判定（零额外标志位）**：当 `attempts.at(-1)` 满足 **`outcome === 'transient_error' && claimedAt != null && executorId === E`**（原会话确实已领取过完整 `TaskBrief` 且仍存活复用）时，`brief-builder` 确定性仅发送极简续跑句（如 **`继续完成工单 T-101`** 或 **`继续`**，携带新 `dispatchMessageId` 元数据），零上下文污染；
      - **投递阶段失败**（`claimedAt === null`，原始消息未进会话）或 **更换了新会话**（无原上下文）：发送完整 `TaskBrief`；
    - 每次执行追加 `AttemptRecord = { attemptNo, executorId, dispatchMessageId, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct', startedAt, claimedAt?, finishedAt?, outcome, error?, summary?, finalReply? }` 供完整审计（`finalReply` 同步写至 `Ticket.latestReply` 供 Chat 如实转告用户与看板展示）。
@@ -239,5 +239,5 @@ interface ObservedSlot {
    - 锁外现采 `follows` 上游最新结论/末轮回复经 `brief-builder` 渲染入 `DispatchPayload.text` → `withTicketLock(T_new) → withExecutorLock(E)` 内先调 `driver.dispatch` 确认成功 → 单次同步 `RiaStorage.transaction()` 原子提交：`T_new` 置 `running(claimedAt=null)` 并置 `followAppliedAt = now`（冻结 `follows` 生效）→ 所有被 follow 上游（无论 `done / failed / cancelled / blocked`）置 `reviewedBy='auto_thread'`（分叉互不误伤兄弟叶节点）→ 仅 `blocked` 上游统一收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项（**绝不伪造 `done`**）；投递失败对上游零污染；
    - 一旦某张 `failed / cancelled` 工单已被任何已生效 `follows`（`followAppliedAt != null`）指向，其 `reopen` 能力即自动关闭。
 3. **一次性会话自动归档（`autoArchive`）**：
-   - `autoArchive: 'none' | 'on_done' | 'on_terminal'` 均严格在 `resolution` 事务提交**之后**经 `withTicketLock(T) → withExecutorLock(E)` 执行（锁内确认无新活跃单再调 `driver.archive(E)`；重启漏归档由 `reconcileOnBoot` 补齐）；
-   - 只读 Inspector 摸底/反思单用 `autoArchive = 'on_terminal'`（被 `pause` 落非终态 `blocked(user_paused)` 时不归档）；普通业务规则推荐 `autoArchive = 'on_done'`（失败/取消保留现场会话，支持 `reopen` 优先复用原会话）。
+   - `autoArchive: 'none' | 'on_done' | 'on_terminal'` 均严格在 `resolution` 事务提交**之后**经 `withTicketLock(T) → withExecutorLock(E)` 执行（锁内确认无新活跃单再调 `driver.archive(E, { permanent: T.inspector === true })`，完成后写 `Ticket.autoArchivedAt = now`；重启漏归档由 `reconcileOnBoot` 按 `auto_archive != 'none' AND auto_archived_at IS NULL` 精准补齐）；
+   - 只读 Inspector 摸底/反思单用 `autoArchive = 'on_terminal'`（被 `pause` 落非终态 `blocked(user_paused)` 时不归档；ACP 侧 `permanent=true` 执行 `session/close + session/delete` 不污染用户历史列表）；普通业务规则推荐 `autoArchive = 'on_done'`（失败/取消保留现场会话，支持 `reopen` 优先复用原会话）。

@@ -71,7 +71,7 @@ lib/storage/
 - **`dependsOn: string[]`（100% 纯业务/用户调度依赖）**：
   - 仅表达业务/用户要求的「必须等指定上游全部 `done` 后才能开跑」；
   - 系统**永不**把同执行者排队或并发写冲突塞进 `dependsOn`；
-  - 允许跨工作区（不同 `canonicalCwd`）与跨 Topic 依赖；绝不传导 Topic 归属、不采对方上下文、不标对方已阅。
+  - 允许跨工作区（不同 `(hostId, cwd)`）与跨 Topic 依赖；绝不传导 Topic 归属、不采对方上下文、不标对方已阅。
 - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：
   - 单字段统一支持线性、分叉（1 对多）与汇合（多对 1），允许跨工作区与跨 Topic；
   - `followAppliedAt === null` 为 `open` 期意向边（可修改，看板画虚线）；派发投递成功后同事务置 `followAppliedAt = now` 即冻结生效。
@@ -82,6 +82,7 @@ lib/storage/
   - `workspaceCwd`: 按 `workspaceHostId` 分流规范化后的严格绝对路径（与 `workspaceHostId` 共同构成 `WorkspaceLocator`）
   - `accessMode`: `'read' | 'write'`
   - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`
+  - `autoArchivedAt`: `number | null`（一次性会话归档完成后落盘时间戳，供 `reconcileOnBoot` 精准补齐重启漏跑的 `autoArchive`）
   - `inspector?: boolean`（一次性只读 Inspector 模板标记）
   - `dispatchSpec?: { policy: 'create'; driverId: string; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，如 `driverId: 'dsh'` 或 `'acp:opencode'`，供 Phase B P1 零 LLM 照单新建执行者；Resolve 期校验 `driver.hostId === ticket.workspaceHostId`；归档策略统一以顶层 `autoArchive` 为唯一事实源）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
@@ -92,7 +93,7 @@ lib/storage/
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 **`UNIQUE(host_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`hostId`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`cognition_entries` 按 `project:<workspaceId>` 索引，天然免疫跨机同名路径碰撞）。
-- **`executors`**：维护 `executorId`（ACP 为 `${driverId}:${rawSessionId}`）、`driver ('dsh' | 'acp')`、`driverId ('dsh' | 'acp:<instanceId>')`、`hostId`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除该会话监听）。
+- **`executors`**：维护 `executorId`（ACP 为 `${driverId}:${rawSessionId}`）、`driverKind ('dsh' | 'acp')`、`driverId ('dsh' | 'acp:<instanceId>')`、`hostId`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除该会话监听）。
 
 ### 3.4 `cognition_entries`（单表纯自然语言自持记忆，零规则 DSL）
 
@@ -105,7 +106,7 @@ lib/storage/
 
 ### 3.5 外围低耦合 `todos`（阶段 3 规划）
 
-- **`todos`**（`todo-repo.ts`）：独立单表 `{ todoId, title, note?, workspaceCwd?, status: 'open' | 'promoted' | 'done' | 'cancelled', ticketId?, createdAt, updatedAt }`。**Ticket 调度器与 `reconcileOnBoot` 完全不读写 `todos` 表**，从机制上 100% 杜绝「记个 todo」被重启或自动唤醒误派发；用户要开工时走正常 `ria_chat_tickets(create)` 并在派单后单向回标 `status='promoted', ticketId`。
+- **`todos`**（`todo-repo.ts`）：独立单表 `{ todoId, title, note?, workspaceHostId?, workspaceCwd?, status: 'open' | 'promoted' | 'done' | 'cancelled', ticketId?, createdAt, updatedAt }`。**Ticket 调度器与 `reconcileOnBoot` 完全不读写 `todos` 表**，从机制上 100% 杜绝「记个 todo」被重启或自动唤醒误派发；用户要开工时走正常 `ria_chat_tickets(create)` 并在派单后单向回标 `status='promoted', ticketId`。
 
 ---
 
@@ -121,8 +122,13 @@ lib/storage/
      && T.reviewedAt === null
      && !existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))
    ```
-   - 已阅写入源仅 3 处：执行期 Follow 自动推进（`auto_thread`）、用户手动已阅 / `mark_reviewed`（`user`）、用户显式 `cancel` 工单同步置 `reviewedBy='user'`。
+  - 已阅写入源仅 3 处：执行期 Follow 自动推进（`auto_thread`）、用户手动已阅 / `mark_reviewed`（`user`）、用户显式 `cancel` 工单同步置 `reviewedBy='user'`。
+  - **已阅复位不变量**：凡工单重新进入 `open / running`（含 `blocked` 恢复与 `reopen`）或产生新一轮 `done / failed / blocked` 结算，一律强制复位 `reviewedAt = null, reviewedBy = null`，杜绝旧 `blocked` 已阅标记吞掉最终 `done` 交付待阅。
 3. **`done` 不可变与 `reopen` 护栏**：
    - `done` 为唯一不可变硬终态；
    - `failed / cancelled` 仅在 `!existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))` 成立时允许显式 `reopen → open`。
-4. **日切审计日志分离**：`supervisor-events` 与 `audit.jsonl`（审批自动放行、原文转发、调试操作审计）通过 `sqlite/logs.ts` 只追加写入，与事务库 `state.sqlite` 物理隔离。
+4. **状态字段正交不变量（每次写事务落库前校验）**：
+   - `status !== 'running'` ⇒ 必满足 `claimedAt === null`（历史领取时间存于 `attempts[]`）、`verdictPending === false`、`backgroundJobIds.length === 0`、`pendingMessageIds.length === 0`、`pendingInteraction === null`；
+   - `status === 'blocked'` ⇒ 必满足 `executorId === null`、`waitingOn != null`、`blockerCode != null`；
+   - `status ∈ {'done', 'failed', 'cancelled'}` ⇒ 必满足 `executorId === null`、`finishedAt != null`。
+5. **日切审计日志分离**：`supervisor-events` 与 `audit.jsonl`（审批自动放行、原文转发、调试操作审计）通过 `sqlite/logs.ts` 只追加写入，与事务库 `state.sqlite` 物理隔离。

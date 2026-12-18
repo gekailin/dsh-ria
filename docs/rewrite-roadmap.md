@@ -22,4 +22,4 @@
 - 接入外部消息通道（微信/QQ）并完成 `lib/bootstrap.ts` 极薄入口装配，清理旧版残留源码。
 
 ## 阶段 4：外部执行器扩展 —— `lib/executor/acp/`
-- 按 [board-channels-acp.md](peripheral/board-channels-acp.md#3-外部-acp-agent-驱动扩展libexecutoracp阶段-4) 与 [acp-dsh-executor.md](research/acp-dsh-executor.md) 实现 ACP v1 stdio Client + `AcpDriver`（极薄纯传输、驱动内 `pendingSteers[]` 追跑、非阻塞 `cancel`、权限经 `setInteractionBridge` 强制 `allow_once`、崩溃 `closed` 结算与 `unfollow` 子进程释放），与 DSH 达成 100% 对称调度。
+- 按 [board-channels-acp.md](peripheral/board-channels-acp.md#3-外部-acp-agent-驱动扩展libexecutoracp阶段-4) 与 [acp-dsh-executor.md](../reports/research/acp-dsh-executor.md) 实现 ACP v1 stdio Client + `AcpDriver`（极薄纯传输、驱动内 `pendingSteers[]` 追跑、非阻塞 `cancel`、权限经 `setInteractionBridge` 强制 `allow_once`、崩溃 `closed` 结算与 `unfollow` 子进程释放），与 DSH 达成 100% 对称调度。

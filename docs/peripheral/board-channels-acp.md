@@ -51,7 +51,7 @@
 
 ## 3. 外部 ACP Agent 驱动扩展（`lib/executor/acp/`，阶段 4）
 
-基于 [acp-dsh-executor.md](../research/acp-dsh-executor.md) 在阶段 4 实现首个外部 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
+基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 在阶段 4 实现首个外部 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
 
 - **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
   - 能力声明：`midTurnSteer = false`、`rawForward = false`、`hostSandboxGrant = false`、`canArchive = true`；

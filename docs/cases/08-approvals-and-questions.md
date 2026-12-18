@@ -112,7 +112,7 @@ ria_chat_respond({
   │    · Chat 调 ria_chat_respond({ responses: [{ targetHint: '阿程', decision: 'allow_once' }] })
   │    · Gate 核验 RecentUserBuffer 确有用户明确同意 → approve
   │    · slot.trySettle(winner='chat', outcome='allow_once') 同步 CAS 胜出！
-  │    · 立即执行 downstreamAbort.abort() → 目标会话原生 Web UI 弹窗瞬间自动撤回
+  │    · 立即执行 downstreamAbort.abort() → 经 Driver 私有 bridge.signal 通知网关下发 cancel 帧，目标会话原生 Web UI 卡片（含审批与提问）瞬间自动撤回且绝不中止已放行工具的原始 exec.signal
   │    · 清除 T-101.pendingInteraction，向宿主返回 'allowed-once'，记审计，Chat 回复「已放行（仅本次）」。
   │
   └─ [Step 3B] 情形 2：用户在阿程原生窗口先点了「允许」，2 秒后又在微信发「允许」（原生 UI 先赢）

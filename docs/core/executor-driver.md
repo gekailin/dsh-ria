@@ -18,12 +18,12 @@
 | 能力维度 | `mode = 'dispatch'`（接管） | `mode = 'observe'`（仅关注） | 未纳管 / 已取关 |
 |---|---|---|---|
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
-| **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ❌ Gate `reject(need_user_confirm)` 问是否升级 | ❌ Gate `reject(need_user_confirm)` 问是否接管 |
+| **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍维持 `mode='observe'`，完整走 Ticket 生命周期） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许（`queue` 模式） | ✅ 允许（不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后转发（不触发摸底） |
 | **原生直发建单与回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致** | ❌ 零监听、零建单 |
 | **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批（Chat 主动询问，经用户明确同意置 `observeAutoApprove=true` 或开启全局默认开关后可低风险代批）+ 多端竞速 | ❌ `isManaged(id)` O(1) 返回 `false`，waterfall 首行直接 `return next()`，零干扰 |
-| **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；`forward` 顺手轻量 `observe` 不触发） | ❌ 不摸底 |
-| **退出 / 取关行为** | 降级 `dispatch→observe`：在跑单善始善终，`open` 排队单解绑转 `blocked(executor_mode_changed)` | `unfollow`：在跑活跃单先过 `need_user_confirm`；标准 DSH 会话**绝不归档/修改/中止**（ACP 释放子进程）；挂起 `LiveDecisionSlot` 撤 Ria 卡片静默交还原生 UI（绝不误拒）；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | — |
+| **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
+| **退出 / 取关行为** | 无论 `dispatch` 还是 `observe`，所有取关**一律直接 `unfollow`**（降级 `dispatch→observe` 亦仅停后续自动派活），**均绝不影响已派单**（在跑 `running` 单与已排队 `open(executorId=E)` 单均照常跑完结算交付，无需解绑、不切 `blocked`、不弹窗逼用户杀单）；已派单全部终结后自动彻底摘除监听（ACP 等最后一单结完再释放子进程）；无已派单时立刻清 `observedSlot`、将挂起 `LiveDecisionSlot` 静默交还原生 UI（`passthrough_to_native`，绝不误拒）并摘除监听；标准 DSH 会话**绝不归档/修改/中止**；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | *(与左列完全一致：直接 `unfollow`，绝不影响已派单)* | — |
 
 ---
 

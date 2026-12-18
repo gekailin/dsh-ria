@@ -31,7 +31,7 @@ lib/storage/
 
 ## 2. 三条硬约束
 
-1. **严格同步事务 + 乐观 `version`**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），配合 `Ticket.version` 单调递增，保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`TurnVerdict` 结算落库、`dispatch → observe` 降级解绑、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
+1. **严格同步事务 + 乐观 `version`**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），配合 `Ticket.version` 单调递增，保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`TurnVerdict` 结算落库、纳管状态切换、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
 2. **Resolve 零副作用 + 统一 Batch 落库**：
    - 整个提案解析阶段（确定性预解析 → Gate & Phase A → 同步即时单 `resolveExecutor`）严格只读、**对数据库 0 写入、对硬盘 0 副作用**；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 在单个同步事务中原子落盘。
@@ -64,7 +64,7 @@ lib/storage/
   - `executorId: string | null`：**仅在两种状态下非空**——① `status='open'` 且业务 `dependsOn` 已全部 `done`、正排在 `E` 的 FIFO 队列中；② `status='running'` 占用 `E` 的活跃槽。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！`blocked / failed / cancelled` 恢复或 `reopen` 时优先复用原会话直接查 `attempts.at(-1)?.executorId`。
 - **强类型卡点字段解耦**：
   - `waitingOn: 'user' | 'environment' | null`
-  - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | dependency_failed | dependency_cancelled | executor_interrupted | executor_mode_changed | executor_unfollowed | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；
+  - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | dependency_failed | dependency_cancelled | executor_interrupted | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；
   - `blockerMessage: string | null`：面向人类展示的具体卡点说明或用户暂停理由。
 - **`dependsOn: string[]`（100% 纯业务/用户调度依赖）**：
   - 仅表达业务/用户要求的「必须等指定上游全部 `done` 后才能开跑」；
@@ -88,7 +88,7 @@ lib/storage/
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 `exact canonicalCwd` 唯一索引，维护 `workspaceId`、`name`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`。
-- **`executors`**：维护 `executorId`、`driver ('dsh' | 'acp')`、`title`、`cwd (exact canonicalCwd)`、`mode ('dispatch' | 'observe')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`。
+- **`executors`**：维护 `executorId`、`driver ('dsh' | 'acp')`、`title`、`cwd (exact canonicalCwd)`、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除监听）。
 
 ### 3.4 `cognition_entries`（单表纯自然语言自持记忆，零规则 DSL）
 

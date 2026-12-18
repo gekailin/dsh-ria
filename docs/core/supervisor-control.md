@@ -30,7 +30,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - **`approve(resolvedPlan)`**：一切明确，Runtime 单事务落地；
   - **`reject({ ok: false, code, reason, question?, options?, candidates? })`**：零落盘、零脏目录：
     - `code: 'invalid_intent'`：Chat 调错（误把问答当派活、把补充回答误开 Follow、篡改原文、非法环等）→ Chat 当轮修正重调或直接回复；
-    - `code: 'need_user_confirm'`：用户原话存疑、新项目目录未约定、通用调研与已有项目领域相关、指定 `observe`/未纳管会话、取关在跑单、同仓明显写撞车、或同步单 Phase B 选人分歧 → **禁止 Chat 猜测重调**，原样呈现选项交由用户拍板。
+    - `code: 'need_user_confirm'`：用户原话存疑、新项目目录未约定、通用调研与已有项目领域相关、指定会话找不到/重名/已归档/跨仓、同仓明显写撞车、或同步单 Phase B 选人分歧 → **禁止 Chat 猜测重调**，原样呈现选项交由用户拍板。
 
 ---
 
@@ -83,7 +83,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 | 优先级 | 命中条件 | 决策 | 是否调 LLM |
 |---|---|---|---|
 | **P1** | 本单 `dispatchSpec` 明确要求「新建执行者」（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出，可带模型 / ACP；归档统一由顶层 `Ticket.autoArchive` 控制） | `create_dsh(spec)` 或 `create_acp(spec)` | **否（0 次）** |
-| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact cwd` 匹配、`mode='dispatch'`） | `dispatch(E)`（即便 `E` 正忙也不变；`observe`/未纳管→`need_user_confirm`） | **否（0 次）** |
+| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact cwd` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓→`need_user_confirm`） | **否（0 次）** |
 | **P3** | Phase A 结合 `executor:<id>` 长期分工规则直接唯一定向某 `dispatch` 候选执行者 `E` 且无冲突 | `dispatch(E)` | **否（0 次）** |
 | **P4** | 该 `exact cwd` 可派活候选池为空（0 个，如 `create` / 新建 `temp` / 空工作区） | `create_dsh(autoArchive='none')`（有归档约定除外） | **否（0 次）** |
 | **P5** | 候选池仅 1 个执行者 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突 | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |

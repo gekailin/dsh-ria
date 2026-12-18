@@ -108,8 +108,8 @@ ria_chat_tickets({
   │          （有环或非法引用 → reject(code='invalid_intent') 让 Chat 修正重调）
   │        - 对全部 3 单做静态硬预检：
   │            · t1/t2/t3 均指向 ticket-system（exact cwd 命中，调 syncWorkspaceProfile → ready）
-  │            · t3 的 executorHint='阿测' 提前校验 → 唯一命中 sess_ce (mode='dispatch', cwd 一致)
-  │              （若写错名/重名/observe/跨仓 → 此刻立刻整批 reject(code='need_user_confirm')，
+  │            · t3 的 executorHint='阿测' 提前校验 → 唯一命中未归档普通会话 sess_ce (cwd 一致；未纳管时自动计划轻量登记 observe)
+  │              （若写错名/重名/已归档/跨仓 → 此刻立刻整批 reject(code='need_user_confirm')，
   │               绝不等 t1、t2 跑完才在 t3 暴露低级错误！）
   │    · Gate & Phase A 单次合并结构化 LLM 裁决：
   │        - Gate 核验：3 段拆解忠实原话顺序与「测试通过后」门禁，未擅自加码
@@ -187,7 +187,7 @@ ria_chat_tickets({
 |---|---|---|---|
 | `tempId` 引用完整性 & DAG 检环（`dependsOn` / `follows`） | 必检 | 必检 | `reject(code='invalid_intent')`（Chat 修正重调） |
 | Gate 原话忠实度 & Phase A `workspace / accessMode / topic` | 必检 | 必检 | `invalid_intent` 或 `need_user_confirm` |
-| `executorHint` 合法性（查名/重名/`mode='dispatch'`/`exact cwd` 一致/规则校验） | 必检 | **必检（静态预检，不锁死多候选）** | `reject(code='need_user_confirm', candidates)` |
+| `executorHint` 合法性（查名/重名/未归档普通会话/ `exact cwd` 一致/规则校验；唯一命中未纳管则计划轻量 `observe`） | 必检 | **必检（静态预检，不锁死多候选）** | `reject(code='need_user_confirm', candidates)` |
 | Phase B 运行时多候选选人（P6 LLM） | **同步跑**（遇 `ask` 直接整批 `reject`，零脏单） | **延后至唤醒期**（上游跑完后基于最新 `tags / idle / 同仓在跑单` 现场决策；若届时 `ask` 则该单转 `blocked(user, 'choose_executor')`） | 首层 `reject`；下游异步 `blocked` |
 
 ### 4.2 先投递成功，再原子提交 `running(claimedAt=null)` + 执行期 Follow（核心事务顺序）
@@ -273,7 +273,7 @@ ria_chat_tickets({
 | 边界场景 | 预期行为 |
 |---|---|
 | **1. 同批多单存在依赖环**（如 `t1 dependsOn t2`, `t2 dependsOn t1`） | Resolve 阶段纯规则检环直接 `reject(code='invalid_intent')`，Chat 当轮修正重调，零落盘 |
-| **2. 下游单 `executorHint` 写错名、重名、属 `observe` 或跨工作区**（如主案例把「阿测」写成「阿策」或「临时压测」） | **在建单 Resolve 阶段提前拦截**，整批 `reject(code='need_user_confirm', candidates)`，绝不等 `t1/t2` 跑完才暴露 |
+| **2. 下游单 `executorHint` 写错名、重名、已归档或跨工作区**（如主案例把「阿测」写成「阿策」或指向其他工作区会话） | **在建单 Resolve 阶段提前拦截**，整批 `reject(code='need_user_confirm', candidates)`，绝不等 `t1/t2` 跑完才暴露（注：同工作区 `observe` 会话及唯一命中的未纳管普通会话支持显式直派，后者自动轻量登记 `observe` 不摸底） |
 | **3. 首单 `T-201` 通过测试 `done`，但 `T-202` 异步唤醒 Phase B 时多候选难分高下（输出 `ask`）** | `T-202` 切入 `blocked(waitingOn='user', blockerCode='choose_executor', candidates)` 并通知 Chat；因 `T-202` 尚未进入派发，**不触发执行期 Follow**，`T-201` 暂保持待阅；待用户拍板且 `T-202` 派发成功时 `T-201` 自动标已阅 |
 | **4. `T-201` 刚 `done` 唤醒 `T-202`，但目标执行者 `阿程` 恰好在间隙被另一张 Ria 工单占了活跃槽** | `withTicketLock(T-202) → withExecutorLock(sess_cheng)` 内记 `T-202.executorId = sess_cheng` 稳态留 `open`（按 `createdAt` 排队，**不写入 `dependsOn`**，**不触发执行期 Follow**）；待插队单 `done` 后由 `wakeExecutorQueue(sess_cheng)` 唤醒并现采上下文派发（且用户随时可改派给其他人零残留） |
 | **5. `T-202` 唤醒后调用 `driver.dispatch()` 同步硬拒失败** | `T-202` 按状态机 `open → failed`；因遵循「先投递成功再提交 Follow 事务」，**`T-201` 仍保持 `reviewedAt=null`（未误标已阅）**，若前置是 `blocked` 也不会被误收口；同时 `T-202` 的直接下游 `T-203` 自动转 `blocked(dependency_failed)` |

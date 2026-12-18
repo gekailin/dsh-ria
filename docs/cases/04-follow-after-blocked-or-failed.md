@@ -145,7 +145,7 @@ ria_chat_tickets({
 | **Chat 调用** | `ria_chat_tickets({ actions: [{ action: 'reopen', ticketId: 'T-301', reason: '依赖已升级至 v2，重新验证' }] })` | `ria_chat_tickets({ create: [{ goal: '改做 CSV 分片流式导出', workspaceHint: 'ticket-system', followsHint: ['T-301'] }] })` |
 | **护栏检查** | 校验 `!exists(X => X.followAppliedAt !== null && X.follows.includes('T-301'))`（若已有已生效 Follow，Gate 直接 `reject(code='invalid_intent')` 拒绝复活） | 校验 `T-301` 存在即可（`failed` 随时可被 Follow，甚至支持多分支分叉） |
 | **老单 `T-301` 状态** | `failed → open`（保留 `attempts[]`，清空当前 `resolution` 与 `reviewedAt`，`retryNote` 注入新一轮 `TaskBrief`） | **始终保持 `failed` 不变**（保留真实失败审计）；待新单 `T-303` 投递成功同事务置 `followAppliedAt=now` 后，`T-301` 置 `reviewedBy='auto_thread'`，且 `reopen` 能力永久关闭 |
-| **执行者选择** | 默认**优先复用原存活且未归档的 `dispatch` 会话（阿程）**；若阿程已归档/失联或用户指定换人，解绑后重走 Phase B | 正常走 Phase B 选人（将原执行者阿程作为上下文延续线索传入） |
+| **执行者选择** | 默认**优先复用原存活、未归档且仍纳管（`dispatch / observe`）的会话（阿程）**；若阿程已归档/失联/已取关或用户指定换人，解绑后重走 Phase B | 正常走 Phase B 选人（将原执行者阿程作为上下文延续线索传入） |
 | **直接下游 `T-302`** | `T-301` 脱离 `failed` 后，因 `T-301` 而 `blocked(dependency_failed)` 的 `T-302` 若无其他失败/取消依赖，**自动退回 `open`** 等待 `T-301 done` | **不做自动重挂**：`T-302` 仍留在 `blocked(dependency_failed)` 等用户决定（除非用户本次同批 `actions.update` 显式改挂到 `T-303`） |
 
 ---

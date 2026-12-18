@@ -127,7 +127,7 @@ ria_chat_forward({
 | 目标会话状态 | 预期行为 |
 |---|---|
 | **已接管（`mode='dispatch'`）** | Gate 通过后直接投递；回复按统一事件流观察并回传 |
-| **仅关注（`mode='observe'`）** | **允许直转**（与案例 02「禁止向 `observe` 派工单」形成清晰互补：`observe` 拒绝 Ria 自主派活，但不拦用户显式原话传话） |
+| **仅关注（`mode='observe'`）** | **允许直转**（不自动升级为 `dispatch`；与显式点名直派单一致，`observe` 只屏蔽 Ria 自动派活，不拦截用户显式点名传话或直派单） |
 | **宿主存在、未归档、但未纳管** | **顺手自动轻量登记为 `mode='observe'` 并立即转发**（仅当在宿主中唯一命中且未归档时；若重名或找不到仍 `reject(code='need_user_confirm', candidates)`）：挂接统一事件与审批监听以便回传回复，**绝不升级为 `dispatch`、绝不触发工作区 Inspector 摸底**，并在回执中如实告知「已顺手加入仅关注并转发」 |
 | **找不到 / 重名 / 已归档 / 内部角色会话 / ACP 外部 Agent** | 找不到或重名 → `reject(code='need_user_confirm', candidates)`；已归档 / 内部会话 / ACP 不支持 → `reject(code='invalid_intent' | 'need_user_confirm', reason)` 明确告知原因（ACP 建议改走 `ria_chat_tickets` 正常派单或 `steer`） |
 

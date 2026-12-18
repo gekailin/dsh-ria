@@ -73,7 +73,7 @@ ria_chat_tickets({
   - **`approve(resolvedDispatchPlan)`**：全部明确，Runtime 照单原子落地；
   - **`reject({ ok: false, code, reason, question?, options?, candidates? })`**：不写库、不建目录：
     - `code: 'invalid_intent'`：Chat 误把纯问答当派活、遗漏约束/擅自加码、或参数非法 → Chat 当轮修正重调（或直接回答用户）；
-    - `code: 'need_user_confirm'`：用户原话存在歧义、新项目目录/落盘方式未约定、通用调研与已有工作区领域相关需确认、指定执行者为 `observe`/未纳管/重名、或 Phase B 候选难分高下 → 禁止 Chat 猜测重调，由 Chat 把清晰选项问给用户拍板后再重新发起。
+    - `code: 'need_user_confirm'`：用户原话存在歧义、新项目目录/落盘方式未约定、通用调研与已有工作区领域相关需确认、指定执行者找不到/重名/已归档/跨仓、或 Phase B 候选难分高下 → 禁止 Chat 猜测重调，由 Chat 把清晰选项问给用户拍板后再重新发起。
 
 ---
 
@@ -192,7 +192,7 @@ ria_chat_tickets({
 整个 ticket resolve 阶段（步骤 1–2 以及同步单的 `resolveExecutor` 预判）**严格只读、对数据库 0 写入、对硬盘 0 副作用**：
 
 1. **硬规则确定性预解析（零 LLM）**：
-   - 若带 `executorHint`：先在已纳管会话中精确/别名匹配；若唯一命中且 `mode='dispatch'`，自动带出其 `exact canonicalCwd` 作为强线索；若命中 `mode='observe'`、未接管会话或重名冲突，直接短路返回 `reject(code='need_user_confirm')`；
+   - 若带 `executorHint`：先在已纳管会话（`dispatch` 与 `observe` 均允许接用户显式直派单）中精确/别名匹配；若未命中已纳管池，继续扫描宿主未归档普通会话（排除内部 Chat / Inspector 会话）——**若唯一命中且与 `workspaceHint` 无跨仓冲突，在 `ResolvedBatchPlan` 登记待轻量纳管为 `mode='observe'`（Resolve 期仍对库 0 写入，待 Gate 通过后在 `commitTicketBatch` 同事务落盘 `observe` 并挂监听，不升 `dispatch`、不触发工作区摸底）**，自动带出其 `exact canonicalCwd`；仅当找不到、重名、已归档或跨仓冲突时，才短路返回 `reject(code='need_user_confirm', candidates)`；
    - 若带 `workspaceHint`：经 `workspaceRegistry` 精确匹配工作区；
    - 若带 `dependsHint` / `followsHint`：按优先级确定性预消解——① 同批 `tempId` 精确命中（并做纯规则 DAG 检环）→ ② 已有 `ticketId` 精确命中 → ③ 自然语言线索（任务描述或已有 Topic 名；命中 Topic 时解析到其末端叶节点）交由下方 Phase A 对照 `RecentUserBuffer` 与近期工单解析（多义/找不到时 `reject(code='need_user_confirm', candidates)`）；
    - 对命中的已有工作区先调一次 `syncWorkspaceProfile(cwd)`（消除案例 01 的摸底写回窗口）；
@@ -210,7 +210,7 @@ ria_chat_tickets({
 
 ### 4.2 执行期：纯函数 `resolveExecutor` 与六级确定性优先选人漏斗
 
-`judge.resolveExecutor(ticket, snapshot)` 为纯函数，无副作用，同步即时单与异步唤醒单共享同一实现。严格在 `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)` 且 `mode === 'dispatch'` 且未归档的候选池中决策。
+`judge.resolveExecutor(ticket, snapshot)` 为纯函数，无副作用，同步即时单与异步唤醒单共享同一实现。自动派活候选池严格限定在 `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)` 且 `mode === 'dispatch'` 且未归档的会话中；用户显式点名直派（P2，`preferredExecutorId`）同样支持 `exact cwd` 匹配的未归档 `mode === 'observe'` 会话（以及唯一命中宿主未归档普通会话经 Gate 批准自动轻量登记为 `observe` 者，均不自动升级为 `dispatch`、不触发工作区摸底）。
 
 > **`idle / busy` 语义约定**：执行者是否 `idle` **仅作为多候选时的派发参考**（如多个同样胜任的候选里优先挑 `idle` 的）；当仅有一个合适候选或已明确指定某个执行者时，即使其处于 `busy` 也**不改变派发决策**，直接交给 Ticket 子系统 queue 投递即可。
 
@@ -282,7 +282,7 @@ ria_chat_tickets({
 - **用户显式原单恢复（`reopen`：`failed / cancelled → open`）**：
   - **硬护栏**：仅允许**未被任何已生效 `follows` 指向**的 `failed / cancelled` 工单恢复（已被 Follow 接棒或被 Follow 收口的老单严禁恢复，避免撕裂时间线；`done` 永不可恢复）；
   - **状态与审计**：保留历史 `attempts[]`，重置状态为 `open`（若上游仍有未完 `dependsOn` 则回到等待依赖）、清空当前 `resolution`、重置 `reviewedAt = null`，可附带本次 `retryNote` 注入新一轮 `TaskBrief`；
-  - **执行者策略（优先复用原会话）**：若原绑定 Executor 仍存活、未归档、仍为 `dispatch` 模式且用户未显式要求换人，**直接复用原 Executor**（保留现场上下文）；若原会话已归档/失联或用户明确要求换人，则解绑旧会话并重新走 Phase B `resolveExecutor`；因此普通业务一次性规则推荐用 `autoArchive = 'on_done'`（失败/取消先保留会话便于原单恢复）。
+  - **执行者策略（优先复用原会话）**：若原绑定 Executor（`attempts.at(-1).executorId`）仍存活、未归档、仍处于纳管状态（`dispatch` 或 `observe`）且用户未显式要求换人，**直接复用原 Executor**（保留现场上下文）；若原会话已归档/失联/已取关或用户明确要求换人，则解绑旧会话并重新走 Phase B `resolveExecutor`；因此普通业务一次性规则推荐用 `autoArchive = 'on_done'`（失败/取消先保留会话便于原单恢复）。
 
 ---
 
@@ -292,8 +292,8 @@ ria_chat_tickets({
 |---|---|
 | **1. Chat 误把纯问答当派活**（如「日志脱敏一般用什么正则？」） | Gate 对照 `RecentUserBuffer` 识破非派活 → `reject(code='invalid_intent')`，Chat 放弃建单直接回答 |
 | **2. Chat 遗漏限制或擅自加码**（如漏掉「别动数据库」或私自扩范围） | Gate 核对原话后 `reject(code='invalid_intent', reason)`，Chat 当轮修正 `goal/acceptance` 重调 |
-| **3. 指定执行者处于 `observe` 模式**（如「让临时压测跑一下」） | 不越权派活；返回 `reject(code='need_user_confirm')`，询问是否升级为 `dispatch` 后派发或改派他人/新建 |
-| **4. 指定执行者未纳管、找不到或重名** | 不擅自侵入未纳管会话、不瞎猜；返回 `reject(code='need_user_confirm', candidates)`（若宿主存在同名未接管会话可提示“是否先接管再派”），零脏单 |
+| **3. 指定执行者处于 `observe` 模式**（如「让临时压测跑一下」） | **允许直接派发**（P2 命中已纳管 `observe` 会话且 `exact cwd` 匹配）：正常建单、发 `TaskBrief` 与 `TurnVerdict` 闭环，**不自动将其升级为 `dispatch`**（后续仍不参与自动派活候选池） |
+| **4. 指定执行者未纳管、找不到或重名** | · **唯一命中宿主未归档普通会话**（且无跨仓冲突）：Gate 核验通过后在 `commitTicketBatch` 同事务**自动轻量登记为 `mode='observe'`**（挂接事件与审批监听、不升 `dispatch`、不触发工作区摸底）并直接派发，在回执中如实告知「已顺手加入仅关注并派发」；<br>· **找不到、重名或已归档**：不瞎猜，返回 `reject(code='need_user_confirm', candidates)`，零脏单 |
 | **5. 独立新工具/新项目建正式工作区**（如「做一个日志脱敏工具」） | **默认先向用户确认目录名与落盘方式**（`reject(code='need_user_confirm')`，不建目录、不落脏单）；仅当本次原话已明确、命中长期约定、或 Chat `chatContext` 补充的近期约定经 Gate 核实成立时，才直接创建开工 |
 | **6. 通用调研与已接管工作区领域高度相关**（如接管了 `memory-manager` 后发「调研一下本地向量检索方案」） | 返回 `reject(code='need_user_confirm')`，主动问一句「结合 `memory-manager` 现状调研，还是独立在临时目录做通用调研？」；与已接管工作区无关联时直接落 `temp` |
 | **7. 临时工作区做完任务后，用户紧接着发强相关延伸任务** | 因 `temp` 会话默认不归档（`autoArchive='none'`），Phase A 命中原 `temp` 工作区与 Topic，Phase B 零 LLM 复用原会话无缝续跑；仅在用户有长期归档约定或单独要求（经 `chatContext`/原话核实）时才做完归档 |

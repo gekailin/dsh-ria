@@ -124,7 +124,7 @@
 |---|---|
 | **1. 同一执行者连续排了 3 张单 `T2 / T3 / T4`，用户要求「先做 T4 再做 T2」** | 无隐藏链表可拆：通过 `ria_chat_tickets(actions: [update])` 为 `T2` 补充显式 `dependsHint: ['T4']`（或取消重排），调度器严格按「依赖满足 + `createdAt ASC`」执行 |
 | **2. 排队中的 `T-103` 指定了 `preferredExecutorId='sess_cheng'`，但还有未完成的业务 `dependsOn=['T-99']`** | 因静态偏好与队列解耦，此时 `T-103.executorId` 仍为 `null`，`T-101` 完成后 `wakeExecutorQueue('sess_cheng')` 天然不会越过 `T-99` 误唤醒它；待 `T-99` `done` 时由 `wakeDependents('T-99')` 唤醒再按 `preferredExecutorId` 直派或入队 |
-| **3. 排队期间阿程被降级为 `observe` 或被 `unfollow`（衔接案例 06）** | 同步事务将 `sess_cheng` 名下所有 `open` 排队单清空 `executorId=null` 并转 `blocked(waitingOn='user', blockerCode='executor_mode_changed' \| 'executor_unfollowed')` |
+| **3. 排队期间阿程被降级为 `observe` 或被 `unfollow`（衔接案例 06）** | **绝不影响已派单**：降级或直接 `unfollow` 均立即移出自动派活/纳管池，但已排队的 `open(executorId='sess_cheng')` 单与在跑 `running` 单照常跑完结算（`unfollow` 待最后一单终结后自动彻底脱钩；用户若想改派或停单可随时另发指令） |
 | **4. 排队期间用户直接取消已领取 `T-101(claimedAt!=null)` vs 未领取 `T-101(claimedAt=null)`** | 已领取取消 → `T-103` 转 `blocked(executor_interrupted)` 防撞脏现场；未领取即撤回 → 直接 `wakeExecutorQueue` 安全放行 `T-103` |
 | **5. `T-101` 完结瞬间 `dsh web` 重启，来不及触发 `wakeExecutorQueue`** | 启动期 `reconcileOnBoot` 回放补结 `T-101 → done` 后，对全部 `open` 单执行一次性唤醒扫描，自动将就绪队头 `T-103` 派发上机 |
 | **6. 并发写时，两张原本模块不重叠的工单中途意外改到了同一个公共文件（如 `package.json` / `index.ts`）** | 执行者遵循 `TaskBrief` 礼仪停下回报冲突 → `TurnVerdict` 判 `blocked(waitingOn='user')` 并附上冲突详情，绝不强行 `git reset --hard` 毁掉同伴产出 |

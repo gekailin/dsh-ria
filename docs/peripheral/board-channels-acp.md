@@ -59,4 +59,4 @@
 - **权限与生命周期安全**：
   - `session/request_permission` 经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
   - 子进程异常 `exit / error / stdout close` 立即发出 `closed` 结算工单（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；
-  - `unfollow` 时显式 `archive / close` 释放托管子进程，杜绝孤儿进程泄漏（若有在跑单先过 `need_user_confirm`）。
+  - `unfollow` 直接生效、绝不影响已派单：无已派 Ria 单时立即 `archive / close` 释放托管子进程；若有已派 Ria 单（`running` 或已入队 `open`），待其全部善始善终跑完结算后再自动释放子进程，杜绝孤儿进程泄漏。

@@ -32,10 +32,10 @@
 
 取消旧版独立 `inspector_queue`：`onboard` 统一由**纯通用 Ticket 子系统**以一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）承载，不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态走正常 Phase B，能定直派、分不清直接 `ask`）。
 
-1. **Workspace 级状态**：`workspaces` 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
-2. **业务侧幂等 `syncWorkspaceProfile(cwd)`（完整覆盖 6 状态，含 `blocked` 分支）**：
+1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (hostId, cwd)` 唯一索引，维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
+2. **业务侧幂等 `syncWorkspaceProfile(locator)`（完整覆盖 6 状态，含 `blocked` 分支）**：
    - Ticket 子系统保持 100% 通用，不挂任何工作区业务回调；
-   - `ensureWorkspaceRecon`、Phase B 读前、与 `reconcileOnBoot` 均先调用一次幂等 `syncWorkspaceProfile(cwd)`，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
+   - `ensureWorkspaceRecon`、Phase B 读前、与 `reconcileOnBoot` 均先调用一次幂等 `syncWorkspaceProfile(locator)`，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
      - **`open / running`** → 确实还在跑，直接返回；
      - **`blocked`**：
        - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
@@ -45,8 +45,13 @@
    - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口，也消除「全停暂停后再次触发摸底误调 `steer` 报错」的边缘裂缝。
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
    - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
-   - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（非 Git 仓时间窗 / Git `HEAD === onboardedHead`）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
+   - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（`hostId === 'local'` 走 Git `HEAD === onboardedHead` 或非 Git 时间窗；`hostId !== 'local'` 不调本地 `git`，统一走时间窗）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
    - `unfollow` 整个工作区时同步 `cancel(activeProfileTicketId)` 并归档 Inspector 会话；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前归档，零特判）。
+4. **ACP 工作区摸底按 `hostId` 与只读能力分档（阶段 4 落地）**：
+   - **本机 ACP（`hostId === 'local'`）**：与本机 DSH 共享同一磁盘，直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与本机 DSH / ACP 会话画像；
+   - **远程 / 隔离 ACP（`hostId !== 'local'`）**：**严禁启动带本机 FS 工具的 DSH Inspector**（防误读本机同名路径）；
+     - 若目标远程 ACP 支持强约束只读模式（如实测 OpenCode `configOptions.mode='plan'`），在该远程 `driverId` 上开一次性只读临时会话摸底，结单后 `session/close + session/delete` 清理，不留脏历史；
+     - 若目标远程 ACP 无强只读模式（仅执行模式无法仅靠审批拦截保证硬只读），安全降级为无本机 FS 工具的轻量会话回查画像（仅读远程会话历史与元信息），不静默在后台拉起带写权限的远程会话。
 
 ---
 
@@ -64,3 +69,12 @@
      - 发现异常卡死、状态不一致或事件漏收 → **绝不搞静默热修掩盖 bug**，完整输出根因与证据链以修复机制本身；
    - **③ 面向用户与 `dsh-ria` 开发者的反思简报**：
      - 汇总路由/Gate/审批/状态机改进建议，汇报到 Chat 并可选归档至 `<riaRoot>/reflections/YYYY-MM-DD.md`。
+
+---
+
+## 4. 外围只读会话分析 / 回查工具（暂不深入，外围扩展备忘）
+
+Inspector 的 `onboard`（会话画像摸底）与 `audit`（定期反思诊断）在排查长会话时需要渐进式只读钻取能力（类似 `dsh-ria-session-review` 的 `list_sessions / session_summary / turn_outline / search_events / read_turns / diagnose` 分层工具面）：
+- **定位**：纯只读外围工具，不介入核心调度、状态机与写事务，当前阶段暂不展开实现细节；
+- **DSH / ACP 统一适配方向**：工具分析层只消费统一的 `NormalizedSession` 内存投影——DSH 侧直接读持久化事件日志；ACP 侧在 `agentCapabilities.loadSession === true` 时通过标准 `session/list` + `session/load` 重放归一化（实测 OpenCode v2.6.3 完整重放 `user_message_chunk / agent_thought_chunk / agent_message_chunk / tool_call / tool_call_update`），其余驱动专属统计项（如 DSH 耗时/重试/后台等待）优雅置空并标注 `source`；
+- **3 条适配器护栏**：① 按 `(driverId, sessionId, updatedAt)` 做 LRU 缓存避免重复重放；② `session/load` 重放期间按 `loadingSessionIds` 与实时 `subscribe()` 通道严格隔离（且 `busy` 会话不触发重放），防误触发 `observedSlot`；③ 回查完非活跃 ACP 历史会话仅 `session/close` 释放内存，**严禁 `session/delete`**。

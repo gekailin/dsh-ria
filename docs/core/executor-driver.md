@@ -11,7 +11,11 @@
 
 **职责边界硬红线**：
 - **`lib/executor/` 严禁持有任何业务概念**：不感知 `Ticket`、`TaskBrief`（文本渲染归 `lib/supervisor/runtime/brief-builder.ts`）、`LiveDecisionSlot`（多端竞速与风险评估归 `lib/supervisor/runtime/`）、`mode / observeAutoApprove / tags / pinnedTags / roleNote / cognition`。它只负责把 DSH 会话或 ACP 子进程封装为统一的纯传输驱动；
-- **`cwd` 匹配铁律**：统一经 `canonicalCwd(p)`（`realpathSync` 优先，目录未建时回退 `path.resolve` 并去尾斜杠）做**严格等值匹配** `canonicalCwd(executor.cwd) === canonicalCwd(ticket.workspaceCwd)`，绝不做子目录模糊吞并。
+- **三层正交身份与 `(hostId, cwd)` 匹配铁律（原生兼容本机多驱动、远程 ACP 与同 ACP 多会话）**：
+  - **`WorkspaceLocator = (hostId, cwd)`** 标识物理文件系统上的唯一工作区：`hostId` 为 `'local'`（本机 DSH 及与本机共享磁盘的本地 stdio ACP）或 `'acp:<instanceId>'` / `'remote:<hostName>'`（远程/容器/隔离 ACP，同机多 ACP 可声明共享 `'remote:<hostName>'`）；
+  - **路径规范化按 `hostId` 分流**：`hostId === 'local'` 沿用 `canonicalCwd(p)`（`realpathSync` 优先，目录未建时回退 `path.resolve` 去尾斜杠）；`hostId !== 'local'` **严禁触碰本地 FS 或调用本地 `realpathSync` / `path.resolve`**，仅做纯词法规范化；
+  - **严格等值匹配**：`a.hostId === b.hostId && normalizeCwd(a.hostId, a.cwd) === normalizeCwd(b.hostId, b.cwd)`，绝不做子目录模糊吞并，也绝不跨 `hostId` 误配同名路径；
+  - **单驱动实例 1:N 多 Executor**：`driverId`（`'dsh'` 或 `'acp:<instanceId>'`）归属某个 `hostId`，单个 ACP 实例可同时并发管理多个不同 `cwd` 的会话；`executorId` 约定 DSH 用原生 `sessionId`，ACP 用 **`${driverId}:${rawSessionId}`** 防止跨实例主键碰撞。
 
 ### 纳管三态业务能力矩阵（由 Supervisor 基于 `executors.mode` 施加于传输层之上）
 
@@ -23,7 +27,7 @@
 | **原生直发建单与回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致** | ❌ 零监听、零建单 |
 | **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批（Chat 主动询问，经用户明确同意置 `observeAutoApprove=true` 或开启全局默认开关后可低风险代批）+ 多端竞速 | ❌ `isManaged(id)` O(1) 返回 `false`，waterfall 首行直接 `return next()`，零干扰 |
 | **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
-| **退出 / 取关行为** | 无论 `dispatch` 还是 `observe`，所有取关**一律直接 `unfollow`**（降级 `dispatch→observe` 亦仅停后续自动派活），**均绝不影响已派单**（在跑 `running` 单与已排队 `open(executorId=E)` 单均照常跑完结算交付，无需解绑、不切 `blocked`、不弹窗逼用户杀单）；已派单全部终结后自动彻底摘除监听（ACP 等最后一单结完再释放子进程）；无已派单时立刻清 `observedSlot`、将挂起 `LiveDecisionSlot` 静默交还原生 UI（`passthrough_to_native`，绝不误拒）并摘除监听；标准 DSH 会话**绝不归档/修改/中止**；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | *(与左列完全一致：直接 `unfollow`，绝不影响已派单)* | — |
+| **退出 / 取关行为** | 无论 `dispatch` 还是 `observe`，所有取关**一律直接 `unfollow`**（降级 `dispatch→observe` 亦仅停后续自动派活），**均绝不影响已派单**（在跑 `running` 单与已排队 `open(executorId=E)` 单均照常跑完结算交付，无需解绑、不切 `blocked`、不弹窗逼用户杀单）；已派单全部终结后自动彻底摘除该会话监听；无已派单时立刻清 `observedSlot`、将挂起 `LiveDecisionSlot` 静默交还原生 UI（`passthrough_to_native`，绝不误拒）并摘除监听；**会话级与驱动传输级解耦**：用户已有会话（标准 DSH 或 `createdBy='user'` 的 ACP 历史会话）**绝不归档/删除/修改/中止**，`createdBy='ria'` 的 ACP 会话等已派单结完仅关闭该单会话（`session/close`），绝不牵连同 ACP 实例的兄弟会话（仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才可回收空闲子进程）；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | *(与左列完全一致：直接 `unfollow`，绝不影响已派单)* | — |
 
 ---
 
@@ -31,6 +35,11 @@
 
 ```ts
 export type ExecutorDriverKind = 'dsh' | 'acp'
+
+export interface WorkspaceLocator {
+  hostId: string                 // 'local' | 'acp:<instanceId>' | 'remote:<hostName>'
+  cwd: string                    // 按 hostId 分流规范化（仅 local 调 realpathSync）
+}
 
 export interface ExecutorCapabilities {
   midTurnSteer: boolean          // DSH: true, ACP v1: false（传输差异在 Driver 内部封装）
@@ -42,10 +51,12 @@ export interface ExecutorCapabilities {
 }
 
 export interface SessionSnapshot {
-  executorId: string             // DSH 为 sessionId；ACP 为 acp:<id>
+  executorId: string             // DSH 为 sessionId；ACP 为 `${driverId}:${rawSessionId}`
   driver: ExecutorDriverKind
+  driverId: string               // 'dsh' | 'acp:<instanceId>'
+  hostId: string                 // 所属物理文件系统空间，与 cwd 组成 WorkspaceLocator
   title: string
-  cwd: string                    // canonicalCwd，严格 exact 匹配
+  cwd: string                    // 按 hostId 规范化后的绝对路径，严格 (hostId, cwd) exact 匹配
   archived: boolean
   model?: { provider?: string; model?: string; reasoningEffort?: string }
   capabilities: ExecutorCapabilities
@@ -104,6 +115,8 @@ export type ExecutorEvent =
 
 export interface ExecutorDriver {
   readonly kind: ExecutorDriverKind
+  readonly driverId: string      // 'dsh' | 'acp:<instanceId>'
+  readonly hostId: string        // 'local' | 'acp:<instanceId>' | 'remote:<hostName>'
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
@@ -137,6 +150,8 @@ export interface ExecutorDriver {
 }
 ```
 
+> **极薄 `ExecutorRegistry`（`lib/executor/registry.ts`，阶段 1 落好）**：按 `driverId` 注册 1..N 个 `ExecutorDriver`（阶段 1 仅挂 `DshSessionDriver('dsh', hostId='local')`，阶段 4 直接挂入多个本机/远程 `AcpDriver` 实例），纯传输层按 `executorId` / `driverId` 路由方法调用并汇总 `listSessions / subscribe / setInteractionBridge`，不持有任何业务状态。
+
 ---
 
 ## 3. 五道无遗漏事件捕获闭环（严格零定时器）
@@ -153,7 +168,7 @@ export interface ExecutorDriver {
      - **`fallbackToNativeUi({ signal: downstreamSignal })` 私有信号隔离（同时覆盖 `approval/request` 与 `user-questions/request`）**：因 DSH 的 `next()` 不接收参数，下游 `dsh-api-remotes / dsh-api-gateway` 直接观察同一请求对象的 `req.signal` 来向浏览器发送撤卡 `cancel` 帧；`DshSessionDriver` 必须在调 `next()` 前创建私有 `bridge = new AbortController()`（联动上游 `upstreamSignal` 与 `downstreamSignal`），**将 `req.signal` 替换为 `bridge.signal` 再调 `next()`**（于 `await next()` 的 `finally` 释放监听，**严禁直接 abort 原始 `exec.signal`**）。如此 Chat / 看板胜出或 `pause / cancel` 触发 `downstreamAbort.abort()` 时，浏览器端 `PendingApproval` 与 `PendingQuestion` 卡片瞬间自动撤销且绝不取消已放行的工具；而 `unfollow`（`passthrough_to_native`）保持 `downstreamAbort` 不中止，卡片安全留给原生 UI。
    - **`DshSessionDriver.probe(executorId)`**：同步汇总 `status / lastSeq / queuedMessageIds` 与 `ctx.jobs.list(executorId)` 中 `running | stopping` 的 `activeJobs`；
    - **`DshSessionDriver.cancel({ removeMessageIds, killJobIds })`**：非阻塞发射中止信号的同时按 `messageId` 同步摘除本单残留收件箱消息，并对 `killJobIds` 逐一非阻塞调用 `ctx.jobs.kill()` 后**立即返回**；若底层工具暂不可中断，记录一次性 `softGuardActive` 软停止护栏确保下一步前终止，**绝不阻塞 `executorLock(E)`**；
-   - **`AcpDriver`**：硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与子进程 `exit / error / stdout close`。
+    - **`AcpDriver`**：单驱动实例按 `sessionId` 多路复用管理 1..N 个会话，硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与传输断连/子进程 `exit / error / stdout close`（断连时向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算；远程闪断 `probe() === 'unreachable'` 绝不自动 `unfollow`）。
 4. **启动期一次性对账（`reconcileOnBoot`，非定时轮询）**：
    - 扫描全部已纳管会话，凡 `probe(E).status === 'archived'` 自动置 `mode='unfollowed'`（`unreachable` 保持不变防误判）；
    - 扫描全部 `running` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单含 `verdictPending` 中断补跑、对照 `probe().queuedMessageIds` 确定性核对 `claimedAt === null` 仍在队的单、核对 `backgroundJobIds` 对应进程内后台任务是否因重启终止、明确标 `blocked(environment, 'environment_lost')` 暴露真中断或重启丢失的审批/后台任务、补齐重启漏跑的 `autoArchive`）；

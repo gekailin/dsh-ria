@@ -20,8 +20,8 @@ lib/storage/
    ├─ db.ts              # 连接管理、洁净建表 schema、严格同步 transaction()
    ├─ ticket-repo.ts     # 工单（含 version 乐观校验）、attempts[]、纯业务 dependsOn、follows+followAppliedAt、执行期 Follow 事务
    ├─ topic-repo.ts      # 极简 Topic { topicId, title, createdAt, updatedAt } 与 Thread 投影
-   ├─ workspace-repo.ts  # workspaces（exact canonicalCwd、profileStatus、activeProfileTicketId、overview）
-   ├─ executor-repo.ts   # executors（mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
+   ├─ workspace-repo.ts  # workspaces（exact (hostId, cwd) 唯一键、profileStatus、activeProfileTicketId、overview）
+   ├─ executor-repo.ts   # executors（driverKind/driverId/hostId/cwd、mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
    ├─ cognition-repo.ts  # 单表纯自然语言 cognition_entries（pending_review / active / retired）
    ├─ control-repo.ts    # settings（含 observeAutoApproveDefault、debugToolsEnabled 等持久化开关）、chatSessionId、continued 问答索引
    ├─ todo-repo.ts       # 外围低耦合 todos 表（独立待办，与 Ticket 调度器物理隔离，永不自动派发；阶段 3 实现）
@@ -78,11 +78,12 @@ lib/storage/
 - **执行、调度与审计字段**：
   - `version: number`（每次变更单调 +1，同步事务乐观锁校验）
   - `origin`: `'ria' | 'observed'`（人类原生会话直发任务）
-  - `workspaceCwd`: 严格 `canonicalCwd`
+  - `workspaceHostId`: 所属文件系统空间（默认 `'local'`，远程/隔离 ACP 为 `'acp:<instanceId>'` / `'remote:<hostName>'`）
+  - `workspaceCwd`: 按 `workspaceHostId` 分流规范化后的严格绝对路径（与 `workspaceHostId` 共同构成 `WorkspaceLocator`）
   - `accessMode`: `'read' | 'write'`
   - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`
   - `inspector?: boolean`（一次性只读 Inspector 模板标记）
-  - `dispatchSpec?: { policy: 'create_dsh' | 'create_acp'; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，供 Phase B P1 零 LLM 照单新建执行者；归档策略统一以顶层 `autoArchive` 为唯一事实源）
+  - `dispatchSpec?: { policy: 'create'; driverId: string; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，如 `driverId: 'dsh'` 或 `'acp:opencode'`，供 Phase B P1 零 LLM 照单新建执行者；Resolve 期校验 `driver.hostId === ticket.workspaceHostId`；归档策略统一以顶层 `autoArchive` 为唯一事实源）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
   - `latestReply: string | null` 与 `AttemptRecord.finalReply?: string`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 Ticket**（与 `resolution.summary` 并存，不区分普通派单或 `forward` 自动建单），供 Chat 如实转告用户与看板工单详情弹板直接展示。
   - `pendingInteraction`: `running` 态轻量审批/提问投影（审批/提问不切出 `running`）
@@ -90,8 +91,8 @@ lib/storage/
 
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
-- **`workspaces`**：按 `exact canonicalCwd` 唯一索引，维护 `workspaceId`、`name`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`。
-- **`executors`**：维护 `executorId`、`driver ('dsh' | 'acp')`、`title`、`cwd (exact canonicalCwd)`、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除监听）。
+- **`workspaces`**：按 **`UNIQUE(host_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`hostId`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`cognition_entries` 按 `project:<workspaceId>` 索引，天然免疫跨机同名路径碰撞）。
+- **`executors`**：维护 `executorId`（ACP 为 `${driverId}:${rawSessionId}`）、`driver ('dsh' | 'acp')`、`driverId ('dsh' | 'acp:<instanceId>')`、`hostId`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除该会话监听）。
 
 ### 3.4 `cognition_entries`（单表纯自然语言自持记忆，零规则 DSL）
 

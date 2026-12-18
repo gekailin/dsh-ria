@@ -13,11 +13,11 @@
 |---|---|---|
 | **总体架构** | [architecture.md](architecture.md)（本文） | 三层全景、静态依赖红线、全局工程红线与文档总导航 |
 | **核心设计**（`docs/core/`） | [storage-and-model.md](core/storage-and-model.md) | `lib/storage/` 唯一 SQLite 实现、`state.sqlite` 领域模型、同步事务与 `commitTicketBatch`、纯规则不变量 |
-| **核心设计**（`docs/core/`） | [executor-driver.md](core/executor-driver.md) | `lib/executor/` 极薄纯传输抽象契约（0 业务规则）、严格 `exact` cwd、DSH/ACP 对称封装与 5 道无遗漏事件闭环 |
+| **核心设计**（`docs/core/`） | [executor-driver.md](core/executor-driver.md) | `lib/executor/` 极薄纯传输抽象契约（0 业务规则）、`ExecutorRegistry`、严格 `(hostId, cwd)` 隔离、DSH/多 ACP（1:N 会话）对称封装与 5 道无遗漏事件闭环 |
 | **核心设计**（`docs/core/`） | [ticket-executor-sm.md](core/ticket-executor-sm.md) | 真正 6 状态 Ticket × Executor 联动状态机（`open / running / blocked / done / failed / cancelled`）、单向毫秒双锁 `withTicketLock → withExecutorLock`（含运行时防死锁断言）、`pendingMessageIds` 单调匹配、SQLite FIFO 排队、极简 0ms 瞬态续跑与 `observedSlot` 实时直发建单（6 条防竞态机制） |
 | **核心设计**（`docs/core/`） | [supervisor-control.md](core/supervisor-control.md) | 分层 Gate（0 LLM 硬规则快门禁 + 语义 LLM 门禁）、Phase A 产出 `dispatchSpec` + Phase B 纯函数 6 级选人、跨仓 DAG、执行期原子 Follow、并发写防撞、`pause/cancel` 叫停体系、审批 4 条硬护栏与 `LiveDecisionSlot` |
 | **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、7+1 收敛核心工具面（拆出 `ria_chat_stop`）、`ria_host_query` 宿主只读、Ticket 统一如实转告 + 未收录消息统一 `session_reply`、与阶段 3 低耦合 `lib/todo/` 规划 |
-| **外围设计**（`docs/peripheral/`） | [memory-and-inspector.md](peripheral/memory-and-inspector.md) | 单表纯自然语言记忆按需注入矩阵、工作区 Lazy 摸底（`syncWorkspaceProfile` 幂等闭环）、DSH `scheduler` 定期反思与 `pending_review` 经验草稿 |
+| **外围设计**（`docs/peripheral/`） | [memory-and-inspector.md](peripheral/memory-and-inspector.md) | 单表纯自然语言记忆按需注入矩阵、工作区 Lazy 摸底（含本机/远程 ACP 分档与 `syncWorkspaceProfile` 幂等闭环）、DSH `scheduler` 定期反思、以及外围只读会话分析工具备忘 |
 | **外围设计**（`docs/peripheral/`） | [board-channels-acp.md](peripheral/board-channels-acp.md) | 看板 Thread UI（不做免 Gate 快通道）、微信/QQ 外围通道边界、阶段 4 ACP v1 扩展接入 |
 | **场景案例库**（`docs/cases/`） | [案例 01–10 索引](cases/README.md) | 覆盖接管、派单、串行/Follow、异常接棒、原文直转、关注/取关、记忆反思、审批提问、排队并发写、叫停暂停全场景 |
 
@@ -62,8 +62,9 @@
                                       ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  3. Executor 层  lib/executor/                           [核心设计]      │
+│  ├─ ExecutorRegistry （按 driverId / executorId 纯传输路由）             │
 │  ├─ DshSessionDriver （标准无侵入 DSH 会话：纯事件/消息/审批句柄桥接）     │
-│  └─ AcpDriver        （外部 ACP v1 Agent，如 OpenCode / Gemini CLI）     │
+│  └─ AcpDriver × N    （本地/远程 ACP v1 实例，单实例 1:N 多会话并发）     │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 

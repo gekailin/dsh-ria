@@ -51,14 +51,17 @@
 
 ## 3. 外部 ACP Agent 驱动扩展（`lib/executor/acp/`，阶段 4）
 
-基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 在阶段 4 实现首个外部 ACP v1 stdio Client + `AcpDriver`（优先 OpenCode 或 Gemini CLI），严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
+基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 及实测（`opencode v2.6.3 acp`），在阶段 4 实现多实例本地/远程 ACP v1 Client + `AcpDriver`，通过 `ExecutorRegistry` 注册 1..N 个驱动实例，严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
 
+- **多实例 + 1:N 多会话 + `(hostId, cwd)` 隔离**：
+  - 每个注册的 ACP 驱动携带唯一 `driverId`（`'acp:<instanceId>'`）与所属文件系统空间 `hostId`（本机直连 stdio 默认 `'local'` 与 DSH 共享仓库与并发写保护；远程/容器/隔离默认 `'acp:<instanceId>'`，同远程机多 ACP 可共享 `'remote:<hostName>'`）；
+  - 单个 `AcpDriver` 实例可同时管理 1..N 个不同 `cwd` 的并发会话（按 `sessionId` 多路复用 `session/update`，`executorId = ${driverId}:${rawSessionId}`），经 `session/list` 发现已有历史会话、经 `session/new` 新建会话；
 - **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
-  - 能力声明：`midTurnSteer = false`、`rawForward = false`、`hostSandboxGrant = false`、`canArchive = true`；
+  - 能力声明：按 `initialize` 返回动态协商（基线 `rawForward = false`、`hostSandboxGrant = false`、`backgroundJobs = false`、`canArchive = true`、`supportsImages = promptCapabilities.image`；支持 `_meta.steering` 等扩展时按能力协商，否则驱动内以 `pendingSteers[]` 追跑兜底）；支持通过 `session/set_config_option` 映射 `model / effort / mode`（含只读 `mode='plan'` 摸底）；
   - `dispatch`：直接发起 ACP `session/prompt`，无需伪造待领阶段（Ticket 同步置 `running(claimedAt=now)`）；
   - `steer`：写入驱动内 `pendingSteers[]`，当前 `session/prompt` 返回时自动在驱动层内部追跑完所有 `pendingSteers[]` 后再向 Ticket 层发出最终 `turn_end`；
   - `cancel`：非阻塞清空 `pendingSteers[]`、发送 ACP `session/cancel` 中止当前 prompt 即返回，绝不阻塞 `executorLock(E)`。
 - **权限与生命周期安全**：
   - `session/request_permission` 经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
-  - 子进程异常 `exit / error / stdout close` 立即发出 `closed` 结算工单（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；
-  - `unfollow` 直接生效、绝不影响已派单：无已派 Ria 单时立即 `archive / close` 释放托管子进程；若有已派 Ria 单（`running` 或已入队 `open`），待其全部善始善终跑完结算后再自动释放子进程，杜绝孤儿进程泄漏。
+  - 传输断连或子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`；远程网络闪断 `probe() === 'unreachable'` 绝不自动 `unfollow`）；
+  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响已派单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待已派单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`）；仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。

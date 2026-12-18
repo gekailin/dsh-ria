@@ -6,8 +6,8 @@
 按模块从核心底座向外围逐层重写，每步独立可测，全程保持 `npm run typecheck` 0 错误与 `npm test` 全部通过（测试通过顶层 `riaRoot` 指向临时目录直接验证真实 `<riaRoot>/state.sqlite`）：
 
 ## 阶段 1：核心底座层 —— `lib/storage/` + `lib/executor/`
-- 按 [storage-and-model.md](core/storage-and-model.md) 从零搭建 `lib/storage/`（洁净 `state.sqlite` schema、严格同步 `transaction()` + 乐观 `version` + `commitTicketBatch`、真正 6 状态与 `preferredExecutorId / executorId` 解耦、`backgroundJobIds`、`latestReply / AttemptRecord.finalReply`、强类型 `blockerCode + blockerMessage`、持久化 `settings.debugToolsEnabled`、纯自然语言 `cognition_entries`、`rules.ts` 纯不变量校验、全量 repo 与日切日志）；
-- 按 [executor-driver.md](core/executor-driver.md) 从零搭建**极薄纯传输层** `lib/executor/`（`ExecutorDriver` / `SessionSnapshot` / `DispatchPayload` / `setInteractionBridge` 契约、`probe().queuedMessageIds` + `probe().activeJobs`、`job_registered / job_settled` 与 `user_message.isHumanDirect` 精准区分、`canonicalCwd` 严格 exact 匹配、`DshSessionDriver` 4 路事件捕获、无状态 `steer(mode)` 与非阻塞 `cancel({ removeMessageIds, killJobIds })`、waterfall 极薄透传与句柄上抛——0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`）；
+- 按 [storage-and-model.md](core/storage-and-model.md) 从零搭建 `lib/storage/`（洁净 `state.sqlite` schema、严格同步 `transaction()` + 乐观 `version` + `commitTicketBatch`、`workspaces UNIQUE(host_id, cwd)` 与 `executors` `driverId/hostId`、`tickets` `workspaceHostId/workspaceCwd` 与 `dispatchSpec.driverId`、真正 6 状态与 `preferredExecutorId / executorId` 解耦、`backgroundJobIds`、`latestReply / AttemptRecord.finalReply`、强类型 `blockerCode + blockerMessage`、持久化 `settings.debugToolsEnabled`、纯自然语言 `cognition_entries`、`rules.ts` 纯不变量校验、全量 repo 与日切日志）；
+- 按 [executor-driver.md](core/executor-driver.md) 从零搭建**极薄纯传输层** `lib/executor/`（`ExecutorDriver` / `ExecutorRegistry` / `WorkspaceLocator(hostId, cwd)` / `SessionSnapshot` / `DispatchPayload` / `setInteractionBridge` 契约、按 `hostId` 分流的严格 `(hostId, cwd)` exact 匹配、`probe().queuedMessageIds` + `probe().activeJobs`、`job_registered / job_settled` 与 `user_message.isHumanDirect` 精准区分、`DshSessionDriver` 4 路事件捕获、无状态 `steer(mode)` 与非阻塞 `cancel({ removeMessageIds, killJobIds })`、waterfall 极薄透传与 `bridge.signal` 隔离句柄上抛——0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`）；
 - 建立静态目录 import 红线单测。
 
 ## 阶段 2：核心控制面 —— `lib/supervisor/`（`judge/` + `runtime/` + `inspector/`）
@@ -22,4 +22,4 @@
 - 接入外部消息通道（微信/QQ）并完成 `lib/bootstrap.ts` 极薄入口装配，清理旧版残留源码。
 
 ## 阶段 4：外部执行器扩展 —— `lib/executor/acp/`
-- 按 [board-channels-acp.md](peripheral/board-channels-acp.md#3-外部-acp-agent-驱动扩展libexecutoracp阶段-4) 与 [acp-dsh-executor.md](../reports/research/acp-dsh-executor.md) 实现 ACP v1 stdio Client + `AcpDriver`（极薄纯传输、驱动内 `pendingSteers[]` 追跑、非阻塞 `cancel`、权限经 `setInteractionBridge` 强制 `allow_once`、崩溃 `closed` 结算与 `unfollow` 子进程释放），与 DSH 达成 100% 对称调度。
+- 按 [board-channels-acp.md](peripheral/board-channels-acp.md#3-外部-acp-agent-驱动扩展libexecutoracp阶段-4) 与 [acp-dsh-executor.md](../reports/research/acp-dsh-executor.md) 实现多实例本地/远程 ACP v1 Client + `AcpDriver`（接入 `ExecutorRegistry`、单实例 1:N 多会话多 `cwd` 并发、`(hostId, cwd)` 隔离、动态能力协商与 `configOptions`、`pendingSteers[]` 追跑、非阻塞 `cancel`、权限经 `setInteractionBridge` 强制 `allow_once`、断连按 `driverId` 扇出 `closed`、会话级与传输级 `unfollow` 解耦、远程 `mode='plan'` 分档摸底、以及外围只读会话回查工具的 `session/load` 适配），与 DSH 达成 100% 对称调度。

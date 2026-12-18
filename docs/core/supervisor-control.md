@@ -18,9 +18,9 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ### 1.2 先展开再审核的二元语义 LLM Gate（`approve / reject`）
 - **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 `scope` 纯自然语言长期记忆 + 运行时开关（如 `contextAssist`）。
 - **审核前完整展开（对库 0 写入、对硬盘 0 副作用）**：
-  - **`ria_chat_scope`**：先完成工作区解析、严格 `exact` cwd 会话扫描与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再二次扫描；
+  - **`ria_chat_scope`**：先完成工作区 `(hostId, cwd)` 解析、严格 `exact (hostId, cwd)` 会话扫描（支持按可选 `driverId` 过滤；同名路径命中多个 `hostId` 未指明时 `reject(need_user_confirm)`）与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再二次扫描；
   - **`ria_chat_tickets`**：先完成声明式 Hint 解析、联合 DAG 检环、`workspace` 判定、下游 `executorHint` 静态合法性校验、以及首层同步即时单的 `resolveExecutor` 纯函数预判；
-    - **跨工作区 DAG 合法性**：允许 `dependsOn / follows` 跨越不同的 `canonicalCwd`（如后端仓加接口 → 前端仓接按钮），静态预检不误拦跨仓依赖；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact canonicalCwd`，跨仓 `followsContext` 自动传递上游交付摘要；
+    - **跨工作区 / 跨主机 DAG 合法性**：允许 `dependsOn / follows` 跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU ACP 跑实验 → 本机汇总），静态预检不误拦跨仓/跨机依赖；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（模糊目标或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
   - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
   - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope` 全量 `active` 条目防重与冲突检测；
@@ -82,12 +82,12 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 | 优先级 | 命中条件 | 决策 | 是否调 LLM |
 |---|---|---|---|
-| **P1** | 本单 `dispatchSpec` 明确要求「新建执行者」（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出，可带模型 / ACP；归档统一由顶层 `Ticket.autoArchive` 控制） | `create_dsh(spec)` 或 `create_acp(spec)` | **否（0 次）** |
-| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact cwd` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓→`need_user_confirm`） | **否（0 次）** |
+| **P1** | 本单 `dispatchSpec` 明确要求「新建执行者」（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出，精确指明 `driverId` 与可选模型；归档统一由顶层 `Ticket.autoArchive` 控制） | `create(driverId, spec)`（经 `ExecutorRegistry` 路由至目标驱动） | **否（0 次）** |
+| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact (hostId, cwd)` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓/跨机→`need_user_confirm`） | **否（0 次）** |
 | **P3** | Phase A 结合 `executor:<id>` 长期分工规则直接唯一定向某 `dispatch` 候选执行者 `E` 且无冲突 | `dispatch(E)` | **否（0 次）** |
-| **P4** | 该 `exact cwd` 可派活候选池为空（0 个，如 `create` / 新建 `temp` / 空工作区） | `create_dsh(autoArchive='none')`（有归档约定除外） | **否（0 次）** |
+| **P4** | 该 `exact (hostId, cwd)` 可派活候选池为空（0 个，如 `create` / 新建 `temp` / 空工作区） | 按 `workspaceHostId` 选默认驱动：`hostId==='local'` 默认 `create('dsh')`；非 `local` 唯一注册驱动直接 `create(driverId)`，同机 ≥2 驱动则 `ask`，0 驱动报错（严禁将远程单误落本机 DSH） | **否（0 次）** |
 | **P5** | 候选池仅 1 个执行者 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突 | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
-| **P6** | 候选池 ≥ 2（或唯一候选存在定位冲突） | 调 **1 次无会话 Phase B LLM**（参考 `tags / pinnedTags / roleNote / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create_dsh` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
+| **P6** | 候选池 ≥ 2（或唯一候选存在定位冲突） | 调 **1 次无会话 Phase B LLM**（参考 `tags / pinnedTags / roleNote / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create(driverId)` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
 
 ---
 

@@ -25,14 +25,14 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 | 工具 | 职责 | 门禁层级 | 签名摘要 |
 |---|---|---|---|
-| **`ria_chat_query`** | Ria 领域多视角只读查询 | 不过 Gate | `({ queries: Array<{ view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition', filter?, limit? }> })` |
+| **`ria_chat_query`** | Ria 领域多视角只读查询 | 不过 Gate | `({ queries: Array<{ view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition' \| 'todos', filter?, limit?, includeReply?: boolean }> })` |
 | **`ria_chat_scope`** | 声明式纳管变更（接管 / 仅关注 / 取关 / 关注代批开关） | 先展开 + LLM Gate | `({ ops: Array<{ action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve', targetType: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean }>, chatContext? })` |
 | **`ria_chat_tickets`** | **双桶工单计划入口**（建单/多单 DAG + 既有单维护：`update / steer / cancel / reopen / mark_reviewed`） | `mark_reviewed` 0 LLM；其余过 Gate（建单合并 Phase A） | `({ create?: [{ tempId?, goal, acceptance?, workspaceHint?, executorHint?, dependsHint?, followsHint?, attachments? }], actions?: [{ action: 'update' \| 'steer' \| 'cancel' \| 'reopen' \| 'mark_reviewed', ticketId, message?, reason?, patch? }], chatContext? })` |
 | **`ria_chat_stop`** | **独立高优先级叫停与急停入口**（单单 / 执行者 / 工作区 / 全停，含无工单活跃会话中止；默认 `pause`） | `isHumanTurn` + 目标精确的 `pause` **0 LLM 毫秒快门禁**；模糊或 `cancel` 过 LLM Gate | `({ mode: 'pause' \| 'cancel', scope: 'ticket' \| 'executor' \| 'workspace' \| 'all', target?: string, includeQueued?: boolean, reason?: string, chatContext? })` |
 | **`ria_chat_forward`** | 严守逐字忠实的原文直接转发 | 两级严格防绕过 Gate | `({ target, content, attachments?, chatContext? })` |
 | **`ria_chat_respond`** | 合并远程工具审批 + 提问/续答作答 | 硬规则拦截非人回合 + LLM Gate | `({ responses: [{ targetHint?, kind?, decision?: 'allow_once' \| 'reject', answers?, note? }], chatContext? })` |
 | **`ria_chat_memory`** | 纯自然语言长期记忆直写 + 反思草稿审查 | 预检模型 + LLM Gate | `({ ops: [{ action: 'upsert' \| 'approve_draft' \| 'retire', ... }], chatContext? })` |
-| **`ria_chat_debug`** | 合并调试与应急授权（原 `debug + grant`） | 设置开关 + 显式确认 + `audit.jsonl` | 仅限用户显式触发的底层应急模型/权限/归档/压缩等操作 |
+| **`ria_chat_debug`** | 合并运维调试与应急授权（原 `debug + grant`） | 持久化设置开关（`settings.debugToolsEnabled`，重启不重置）+ 用户显式要求 + `audit.jsonl` | 支持任意会话的**改标题 / 调模型与思考强度 / 调权限 / 归档 / 触发上下文压缩**；**不设 TTL 自动回滚**；触发压缩严格复用 DSH 原生 `/compact` 的当前会话模型解析路径 |
 
 > **`ria_chat_stop` vs `ria_chat_tickets.actions[cancel]` 清晰分工**：
 > - 任何独立的暂停、取消、范围急停或中止无工单会话 → 一律走 **`ria_chat_stop`**（结构单一极简、模型零填错、`pause` 毫秒刹车）；
@@ -49,12 +49,21 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
    - `ria_host_query({ kind: 'models' })`：查询宿主当前已授权的可用模型目录。
 2. **阶段 3 外围能力严格克制**（详见 [看板 / 通道 / ACP 扩展](board-channels-acp.md)）：
    - 仅保留微信 / QQ 本地图片与文件外发（强制 `.env / *.pem / *.key / .ssh/**` 敏感黑名单）+ 通道推送暂停开关 + 定期反思手动触发/调频入口；
-   - **明确不做**「普通会话改名 / 换模型 / 手动新建空白会话」等杂项会话 CRUD 工具，防止 Ria 退化为琐碎的会话遥控器（会话改名与新建空白会话属原生 DSH UI 职责，业务派活自会按需建会话）。
+   - **低耦合 Todo 子系统（`lib/todo/`，阶段 3 规划）**：独立外围工具 **`ria_chat_todo({ action: 'add' | 'update' | 'done' | 'cancel', ... })`**（受轻量 Gate 保护防系统回合误写入），直写 `state.sqlite` 独立 `todos` 表；**与 Ticket 调度器及 `reconcileOnBoot` 完全物理隔离**，从机制上 100% 杜绝「记个 todo」被擅自派发；用户要求开工某条待办时走正常 `ria_chat_tickets(create)` 并在派单成功后单向回标 `status='promoted', ticketId`；
+   - **明确不在核心 7 工具中散落杂项会话 CRUD**：新建空白会话属原生 DSH UI 职责（业务派活自会按需建会话），而日常偶发需要的改标题 / 换模型 / 调权限 / 归档 / 触发压缩统一收敛于受开关与审计保护的 **`ria_chat_debug`**（无 TTL）。
 
 ---
 
 ## 4. 通知呈现与防失忆约定
 
-- **统一标准工单通知**：每张工单派发及结算（`done / failed / blocked`）均走统一标准通知给 Chat（不设特殊轻量中继分支），由 Chat 按用户偏好简洁呈现。
+> **统一不变量**：已纳管执行者（`mode = 'dispatch' | 'observe'`）的每一次回复，**要么通过 Ticket 通知到 Chat，要么直接经 `session_reply` 通知到 Chat**（二者互斥且完备；`forward` 本身零状态）。
+
+- **有工单（统一涵盖普通工单与 `origin='observed'` 工单，含 `forward` 自动建单与续接 `blocked` 老单，绝不区分来源）**：
+  - 每次 `turn_end` 结算落库时，执行者最终回复原文（`latestReply`）与结构化结论（`resolution`）统一记入 Ticket；
+  - Supervisor 向 Chat 发送结构化标准工单通知（含完整 `ticketId`、状态、`resolution.summary`；中短原文直接内联 `latestReply`，超长原文附长度指针由 Chat 通过 `ria_chat_query({ queries: [{ view: 'tickets', filter: { ticketId }, includeReply: true }] })` 读取完整内容，**绝不跨去读会话日志替代工单结论**）；
+  - **Chat 如实转告铁律**：Chat 须如实把工单中记录的执行者回复与结论转告用户（事实与原文结论在前，不擅自隐瞒关键细节或夹带私货；如需发表评论或建议，另起一段附在最后）。
+- **未被工单收录的执行者回复（全系统统一规则，`forward` 零状态）**：
+  - 对于所有已纳管执行者（`mode = 'dispatch' | 'observe'`，含 `forward` 顺手登记 `observe` 者），凡一轮 `turn_end` **未被任何工单收录**（既无绑定 `running` 单、也未被 `observedSlot` 建单/续跑、也未被事后归因收进老单）且产生非空回复或明确错误，Supervisor 统一推送极简 **`session_reply`**（`{ executorId, executorTitle, finalText, stopReason, error? }`；超长提示经 `ria_host_query(kind='transcript')` 读原文），由 Chat 如实转告用户；
+  - 已取关会话（`mode = 'unfollowed'`）不再推送 `session_reply`，彻底隔离噪音；`forward` 本身不维护任何状态表。
 - **审批自动放行静默**：轻量 LLM 低风险自动放行仅静默写入 `audit.jsonl`，不主动往 Chat/微信刷屏；仅 `ask_human`、`hard_deny` 或工单真卡住时主动推送。
 - **看板消息统一进 Chat**：来自看板「说」与工单交互的消息附带来源提示（如 `[来自看板: Topic TP-02 / T-201]`），统一经 Chat 标准流程处理，保证 Chat 始终保有完整上下文。

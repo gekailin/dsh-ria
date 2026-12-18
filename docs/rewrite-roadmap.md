@@ -6,18 +6,19 @@
 按模块从核心底座向外围逐层重写，每步独立可测，全程保持 `npm run typecheck` 0 错误与 `npm test` 全部通过（测试通过顶层 `riaRoot` 指向临时目录直接验证真实 `<riaRoot>/state.sqlite`）：
 
 ## 阶段 1：核心底座层 —— `lib/storage/` + `lib/executor/`
-- 按 [storage-and-model.md](core/storage-and-model.md) 从零搭建 `lib/storage/`（洁净 `state.sqlite` schema、严格同步 `transaction()` + 乐观 `version` + `commitTicketBatch`、真正 6 状态与 `preferredExecutorId / executorId` 解耦、强类型 `blockerCode + blockerMessage`、纯自然语言 `cognition_entries`、`rules.ts` 纯不变量校验、全量 repo 与日切日志）；
-- 按 [executor-driver.md](core/executor-driver.md) 从零搭建**极薄纯传输层** `lib/executor/`（`ExecutorDriver` / `SessionSnapshot` / `DispatchPayload` / `setInteractionBridge` 契约、`probe().queuedMessageIds`、`canonicalCwd` 严格 exact 匹配、`DshSessionDriver` 4 路事件捕获、无状态 `steer(mode)` 与非阻塞 `cancel` 收件箱清理、waterfall 极薄透传与句柄上抛——0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`）；
+- 按 [storage-and-model.md](core/storage-and-model.md) 从零搭建 `lib/storage/`（洁净 `state.sqlite` schema、严格同步 `transaction()` + 乐观 `version` + `commitTicketBatch`、真正 6 状态与 `preferredExecutorId / executorId` 解耦、`backgroundJobIds`、`latestReply / AttemptRecord.finalReply`、强类型 `blockerCode + blockerMessage`、持久化 `settings.debugToolsEnabled`、纯自然语言 `cognition_entries`、`rules.ts` 纯不变量校验、全量 repo 与日切日志）；
+- 按 [executor-driver.md](core/executor-driver.md) 从零搭建**极薄纯传输层** `lib/executor/`（`ExecutorDriver` / `SessionSnapshot` / `DispatchPayload` / `setInteractionBridge` 契约、`probe().queuedMessageIds` + `probe().activeJobs`、`job_registered / job_settled` 与 `user_message.isHumanDirect` 精准区分、`canonicalCwd` 严格 exact 匹配、`DshSessionDriver` 4 路事件捕获、无状态 `steer(mode)` 与非阻塞 `cancel({ removeMessageIds, killJobIds })`、waterfall 极薄透传与句柄上抛——0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`）；
 - 建立静态目录 import 红线单测。
 
 ## 阶段 2：核心控制面 —— `lib/supervisor/`（`judge/` + `runtime/` + `inspector/`）
-- 按 [supervisor-control.md](core/supervisor-control.md) 实现 `Supervisor.judge`（分层 Gate：0 LLM 硬规则快门禁 + 二元语义 LLM 门禁；Gate & Phase A 直接结合自然语言规则产出 `dispatchSpec`；纯函数 Phase B 6 级 `resolveExecutor`；`TurnVerdict` 含事后归因选项 B 与 Fail-closed；4 条硬护栏 + 透传 `AbortSignal` 的轻量 LLM 审批风险评估）；
-- 按 [ticket-executor-sm.md](core/ticket-executor-sm.md) 实现 `Supervisor.runtime`（`brief-builder` 渲染、零定时器 `LiveDecisionSlot` 同步 CAS 多端竞速与 `'unavailable'` 保活、纯通用 6 状态 Ticket 子系统、单向毫秒双锁 `withTicketLock → withExecutorLock` 含 `AsyncLocalStorage` 锁序防死锁断言 + 乐观 `version`、`verdictPending` 锁槽解耦、`pendingMessageIds` 单调匹配、先投递后同事务提交 `running(claimedAt=null)` + 执行期原子 Follow、纯净 SQLite FIFO 排队、保留 0ms 极简续跑瞬态重试、`observedSlot` 实时直发建单 6 条防竞态机制、`ria_chat_stop` 4 道防跑偏护栏、`reconcileOnBoot` 全量对账、通用 `autoArchive` 与一次性只读 `inspector` 模板）；
+- 按 [supervisor-control.md](core/supervisor-control.md) 实现 `Supervisor.judge`（分层 Gate：0 LLM 硬规则快门禁 + 二元语义 LLM 门禁；Gate & Phase A 直接结合自然语言规则产出 `dispatchSpec`；纯函数 Phase B 6 级 `resolveExecutor`；`TurnVerdict` 含 `waiting_background(waitJobIds)` 识别、事后归因选项 B 与 Fail-closed；4 条硬护栏 + 透传 `AbortSignal` 的轻量 LLM 审批风险评估）；
+- 按 [ticket-executor-sm.md](core/ticket-executor-sm.md) 实现 `Supervisor.runtime`（`brief-builder` 渲染、零定时器 `LiveDecisionSlot` 同步 CAS 多端竞速与 `'unavailable'` 保活、纯通用 6 状态 Ticket 子系统、单向毫秒双锁 `withTicketLock → withExecutorLock` 含 `AsyncLocalStorage` 锁序防死锁断言 + 乐观 `version`、`verdictPending` 锁槽解耦、`backgroundJobIds` 后台任务占槽与无唤醒兜底、`pendingMessageIds` 单调匹配、完整回复落盘 `Ticket.latestReply` 与未收录回复统一 `session_reply`、先投递后同事务提交 `running(claimedAt=null)` + 执行期原子 Follow、纯净 SQLite FIFO 排队、保留 0ms 极简续跑瞬态重试、`observedSlot` 实时直发建单与 `blocked(user)` 原地续跑 6 条防竞态机制、宿主归档自动置 `unfollowed`、`ria_chat_stop` 4 道防跑偏护栏、`reconcileOnBoot` 全量对账、通用 `autoArchive` 与一次性只读 `inspector` 模板）；
 - 按 [memory-and-inspector.md](peripheral/memory-and-inspector.md) 实现 Workspace 幂等 `syncWorkspaceProfile`（含 `blocked` 分支）/ `ensureWorkspaceRecon`、纯自然语言单表记忆直写与 `pending_review` 草稿审查、以及 `Inspector onboard / audit`（对接 DSH 原生 `scheduler`）。
 
 ## 阶段 3：外围人机界面与通道 —— `lib/chat/` + `lib/board/` + `lib/channels/` + `lib/bootstrap.ts`
-- 按 [chat-and-tools.md](peripheral/chat-and-tools.md) 实现 `lib/chat/`（`RecentUserBuffer` 内存热更新 + 重启冷回填、7+1 收敛核心工具面含独立 `ria_chat_stop`、统一宿主只读 `ria_host_query`、统一通知与审批渲染）；
-- 按 [board-channels-acp.md](peripheral/board-channels-acp.md) 重写全 TypeScript 看板（纵向 Thread 视图、`claimedAt / verdictPending` 阶段展示、仅末端待阅、审批卡直连 Supervisor `LiveDecisionSlot`、「说」带锚点走 Chat 标准流程）；
+- 按 [chat-and-tools.md](peripheral/chat-and-tools.md) 实现 `lib/chat/`（`RecentUserBuffer` 内存热更新 + 重启冷回填、7+1 收敛核心工具面含独立 `ria_chat_stop` 与无 TTL `ria_chat_debug`、统一宿主只读 `ria_host_query`、Ticket `latestReply` 统一如实转告与未收录回复 `session_reply` 渲染）；
+- 实现低耦合外围 `lib/todo/`（`todo-repo.ts` + `ria_chat_todo`，与 Ticket 调度器物理隔离、永不自动派发）；
+- 按 [board-channels-acp.md](peripheral/board-channels-acp.md) 重写全 TypeScript 看板（纵向 Thread 视图、`claimedAt / backgroundJobIds / verdictPending` 阶段展示、工单详情展示 `latestReply`、仅末端待阅、独立待办清单面板、审批卡直连 Supervisor `LiveDecisionSlot`、「说」带锚点走 Chat 标准流程）；
 - 接入外部消息通道（微信/QQ）并完成 `lib/bootstrap.ts` 极薄入口装配，清理旧版残留源码。
 
 ## 阶段 4：外部执行器扩展 —— `lib/executor/acp/`

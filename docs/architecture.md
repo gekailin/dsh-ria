@@ -16,7 +16,7 @@
 | **核心设计**（`docs/core/`） | [executor-driver.md](core/executor-driver.md) | `lib/executor/` 极薄纯传输抽象契约（0 业务规则）、严格 `exact` cwd、DSH/ACP 对称封装与 5 道无遗漏事件闭环 |
 | **核心设计**（`docs/core/`） | [ticket-executor-sm.md](core/ticket-executor-sm.md) | 真正 6 状态 Ticket × Executor 联动状态机（`open / running / blocked / done / failed / cancelled`）、单向毫秒双锁 `withTicketLock → withExecutorLock`（含运行时防死锁断言）、`pendingMessageIds` 单调匹配、SQLite FIFO 排队、极简 0ms 瞬态续跑与 `observedSlot` 实时直发建单（6 条防竞态机制） |
 | **核心设计**（`docs/core/`） | [supervisor-control.md](core/supervisor-control.md) | 分层 Gate（0 LLM 硬规则快门禁 + 语义 LLM 门禁）、Phase A 产出 `dispatchSpec` + Phase B 纯函数 6 级选人、跨仓 DAG、执行期原子 Follow、并发写防撞、`pause/cancel` 叫停体系、审批 4 条硬护栏与 `LiveDecisionSlot` |
-| **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、7+1 收敛核心工具面（拆出 `ria_chat_stop`）与 `ria_host_query` 宿主只读分离边界 |
+| **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、7+1 收敛核心工具面（拆出 `ria_chat_stop`）、`ria_host_query` 宿主只读、Ticket 统一如实转告 + 未收录消息统一 `session_reply`、与阶段 3 低耦合 `lib/todo/` 规划 |
 | **外围设计**（`docs/peripheral/`） | [memory-and-inspector.md](peripheral/memory-and-inspector.md) | 单表纯自然语言记忆按需注入矩阵、工作区 Lazy 摸底（`syncWorkspaceProfile` 幂等闭环）、DSH `scheduler` 定期反思与 `pending_review` 经验草稿 |
 | **外围设计**（`docs/peripheral/`） | [board-channels-acp.md](peripheral/board-channels-acp.md) | 看板 Thread UI（不做免 Gate 快通道）、微信/QQ 外围通道边界、阶段 4 ACP v1 扩展接入 |
 | **场景案例库**（`docs/cases/`） | [案例 01–10 索引](cases/README.md) | 覆盖接管、派单、串行/Follow、异常接棒、原文直转、关注/取关、记忆反思、审批提问、排队并发写、叫停暂停全场景 |
@@ -79,6 +79,7 @@
 | `lib/executor/` | **核心底座（纯传输）** | `ExecutorDriver` 极薄纯传输契约、`SessionSnapshot`、DSH/ACP 封装、单调 `seq` 事件归一化与底层审批/问答句柄上抛（**0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`**） | Node 标准库、宿主 sessionController / ACP stdio | `lib/storage/`（运行时读写）、`lib/chat/`、`lib/supervisor/`、任何工单/记忆/纳管业务规则 |
 | `lib/supervisor/` | **核心控制面** | `judge/`、`runtime/`（含 `brief-builder`、`LiveDecisionSlot` 审批竞速、6 状态 Ticket 子系统）、`inspector/` 与工作区摸底同步 | `lib/storage/`（`runtime` 读写、`judge` 只读）、`lib/executor/`（**仅通过抽象接口**） | `lib/chat/`、直接写 SQL、直接触碰 DSH `agent.inbox` 或 ACP 子进程 |
 | `lib/chat/` | **外围交互** | Chat 会话装配、`RecentUserBuffer`、7+1 核心工具与 `ria_host_query` 注册、对人通知与待批渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
+| `lib/todo/` | **外围低耦合**（阶段 3） | 独立待办管理（`todos` 表 + `ria_chat_todo`），与 Ticket 调度器及 `reconcileOnBoot` 物理隔离，永不自动派发；开工时走正常 `ria_chat_tickets` 并单向回标 `promoted` | `lib/storage/`（仅 `todo-repo`） | `lib/executor/`、直写 Ticket/Executor 表 |
 | `lib/board/` | **外围交互** | 看板投影、Thread 树构建、HTTP/SSE 接口与全 TypeScript 前端 UI | `lib/supervisor/`（读投影 + `LiveDecisionSlot` 入口）、`lib/chat/`（带锚点送入 Chat）、`lib/storage/`（只读） | `lib/executor/` |
 | `lib/channels/` | **外围通道** | 微信 / QQ 外部消息收发与多媒体桥接 | `lib/chat/`、`lib/supervisor/`（审批响应） | `lib/executor/`、直写 SQLite |
 | `lib/bootstrap.ts` | **装配入口** | 极薄装配层：依赖注入、插件启停、宿主事件与 `scheduler` 接线 | 装配上述模块 | 业务逻辑 |

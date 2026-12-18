@@ -23,7 +23,8 @@ lib/storage/
    ├─ workspace-repo.ts  # workspaces（exact canonicalCwd、profileStatus、activeProfileTicketId、overview）
    ├─ executor-repo.ts   # executors（mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
    ├─ cognition-repo.ts  # 单表纯自然语言 cognition_entries（pending_review / active / retired）
-   ├─ control-repo.ts    # settings（含全局 observeAutoApproveDefault 等开关）、chatSessionId、continued 问答索引
+   ├─ control-repo.ts    # settings（含 observeAutoApproveDefault、debugToolsEnabled 等持久化开关）、chatSessionId、continued 问答索引
+   ├─ todo-repo.ts       # 外围低耦合 todos 表（独立待办，与 Ticket 调度器物理隔离，永不自动派发；阶段 3 实现）
    └─ logs.ts            # 只追加日切日志（supervisor-events / audit.jsonl，与事务库分离）
 ```
 
@@ -59,6 +60,7 @@ lib/storage/
 - **`running` 细化字段**：
   - `claimedAt: number | null`：`null` 表示消息已入队待会话领取（原 `dispatched`）；非 `null` 表示会话已单调匹配并领取执行；
   - `verdictPending: boolean`：`turn_end` 冻结快照后置 `true`、释放 `executorLock(E)` 但**继续占住 `E` 的业务活跃槽**，直至 `TurnVerdict` 同步事务落地 `done / blocked / failed` 后清 `false` 释放活跃槽。
+  - `backgroundJobIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待 DSH `run_in_background` 异步任务完成再续跑，填入待跟踪的 `jobId[]` 并**留驻 `running` 占槽**（静默等待 DSH `wakeup` 唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）。
 - **彻底解耦执行者字段（消除三重重载）**：
   - `preferredExecutorId: string | null`：用户显式点名或规则预绑定的静态偏好（供异步唤醒 Phase B P2 使用，绝不参与 FIFO 队列查询）；
   - `executorId: string | null`：**仅在两种状态下非空**——① `status='open'` 且业务 `dependsOn` 已全部 `done`、正排在 `E` 的 FIFO 队列中；② `status='running'` 占用 `E` 的活跃槽。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！`blocked / failed / cancelled` 恢复或 `reopen` 时优先复用原会话直接查 `attempts.at(-1)?.executorId`。
@@ -82,6 +84,7 @@ lib/storage/
   - `inspector?: boolean`（一次性只读 Inspector 模板标记）
   - `dispatchSpec?: { policy: 'create_dsh' | 'create_acp'; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，供 Phase B P1 零 LLM 照单新建执行者；归档策略统一以顶层 `autoArchive` 为唯一事实源）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
+  - `latestReply: string | null` 与 `AttemptRecord.finalReply?: string`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 Ticket**（与 `resolution.summary` 并存，不区分普通派单或 `forward` 自动建单），供 Chat 如实转告用户与看板工单详情弹板直接展示。
   - `pendingInteraction`: `running` 态轻量审批/提问投影（审批/提问不切出 `running`）
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
 
@@ -98,6 +101,10 @@ lib/storage/
 - `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（`source='user'` 与 `pinnedTags` 优先级严格高于自动产出）
 - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy`（软废弃保留审计链；Inspector 反思产出的 `experience` 一律先落 `pending_review`，经用户审查确认后才转 `active`）
 - `title`、`body`、`sourceRef`
+
+### 3.5 外围低耦合 `todos`（阶段 3 规划）
+
+- **`todos`**（`todo-repo.ts`）：独立单表 `{ todoId, title, note?, workspaceCwd?, status: 'open' | 'promoted' | 'done' | 'cancelled', ticketId?, createdAt, updatedAt }`。**Ticket 调度器与 `reconcileOnBoot` 完全不读写 `todos` 表**，从机制上 100% 杜绝「记个 todo」被重启或自动唤醒误派发；用户要开工时走正常 `ria_chat_tickets(create)` 并在派单后单向回标 `status='promoted', ticketId`。
 
 ---
 

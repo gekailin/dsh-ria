@@ -38,6 +38,7 @@ export interface ExecutorCapabilities {
   hostSandboxGrant: boolean      // DSH: true, ACP v1: false
   canArchive: boolean            // DSH: true, ACP: close/dispose
   supportsImages: boolean
+  backgroundJobs: boolean        // DSH: true（ctx.jobs / job/registered / job/settled）, ACP v1: false
 }
 
 export interface SessionSnapshot {
@@ -88,7 +89,9 @@ export type InteractionDecision =
 
 export type ExecutorEvent =
   | { seq: number; type: 'message_claimed'; executorId: string; messageId: string; at: number }
-  | { seq: number; type: 'user_message'; executorId: string; messageId?: string; text: string; isRiaDispatch: boolean; isRiaForward: boolean; sourceKind?: string; at: number }
+  | { seq: number; type: 'user_message'; executorId: string; messageId?: string; text: string; isHumanDirect: boolean; isRiaDispatch: boolean; isRiaForward: boolean; sourceKind?: string; at: number }
+  | { seq: number; type: 'job_registered'; executorId: string; jobId: string; kind: string; label: string; at: number }
+  | { seq: number; type: 'job_settled'; executorId: string; jobId: string; status: 'completed' | 'killed' | 'failed'; cause: string; detail?: string; at: number }
   | { seq: number; type: 'inbox_discarded'; executorId: string; messageId: string; reason?: string; at: number }
   | { seq: number; type: 'turn_start'; executorId: string; at: number }
   | { seq: number; type: 'assistant_delta'; executorId: string; text: string; at: number }
@@ -104,7 +107,7 @@ export interface ExecutorDriver {
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
-  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number; queuedMessageIds?: string[] }>
+  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; lastSeq?: number; queuedMessageIds?: string[]; activeJobs?: Array<{ jobId: string; kind: string; label: string; status: 'running' | 'stopping' }> }>
 
   create(spec: {
     cwd: string
@@ -119,8 +122,8 @@ export interface ExecutorDriver {
   steer(executorId: string, message: string, meta: { ticketId: string; messageId: string; mode: 'queue' | 'steer' }): Promise<{ delivered: boolean }>
   forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
 
-  // 严格非阻塞：立即发射中止信号 + 同步摘除收件箱残留即返回，绝不 await 不可中断工具结束
-  cancel(executorId: string, opts?: { removeMessageIds?: string[] }): Promise<{ signalSent: boolean; removedMessageIds: string[]; softGuardActive?: boolean }>
+  // 严格非阻塞：立即发射中止信号 + 同步摘除收件箱残留 + 非阻塞终止指定后台任务即返回，绝不 await 不可中断工具结束
+  cancel(executorId: string, opts?: { removeMessageIds?: string[]; killJobIds?: string[] }): Promise<{ signalSent: boolean; removedMessageIds: string[]; killedJobIds?: string[]; softGuardActive?: boolean }>
   archive(executorId: string): Promise<void>
 
   answerContinuedQuestion?(executorId: string, callId: string, answers: unknown): Promise<void>
@@ -145,12 +148,14 @@ export interface ExecutorDriver {
    - DSH 事件复用持久化日志单调递增 `seq`，ACP 使用会话内单调计数；Supervisor 按 `executorId` 串行消费并持久化推进 `lastObservedSeq`；
    - `steer` 显式传入纯传输 `mode: 'queue' | 'steer'`（由 Supervisor 按 `claimedAt === null` 判定），`DshSessionDriver` 零内部状态直译（`queue` 不打断人类前置回合，`steer` 走 `agent.steer`）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`。
 3. **全信道订阅 + 非阻塞 `cancel` 同步清理收件箱 + 底层审批句柄透明上抛**：
-   - **`DshSessionDriver` 订阅 4 路信号**：`session/event`、`approval/request` waterfall（`prepend: true`）、`user-questions/request` waterfall（`prepend: true`，兼容 `wait.timed = true` 转 `continued`）、以及 `workspace/session-archived` + `agent/status` 异常回落（触发事件驱动 `replaySince(lastObservedSeq)` 回补）；
+   - **`DshSessionDriver` 订阅 4 路信号**：`session/event`（含持久化事件 `job/registered`、`job/settled`，并对 `user/message` 严格按 `source.kind === 'user'` 标注 `isHumanDirect`，彻底屏蔽 `tool-jobs / subagent-settled / schedule` 等 DSH 内部唤醒消息）、`approval/request` waterfall（`prepend: true`）、`user-questions/request` waterfall（`prepend: true`，兼容 `wait.timed = true` 转 `continued`）、以及 `workspace/session-archived` + `agent/status` 异常回落（触发事件驱动 `replaySince(lastObservedSeq)` 回补；实时收到 `archived` 时通知 Supervisor 自动将该会话置 `mode='unfollowed'`，仅保留元数据，绝不对瞬态 `unreachable` 误退管）；
    - **waterfall 极薄桥接**：首行调 `bridge.isManaged(sessionId)` O(1) 判断，非纳管立即 `return next()` 零干扰；已纳管则构造 `ExecutorInteractionRequest`（包装 `fallbackToNativeUi`）上抛给 Supervisor 的 `LiveDecisionSlot`；
-   - **`DshSessionDriver.cancel({ removeMessageIds })`**：非阻塞发射中止信号的同时按 `messageId` 同步摘除本单残留的收件箱消息（`dispatchMessageId` 及未领 `steer`）后**立即返回**；若底层工具暂不可中断，记录一次性 `softGuardActive` 软停止护栏确保下一步前终止，**绝不阻塞 `executorLock(E)`**；
+   - **`DshSessionDriver.probe(executorId)`**：同步汇总 `status / lastSeq / queuedMessageIds` 与 `ctx.jobs.list(executorId)` 中 `running | stopping` 的 `activeJobs`；
+   - **`DshSessionDriver.cancel({ removeMessageIds, killJobIds })`**：非阻塞发射中止信号的同时按 `messageId` 同步摘除本单残留收件箱消息，并对 `killJobIds` 逐一非阻塞调用 `ctx.jobs.kill()` 后**立即返回**；若底层工具暂不可中断，记录一次性 `softGuardActive` 软停止护栏确保下一步前终止，**绝不阻塞 `executorLock(E)`**；
    - **`AcpDriver`**：硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与子进程 `exit / error / stdout close`。
 4. **启动期一次性对账（`reconcileOnBoot`，非定时轮询）**：
-   - 扫描全部 `running` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单含 `verdictPending` 中断补跑、对照 `probe().queuedMessageIds` 确定性核对 `claimedAt === null` 仍在队的单、明确标 `blocked(environment, 'environment_lost')` 暴露真中断或重启丢失的审批、补齐重启漏跑的 `autoArchive`）；
+   - 扫描全部已纳管会话，凡 `probe(E).status === 'archived'` 自动置 `mode='unfollowed'`（`unreachable` 保持不变防误判）；
+   - 扫描全部 `running` 工单，调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单含 `verdictPending` 中断补跑、对照 `probe().queuedMessageIds` 确定性核对 `claimedAt === null` 仍在队的单、核对 `backgroundJobIds` 对应进程内后台任务是否因重启终止、明确标 `blocked(environment, 'environment_lost')` 暴露真中断或重启丢失的审批/后台任务、补齐重启漏跑的 `autoArchive`）；
    - 同步扫描全部 `open` 工单：补唤醒依赖已全 `done` 的就绪单、补阻塞含 `failed / cancelled` 直接依赖的 `open` 单；
    - 调 `syncWorkspaceProfile` 补写已 `done` 但未落盘的工作区摸底结论；跨重启存活的 `continued` 问答仍经 `driver.answerContinuedQuestion`（底层 `ctx.userQuestions.answer`）承接。
 5. **结算层 Fail-closed**：

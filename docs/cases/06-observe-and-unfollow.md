@@ -35,7 +35,7 @@
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍保持 `observe`） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
-| **用户在原生会话直发任务** | ✅ `observedSlot` 实时建 `origin='observed'` 单 + `turn_end` 汇报 | ✅ **完全一致**（实时建 `origin='observed'` 单 + 短问答 `turn_end` 摘要回传） | ❌ 零监听、零建单 |
+| **用户在原生会话直发任务** | ✅ `observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单，完整回复记入 Ticket 统一汇报；未被工单收录的回复统一经 `session_reply` 转告 Chat | ✅ **完全一致**（被工单收录走 Ticket 通知，未被工单收录的回复统一经 `session_reply` 转告 Chat） | ❌ 零监听、零建单 |
 | **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经全局 `settings.observeAutoApproveDefault` 约定）方启用轻量 LLM 低风险代批** | ❌ **driver 调 `bridge.isManaged` 返回 `false`，waterfall 瞬间透传 `next()`，零干预** |
 | **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 
@@ -187,3 +187,4 @@
 | **10. 取关后用户又对原绑定该会话的 `blocked` 老单点恢复或 `reopen` 软终态老单** | 复核 `attempts.at(-1).executorId` 已不在纳管池（已取关）中 → 清除 `preferredExecutorId`（如有），重新走 Phase B `resolveExecutor` 选人（或 `ask`） |
 | **11. 对内部角色会话（Chat / Inspector）发 `observe` 或 `unfollow`** | Gate 硬规则拦截 `reject(code='invalid_intent')`，内部会话不在纳管操作范围内 |
 | **12. `observe` 会话触发工具审批，但用户尚未回复是否允许代批** | 严格按默认保守策略处理：跳过轻量 LLM 自动代批，直接进 `LiveDecisionSlot` 同步原生 UI 与 Chat/微信，并在转发审批时顺带询问一次是否允许后续对该会话低风险代批 |
+| **13. 已纳管会话被用户在原生 DSH UI 手动归档** | 实时 `workspace/session-archived` 事件或启动期 `reconcileOnBoot` 探测到 `probe==='archived'` 时，**自动将其置为 `mode='unfollowed'`**（保留 `tags / pinnedTags / overview / 历史工单`；若为瞬态 `unreachable` 绝不误退管） |

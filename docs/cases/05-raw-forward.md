@@ -32,7 +32,7 @@
 
 ## 2. Chat 工具契约：`ria_chat_forward`
 
-在收敛后的 7 个核心业务工具中，`ria_chat_forward` 是唯一面向**具体会话**做「原文透传」的通道（不改写、不包 `TaskBrief`、不走 Phase A/B 选人）：
+在收敛后的 8 个核心业务工具中，`ria_chat_forward` 是唯一面向**具体会话**做「原文透传」的通道（不改写、不包 `TaskBrief`、不走 Phase A/B 选人）：
 
 ```ts
 ria_chat_forward({

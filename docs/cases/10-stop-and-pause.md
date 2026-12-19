@@ -8,7 +8,7 @@
 > - **暂停后恢复**：「看完了没问题，让阿程接着跑吧」 / 「不用接着做了，直接取消掉吧」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md)、[ticket-executor-sm.md](../core/ticket-executor-sm.md) 同步）
-> **涉及要点**：严格区分 **`pause`（暂停到 `blocked(user_paused)`，不废单、不炸下游依赖）** 与 **`cancel`（终态 `cancelled`，废单、直接下游转 `dependency_cancelled`）**；**紧急停止一律统一默认走 `pause`（包括一次性只读摸底/反思单也一并 `pause`，零例外；取消或更换方向全靠用户后续指令）**；将独立叫停、按范围批量急停与中止无工单活跃会话拆出为极简高优先级工具 **`ria_chat_stop`**（人类回合且目标明确时 `pause` 走 **0 LLM 硬规则快门禁**瞬间止损；`ria_chat_tickets.actions` 保持纯粹，仅留单单 `cancel` 供同批重构使用）；看板不做绕过 Gate 的快通道，统一带上看板位置提示走 Chat 标准流程；以及 4 道底层防跑偏硬护栏（`DshSessionDriver.cancel` **非阻塞发射中止** + 同步清空本单收件箱防残留继续跑、批量先冻结 `open` 再停 `running` 防 `wakeExecutorQueue` 抢跑、单向双锁 `withTicketLock(T) → withExecutorLock(E)` 含运行时锁序防死锁断言消除停止窗误杀、异步迟到 `turn_end(aborted)` 幂等防状态覆写）。
+> **涉及要点**：严格区分 **`pause`（暂停到 `blocked(user_paused)` 并同步冻结关联 `active Plan` 为 `paused`，不废单）** 与 **`cancel`（终态 `cancelled`，废单）**；**紧急停止一律统一默认走 `pause`（包括一次性只读摸底/反思单也一并 `pause`，零例外；取消或更换方向全靠用户后续指令）**；将独立叫停、按范围批量急停与中止无工单活跃会话拆出为极简高优先级工具 **`ria_chat_stop`**（人类回合且目标明确时 `pause` 走 **0 LLM 硬规则快门禁**瞬间止损；`ria_chat_tickets.actions` 保持纯粹，仅留单单 `cancel` 供同批换方案使用）；看板不做绕过 Gate 的快通道，统一带上看板位置提示走 Chat 标准流程；以及 4 道底层防跑偏硬护栏（`DshSessionDriver.cancel` **非阻塞发射中止** + 同步清空本单收件箱防残留继续跑、批量先冻结 `open` 与 `active Plan` 再停 `running` 防 `wakeExecutorQueue` 与回调抢跑、单向双锁 `withTicketLock(T) → withExecutorLock(E)` 含运行时锁序防死锁断言消除停止窗误杀、异步迟到 `turn_end(aborted)` 幂等防状态覆写）。
 
 ---
 
@@ -16,7 +16,7 @@
 
 承接案例 01–09 的现场状态：
 - `ticket-system` 工作区：
-  - `sess_cheng`（阿程，`dispatch`）：正在执行 **`T-201(running, claimedAt!=null)`**（「接口鉴权重构」），下游有业务依赖链 `T-202(open, dependsOn=[T-201]) → T-203(open)`；同时 `sess_cheng` 名下另排着 1 张无关的 **`T-205(open, executorId='sess_cheng')`**；
+  - `sess_cheng`（阿程，`dispatch`）：正在执行 **`T-201(running, claimedAt!=null, planId='PL-02')`**（「接口鉴权重构」），归属于动态推进计划 `PL-02(status='active')`（后续待推进步骤「限流中间件 / 回归测试」写在 `PL-02.notes`，无未开跑期货工单）；同时 `sess_cheng` 名下另排着 1 张无关的 **`T-205(open, executorId='sess_cheng')`**；
   - `sess_wen`（阿文，`dispatch`）：正在执行 **`T-206(running, claimedAt!=null)`**（「补齐 OpenAPI 文档」），此刻恰有 1 个 `LiveDecisionSlot` 审批挂起中；
 - `web-ui` 工作区：
   - `sess_ui`（前端样式排查，`observe`）：用户刚才在原生会话直发了一条排查请求，当前正运行中（未建 Ria 单或建为 `origin='observed'` 单 `T-209(running)`）；
@@ -27,7 +27,7 @@
 
 ## 2. 极简叫停工具 `ria_chat_stop` 与 `pause` vs `cancel` 精确语义对照
 
-从 `ria_chat_tickets.actions` 拆出独立、参数正交的高优先级工具 **`ria_chat_stop`**（统一承接单单暂停/取消、按执行者/工作区/全局急停与中止无工单会话；`ria_chat_tickets.actions` 仅保留单单 `cancel` 供同批 `create + cancel` 计划重构）：
+从 `ria_chat_tickets.actions` 拆出独立、参数正交的高优先级工具 **`ria_chat_stop`**（统一承接单单暂停/取消、按执行者/工作区/全局急停与中止无工单会话；`ria_chat_tickets.actions` 仅保留单单 `cancel` 供同批 `create + cancel` 换方案）：
 
 ```ts
 ria_chat_stop({
@@ -46,7 +46,7 @@ ria_chat_stop({
 | **`open` 单** | 切入 `blocked(user_paused)`（跳过自动唤醒与排队派发） | 切入 `cancelled` |
 | **`running`（`claimedAt=null` 待领）** | 撤回收件箱 `dispatchMessageId` 及未领 `steer` → `blocked(user_paused)` | 撤回收件箱 `dispatchMessageId` 及未领 `steer` → `cancelled` |
 | **`running`（`claimedAt!=null` 已领，含 `backgroundJobIds` 后台任务）** | 非阻塞中止当前 Turn + 清未领 `steer` + 终止本单追踪的 `backgroundJobIds` + **遍历结清全部 `pendingInteractions[]` 挂起项**（`reject` 撤弹窗）→ `blocked(user_paused)` | 非阻塞中止当前 Turn + 清未领 `steer` + 终止本单追踪的 `backgroundJobIds` + **遍历结清全部 `pendingInteractions[]` 挂起项**（`reject` 撤弹窗）→ `cancelled` |
-| **直接 `dependsOn` 下游** | **稳态留在 `open`（绝不炸红点！）**，等原单恢复并 `done` 后照常唤醒 | 按标准规则自动转 **`blocked(waitingOn='user', blockerCode='dependency_cancelled')`** |
+| **关联的 `active Plan`** | **同步置为 `paused`**（掐断系统回调继续自动派下一步，保留 `notes` 待恢复） | 保持原态或按用户指令同步更新 `notes` / 标 `cancelled` |
 | **同 Executor 后续 `open` 排队单（`includeQueued` 优先级契约）** | ① 若在 `includeQueued=true` 范围急停内（`scope='executor'\|'workspace'\|'all'` 默认）：阶段 A **直接置 `blocked(user_paused)`**（阶段 B 不覆写为 `executor_interrupted`）；<br>② 若未在范围急停内（如 `scope='ticket'` 或显式 `includeQueued=false`）：遵循槽位释放不变量——前单 **`claimedAt!=null`** 则排队单转 **`blocked(executor_interrupted)`**，前单 **`open / claimedAt=null`** 则**必调 `wakeExecutorQueue(E)`** 放行 | 同左：① 在 `includeQueued=true` 范围内直接取消落 `cancelled`；② 未在范围内时，前单 `claimedAt!=null` 取消 → 排队单转 `blocked(executor_interrupted)`；`open / claimedAt=null` 取消 → **必调 `wakeExecutorQueue(E)`** 放行 |
 | **一次性会话 `autoArchive`** | **不归档**（含一次性只读摸底/反思单也一并 `pause` 保留现场，绝不提前归档；取消或换方向等用户后续指令） | 仅 `autoArchive='on_terminal'`（且限于 `createdBy==='ria'`，如 Inspector `onboard/audit`）触发归档；`on_done` 保留现场以支持 `reopen` |
 | **如何恢复** | 用户一句「继续」→ 走既有 `actions.update` 原地 `blocked → open` 优先复用原会话；不想做了再 `cancel` | 仅当未被已生效 `follows` 指向时可显式 `actions.reopen` |
@@ -69,7 +69,7 @@ ria_chat_stop({
   ├─ [Step 2] Resolve 展开 + 分层 Gate 毫秒快放行（0 LLM，对库 0 写入）
   │    · 命中 T-201(running, claimedAt!=null, executorId='sess_cheng')；
   │    · 扫描出联动影响：
-  │        - 直接业务下游 T-202(open)：因 pause 落非终态 blocked，保持 open 不炸红点；
+  │        - 关联推进计划 PL-02(active)：将同步置为 paused 防回调误推进；
   │        - 同执行者排队单 T-205(open, executorId='sess_cheng')：因 scope='ticket' 不连带暂停排队单且 T-201 已领取运行，按槽位释放不变量将转 blocked(executor_interrupted)（若 T-201 尚处 claimedAt=null 未领，单单暂停会直接 wakeExecutorQueue 放行 T-205）；
   │    · 命中 0 LLM 硬规则快门禁：RecentUserBuffer.isHumanTurn === true 且目标唯一明确 → **0 LLM 瞬间放行**
   │
@@ -80,14 +80,13 @@ ria_chat_stop({
   │             - 非阻塞立即发射中止信号（绝不 await 不可中断工具结束）；
   │             - 同步清除收件箱中本单残留的未领 steer 消息并终止本单追踪的后台任务（防下一轮幽灵续跑）；
   │        3. 单次同步事务提交：
-  │             - T-201: running → blocked(waitingOn='user', blockerCode='user_paused', blockerMessage='用户要求先暂停...')，清空 pendingMessageIds 与 executorId，释放活跃槽；
+  │             - T-201: running → blocked(waitingOn='user', blockerCode='user_paused', blockerMessage='用户要求先暂停...')，清空 pendingMessageIds 与 executorId，释放活跃槽；PL-02: active → paused；
   │             - T-205: open → blocked(waitingOn='user', blockerCode='executor_interrupted')，清空 executorId；
-  │             - T-202: 保持 open 不变；
   │    · 随后底层异步晚到的 turn_end(aborted) 被单调匹配器识别为「已收口尝试」→ **幂等忽略，零覆写、零重复通知**。
   │
   └─ [Step 4] Chat 秒级回复用户
        · 「已暂停阿程正在执行的 T-201（接口鉴权重构），当前回合已中止并保留现场。
-           - 下游业务依赖 T-202/T-203 保持等待状态未取消；
+           - 关联推进计划 PL-02 已同步暂停（暂停期间不会自动往下一步派单）；
            - 原排在阿程后面的 T-205 也已同步暂停防冲入现场。
            你看完改动后，直接说“继续”即可接着跑，或者也可以补充指示 / 取消。」
 ```
@@ -109,15 +108,15 @@ ria_chat_stop({
   ├─ [Step 2] Resolve 全量展开 + 0 LLM 快门禁秒级放行（急停绝不拖延迟疑！）
   │    · 扫描全部活跃及排队工单：
   │        - running: [T-201(阿程), T-206(阿文), T-209(前端样式排查·observed), T_onb(memory-manager 摸底)]
-  │        - open 排队: [T-205(排在阿程), T-202/T-203(等 T-201)]
+  │        - open 排队: [T-205(排在阿程)]；active Plan: [PL-02]
   │    · 同步探针检查已纳管会话中「无活跃 Ria 单但宿主正在 running」的会话：如命中则一并列入 abortSessions[]
   │    · 命中 0 LLM 硬规则快门禁：RecentUserBuffer.isHumanTurn === true 且 scope='all' → **0 LLM 立刻放行**
   │      （仅在用户只说模糊「停一下」且有多单在跑无法判断范围时才进语义 Gate 返回 reject(need_user_confirm)）
   │
   ├─ [Step 3] Runtime「先冻队列、再逐个刹车」两步防抢跑执行
   │    · 阶段 A（单同步事务先冻结全部目标 open 单，优先级高于 executor_interrupted）：
-  │        - 先把目标范围内所有就绪 open 单（含 T-205）直接置为 blocked(user_paused)，
-  │          彻底掐断任何刚停掉前单瞬间由 wakeExecutorQueue / wakeDependents 触发的新派发（阶段 B 不再将其覆写为 executor_interrupted）！
+  │        - 先把目标范围内所有就绪 open 单（含 T-205）直接置为 blocked(user_paused)，并将关联 active Plan（PL-02）置为 paused，
+  │          彻底掐断任何刚停掉前单瞬间由 wakeExecutorQueue 或系统回调触发的新派发（阶段 B 不再将其覆写为 executor_interrupted）！
   │    · 阶段 B（并行对各独立 Executor 持 withTicketLock(T) → withExecutorLock(E) 逐一非阻塞刹车）：
   │        - 分别中止 T-201、T-206（同时撤掉阿文挂起中的审批弹窗）、T-209、T_onb 与 abortSessions[]；
   │        - ACP 会话调用 AcpDriver.cancel() 发送 session/cancel（无响应时按驱动规则安全终止当前 prompt）。
@@ -143,7 +142,7 @@ ria_chat_stop({
 ### 3.4 取消并清理工单（`cancel`）与看板操作联动边界
 
 - **用户说「别做了，把 `T-201` 取消掉」**：
-  - 走同一单向双锁刹车路径（`ria_chat_stop(mode='cancel')` 或同批重构时走 `ria_chat_tickets.actions[cancel]`），区别在于终态落为 **`cancelled`**（`reviewedBy='user'`），其直接 `open` 下游 `T-202` 自动转 `blocked(dependency_cancelled)`；若用户同时说「把后面的限流和回归也一并取消」，Chat 在同一批 `actions` 里列出 `[cancel(T-201), cancel(T-202), cancel(T-203)]`，单事务先行收口下游不弹多余阻塞提示。
+  - 走同一单向双锁刹车路径（`ria_chat_stop(mode='cancel')` 或同批换方案时走 `ria_chat_tickets.actions[cancel]`），区别在于终态落为 **`cancelled`**（`reviewedBy='user'`）；若用户同时说「后面的限流和回归也不做了」，Chat 同步调用 `ria_chat_plan(set_status: 'cancelled', planId: 'PL-02')` 取消关联计划即可，无需批量废掉一堆期货单。
 - **看板不做绕过 LLM Gate 的快通道（统一带提示走 Chat 标准流程）**：
   - 因为用户在看板上可能点错目标工单的「说」入口（例如在 `T-201` 下点开「说」实际却想暂停或指示 `T-206`），看板上的「说」与工单控制指令**不做绕过 LLM Gate 的直达快通道**；
   - 看板仅在发给 Chat 的用户消息中附带轻量位置提示（如 `[来自看板: Topic TP-02 / T-201]`），统一走 **Chat → 声明式 Intent → Gate 标准流程**（既防误绑，又让 Chat 天然保持完整上下文不失忆；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 `LiveDecisionSlot` 竞速槽）。
@@ -180,4 +179,4 @@ ria_chat_stop({
 | **5. 「全停」命中了后台正在跑的 `onboard` 摸底单或 `audit` 反思单** | **一视同仁全部走 `pause`**：`onboard / audit` 单同样落 `blocked(waitingOn='user', blockerCode='user_paused')`、中止当前 Turn 且**暂不触发 `autoArchive='on_terminal'`**（零特判；`syncWorkspaceProfile` 会保留暂停中的 `activeProfileTicketId` 防止后续摸底触发误 `steer`），后续由用户决定「继续」恢复或「取消」归档 |
 | **6. 叫停时目标为外部 ACP Agent（`driver='acp'`）** | `AcpDriver.cancel()` 清空驱动内 `pendingSteers[]` 并发送 ACP `session/cancel` 中止当前 `session/prompt`；若挂起 `session/request_permission` 则同步返回拒绝结案 |
 | **7. 底层工具正卡在不可打断的同步步骤** | `driver.cancel()` 非阻塞立即返回并释放 `executorLock`，驱动层标记一次性 `softGuardActive` 确保当前步骤结束后立即终止，工单立即收口状态并如实告知用户 |
-| **8. `pause` 之后用户忘记回复，直接去原生会话接着聊完把任务做完了** | 因为 `pause` 落的是标准 `blocked(waitingOn='user', blockerCode='user_paused')`，无缝兼容状态机 §5.1 / §5.3 事后归因——用户在原生会话做完后自动识别 `done` 并唤醒下游 `T-202`！ |
+| **8. `pause` 之后用户忘记回复，直接去原生会话接着聊完把任务做完了** | 因为 `pause` 落的是标准 `blocked(waitingOn='user', blockerCode='user_paused')`，无缝兼容状态机 §5.1 / §5.3 事后归因——用户在原生会话做完后自动识别 `done` 并通知 Chat（若用户要继续后续 `PL-02(paused)` 计划，经人类确认即可恢复推进）！ |

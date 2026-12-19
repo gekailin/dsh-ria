@@ -7,7 +7,7 @@
 > - **同项目不同执行者明显撞车**（阿程正重构数据库迁移与 `schema.sql` 时）：「再开个新会话把 `schema.sql` 里的索引也一起改了」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：彻底取消 `dependsOn` 的 `scheduleOnly` 隐藏排队边，并将静态指定分离至 `preferredExecutorId`，使 **SQLite `status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**；物理在途**每执行者至多 1 张活跃单**（`running` 含 `verdictPending=true` 占槽保护，或 `observedSlot` 分类占槽；DSH 与 ACP 100% 对称、绝不与 `steer` 串台、人类短闲聊回合不阻断派发）；前单已领取（`claimedAt != null`）后异常离场（`failed / cancelled / blocked`）时防脏现场自动将同执行者就绪排队 `open` 单清空 `executorId` 并转 `blocked(executor_interrupted)`；以及**轻量双层同项目并发写协作**（复用既有 Phase A / Phase B LLM 顺带识别明显撞车主动 `ask`、零额外复杂调用，并由 `brief-builder` 注入 `concurrentPeers` + 共享仓库 Git 安全礼仪提示词兜底，不做重型目录锁或自动 Worktree）。
+> **涉及要点**：彻底取消静态期货 `dependsOn` 与 `scheduleOnly` 隐藏排队边，并将静态指定分离至 `preferredExecutorId`，使 **SQLite `status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**（多步条件/串行改由 `Plan` 动态推进）；物理在途**每执行者至多 1 张活跃单**（`running` 含 `verdictPending=true` 占槽保护，或 `observedSlot` 分类占槽；DSH 与 ACP 100% 对称、绝不与 `steer` 串台、人类短闲聊回合不阻断派发）；前单已领取（`claimedAt != null`）后异常离场（`failed / cancelled / blocked`）时防脏现场自动将同执行者就绪排队 `open` 单清空 `executorId` 并转 `blocked(executor_interrupted)`；以及**轻量双层同项目并发写协作**（复用既有 Phase A / Phase B LLM 顺带识别明显撞车主动 `ask`、零额外复杂调用，并由 `brief-builder` 注入 `concurrentPeers` + 共享仓库 Git 安全礼仪提示词兜底，不做重型目录锁或自动 Worktree）。
 
 ---
 
@@ -22,13 +22,13 @@
 
 ---
 
-## 2. 同 Executor 排队机制（SQLite 原生 FIFO，彻底解耦 `dependsOn`）
+## 2. 同 Executor 排队机制（SQLite 原生 FIFO，与 `preferredExecutorId` 解耦）
 
-### 2.1 为什么彻底放弃 `dependsOn(scheduleOnly)` 与底层 `prompt(mode='queue')` 叠单？
+### 2.1 为什么彻底放弃静态 `dependsOn(scheduleOnly)` 与底层 `prompt(mode='queue')` 叠单？
 
 | 方案对比 | 隐藏 `dependsOn(scheduleOnly)`（旧方案） | 底层 `prompt(mode='queue')` 多单叠发 | **SQLite `open + executorId` 原生排队（最终定型）** |
 |---|---|---|---|
-| **语义纯度** | 污染 `dependsOn`，必须处处过滤 `scheduleOnly` | 绕过 Ticket 状态机 | **`dependsOn` 100% 纯业务依赖**，零特殊标志 |
+| **语义纯度** | 污染静态依赖图，必须处处过滤 `scheduleOnly` | 绕过 Ticket 状态机 | **零期货依赖图、零特殊标志**，排队即表态 |
 | **中途改派 / 取消 / 改需求** | 必须断链、重接前后节点的隐藏边，极易出 bug | 已塞进底层收件箱难以撤回与修改 | **直接改 SQLite 一行**：改派换 `executorId` 立刻开跑；取消删一行，后续单自然顶上 |
 | **防 `steer` 与下一单串台** | 需额外维护锁序 | 下一单与本单 `steer` 共用收件箱极易合批错乱 | 物理线上每执行者**至多 1 张活跃 Ria 单**，`steer` 永远只属于当前单 |
 | **DSH 与 ACP 对称性** | 一致但重 | ACP v1 无收件箱，必须分叉实现 | **100% 对称**（`AcpDriver` 无需任何跨单队列） |
@@ -44,7 +44,7 @@
   │    · Gate + Phase A → existing(ticket-system), accessMode='write'
   │    · Phase B resolveExecutor() 命中 P2（用户指定阿程，即使阿程正忙也不改变决策）→ dispatch(sess_cheng)
   ├─ [Step 3] commitTicketBatch + Ticket 子系统入队
-  │    · 落库 T-102(status='open', preferredExecutorId='sess_cheng', dependsOn=[])
+  │    · 落库 T-102(status='open', preferredExecutorId='sess_cheng', follows=[])
   │    · withTicketLock(T-102) → withExecutorLock(sess_cheng)：
   │        检查 sess_cheng 活跃占位：已有活跃单 T-101(running)！
   │        → **不调用 driver.dispatch**，保持 T-102 为 status='open', executorId='sess_cheng'（记入队列位置 #1）
@@ -64,10 +64,10 @@
 【时刻 t4】阿程的 T-101 正常跑完，TurnVerdict 判 done
   · turn_end 时 T-101 置 verdictPending=true 释放 executorLock 但保持占槽保护（防 T-103 提前冲入）
   · TurnVerdict 返回后，同步事务复核 version & verdictPending=true 落库 T-101 = done 并释放活跃槽，随后自动触发：
-      1. wakeDependents('T-101')（唤醒显式业务依赖 T-101 的下游单）；
+      1. 标准工单结算通知到 Chat（若 T-101 关联了 active Plan，附带 Plan 供 Chat 动态推进下一步）；
       2. wakeExecutorQueue('sess_cheng')：
          SQL 查询：`SELECT * FROM tickets WHERE status='open' AND executor_id='sess_cheng' ORDER BY created_at ASC`
-         （因未完业务 dependsOn 的单 executorId 恒为 null，查出即全量就绪队头 T-103！）
+         （无期货单干扰，查出即全量就绪队头 T-103！）
       3. 现采最新上下文与 `concurrentPeers`（此时若阿文的 T-102 仍在跑，会注入 T-102），先记轻量 `pendingDispatch` 意图、
          `driver.dispatch` 成功后同事务清零并置 T-103 = running(claimedAt=null, claimedSeq=null)（如有 Follow 同步生效）！
 ```
@@ -95,8 +95,8 @@
 ### 3.1 第一层：Phase B 派发前冲突感知（可区分则并行，明显撞车则 `ask`）
 
 当待派工单为 `accessMode = 'write'`，且同 `exact canonicalCwd` 下已存在 ≥1 张其他活跃 `write` 工单（`running`）时，**不新增独立重型复核引擎，直接零成本复用既有 LLM 调用**：
-- 同步即时单在 **Gate & Phase A**（输入本身就已带上「同 `cwd` 在跑工单摘要」，零额外 LLM 调用）中顺带输出 `concurrentWriteConflict?: { peerTicketId, reason } | null`；
-- 异步唤醒单仅在命中 **P6**（本身已在跑 Phase B LLM）时顺带判断；命中 P1–P5 确定性快路径的异步唤醒单不额外增调 LLM，直接注入 `concurrentPeers` 派发。
+- 建单 Resolve 在 **Gate & Phase A**（输入本身就已带上「同 `cwd` 在跑工单摘要」，零额外 LLM 调用）中顺带输出 `concurrentWriteConflict?: { peerTicketId, reason } | null`；
+- `update / reopen` 唤醒重选仅在命中 **P6**（本身已在跑 Phase B LLM）时顺带判断；命中 P1–P5 确定性快路径的不额外增调 LLM，直接注入 `concurrentPeers` 派发。
 
 按顺带识别结果分类处理：
 
@@ -104,7 +104,7 @@
 |---|---|---|
 | **读 + 写并行** | 阿程改 `src/api/export.ts` + 阿测跑只读 code review 或阅读排查 | **直接并行放行**（只读任务永不阻塞，仅在 `TaskBrief.concurrentPeers` 轻提示工作区当前有并行修改） |
 | **写 + 写 · 模块可区分** | 阿程改 `src/api/export.ts` + 阿文补 `docs/openapi.yaml` | **允许并行派发**，在 `TaskBrief` 注入 `concurrentPeers` 与共享仓库协作约束 |
-| **写 + 写 · 明显同文件/同核心撞车** | 阿程正在改 `schema.sql` 做迁移 + 新单也要改 `schema.sql` 加索引 | **绝不偷偷往 `dependsOn` 塞隐藏边**：<br>- 同步即时单：Resolve 阶段返回 `reject(code='need_user_confirm')` 问用户「① 等阿程做完（建显式 `dependsOn` 或也排给阿程）；② 仍并行开跑；③ 暂缓」；<br>- 异步唤醒单：转 `blocked(waitingOn='user', blockerCode='concurrent_write_conflict')` 通知 Chat 由用户拍板 |
+| **写 + 写 · 明显同文件/同核心撞车** | 阿程正在改 `schema.sql` 做迁移 + 新单也要改 `schema.sql` 加索引 | **绝不偷偷塞隐藏依赖边**：<br>- 建单 Resolve：返回 `reject(code='need_user_confirm')` 问用户「① 也排进阿程队列等做完 / 记入 `Plan` 稍后再推；② 仍并行开跑；③ 暂缓」；<br>- 恢复唤醒单（`update/reopen`）：转 `blocked(waitingOn='user', blockerCode='concurrent_write_conflict')` 通知 Chat 由用户拍板 |
 
 ### 3.2 第二层：`TaskBrief` 并发协作提示 + 共享仓库 Git 安全礼仪
 
@@ -122,8 +122,8 @@
 
 | 边界场景 | 预期行为 |
 |---|---|
-| **1. 同一执行者连续排了 3 张单 `T2 / T3 / T4`，用户要求「先做 T4 再做 T2」** | 无隐藏链表可拆：通过 `ria_chat_tickets(actions: [update])` 为 `T2` 补充显式 `dependsHint: ['T4']`（或取消重排），调度器严格按「依赖满足 + `createdAt ASC`」执行 |
-| **2. 排队中的 `T-103` 指定了 `preferredExecutorId='sess_cheng'`，但还有未完成的业务 `dependsOn=['T-99']`** | 因静态偏好与队列解耦，此时 `T-103.executorId` 仍为 `null`，`T-101` 完成后 `wakeExecutorQueue('sess_cheng')` 天然不会越过 `T-99` 误唤醒它；待 `T-99` `done` 时由 `wakeDependents('T-99')` 唤醒再按 `preferredExecutorId` 直派或入队 |
+| **1. 同一执行者连续排了 3 张单 `T2 / T3 / T4`，用户要求「先做 T4 再做 T2」** | 无隐藏依赖图可拆：直接取消/暂存未跑的中间单进 `Plan` 稍后再推（或改派给空闲执行者），调度器严格按 `open + executorId + createdAt ASC` 顺次执行 |
+| **2. 需要等另一张正在跑的 `T-99` 做完才让阿程做 `T-103`** | 不提前建期货 `T-103` 空占坑：用 `ria_chat_plan(status='active')` 记下 `T-99` 完成后接着派 `T-103`，`T-99 done` 回传后 Chat 再即时建单派给阿程（上下文最新、零断链） |
 | **3. 排队期间阿程被降级为 `observe` 或被 `unfollow`（衔接案例 06）** | **绝不影响已派单**：降级或直接 `unfollow` 均立即移出自动派活/纳管池，但已排队的 `open(executorId='sess_cheng')` 单与在跑 `running` 单照常跑完结算（`unfollow` 待最后一单终结后自动彻底脱钩；用户若想改派或停单可随时另发指令） |
 | **4. 排队期间用户直接取消已领取 `T-101(claimedAt!=null)` vs 未领取 `T-101(claimedAt=null)`** | 已领取取消 → `T-103` 转 `blocked(executor_interrupted)` 防撞脏现场；未领取即撤回 → 直接 `wakeExecutorQueue` 安全放行 `T-103` |
 | **5. `T-101` 完结瞬间 `dsh web` 重启，来不及触发 `wakeExecutorQueue`** | 启动期 `reconcileOnBoot` 回放补结 `T-101 → done` 后，对全部 `open` 单执行一次性唤醒扫描，自动将就绪队头 `T-103` 派发上机 |

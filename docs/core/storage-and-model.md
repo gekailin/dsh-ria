@@ -13,18 +13,18 @@
 
 ```text
 lib/storage/
-├─ types.ts              # Ticket / Topic / Workspace / Executor / Cognition / Control 等领域类型
-├─ rules.ts              # 纯同步不变量（6 状态机转移、DAG 检环、needsReview、reopen 护栏，无 IO）
+├─ types.ts              # Ticket / Topic / Plan / Workspace / Executor / Cognition / Control 等领域类型
+├─ rules.ts              # 纯同步不变量（6 状态机转移、follows/planId 引用校验、needsReview、reopen 护栏，无 IO）
 ├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch）与 ReadonlyRiaStorage（只读）
 └─ sqlite/               # 唯一实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
    ├─ db.ts              # 连接管理、洁净建表 schema、严格同步 transaction()
-   ├─ ticket-repo.ts     # 工单（含 version 乐观校验）、attempts[]、纯业务 dependsOn、follows+followAppliedAt、执行期 Follow 事务
+   ├─ ticket-repo.ts     # 工单（含 version 乐观校验）、attempts[]、planId、follows+followAppliedAt、执行期 Follow 事务
    ├─ topic-repo.ts      # 极简 Topic { topicId, title, createdAt, updatedAt } 与 Thread 投影
    ├─ workspace-repo.ts  # workspaces（exact (hostId, cwd) 唯一键、profileStatus、activeProfileTicketId、overview）
    ├─ executor-repo.ts   # executors（driverKind/driverId/hostId/cwd、mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
    ├─ cognition-repo.ts  # 单表纯自然语言 cognition_entries（pending_review / active / retired）
    ├─ control-repo.ts    # settings（含 observeAutoApproveDefault、debugToolsEnabled 等持久化开关）、chatSessionId、continued 问答索引
-   ├─ todo-repo.ts       # 外围低耦合 todos 表（独立待办，与 Ticket 调度器物理隔离，永不自动派发；阶段 3 实现）
+   ├─ plan-repo.ts       # 统一极简 plans 表（pending = 待办 Todo，active = Chat 动态推进计划，paused / done / cancelled）
    └─ logs.ts            # 只追加日切日志（supervisor-events / audit.jsonl，与事务库分离）
 ```
 
@@ -34,7 +34,7 @@ lib/storage/
 
 1. **严格同步事务 + 乐观 `version`**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），配合 `Ticket.version` 单调递增，保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`TurnVerdict` 结算落库、纳管状态切换、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
 2. **Resolve 零副作用 + 统一 Batch 落库**：
-   - 整个提案解析阶段（确定性预解析 → Gate & Phase A → 同步即时单 `resolveExecutor`）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
+   - 整个提案解析阶段（确定性预解析 → Gate & Phase A → `resolveExecutor` 选人）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 在单个同步事务中原子落盘。
 3. **编译期读写隔离**：
    - `Supervisor.runtime` 持有完整 `RiaStorage`；
@@ -63,18 +63,17 @@ lib/storage/
   - `verdictPending: boolean`：`turn_end` 冻结快照后置 `true`、释放 `executorLock(E)` 但**继续占住 `E` 的业务活跃槽**，直至 `TurnVerdict` 同步事务落地 `done / blocked / failed` 后清 `false` 释放活跃槽。
   - `backgroundJobIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待 DSH `run_in_background` 异步任务完成再续跑，填入待跟踪的 `jobId[]` 并**留驻 `running` 占槽**（静默等待 DSH `wakeup` 唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）。
 - **彻底解耦执行者字段（消除三重重载）**：
-  - `preferredExecutorId: string | null`：用户显式点名或规则预绑定的静态偏好（供异步唤醒 Phase B P2 使用，绝不参与 FIFO 队列查询）；
-  - `executorId: string | null`：**仅在两种状态下非空**——① `status='open'` 且业务 `dependsOn` 已全部 `done`、正排在 `E` 的 FIFO 队列中；② `status='running'` 占用 `E` 的活跃槽。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！`blocked / failed / cancelled` 恢复或 `reopen` 时优先复用原会话直接查 `attempts.at(-1)?.executorId`。
+  - `preferredExecutorId: string | null`：用户显式点名或规则预绑定的静态偏好（供 Phase B P2 使用，绝不参与 FIFO 队列查询）；
+  - `executorId: string | null`：**仅在两种状态下非空**——① `status='open'` 正排在 `E` 的 FIFO 队列中；② `status='running'` 占用 `E` 的活跃槽。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！`blocked / failed / cancelled` 恢复或 `reopen` 时优先复用原会话直接查 `attempts.at(-1)?.executorId`。
 - **强类型卡点字段解耦**：
   - `waitingOn: 'user' | 'environment' | null`
-  - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | dependency_failed | dependency_cancelled | executor_interrupted | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；
+  - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | executor_interrupted | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；
   - `blockerMessage: string | null`：面向人类展示的具体卡点说明或用户暂停理由。
-- **`dependsOn: string[]`（100% 纯业务/用户调度依赖）**：
-  - 仅表达业务/用户要求的「必须等指定上游全部 `done` 后才能开跑」；
-  - 系统**永不**把同执行者排队或并发写冲突塞进 `dependsOn`；
-  - 允许跨工作区（不同 `(hostId, cwd)`）与跨 Topic 依赖；绝不传导 Topic 归属、不采对方上下文、不标对方已阅。
+- **`planId: string | null`（可选动态计划归属，取代静态期货 `dependsOn`）**：
+  - 指向 `plans.plan_id`；系统**彻底取消静态期货 `dependsOn` 建图**，每张 Ticket 只代表当下真正要执行的单子（立即开跑，或在目标执行者忙时进其 FIFO 队列）；
+  - 带 `planId` 的工单结算或卡住通知 Chat 时，Supervisor 自动附带该 `Plan` 全文与同 `planId` 下全部关联工单的简表（O(1) 索引查询，无 JSON 数组同步问题）。
 - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：
-  - 单字段统一支持线性、分叉（1 对多）与汇合（多对 1），允许跨工作区与跨 Topic；
+  - 永远只指向**已存在的真实历史 `ticketId`**（天然无环），单字段统一支持线性、返工、分叉（1 对多）与汇合（多对 1），允许跨工作区/跨主机与跨 Topic；
   - `followAppliedAt === null` 为 `open` 期意向边（可修改，看板画虚线）；派发投递成功后同事务置 `followAppliedAt = now` 即冻结生效。
 - **执行、调度与审计字段**：
   - `version: number`（每次变更单调 +1，同步事务乐观锁校验）
@@ -107,9 +106,12 @@ lib/storage/
 - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy`（软废弃保留审计链；Inspector 反思产出的 `experience` 一律先落 `pending_review`，经用户审查确认后才转 `active`）
 - `title`、`body`、`sourceRef`
 
-### 3.5 外围低耦合 `todos`（阶段 3 规划）
+### 3.5 统一极简 `plans`（待办 Todo + 动态推进计划一轨统一）
 
-- **`todos`**（`todo-repo.ts`）：独立单表 `{ todoId, title, note?, workspaceHostId?, workspaceCwd?, status: 'open' | 'promoted' | 'done' | 'cancelled', ticketId?, createdAt, updatedAt }`。**Ticket 调度器与 `reconcileOnBoot` 完全不读写 `todos` 表**，从机制上 100% 杜绝「记个 todo」被重启或自动唤醒误派发；用户要开工时走正常 `ria_chat_tickets(create)` 并在派单后单向回标 `status='promoted', ticketId`。
+- **`plans`**（`plan-repo.ts`）：极简单表 `{ planId, title, notes, status: 'pending' | 'active' | 'paused' | 'done' | 'cancelled', topicId: string | null, workspaceHostId: string | null, workspaceCwd: string | null, createdAt, updatedAt }`：
+  - **`notes` 为纯自然语言 / Markdown 清单**：记录目标、模块步骤、验收与返工笔记，Chat 可随真实执行结果自由增删改，零刚性 `steps[]` 子表、零人为步数或返工硬上限字段；
+  - **`status = 'pending'` 即普通待办（Todo）**：机制级硬隔离——绝不作为系统回调回合的建单授权，也绝不被 `reconcileOnBoot` 唤醒；用户要求开工时直接转 `active`（或单步直派后标 `done`）；
+  - **`status = 'active'` 即用户授权由 Chat 动态推进的计划**：仅允许在人类回合（`isHumanTurn === true`）创建为 `active` 或由 `pending / paused` 切回 `active`；工单关联通过 `tickets.plan_id` 单向索引，零冗余数组同步；`ria_chat_stop(mode='pause')` 暂停相关工单时同步将关联 `active Plan` 置为 `paused`。
 
 ---
 
@@ -117,7 +119,7 @@ lib/storage/
 
 以下不变量均为纯同步函数（无 IO、可直接高覆盖率单测）：
 
-1. **DAG 检环**：批量建单与 `update(dependsHint)` 联合构图，存在环即在 Resolve 阶段拒绝（`invalid_intent`）。
+1. **`follows` 与 `planId` 引用存在性校验**：`follows` 仅允许指向已存在且不等于自身的真实 `ticketId`（天然无环，彻底取消 DAG 检环）；`planId` 非空时须命中已存在的 `Plan`。
 2. **仅末端待阅公式（零冗余列）**：
    ```ts
    needsReview(T) =

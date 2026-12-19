@@ -15,8 +15,8 @@
 | **核心设计**（`docs/core/`） | [storage-and-model.md](core/storage-and-model.md) | `lib/storage/` 唯一 SQLite 实现、`state.sqlite` 领域模型、同步事务与 `commitTicketBatch`、纯规则不变量 |
 | **核心设计**（`docs/core/`） | [executor-driver.md](core/executor-driver.md) | `lib/executor/` 极薄纯传输抽象契约（0 业务规则）、`ExecutorRegistry`（含 `onDriverReady`）、严格 `(hostId, cwd)` 隔离、本机/远程 DSH Relay 与多 ACP（1:N 会话）对称协议预留与 5 道无遗漏事件闭环 |
 | **核心设计**（`docs/core/`） | [ticket-executor-sm.md](core/ticket-executor-sm.md) | 真正 6 状态 Ticket × Executor 联动状态机（`open / running / blocked / done / failed / cancelled`）、单向毫秒双锁 `withTicketLock → withExecutorLock`（含运行时防死锁断言）、`pendingMessageIds` 单调匹配、SQLite FIFO 排队、极简 0ms 瞬态续跑与 `observedSlot` 实时直发建单（6 条防竞态机制） |
-| **核心设计**（`docs/core/`） | [supervisor-control.md](core/supervisor-control.md) | 分层 Gate（0 LLM 硬规则快门禁 + 语义 LLM 门禁）、Phase A 产出 `dispatchSpec` + Phase B 纯函数 6 级选人、跨仓 DAG、执行期原子 Follow、并发写防撞、`pause/cancel` 叫停体系、审批 4 条硬护栏与 `LiveDecisionSlot` |
-| **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、7+1 收敛核心工具面（拆出 `ria_chat_stop`）、`ria_host_query` 宿主只读、Ticket 统一如实转告 + 未建单原生直发 `session_user_message` + 未收录回复 `session_reply`、与阶段 3 低耦合 `lib/todo/` 规划 |
+| **核心设计**（`docs/core/`） | [supervisor-control.md](core/supervisor-control.md) | 分层 Gate（0 LLM 硬规则快门禁 + 语义 LLM 门禁）、`Plan` 动态编排（`pending` 待办 / `active` 推进）、Phase A 产出 `dispatchSpec` + Phase B 纯函数 6 级选人、执行期原子 Follow、并发写防撞、`pause/cancel` 叫停体系、审批 4 条硬护栏与 `LiveDecisionSlot` |
+| **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、8+1 收敛核心工具面（含 `ria_chat_plan` 与独立 `ria_chat_stop`）、`ria_host_query` 宿主只读、Ticket 统一如实转告 + 未建单原生直发 `session_user_message` + 未收录回复 `session_reply` |
 | **外围设计**（`docs/peripheral/`） | [memory-and-inspector.md](peripheral/memory-and-inspector.md) | 单表纯自然语言记忆按需注入矩阵、工作区 Lazy 摸底（含本机/远程 ACP 分档与 `syncWorkspaceProfile` 幂等闭环）、DSH `scheduler` 定期反思、以及外围只读会话分析工具备忘 |
 | **外围设计**（`docs/peripheral/`） | [board-channels-acp.md](peripheral/board-channels-acp.md) | 看板 Thread UI（不做免 Gate 快通道）、微信/QQ 外围通道边界、阶段 4 ACP v1 与后续远程 DSH Relay 模式扩展蓝图 |
 | **场景案例库**（`docs/cases/`） | [案例 01–10 索引](cases/README.md) | 覆盖接管、派单、串行/Follow、异常接棒、原文直转、关注/取关、记忆反思、审批提问、排队并发写、叫停暂停全场景 |
@@ -35,7 +35,7 @@
 │  1. Chat 层  lib/chat/                                   [外围设计]      │
 │  · 全局唯一面对用户的常驻 DSH 会话（自然语言沟通、澄清、汇报、呈现选项）   │
 │  · RecentUserBuffer：内存实时维护用户近期原话（仅冷启动/重启回填一次）     │
-│  · 7 核心正交业务工具 + 1 调试工具 + 1 宿主只读工具；所有写操作提交声明式 │
+│  · 8 核心正交业务工具 + 1 调试工具 + 1 宿主只读工具；所有写操作提交声明式 │
 │    Intent，禁止直写 DB、禁止直连 Executor                                │
 └─────────────────────────────────────┬───────────────────────────────────┘
                                       │ 声明式 Intent（含可选 chatContext）+ 只读投影
@@ -45,7 +45,7 @@
 │  ├─ judge/      纯裁决层（无状态、对库 0 写入、纯单测可覆盖）              │
 │  │   · 分层 Gate（0 LLM 硬规则快门禁 + 先展开再审核二元语义 LLM 门禁）     │
 │  │   · Phase A：Workspace 裁决 + dispatchSpec + Topic + 同仓写冲突识别   │
-│  │   · Phase B：纯函数 resolveExecutor（6 级确定性漏斗，同步/异步共用）   │
+│  │   · Phase B：纯函数 resolveExecutor（6 级确定性漏斗）                 │
 │  │   · Turn Verdict：回合结算 + 顺带 Topic 标题 + 事后归因（选项 B）      │
 │  │   · Approval Risk：4 条硬护栏 + 轻量 LLM 评估（透传 AbortSignal）      │
 │  ├─ runtime/    确定性控制面、TaskBrief 渲染、审批竞速与 6 状态 Ticket    │
@@ -79,8 +79,7 @@
 | `lib/storage/` | **核心底座** | `RiaStorage` 严格同步事务接口、纯规则不变量、唯一 SQLite 实现 `state.sqlite` | Node 标准库 | `chat` / `supervisor` / `executor` / DSH sessionController |
 | `lib/executor/` | **核心底座（纯传输）** | `ExecutorDriver` 极薄纯传输契约、`SessionSnapshot`、DSH/ACP 封装、单调 `seq` 事件归一化与底层审批/问答句柄上抛（**0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`**） | Node 标准库、宿主 sessionController / ACP stdio | `lib/storage/`（运行时读写）、`lib/chat/`、`lib/supervisor/`、任何工单/记忆/纳管业务规则 |
 | `lib/supervisor/` | **核心控制面** | `judge/`、`runtime/`（含 `brief-builder`、`LiveDecisionSlot` 审批竞速、6 状态 Ticket 子系统）、`inspector/` 与工作区摸底同步 | `lib/storage/`（`runtime` 读写、`judge` 只读）、`lib/executor/`（**仅通过抽象接口**） | `lib/chat/`、直接写 SQL、直接触碰 DSH `agent.inbox` 或 ACP 子进程 |
-| `lib/chat/` | **外围交互** | Chat 会话装配、`RecentUserBuffer`、7+1 核心工具与 `ria_host_query` 注册、对人通知与待批渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
-| `lib/todo/` | **外围低耦合**（阶段 3） | 独立待办管理（`todos` 表 + `ria_chat_todo`），与 Ticket 调度器及 `reconcileOnBoot` 物理隔离，永不自动派发；开工时走正常 `ria_chat_tickets` 并单向回标 `promoted` | `lib/storage/`（仅 `todo-repo`） | `lib/executor/`、直写 Ticket/Executor 表 |
+| `lib/chat/` | **外围交互** | Chat 会话装配、`RecentUserBuffer`、8+1 核心工具（含 `ria_chat_plan`）与 `ria_host_query` 注册、对人通知与待批渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
 | `lib/board/` | **外围交互** | 看板投影、Thread 树构建、HTTP/SSE 接口与全 TypeScript 前端 UI | `lib/supervisor/`（读投影 + `LiveDecisionSlot` 入口）、`lib/chat/`（带锚点送入 Chat）、`lib/storage/`（只读） | `lib/executor/` |
 | `lib/channels/` | **外围通道** | 微信 / QQ 外部消息收发与多媒体桥接 | `lib/chat/`、`lib/supervisor/`（审批响应） | `lib/executor/`、直写 SQLite |
 | `lib/bootstrap.ts` | **装配入口** | 极薄装配层：依赖注入、插件启停、宿主事件与 `scheduler` 接线 | 装配上述模块 | 业务逻辑 |
@@ -94,6 +93,6 @@
 3. **绝对无侵入调度**：不篡改标准 DSH 会话的系统提示词、工具与配置；`unfollow` 绝不归档/修改/中止用户原生 DSH 会话且静默交还原生审批 UI。
 4. **单向毫秒级双锁（0 LLM 持锁 + 运行时防死锁断言）**：所有跨工单与执行者临界区严格遵守 `withTicketLock(T) → withExecutorLock(E)`，任一调用链至多同时持 1 把 `ticketLock` 与 1 把 `executorLock`（`onExecutorEvent` 仅持 `executorLock`，严禁反向拿 `ticketLock`），由 `AsyncLocalStorage` 运行时断言防死锁；两把锁内严禁任何 LLM 调用与阻塞等待不可中断工具。
 5. **Resolve 零副作用 + 严格同步事务**：预解析、Gate、Phase A 与同步 `resolveExecutor` 对库 0 写入、对硬盘 0 副作用；落库走严格同步 `RiaStorage.transaction()` 与 `commitTicketBatch`。
-6. **正交极简拓扑与真正 6 状态**：Ticket 严格 6 状态（`open / running / blocked / done / failed / cancelled`）；`dependsOn` 100% 纯业务依赖（允许跨工作区）；`follows + followAppliedAt` 为唯一语义拓扑边；`open + executorId=E` 纯净表达就绪 FIFO 队列（静态指定分离为 `preferredExecutorId`）。
+6. **动态推进（`Plan`）+ 即时工单 + 真正 6 状态**：取消静态期货 `dependsOn` 建图，统一由极简 `Plan`（`pending` 即待办 Todo，`active` 由 Chat 看真实结果动态推进）+ 即时 `Ticket`（严格 6 状态 `open / running / blocked / done / failed / cancelled`）协作；`follows + followAppliedAt` 为唯一语义接棒边（永远指向已存在历史单、天然无环、允许跨工作区/跨主机）；`open + executorId=E` 纯净表达执行者就绪 FIFO 队列（静态指定分离为 `preferredExecutorId`）。
 7. **终态纯度与安全默认**：`done` 为唯一严格不可变硬终态；审批自动放行永远只给 `allow_once` 且 Fail-closed；紧急停止统一由 `ria_chat_stop` 承载且默认走 `pause`（含只读摸底/反思单）；看板「说」统一带位置提示走 Chat 标准流程，不做免 LLM Gate 快通道。
 8. **用户主权与产品定型体验**：`source='user'` 与 `pinnedTags` 优先级严格高于 Inspector 自动产出；定期反思产出的 `experience` 一律先落 `pending_review` 草稿经用户审查后转 `active`；**已纳管原生会话 `user/message` 实时自动建 `origin='observed'` 工单为已确认的核心产品体验**（由 `observedSlot` 6 条防竞态机制保障安全）。

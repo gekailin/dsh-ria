@@ -35,7 +35,7 @@
 1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (hostId, cwd)` 唯一索引，维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
 2. **业务侧幂等 `syncWorkspaceProfile(locator)`（完整覆盖 6 状态，含 `blocked` 分支）**：
    - Ticket 子系统保持 100% 通用，仅在事务提交**之后**向外发出通用 `onTicketSettled(ticket)` 事件，不嵌入工作区业务逻辑；
-   - 由 `WorkspaceProfileSyncer` 订阅 `onTicketSettled` 在 `T_onb` 落库后即刻自动执行幂等 `syncWorkspaceProfile(locator)`，并在 **`ensureWorkspaceRecon`（Runtime）、异步唤醒 Phase B 读前（Runtime）、与 `reconcileOnBoot`** 入口先调一次作幂等补齐；**严格禁止在只读的 Resolve / `Supervisor.judge` 阶段调用（严守 Resolve 零写库与 `ReadonlyRiaStorage` 编译隔离）**，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
+   - 由 `WorkspaceProfileSyncer` 订阅 `onTicketSettled` 在 `T_onb` 落库后即刻自动执行幂等 `syncWorkspaceProfile(locator)`，并在 **`ensureWorkspaceRecon`（Runtime）、Runtime 执行期读画像前、与 `reconcileOnBoot`** 入口先调一次作幂等补齐；**严格禁止在只读的 Resolve / `Supervisor.judge` 阶段调用（严守 Resolve 零写库与 `ReadonlyRiaStorage` 编译隔离）**，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
      - **`open / running`** → 确实还在跑，直接返回；
      - **`blocked`**：
        - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；

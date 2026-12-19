@@ -1,12 +1,13 @@
-# 案例 03：串行依赖 + 执行期 Follow + 仅末端待阅
+# 案例 03：动态计划推进（`Plan`）+ 执行期 `follows` + 仅末端待阅
 
-> **主案例原话**：「先做接口鉴权重构，测试通过后接着做限流中间件，最后让阿测跑一遍回归测试」
-> **扩展拓扑原话**：
-> - **分叉与汇合**：「先重构鉴权模块，完成后同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，等两边都改完后再让阿测跑全量回归」
-> - **跨 Topic 纯调度错峰**：「等刚才工单导出（T-101）做完后，另外帮我把定时脚本的日志格式改成 JSON」
+> **主案例原话（含验收分支与返工循环）**：
+> - 「帮我实现这个功能，分 3 个模块（鉴权、限流、审计）；每个模块先让阿程开发，再让阿测 review，有问题就让阿程返工，没问题再做下一个模块」
+> **扩展原话**：
+> - **并行分支 + 动态汇合**：「先同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，两边都改完后再让阿测跑全量回归」
+> - **待办备忘与后续开工**：「记个 todo：下周重构一下设置页样式」 → 几天后：「把重构设置页那个 todo 开始做吧」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：双桶合并工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（单次原子支持建单 DAG 与既有单 `update / steer / cancel / reopen / mark_reviewed`；独立叫停拆出 `ria_chat_stop`，`actions` 可通过 `tempId` 直接引用本批新建单）、`dependsOn` 100% 纯业务依赖（`preferredExecutorId / executorId` 解耦，纯净 SQLite FIFO 排队不污染 `dependsOn`）、单字段 `follows + followAppliedAt`、Resolve 阶段零写库（首层跑 `resolveExecutor` 预判 + 下游做静态硬预检 + 联合 DAG 检环；允许跨工作区 DAG）、统一 `commitTicketBatch` 原子落库（Topic 标题顺带产出、零额外重算 LLM）、`wakeDependents` + `wakeExecutorQueue` 事件驱动零定时器接力、**「先 `driver.dispatch` 投递成功 → 同事务提交 `running(claimedAt=null)` + `followAppliedAt = now`」**（杜绝投递失败误伤上游已阅或误杀老单）、单向毫秒双锁 `withTicketLock → withExecutorLock`（含锁序断言）+ 乐观 `version` + `verdictPending` 锁槽解耦、每张工单统一走标准结算通知、跨执行者接棒的 `followsContext` 现采（直接上游详摘 + 同 Topic 近期祖先简摘）、分叉/汇合下的**仅末端待阅**数学不变量、**上游进入 `failed / cancelled` 时直接 `open` 下游自动转 `blocked(waitingOn='user')` 等用户决策（不做自动重挂）**、以及 `reconcileOnBoot` 一次性补唤醒/补阻塞。
+> **涉及要点**：彻底取消静态期货 `dependsOn` 建图，全面转向 **极简统一 `Plan`（`pending` = 普通待办 Todo，`active` = Chat 动态推进计划，`paused / done / cancelled`）+ 即时 `Ticket`（只建当下真正要执行的单）**；单字段 `follows + followAppliedAt`（永远指向已存在真实历史单、天然无环、允许跨工作区/跨主机）；`Plan.notes` 采用纯自然语言/Markdown 清单（零刚性子表、零人为步数或返工硬上限）；工单经 `tickets.plan_id` 单向关联并在结算通知时自动附带 `Plan` 全文与同 `planId` 下全部关联工单状态简表（防 compaction 失忆 + 并行汇合一眼看全）；系统回调回合（`!isHumanTurn`）仅在命中关联 `active Plan` 时放行动态推进（`pending` 待办绝不自动开工）；**执行期原子 Follow**（先 `driver.dispatch` 投递成功 → 同事务提交 `running(claimedAt=null)` + `followAppliedAt = now` + 上游自动标已阅）；以及分叉/返工/汇合下的**仅末端待阅**数学不变量。
 
 ---
 
@@ -16,272 +17,206 @@
 
 | 工作区 | `canonicalCwd` | `profileStatus` | 已登记会话（`exact` cwd） |
 |---|---|---|---|
-| `ticket-system` | `/home/dev/proj/ticket-system` | `ready` | `sess_cheng`（「阿程」，`dispatch`，空闲，`tags=['backend','api','state-machine','export']`）<br>`sess_wen`（「阿文」，`dispatch`，空闲，`tags=['docs','openapi']`）<br>`sess_ce`（「阿测」，`dispatch`，空闲，`tags=['testing','regression']`） |
+| `ticket-system` | `/home/dev/proj/ticket-system` | `ready` | `sess_cheng`（「阿程」，`dispatch`，空闲，`tags=['backend','api','state-machine','export']`）<br>`sess_wen`（「阿文」，`dispatch`，空闲，`tags=['docs','openapi']`）<br>`sess_ce`（「阿测」，`dispatch`，空闲，`tags=['testing','review','regression']`） |
 | `memory-manager` | `/home/dev/proj/memory-manager` | `ready` | `sess_mem1`（「向量索引优化」，`dispatch`，空闲，`tags=['vector','indexing','storage']`） |
 | `sandbox-test` | `/home/dev/proj/sandbox-test` | `ready` | `sess_tmp`（「临时压测」，`observe`，空闲，`tags=['benchmark']`） |
 
-另外假设：
-- 历史已完成工单：`T-101`（`TP-01`「工单导出功能」，`done`，`reviewedAt=null`，位于 `ticket-system`）；
-- 本案例主流程用户在 Chat 近期上下文或原话中已明确针对 `ticket-system` 项目（若原话未提项目名且当前有多个业务工作区难以唯一判定，则按案例 02 规则由 Resolve 阶段直接 `reject(code='need_user_confirm')`）。
-
 ---
 
-## 2. Chat 工具契约：统一双桶工具 `ria_chat_tickets`
+## 2. Chat 工具契约：`ria_chat_plan` + 精简后的 `ria_chat_tickets`
 
-将建单与既有工单变更合并为单一双桶工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（替代原先分离的 `ria_chat_request` 与 `ria_chat_ticket_action`），全面采用纯声明式 Hint（与 `ria_chat_scope` 对称）：
+取消静态期货 `dependsOn` 建图后，多步编排与待办清单统一由 **`ria_chat_plan`** 承载，而 **`ria_chat_tickets`** 只用于创建当下真正要执行的即时工单与维护既有单：
 
 ```ts
+// 1. 统一计划与待办工具（pending = 普通待办 Todo；active = 动态推进计划）
+ria_chat_plan({
+  ops: Array<{
+    action: 'create' | 'update' | 'set_status'
+    planId?: string             // update / set_status 必填（声明式标题或 ID）
+    title?: string
+    notes?: string              // 纯自然语言 / Markdown 清单（目标、步骤、验收/返工记录，随时自由更新）
+    status?: 'pending' | 'active' | 'paused' | 'done' | 'cancelled'
+    workspaceHint?: string
+    topicId?: string
+  }>,
+  chatContext?: string
+})
+
+// 2. 精简后的即时工单工具（移除 tempId / dependsHint，零期货单）
 ria_chat_tickets({
   create?: Array<{
-    tempId?: string             // 供同批 create 与 actions 互相引用（如 t1, t2）
-    goal: string                // 忠实用户原话的任务目标
-    acceptance?: string         // 合理且不越界的验收标准
+    goal: string                // 忠实当前步骤的真实任务目标
+    acceptance?: string         // 验收标准
     workspaceHint?: string      // 工作区名 / 路径 / 新建或临时意向
     executorHint?: string       // 执行者名 / 新建 / 模型 / 归档意向
-    dependsHint?: string[]      // 纯调度等待线索（同批 tempId / 已知 ticketId / 自然语言描述）
-    followsHint?: string[]      // 语义接棒线索（同批 tempId / 已知 ticketId / 任务或主题描述）
+    followsHint?: string[]      // 语义接棒线索（永远指向已存在的真实历史单）
+    planId?: string             // 可选：关联 Plan（通知自动附带 Plan 全文与关联单简表）
     attachments?: Array<{ path: string; mime: string; name?: string }>
   }>,
   actions?: Array<{
     action: 'update' | 'steer' | 'cancel' | 'reopen' | 'mark_reviewed'
-    ticketId: string            // 已知 ticketId 或声明式任务指代（独立暂停/取消/范围急停统一走 ria_chat_stop，见案例 10）
-    message?: string            // 仅 action='steer'（适用于 running 且 !verdictPending 的方向补充或上下文提示）
-    reason?: string             // cancel 理由 / reopen 或 blocked 恢复时的补充说明（注入 TaskBrief）
-    patch?: {                   // 仅 action='update'（适用于 open / blocked）
+    ticketId: string
+    message?: string
+    reason?: string
+    patch?: {
       goal?: string
       acceptance?: string
       executorHint?: string
-      dependsHint?: string[]    // 可直接引用本批 create[].tempId；传 [] 表示解除全部依赖
-      followsHint?: string[]    // 可直接引用本批 create[].tempId
+      followsHint?: string[]
     }
   }>,
-  chatContext?: string          // 统一可选自然语言背景线索（≤300 字）
+  chatContext?: string
 })
 ```
 
-- **为何双桶合并**：现实里的计划调整（如「取消 `T-202`、新建审计单 `t_audit`、把 `T-203` 改挂到 `t_audit`」或「`T-201` 失败后换方案建 `t_new` 并显式把 `T-202` 改挂到 `t_new`」）天然是 `create + actions` 原子组合；合并后 **1 次工具调用 + 1 次 Gate + 单事务 `commitTicketBatch` 落库**，既支持 `actions` 直接引用 `create[].tempId`，又避免拆成两步时先 `cancel(T-202)` 误推 `T-203` 转 `blocked` 或半截失败留脏单。
-- **权限约束**：`update` 仅适用于 `open / blocked`；`steer` 仅适用于 `running && !verdictPending`；`done` 严格不可变，仅支持 `mark_reviewed`（纯 UI 态走 0 LLM 快门禁）；只传 `actions` 时跳过 Phase A/B 仅走轻量 Gate。
-
-```ts
-// 主案例 Chat 一步提交的声明式提案（不先调 ria_chat_query）：
-ria_chat_tickets({
-  create: [
-    {
-      tempId: 't1',
-      goal: '重构 ticket-system 的接口鉴权模块，并确保相关测试通过',
-      acceptance: '鉴权逻辑完成重构且 npm run typecheck 与测试全部通过',
-      workspaceHint: 'ticket-system',
-    },
-    {
-      tempId: 't2',
-      goal: '在鉴权重构完成后实现限流中间件',
-      workspaceHint: 'ticket-system',
-      dependsHint: ['t1'],
-      followsHint: ['t1'],
-    },
-    {
-      tempId: 't3',
-      goal: '对鉴权重构与限流中间件改动跑一遍回归测试',
-      workspaceHint: 'ticket-system',
-      executorHint: '阿测',
-      dependsHint: ['t2'],
-      followsHint: ['t2'],
-    },
-  ],
-})
-```
+### 为什么比静态 Ticket DAG 更简单、更可靠？
+- **天然适配分支与返工**：阿测 review 完后 `T-202` 本身是 **`done`**，静态 `dependsOn` 只认状态不看内容会误触发模块 2；改为 Chat 读完 `T-202.latestReply` 再动态决定建返工单还是进下一步，100% 按真实结果推进；
+- **零提前建废单、零改挂地狱**：不需要提前给模块 2、模块 3 写死“期货工单”，中途需求变化或拆分步骤只需改 `Plan.notes`，绝不需要批量 `cancel` 或改挂依赖链；
+- **待办（Todo）一轨统一**：普通待办就是 `Plan(status='pending')`，用户喊一声「开始做」直接 `pending → active`，零割裂。
 
 ---
 
-## 3. 主案例端到端完整流程（线性串行链 `T-201 → T-202 → T-203`）
+## 3. 主案例端到端流程（3 模块：开发 → Review → 返工 → 复审 → 下一模块）
 
 ```text
-用户发话：「先做接口鉴权重构，测试通过后接着做限流中间件，最后让阿测跑一遍回归测试」
+【回合 1 · 人类发起】
+用户发话：「帮我实现这个功能，分 3 个模块（鉴权、限流、审计）；每个模块先让阿程开发，再让阿测 review，有问题就让阿程返工，没问题再做下一个模块」
   │
-  ├─ [Step 1] Chat 层内存热更新 + 一步提交多单 DAG 提案
-  │    · RecentUserBuffer 记录该条原话
-  │    · Chat 一次调用 ria_chat_tickets({ create: [t1, t2, t3] })
+  ├─ [Step 1] Chat 在人类回合（isHumanTurn = true）创建 active Plan 并立即派出第 1 张真实工单
+  │    · ria_chat_plan({
+  │        ops: [{
+  │          action: 'create',
+  │          status: 'active',
+  │          title: '鉴权 / 限流 / 审计三模块开发与 Review',
+  │          workspaceHint: 'ticket-system',
+  │          notes: '规则：每模块先阿程开发 → 阿测 review → 有问题返工 → 通过再下一模块\n'
+  │               + '- [~] 模块 1：鉴权（开发中）\n'
+  │               + '- [ ] 模块 2：限流\n'
+  │               + '- [ ] 模块 3：审计'
+  │        }]
+  │      }) → Gate 核验用户明确授权，落盘 PL-01 (status='active')
+  │    · ria_chat_tickets({
+  │        create: [{
+  │          goal: '实现模块 1：接口鉴权功能并补齐单元测试',
+  │          workspaceHint: 'ticket-system',
+  │          executorHint: '阿程',
+  │          planId: 'PL-01',
+  │        }]
+  │      })
+  │    · Resolve（0 写库）→ commitTicketBatch 落库 T-201(open, topicId='TP-02', planId='PL-01', follows=[])
+  │      → 立即派发给阿程 running(claimedAt=null)（不提前建模块 2 / 3 期货单！）
+  │    · Chat 秒级回复：「已建好推进计划 PL-01，并派出首单 T-201 让阿程先开发模块 1（鉴权），做完我会安排阿测 review。」
+
+【回合 2 · 系统回调：T-201(done) → Chat 动态派发阿测 Review】
   │
-  ├─ [Step 2] Resolve 阶段（全程对数据库 0 写入、对硬盘 0 副作用）
-  │    · 硬规则预解析：
-  │        - 校验 tempId 唯一性与引用存在性；对 create + actions 联合做纯规则 DAG 检环
-  │          （有环或非法引用 → reject(code='invalid_intent') 让 Chat 修正重调）
-  │        - 对全部 3 单做静态硬预检：
-  │            · t1/t2/t3 均指向 ticket-system（exact cwd 命中；Resolve 只读已由 onTicketSettled 同步好的 ready 画像）
-  │            · t3 的 executorHint='阿测' 提前校验 → 唯一命中未归档普通会话 sess_ce (cwd 一致；未纳管时自动计划轻量登记 observe)
-  │              （若写错名/重名/已归档/跨仓 → 此刻立刻整批 reject(code='need_user_confirm')，
-  │               绝不等 t1、t2 跑完才在 t3 暴露低级错误！）
-  │    · Gate & Phase A 单次合并结构化 LLM 裁决：
-  │        - Gate 核验：3 段拆解忠实原话顺序与「测试通过后」门禁，未擅自加码
-  │        - Phase A 为每单判定：
-  │            · t1: workspace=ticket-system, accessMode='write',
-  │                  dependsOn=[], follows=[], topic={ mode:'create', title:'接口鉴权重构、限流中间件与回归测试' }
-  │            · t2: workspace=ticket-system, accessMode='write',
-  │                  dependsOn=['t1'], follows=['t1'], topic={ mode:'same_as', ref:'t1' }
-  │            · t3: workspace=ticket-system, accessMode='read'（只跑回归测试/核验，若原话含修 bug 则 write）,
-  │                  dependsOn=['t2'], follows=['t2'], topic={ mode:'same_as', ref:'t2' }
-  │    · 首层就绪单 Phase B 预判（仅对无未完 dependsOn 的 t1 跑 resolveExecutor；t2/t3 留待唤醒时选人）：
-  │        - t1 在 ticket-system 有 3 个 dispatch 候选 → P6 选出 sess_cheng（阿程）
-  │        （若 t1 的 Phase B 返回 ask → 整批 reject(code='need_user_confirm')，零脏单）
-  │    · 全部明确 → Gate 返回 approve(resolvedBatchPlan)
+  ├─ [Step 2] 阿程完成模块 1，TurnVerdict 判 T-201 = done，落盘 latestReply + resolution
+  │    · Supervisor 发送标准工单通知给 Chat，并因 T-201.planId = 'PL-01'（active），**自动附带**：
+  │        - Plan PL-01 全文（title / status='active' / notes）
+  │        - 同 Plan 关联工单简表：[T-201: done]
   │
-  ├─ [Step 3] Batch 同步原子落库（storage.commitTicketBatch）+ 仅派发首单 T-201
-  │    · 预分配 ticketId：t1→T-201, t2→T-202, t3→T-203；topicId：TP-02
-  │    · 替换 tempId 引用，并在单次同步 SQLite 事务内原子写入：
-  │        - Topic TP-02（title='接口鉴权重构、限流中间件与回归测试'）
-  │        - T-201: status='open', topicId='TP-02', dependsOn=[],        follows=[],        followAppliedAt=null
-  │        - T-202: status='open', topicId='TP-02', dependsOn=['T-201'], follows=['T-201'], followAppliedAt=null
-  │        - T-203: status='open', topicId='TP-02', dependsOn=['T-202'], follows=['T-202'], followAppliedAt=null
-  │    · 立即派发首单 T-201 给阿程（sess_cheng）：
-  │        - T-201: open → running(claimedAt=null) → (单调匹配 M_d) → claimedAt=now
-  │        - T-202 / T-203 稳态留在 open（不占 Executor、不触发 Follow、不标已阅）
-  │    · Chat 秒级回复阶段一回执：
-  │        「已建串行任务链（主题 TP-02）：T-201 接口鉴权重构 → T-202 限流中间件 → T-203 阿测回归测试。
-  │          已先派发 T-201 给阿程，测试通过后会自动接力推进后续步骤。」
+  ├─ [Step 3] Chat 看到 T-201 已完成，按计划现建精准的 Review 工单（带真实改动范围）
+  │    · ria_chat_tickets({
+  │        create: [{
+  │          goal: 'Review 模块 1（鉴权）代码改动与测试覆盖，列出任何 bug、边界漏洞或设计隐患',
+  │          workspaceHint: 'ticket-system',
+  │          executorHint: '阿测',
+  │          followsHint: ['T-201'],
+  │          planId: 'PL-01',
+  │        }]
+  │      })
+  │    · Gate（系统回调回合）：硬规则确认命中关联 active Plan PL-01 → 语义 Gate 结合 PL-01 与 T-201 结果核验通过
+  │    · 锁外现采 T-201 跨执行者 followsContext → 双锁先写 pendingDispatch → driver.dispatch(sess_ce) 成功
+  │      → 单同步事务原子提交：
+  │          1. T-202: running(claimedAt=null), followAppliedAt = now
+  │          2. T-201: reviewedBy = 'auto_thread'（不再挂末端待阅）
+  │    · Chat 更新 PL-01.notes 并简短同步进度给用户。
+
+【回合 3 · 系统回调：T-202(done, Review 指出 2 个 Bug) → Chat 动态派返工单】
   │
-  ├─ [Step 4] T-201 完成 → 自动唤醒 T-202 → 执行期原子 Follow（T-201 自动已阅）
-  │    · sess_cheng 收到 turn_end → executorLock 内冻结快照、置 verdictPending=true 并立刻释放 executorLock（保槽至 TurnVerdict 落库）→ 锁外 TurnVerdict 判 done
-  │    · withTicketLock(T-201) → withExecutorLock(sess_cheng) 同步事务复核 version & verdictPending=true 落库：T-201 → done（清 verdictPending 释放活跃槽）, resolution, reviewedAt=null
-  │    · 按标准工单流程出站汇报 T-201 结算结果给 Chat
-  │    · 事务提交后立即触发 wakeDependents('T-201')（零定时器）：
-  │        1. 命中 T-202（dependsOn=['T-201'] 已全部 done）
-  │        2. 锁外执行 Phase B resolveExecutor(T-202, freshSnapshot)：
-  │           输入含 follows=['T-201'] 的原执行者 sess_cheng（上下文延续优势）→ 选定 sess_cheng
-  │        3. 锁外现采 followsContext（读取 T-201 最新 resolution.summary；同会话接棒精简注入），组装 TaskBrief
-  │        4. 进入 withTicketLock(T-202) → withExecutorLock(sess_cheng)（零 LLM 毫秒双锁）：
-  │           · 复核 T-202 仍为 open、dependsOn 全 done、sess_cheng 无活跃占位
-  │             （若此刻 sess_cheng 已有活跃占位 → 记 T-202.executorId=sess_cheng 留 open 按 createdAt 排队，不碰 dependsOn，不触发 Follow！）
-  │           · 先记轻量 pendingDispatch 意图，再调 driver.dispatch(sess_cheng, brief)（queue 投递）：
-  │             - 若投递失败 → 清 pendingDispatch，瞬态重试 ≤1 或 open→failed，T-201 保持未阅、0 污染
-  │             - 若投递成功 → 同一次同步 RiaStorage.transaction() 原子提交：
-  │                 · T-202: 清 pendingDispatch，open → running(claimedAt=null, claimedSeq=null)（写 dispatchMessageId、followAppliedAt=now 冻结 follows=['T-201']）
-  │                 · T-201: reviewedAt=now, reviewedBy='auto_thread'（过程节点自动已阅！）
-  │        5. 释放双锁，按标准工单流程出站通知 Chat 已接力派发 T-202 给阿程
+  ├─ [Step 4] 阿测完成 Review，TurnVerdict 判 T-202 = done（Review 任务本身已完成），latestReply 列出 2 个安全隐患
+  │    · 通知回到 Chat（自动附带 PL-01 与 [T-201: done, T-202: done]）
   │
-  ├─ [Step 5] T-202 完成 → 自动唤醒 T-203（跨执行者接棒给阿测，T-202 自动已阅）
-  │    · T-202 经 TurnVerdict 判 done 落库、按标准工单流程汇报 Chat → 立即触发 wakeDependents('T-202') → 命中 T-203
-  │    · 锁外 Phase B resolveExecutor(T-203, freshSnapshot) → 零 LLM 命中 P2（显式指定阿测 sess_ce）
-  │    · 锁外现采 followsContext（跨执行者接棒：附 T-202 详摘 + 同 Topic 近期祖先 T-201 简摘，
-  │      确保阿测完整知晓鉴权重构 + 限流中间件两处改动范围与测试命令）
-  │    · withTicketLock(T-203) → withExecutorLock(sess_ce) → driver.dispatch 成功 → 单事务原子提交：
-  │        - T-203: open → running(claimedAt=null), followAppliedAt=now
-  │        - T-202: reviewedAt=now, reviewedBy='auto_thread'
-  │    · 按标准工单流程出站通知 Chat 已接力派发 T-203 给阿测
+  ├─ [Step 5] Chat 读完 latestReply，判定模块 1 需返工（绝不误推模块 2！）
+  │    · Chat 更新 PL-01.notes 记下返工原因，并动态建精准返工单：
+  │        ria_chat_tickets({
+  │          create: [{
+  │            goal: '修复阿测在模块 1 鉴权 Review 中指出的 2 个问题：1) Token 过期未校验时钟偏移；2) 刷新接口缺少幂等锁',
+  │            workspaceHint: 'ticket-system',
+  │            executorHint: '阿程',
+  │            followsHint: ['T-201', 'T-202'],
+  │            planId: 'PL-01',
+  │          }]
+  │        })
+  │    · 投递成功后同事务将 T-202 置为 reviewedBy='auto_thread'；T-203 携带精确 bug 列表开跑。
+
+【回合 4 · 复审通过 → 动态推进模块 2 → 全部完成】
   │
-  └─ [Step 6] T-203 完成（全链唯一末端叶节点保持待阅）
-       · T-203 经 TurnVerdict 判 done 落库：reviewedAt=null（无下游接棒 → 待阅！）
-       · wakeDependents('T-203') 无下游 → 全链闭环
-       · 看板状态：TP-02 中 T-201 / T-202 均已自动已阅并紧凑折叠，仅末端 T-203 展开高亮待阅
-       · Chat 向用户发送完整交付总汇报（串联鉴权重构、限流中间件产出与阿测全量回归结果）
+  ├─ T-203(阿程修复) done → Chat 派 T-204(阿测复审, follows:['T-203']) → T-204 done 且结论「通过」
+  ├─ Chat 更新 PL-01.notes 勾选模块 1，现建模块 2 开发单 T-205(follows:['T-204'], planId:'PL-01')
+  ├─ ... 若中途出现超出原计划的大需求变化或僵局，Chat 停下向用户汇报请示，由用户决定改计划或暂停
+  └─ 全部 3 个模块通过后，Chat 调 ria_chat_plan(set_status: 'done')，向用户交付完整总结（仅末端最终工单保持待阅）。
 ```
 
 ---
 
-## 4. 核心机制详细设计
+## 4. 两类常见扩展场景
 
-### 4.1 Resolve 阶段的多单预检策略（首层选人 + 下游静态硬检 + 零写库）
+### 4.1 并行分支 + 动态汇合（「同时让阿程补限流、阿文补文档，两边完后让阿测全量回归」）
+1. 人类回合：Chat 创建 `PL-02 (status='active')`，并在**同一批 `ria_chat_tickets(create)`** 中立即并行派出两张当下就绪的真实工单 `T-210`（阿程）与 `T-211`（阿文），均挂 `planId='PL-02'`（按案例 09 注入 `concurrentPeers`）；**不提前建回归单**。
+2. 当 `T-210` 先 `done` 通知回到 Chat 时，通知附带的同 Plan 工单简表明确显示 `[T-210: done, T-211: running]` → Chat 一眼看清 `T-211` 还在跑，只更新 `PL-02.notes`（可选简报），不提前派回归。
+3. 当 `T-211` 也 `done` 回到 Chat 时，简表显示 `[T-210: done, T-211: done]` → Chat 立即动态建回归单 `T-212(followsHint:['T-210', 'T-211'], planId:'PL-02')`；`T-212` 投递成功同事务将 `T-210` 与 `T-211` 一并置 `reviewedBy='auto_thread'`，并同时采纳两边真实产出。
 
-多单 DAG 一次性提交时，将检查分为两层，既避免「等上游跑完半小时才发现下游低级错误」，又不把下游运行时选人提前焊死：
-
-| 检查项 | 首层就绪单（无未完 `dependsOn`） | 下游等待单（有未完 `dependsOn`） | 失败返回 |
-|---|---|---|---|
-| `tempId` 引用完整性 & DAG 检环（`dependsOn` / `follows`） | 必检 | 必检 | `reject(code='invalid_intent')`（Chat 修正重调） |
-| Gate 原话忠实度 & Phase A `workspace / accessMode / topic` | 必检 | 必检 | `invalid_intent` 或 `need_user_confirm` |
-| `executorHint` 合法性（查名/重名/未归档普通会话/ `exact cwd` 一致/规则校验；唯一命中未纳管则计划轻量 `observe`） | 必检 | **必检（静态预检，不锁死多候选）** | `reject(code='need_user_confirm', candidates)` |
-| Phase B 运行时多候选选人（P6 LLM） | **同步跑**（遇 `ask` 直接整批 `reject`，零脏单） | **延后至唤醒期**（上游跑完后基于最新 `tags / idle / 同仓在跑单` 现场决策；若届时 `ask` 则该单转 `blocked(user, 'choose_executor')`） | 首层 `reject`；下游异步 `blocked` |
-
-### 4.2 先投递成功，再原子提交 `running(claimedAt=null)` + 执行期 Follow（核心事务顺序）
-
-为了同时保证**双锁内零 LLM / 零长 IO**、**投递失败零污染上游**、以及**无早到事件竞态**，所有工单派发统一遵守以下 4 步：
-
-1. **锁外预采上下文**：读取 `follows` 目标的最新 `resolution`（及需要时的 `driver.readTranscript()` 裁剪末轮回复），经 `brief-builder` 渲染好 `DispatchPayload`。
-2. **获取毫秒级单向双锁**：`withTicketLock(T_new)` → `withExecutorLock(E)`。
-3. **锁内复核 + 投递**：
-   - 复核 `T_new.status === 'open'` 且全部 `dependsOn` 已 `done`；
-   - 若 `E` 上已有活跃占位（`running` 单或 `observedSlot`）→ 记 `T_new.executorId = E` 稳态留 `open`（按 `createdAt` 自然 FIFO 排队，**绝不写入 `dependsOn`**，**0 副作用，不触发 Follow**）；
-   - 若 `E` 无活跃占位 → 分配唯一 `dispatchMessageId` 先落 `pendingDispatch` 持久化意图，再调用 `driver.dispatch(E, payload)`（`queue` 模式）：
-     - **投递失败**：清 `pendingDispatch`，按状态机规则瞬态重试 ≤1 次或直接落 `T_new: open → failed`；**所有上游单状态与 `reviewedAt` 原封不动**。
-4. **投递成功后单次同步事务原子提交**：
-   - 在仍持有双锁期间，于单个 `RiaStorage.transaction()` 中一次性提交：
-     - `T_new`：清 `pendingDispatch`，`open → running(claimedAt=null, claimedSeq=null, verdictPending=false)`，写入 `executorId / dispatchMessageId / attemptNo / pendingMessageIds=[M_d]`，并置 **`followAppliedAt = now`**（冻结 `follows` 生效）；
-     - `T_new.follows` 中的全部上游（无论 `done / failed / cancelled / blocked`）：设 `reviewedAt = now, reviewedBy = 'auto_thread'`；
-     - 若某上游处于 `blocked`（见案例 04）：同事务收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项；
-   - 释放双锁后，`onExecutorEvent` 才可获取 `executorLock(E)` 消费 `claimed(M_d)` 置 `claimedAt = now`，彻底消除早到事件竞态。
-
-### 4.3 `followsContext` 现采规则（同会话精简 vs 跨会话补足祖先）
-
-保持 `follows` 拓扑本身简洁（如线性链 `T-201 → T-202 → T-203`，不必把 `T-201` 强行重复塞进 `T-203.follows`），同时确保跨执行者接棒不丢上游背景：
-
-| 接棒情形 | 注入 `TaskBrief.followsContext` 的内容 |
-|---|---|
-| **直接上游与当前为同一 Executor**（如 `T-201 阿程 → T-202 阿程`） | 仅注入直接上游 `follows` 的精简结论（`ticketId / status / goal / summary`），复用会话原有完整上下文，不赘述 |
-| **跨 Executor 接棒**（如 `T-202 阿程 → T-203 阿测`） | ① 直接上游 `follows` 的详细交付结论（`ticketId / status / goal / executorTitle / resolution.summary`；上游为 `blocked` 或摘要不充分时附 `readTranscript` 裁剪末轮回复）；<br>② **自动附带同 Topic 近期祖先摘要**（沿 `follows` 最多溯源 `K = 3` 跳，每跳 1~2 句 `ticketId + goal + summary`），确保接棒者看到完整改动脉络 |
-| **多上游汇合（Join）**（如 `{T2a, T2b} → T3`） | 按 `follows` 列表逐条现采全部上游的结论，各自标明所属执行者与改动范围 |
-
-### 4.4 三种拓扑对照：线性 / 分叉汇合 / 跨 Topic 纯 `dependsOn`
-
-| 拓扑模式 | 数据字段关系 | 唤醒与 Follow 行为 | Topic 归属与待阅状态 |
-|---|---|---|---|
-| **线性串行**（主案例）<br>`T-201 → T-202 → T-203` | `T-202`: `dependsOn=[T-201]`, `follows=[T-201]`<br>`T-203`: `dependsOn=[T-202]`, `follows=[T-202]` | 前单 `done` 立即唤醒后单；后单投递成功同事务置 `followAppliedAt=now` 并标前单已阅 | 同属 `TP-02`；最终仅末端 `T-203` 待阅 |
-| **分叉与汇合**<br>`T1 → {T2a, T2b} → T3` | `T2a / T2b`: `dependsOn=[T1]`, `follows=[T1]`<br>`T3`: `dependsOn=[T2a, T2b]`, `follows=[T2a, T2b]` | `T1 done` 同时唤醒 `T2a`（阿程）与 `T2b`（阿文，并行派发并注 `concurrentPeers`）；`T2a` 与 `T2b` **全部 `done`** 后唤醒 `T3`（阿测），`T3` 派发时同时采纳两边结论并将 `T2a`、`T2b` 一并标已阅 | 若无 `T3`：`T2a`、`T2b` **各自独立待阅**，在 `T2a` 上开 Follow 绝不误伤 `T2b`；有 `T3` 且开跑后仅 `T3` 待阅 |
-| **跨 Topic 纯调度错峰**<br>`T-101 ⋯(dep)⋯▶ T-301` | `T-301`: `dependsOn=[T-101]`, `follows=[]` | `T-101 done` 唤醒 `T-301` 开跑；因 `follows` 为空，**不执行** Follow、不采 `T-101` 上下文 | `T-301` 确定性新开 `TP-03`；**`T-101` 保持原待阅状态不受影响** |
-
-### 4.5 「仅末端待阅」精确不变量与看板 Thread 视图
-
-- **待阅判定函数（纯只读投影，零冗余状态列）**：
-  ```ts
-  needsReview(T) =
-    (T.status === 'done' || T.status === 'failed' || T.status === 'blocked')
-    && T.reviewedAt === null
-    && !existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))
-  ```
-- **已阅写入源（共 3 处）**：
-  1. 执行期原子 Follow 接棒 → `reviewedAt = now, reviewedBy = 'auto_thread'`；
-  2. 用户手动点已阅或 Chat 调 `mark_reviewed` → `reviewedAt = now, reviewedBy = 'user'`；
-  3. 用户显式取消工单（`cancel`）→ 同步置 `reviewedAt = now, reviewedBy = 'user'`（避免用户亲手取消的单挂待阅红点）。
-- **看板 Topic Thread 呈现**：
-  - 实线边由已生效 **`follows`**（`followAppliedAt != null`）绘制；尚未开跑的 `open` 单（`followAppliedAt === null`）以虚线预览挂在预期上游下方，并展示 `dependsOn` 等待状态胶囊；直接上游失败/取消时该单已直接呈现为 `blocked` 卡点，无需额外告警概念；
-  - 已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
-  - 跨 Topic 的 `follows` 在子节点顶部展示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`，保持各 Topic 独立清爽。
-
-### 4.6 上游失败/取消时的下游阻塞与恢复（按 `dependsOn` 标准、不做自动重挂、零定时器）
-
-假设主案例中 `T-201` 最终落入 **`blocked`**、**`failed`** 或 **`cancelled`**：
-
-1. **上游为非终态 `blocked`（如反问用户 / 中止）**：下游 `T-202 / T-203` 稳态留在 **`open`**（等上游解卡达成 `done` 后自然唤醒）。
-2. **上游进入非 `done` 终态（`failed` 或 `cancelled`，含 `superseded_by_follow`）**：
-   - 同步推进其**直接** `open` 下游 `T-202` 自动转入 **`blocked(waitingOn='user', blockerCode='dependency_failed' | 'dependency_cancelled')`**，并按标准工单流程通知 Chat 等用户决策；
-   - **不级联轰炸**：更后方的间接下游 `T-203`（仅依赖 `T-202`）继续留在 **`open`**（因 `T-202` 为非终态 `blocked`），避免长链一次炸出多个待阅红点；
-   - **绝不做自动重挂**：即便用户对 `T-201` 另开 Follow 新单 `T-201b`，系统仍严格按 `dependsOn` 标准执行，**不自动改写 `T-202.dependsOn`**；`T-202` 留在 `blocked` 等用户明确决定。
-3. **三条清晰恢复路径（全由用户意图标定）**：
-   - **路径 A（恢复原单 `T-201`）**：用户显式 `reopen(T-201)`（或直连会话修复跑通经事后归因 `failed → done`）→ 当 `T-201` 脱离 `failed / cancelled` 时，因它而 `blocked(dependency_failed/cancelled)` 的 `T-202` 若已无其他失败/取消依赖，自动退回 **`open`**（若此时依赖全 `done` 则顺势唤醒）；
-   - **路径 B（开 Follow 新单 `T-201b` + 显式重挂）**：若用户明说「换 JWT 重做鉴权，做好了接着跑限流」→ Chat 一次调 `ria_chat_tickets({ create: [t_new], actions: [{ action: 'update', ticketId: 'T-202', patch: { dependsHint: ['t_new'], followsHint: ['t_new'] } }] })`，在单事务内原子建单并把 `T-202` 改挂到 `T-201b` 回到 `open`；若用户只提建 `T-201b` 未提 `T-202`，则保持 `T-202` 为 `blocked` 等用户拍板；
-   - **路径 C（跳过或取消下游）**：用户发「限流先不做，直接让阿测回归」→ 一次 `ria_chat_tickets({ actions: [cancel(T-202), update(T-203, dependsHint=['T-201'], followsHint=['T-201'])] })` 原子完成（若 `T-201` 已 `done` 立刻唤醒 `T-203`）；或整体放弃则批量 `cancel(T-202, T-203)`。
-
-### 4.7 统一工单通知与重启补唤醒（零特判、零临界窗口）
-
-- **完全统一的标准工单通知**：不单独维护“轻量中继播报”特殊分支；链上每一张工单进入 `done / failed / blocked` 或成功派发后，都按标准工单出站流程汇报给 Chat（保留完整中继播报，由 Chat 自然语言简洁呈现给用户）。
-- **启动对账 `reconcileOnBoot` 一次性补对账 `open` 单**：进程重启完成 `running` 对账后，额外做一次确定性扫描——对所有 `status === 'open'` 的工单：
-  - 存在 `failed / cancelled` 直接依赖 → 补转 `blocked(waitingOn='user', blockerCode='dependency_failed' | 'dependency_cancelled')`；
-  - `dependsOn` 全部 `done` → 调用 `wakeReadyTickets()` 一次性补唤醒；
-  彻底堵住「上游刚落终态、尚未推进下游进程就重启」的极窄窗口（非定时轮询，仅启动执行一次）。
+### 4.2 待办备忘（`status='pending'`）与后续开工
+1. 用户说「记个 todo：下周重构一下设置页样式」：
+   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'pending', title: '重构设置页样式', notes: '...' }] })`；
+   - **机制级硬隔离**：`status === 'pending'` 绝不在系统回调回合被当作建单授权，也绝不被 `reconcileOnBoot` 派发。
+2. 几天后用户说「把重构设置页那个 todo 开始做吧」：
+   - 人类回合（`isHumanTurn = true`）：Chat 将该 `Plan` 置为 `active`（若只是单步小事也可直接建单关联该 `planId`，待单据完成后标 `Plan` 为 `done`），立即派发真实工单，零数据搬迁、零冗余状态。
 
 ---
 
-## 5. 异常与边界分支全表
+## 5. 核心机制细节与不变量
+
+### 5.1 系统回调回合的极简门控（不过度设计）
+- **创建 `active Plan` 或将 `pending / paused → active`**：严格要求 **`isHumanTurn === true`**（必须用户亲口授权，杜绝系统回合自启自动计划或误开工 `pending` 待办）；
+- **系统回调回合（`!isHumanTurn`）调用 `ria_chat_tickets(create)`**：
+  - 未命中任何关联 `status === 'active'` 的 `Plan` → **0 LLM 硬规则直接拒绝**；
+  - 命中关联 `active Plan` → 照常走现有二元 Gate（结合该 `Plan` 与刚结算工单结果核验是否符合计划范围、有无明显跑偏或需请示用户；**不引入人为步数上限或返工次数硬上限**）。
+- **与 `ria_chat_stop(mode='pause')` 的联动**：用户对某单、某工作区或全局喊停时，Runtime 同步将受影响的 `active Plan` 置为 **`paused`**，彻底掐断后续回调自动续派。
+
+### 5.2 执行期原子 Follow（「先投递成功，再同事务提交 `running` + `followAppliedAt`」）
+1. 建单落库期：`followAppliedAt = null`，对所有上游工单 **0 副作用**（不标已阅、不收口 `blocked`）；
+2. 真正进入派发：锁外现采 `followsContext`（同执行者精简摘要；跨执行者带直接上游详摘 + `readTranscript` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 3 跳祖先简摘）→ 持 `withTicketLock(T_new) → withExecutorLock(E)` 先记轻量 `pendingDispatch` 再调 `driver.dispatch` 确认成功 → 单次同步 `RiaStorage.transaction()` 原子提交：
+   - `T_new` 清 `pendingDispatch` 置 `running(claimedAt=null, claimedSeq=null)` 且 `followAppliedAt = now`；
+   - `follows` 中全部上游置 `reviewedBy = 'auto_thread'`；
+   - `follows` 中处于 `blocked` 的上游统一收口为 `cancelled(superseded_by_follow)`（详见案例 04）。
+3. 排队期或投递失败期：`followAppliedAt` 保持 `null`，对上游零污染。
+
+### 5.3 仅末端待阅数学不变量（无冗余列）
+```ts
+needsReview(T) =
+  (T.status === 'done' || T.status === 'failed' || T.status === 'blocked')
+  && T.reviewedAt === null
+  && !existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))
+```
+- 无论线性推进、Review 返工循环、分叉探索还是多路汇合，过程工单一旦被已投递成功的后续单 `follows` 接棒即自动标已阅，始终只把真正的末端节点呈报待阅。
+
+### 5.4 重启续推兜底（`reconcileOnBoot`，零定时器）
+- `reconcileOnBoot` 完成全部驱动对账与 `open` 排队唤醒后，扫描 `plans WHERE status = 'active'`：
+  - 若某 `active Plan` 已有至少 1 张关联工单，且全部关联工单均已离开 `open / running`（例如崩溃恰好发生在工单落 `done` 之后、通知送达 Chat 之前），发送一条极简待续提醒给 Chat（附 `Plan` 全文与关联单简表），由 Chat 续推下一步或收口；
+  - `status = 'pending' / 'paused'` 的 `Plan` 启动对账绝不触碰。
+
+---
+
+## 6. 异常与边界分支全表
 
 | 边界场景 | 预期行为 |
 |---|---|
-| **1. 同批多单存在依赖环**（如 `t1 dependsOn t2`, `t2 dependsOn t1`） | Resolve 阶段纯规则检环直接 `reject(code='invalid_intent')`，Chat 当轮修正重调，零落盘 |
-| **2. 下游单 `executorHint` 写错名、重名、已归档或跨工作区**（如主案例把「阿测」写成「阿策」或指向其他工作区会话） | **在建单 Resolve 阶段提前拦截**，整批 `reject(code='need_user_confirm', candidates)`，绝不等 `t1/t2` 跑完才暴露（注：同工作区 `observe` 会话及唯一命中的未纳管普通会话支持显式直派，后者自动轻量登记 `observe` 不摸底） |
-| **3. 首单 `T-201` 通过测试 `done`，但 `T-202` 异步唤醒 Phase B 时多候选难分高下（输出 `ask`）** | `T-202` 切入 `blocked(waitingOn='user', blockerCode='choose_executor', candidates)` 并通知 Chat；因 `T-202` 尚未进入派发，**不触发执行期 Follow**，`T-201` 暂保持待阅；待用户拍板且 `T-202` 派发成功时 `T-201` 自动标已阅 |
-| **4. `T-201` 刚 `done` 唤醒 `T-202`，但目标执行者 `阿程` 恰好在间隙被另一张 Ria 工单占了活跃槽** | `withTicketLock(T-202) → withExecutorLock(sess_cheng)` 内记 `T-202.executorId = sess_cheng` 稳态留 `open`（按 `createdAt` 排队，**不写入 `dependsOn`**，**不触发执行期 Follow**）；待插队单 `done` 后由 `wakeExecutorQueue(sess_cheng)` 唤醒并现采上下文派发（且用户随时可改派给其他人零残留） |
-| **5. `T-202` 唤醒后调用 `driver.dispatch()` 同步硬拒失败** | `T-202` 按状态机 `open → failed`；因遵循「先投递成功再提交 Follow 事务」，**`T-201` 仍保持 `reviewedAt=null`（未误标已阅）**，若前置是 `blocked` 也不会被误收口；同时 `T-202` 的直接下游 `T-203` 自动转 `blocked(dependency_failed)` |
-| **6. `T-201` 业务验收失败（测试没过）vs 被用户中止（`aborted`）** | · 若 `T-201` 落 **`failed`**：直接下游 `T-202` **自动转 `blocked(waitingOn='user', blockerCode='dependency_failed')`** 等用户决策（间接下游 `T-203` 留 `open` 不刷屏）；若用户后续 `reopen(T-201)` 或事后归因跑通 `done`，`T-202` 自动退回 `open` 并按链唤醒；<br>· 若 `T-201` 仅落 **`blocked(turn_aborted)`**：`T-202 / T-203` 留在 `open` 等待上游解卡 |
-| **7. `T-201` 失败/卡住后，用户另开 Follow 新单 `T-201b` 换方案重做** | **不做自动重挂**（按 `dependsOn` 标准来）：若用户明说“做好后接着跑后面的限流”，经单次 `ria_chat_tickets({ create: [t_new], actions: [update(T-202, dependsHint=['t_new'])] })` 原子改挂；否则 `T-202` 保持 `blocked(dependency_failed/cancelled)` 等用户决策 |
-| **8. `T-201` 执行中，用户要求取消中间节点 `T-202`、替换新单或跳节点** | 经单次 `ria_chat_tickets({ create?, actions })` 原子落盘（如同时 `cancel(T-202)` + `update(T-203, dependsHint=['T-201'])` 或挂新 `tempId`），不会误触发 `T-203` 瞬态 `blocked` |
-| **9. 分叉 `T1 → {T2a, T2b}` 中，用户仅对 `T2a` 开 Follow `T2a_fix`** | `T2a_fix` 派发时仅把 `T2a` 置 `reviewedBy='auto_thread'`，**兄弟节点 `T2b` 保持待阅不受误伤** |
-| **10. 汇合 `{T2a, T2b} → T3` 中，`T2a` 先 `done` 而 `T2b` 仍在跑或失败** | `T2b` 仍在跑时 `T3` 留 `open`（`T2a` 暂保持待阅）；若 `T2b` 进入 `failed / cancelled`，`T3` **自动转 `blocked(dependency_failed/cancelled)`** 等用户决策；待双边均 `done`、`T3` 真正派发时，一次同步事务把 `T2a` 与 `T2b` 一并自动标已阅并现采双边结论 |
-| **11. 跨 Topic 纯调度等待（`T-301.dependsOn=[T-101], follows=[]`）** | `T-301` 归入独立新 Topic，`T-101 done` 仅触发唤醒，**不**把 `T-101` 标已阅、**不**把 `T-101` 结论注入 `T-301`；若 `T-101` `failed/cancelled`，`T-301` 同样按 `dependsOn` 标准自动转 `blocked` 等用户决策 |
-| **12. `T-201` 刚落库终态、尚未推进 `T-202` 时 `dsh web` 重启** | 重启后 `reconcileOnBoot` 扫描全部 `open` 单：依赖全 `done` 一次性补唤醒，有 `failed/cancelled` 依赖一次性补转 `blocked`，零漏单、零定时器 |
-| **13. `T-202` 尚未开跑时，用户取消整条待跑链（`T-202`、`T-203`）** | `T-202 / T-203` 均从未执行过 Follow，直接 `open → cancelled`（且 `reviewedBy='user'` 不挂红点），`T-201` 原封不动，无需任何回滚 |
+| **1. `T-202`（阿测 Review）本身 `done`，但结论指出严重 bug** | Chat 读 `latestReply` 识别问题，不推进模块 2，而是动态建精准返工单 `T-203(follows:['T-201','T-202'])` 给阿程；返工单携带真实 bug 详情，无废单 |
+| **2. 推进中途某步 `failed` 或 `blocked(need_clarification)`** | 通知回到 Chat（附 `Plan` 全文）；若属于需要用户拍板的歧义/失败，Chat 如实汇报并暂停推进等用户决策（不盲目强冲） |
+| **3. 推进中途用户喊「先停一下」或「全停」** | `ria_chat_stop(mode='pause')` 刹车在跑工单并同步把关联 `active Plan` 置 `paused`；即使有并行分支刚结束回传，系统回合因 `Plan` 非 `active` 也不会擅自派下一步 |
+| **4. 推进中途用户临时改主意（「模块 3 改做日志脱敏，而且模块 2 拆成两步」）** | Chat 直接在人类回合调 `ria_chat_plan(update)` 修改 `notes`；因从未提前建过模块 2 / 3 期货单，**零 `cancel`、零脏单** |
+| **5. `T-202` 派发时目标执行者正忙（跑着另一张 Ria 单）** | `T-202` 记 `executorId = E` 稳态留 `open` 进入纯净 SQLite FIFO 排队（`followAppliedAt = null`，不提前标上游已阅）；待前单 `done` 后由 `wakeExecutorQueue(E)` 现采最新上下文派发 |
+| **6. 无 `active Plan` 时某张独立工单 `done` 通知到 Chat，Chat 想顺手再派一张优化单** | 系统回调回合（`!isHumanTurn`）未命中关联 `active Plan` → 硬规则 0 LLM 直接拒绝 `ria_chat_tickets(create)`，严守不擅自加码底线 |
+| **7. 存在 `pending` 待办 Todo 时，其他工单结算唤醒 Chat** | `pending` 绝不视为 `active` 授权，Chat 不得在系统回调回合自行把 `pending` 切 `active` 或为其建单 |
+| **8. 跨工作区 / 跨主机多步推进（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机写报告）** | 同一个 `Plan` 下每张动态建出的工单各自指定目标 `(hostId, cwd)` 与 `followsHint`，允许跨机 `follows` 传递上游交付摘要，全程无静态跨机 DAG 脆弱依赖 |

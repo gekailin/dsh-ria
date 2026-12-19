@@ -109,7 +109,7 @@
   - **`WorkspaceProfileSyncer` 的四个执行入口（严守 Resolve 阶段零写库）**：
     1. 订阅通用 `onTicketSettled` 的事后监听器（正常主路径：`T_onb` 结算事务提交后即刻同步落盘并推送简报）；
     2. Runtime 增量摸底入口 `ensureWorkspaceRecon(locator)`（先补齐再算增量，绝不会因结论未写而误判重跑，也不会误对 `user_paused` 单调 `steer`）；
-    3. 异步唤醒执行期 Phase B 读该 Workspace 画像前（Runtime 侧确保刚 `done` 画像立刻可见；**同步 Resolve / `Supervisor.judge` 严格只读不调写库，极窄窗下仅内存只读 `T_onb.resolution` 视图**）；
+    3. Runtime 执行期读该 Workspace 画像前（Runtime 侧确保刚 `done` 画像立刻可见；**Resolve / `Supervisor.judge` 严格只读不调写库，极窄窗下仅内存只读 `T_onb.resolution` 视图**）；
     4. 启动对账 `reconcileOnBoot`（即使上次进程恰好在 `T_onb -> done` 后、写 Workspace 前崩溃，重启后直接从 `T_onb.resolution` 补写落盘，无需重跑摸底）。
 
 ### 4.2 Workspace 级 `profileStatus` 与极简两态 Lazy 增量摸底
@@ -150,9 +150,9 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 
 - **未完成前**：陌生会话 `tags = []`、`roleNote = ''`、`profiledAt = null`，保留原会话 `title`；已有画像或 `pinnedTags` 原样保留。
 - **期间收到业务任务（完全复用常规 Phase B 逻辑，不做特殊排队）**：
-  - 异步唤醒执行期先调一次 `syncWorkspaceProfile(locator)`（同步 Resolve 阶段严格只读不写库），然后**简单按当前已知状态走正常 Phase B 决策**：
+  - Runtime 执行期先调一次 `syncWorkspaceProfile(locator)`（Resolve 阶段严格只读不写库），然后**简单按当前已知状态走正常 Phase B 决策**：
     - 依据充分（明确指定执行者 / 命中分工规则 / 0 或 1 个候选 / 会话标题强匹配）→ 立即正常派发；
-    - 依据不足、分不清该派给谁（比如工作区还在摸底，多个泛名会话的 `tags` 尚为空）→ **直接按正常流程返回 ask**（向用户说明“当前工作区仍在摸底中，暂不确定派给谁——你可以先直接指定候选会话/新建会话，也可以稍等摸底完成后再发”），不做特殊的 `dependsOn(T_onb)` 自动挂单逻辑。
+    - 依据不足、分不清该派给谁（比如工作区还在摸底，多个泛名会话的 `tags` 尚为空）→ **直接按正常流程返回 ask**（向用户说明“当前工作区仍在摸底中，暂不确定派给谁——你可以先直接指定候选会话/新建会话，也可以稍等摸底完成后再发”），不做特殊挂单等待摸底逻辑。
 
 ### 4.5 `observe`（关注）与 `takeover`（接管）对齐 + 简报示例
 

@@ -10,7 +10,7 @@
 |---|---|---|---|
 | [01](01-takeover-workspaces.md) | 接管工作区 + Inspector 只读摸底 | 「接管“ticket-system”、“memory-manager”工作区」 | 已定稿 |
 | [02](02-dispatch-single-task.md) | 派发单任务（新建/临时/已有工作区 + 选执行者） | 「做一个日志脱敏工具」/「让阿程做一下工单导出功能」 | 已定稿 |
-| [03](03-serial-deps-and-follow.md) | 串行依赖 + 执行期 Follow + 仅末端待阅 | 「先做接口鉴权重构，测试通过后接着做限流中间件，最后让阿测跑一遍回归测试」 | 已定稿 |
+| [03](03-serial-deps-and-follow.md) | 动态计划推进（`Plan`）+ 执行期 `follows` + 仅末端待阅 | 「3 个模块先阿程开发→阿测 review→返工→下一模块」/「记个 todo」 | 已定稿 |
 | [04](04-follow-after-blocked-or-failed.md) | 阻塞/失败老单后的 Follow 新指令 | 卡住或失败后发新命令（执行期收口老单 + 上下文承接） | 已定稿 |
 | [05](05-raw-forward.md) | 原文直接转发（Gate 防绕过校验） | 「把这句话直接转给阿程：先别动数据库…」 | 已定稿 |
 | [06](06-observe-and-unfollow.md) | 仅关注 / 取关工作区与会话 | 「关注“阿测”会话」/「取关 sandbox-test 工作区」 | 已定稿 |

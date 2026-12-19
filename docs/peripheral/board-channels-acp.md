@@ -16,13 +16,13 @@
 ### 1.2 Topic Thread 线程视图与仅末端待阅
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
-  - **虚线预览**：尚未开跑的 `open` 单（`followAppliedAt === null`）以虚线挂在预期上游下方，并附 `dependsOn` 等待状态胶囊；
+  - **虚线预览**：排队中尚未开跑的 `open` 单（`followAppliedAt === null` 且带 `follows`）以虚线挂在预期上游下方，并附执行者排队位置胶囊（无未来期货单杂乱堆积）；
   - **`running` 阶段细化展示**：通过 `claimedAt === null` 展示「已入队待领」、`claimedAt != null && backgroundJobIds.length === 0 && !verdictPending` 展示「执行中」、`backgroundJobIds.length > 0` 展示「等待后台任务」、`verdictPending === true` 展示「结算中」，无需额外状态枚举；
   - **工单详情弹板原文呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并与 Chat 转告保持单一事实源一致；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
-  - **独立低耦合「待办清单」面板（阶段 3 规划）**：只读展示 `todos` 表，不混入工单泳道与活跃/阻塞统计，支持一键「送入 Chat 开工」（附 `[来自待办: todo_xxx]` 锚点走 Chat 标准建单流程）。
+  - **统一「计划与待办（Plans）」面板**：直接投影 `plans` 表，按 `active`（推进中，展示进度 `notes` 与关联工单胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现；支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
 - **「说」与工单控制交互统一走 Chat 标准流程**：
@@ -77,7 +77,7 @@
   - 远端机器上的 DSH 安装 `dsh-ria` 并切为 `role: 'relay'` 后，**仅运行本机极薄 `DshSessionDriver` + `RelayAgent` 传输代理**，**严禁启动 Chat 会话、Supervisor、`state.sqlite` 业务库或反思 `scheduler`**；全网仍严格只有一个阿汐（Master），避免多头调度与记忆分裂。
 - **反向长连接 + 节点注册**：
   - 推荐由远端 `RelayAgent` 主动通过 WSS（反向 WebSocket）长连接 Master（天然穿透 NAT/内网防火墙）并完成预共享 Token 与 `nodeId` 身份校验；
-  - Master 为每个在线节点向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<nodeId>', hostId='remote:<nodeId>')`（完整保留 `midTurnSteer / rawForward / backgroundJobs / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<nodeId>', cwd)` 隔离并原生支持跨机器工单 DAG（`dependsOn / follows`）。
+  - Master 为每个在线节点向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<nodeId>', hostId='remote:<nodeId>')`（完整保留 `midTurnSteer / rawForward / backgroundJobs / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<nodeId>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
 - **四项协议层关键契约（已在阶段 1 抽象层对齐）**：
   1. **全能力 RPC 与增量事件流**：直接透传 `ExecutorDriver` 全部 JSON 异步方法（含 `listModels / updateSession / compact / probeWorkspaceHead`）与基于远端持久化单调 `seq` 的实时事件流；
   2. **审批/问答 4 帧双向竞速 + 断网 Fail-open**：

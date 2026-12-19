@@ -1374,7 +1374,7 @@ export class RiaService {
   }
 
 
-  async modelForTarget(sessionId, signal = undefined) {
+  async modelForTarget(sessionId, signal = new AbortController().signal) {
     try {
       const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
       const current = resolved && resolved.agent && resolved.agent.model && typeof resolved.agent.model.current === 'function'

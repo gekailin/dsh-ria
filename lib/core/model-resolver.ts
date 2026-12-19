@@ -129,22 +129,16 @@ class Mixin {
   async executorConfigView(item) {
     const executorType = item && item.executorType === 'reflection' ? 'reflection' : 'work'
     let currentTitle = ''
-    let model = null
     try {
-      const projection = await this.ctx.sessionController.projections({ sessionId: item.sessionId })
+      // The host projections() API requires an AbortSignal; omitting it throws
+      // inside signal.throwIfAborted() and was silently turned into a null model.
+      const projection = await this.ctx.sessionController.projections({ sessionId: item.sessionId }, new AbortController().signal)
       const values = projection && projection.values ? projection.values : {}
       if (values.title) currentTitle = values.title
-      const selected = values.modelSelection && values.modelSelection.next ? values.modelSelection.next : null
-      if (selected && selected.provider && selected.model) {
-        model = {
-          provider: selected.provider,
-          model: selected.model,
-          ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}),
-        }
-      }
     } catch (error) {
       this.log('warn', 'could not read config for executor ' + String(item && item.sessionId) + ': ' + String(error && error.message ? error.message : error))
     }
+    const model = await this.sessionCurrentModel(item.sessionId)
     // The live Session title is authoritative. Persist it lazily so the next
     // state read is aligned even before the next startup sync.
     if (currentTitle) this.syncExecutorLabel(item.sessionId, currentTitle)
@@ -186,17 +180,38 @@ class Mixin {
     }
   }
 
-  async executorModelOf(sessionId) {
+  /**
+   * The model a session actually uses next. The projection view's
+   * modelSelection.next is the same pending ?? lastUsed state AgentModel.current()
+   * reads; only when nothing is recorded yet does current() fall back to the
+   * agent's constructor options. Read the projection first so listing executors
+   * never resumes cold sessions. DSH's projections() API requires an
+   * AbortSignal; omitting it throws inside signal.throwIfAborted(), which
+   * previously turned every read into null.
+   */
+  async sessionCurrentModel(sessionId) {
+    const normalize = selected => selected && selected.provider && selected.model
+      ? { provider: selected.provider, model: selected.model, ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}) }
+      : null
     try {
-      const projection = await this.ctx.sessionController.projections({ sessionId })
+      const projection = await this.ctx.sessionController.projections({ sessionId }, new AbortController().signal)
       const values = projection && projection.values ? projection.values : {}
-      const selected = values.modelSelection && values.modelSelection.next ? values.modelSelection.next : null
-      return selected && selected.provider && selected.model
-        ? { provider: selected.provider, model: selected.model, ...(selected.reasoningEffort ? { reasoningEffort: selected.reasoningEffort } : {}) }
-        : null
+      const selection = values.modelSelection || null
+      const current = normalize(selection && (selection.next ?? selection.lastUsed))
+      if (current) return current
+    } catch { /* fall through to the live agent */ }
+    try {
+      const resolved = await this.ctx.sessionController.resolveAgent(sessionId)
+      const agent = resolved && resolved.agent ? resolved.agent : resolved
+      const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      return normalize(current)
     } catch {
       return null
     }
+  }
+
+  async executorModelOf(sessionId) {
+    return await this.sessionCurrentModel(sessionId)
   }
 
   async resolveExecutorModel(options: Record<string, any> = {}) {
@@ -289,16 +304,16 @@ class Mixin {
     } catch {
       values = {}
     }
-    const selection = values.modelSelection && values.modelSelection.next ? values.modelSelection.next : (values.modelSelection || null)
+    const current = await this.sessionCurrentModel(session.sessionId)
     const sandboxPolicy = this.ctx.sandboxPolicy
     const approval = this.ctx.approval
     return {
       sessionId: String(session.sessionId),
       title: text(session.title),
       cwd: text(session.cwd) || null,
-      model: selection && text(selection.model) ? text(selection.model) : null,
-      provider: selection && text(selection.provider) ? text(selection.provider) : null,
-      reasoningEffort: selection && text(selection.reasoningEffort) ? text(selection.reasoningEffort) : null,
+      model: current && text(current.model) ? text(current.model) : null,
+      provider: current && text(current.provider) ? text(current.provider) : null,
+      reasoningEffort: current && text(current.reasoningEffort) ? text(current.reasoningEffort) : null,
       sandboxMode: values.sandboxMode ?? (sandboxPolicy && sandboxPolicy.defaultMode) ?? null,
       approvalPolicy: (values.approvalState && values.approvalState.policy) ?? (approval && approval.config && approval.config.policy) ?? null,
     }

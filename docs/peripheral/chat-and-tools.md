@@ -32,7 +32,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 | **`ria_chat_forward`** | 严守逐字忠实的原文直接转发 | 两级严格防绕过 Gate | `({ target, content, attachments?, chatContext? })` |
 | **`ria_chat_respond`** | 合并远程工具审批 + 提问/续答作答 | 硬规则拦截非人回合 + LLM Gate | `({ responses: [{ targetHint?, kind?, decision?: 'allow_once' \| 'reject', answers?, note? }], chatContext? })` |
 | **`ria_chat_memory`** | 纯自然语言长期记忆直写 + 反思草稿审查 | 预检模型 + LLM Gate | `({ ops: [{ action: 'upsert' \| 'approve_draft' \| 'retire', ... }], chatContext? })` |
-| **`ria_chat_debug`** | 合并运维调试与应急授权（原 `debug + grant`） | 持久化设置开关（`settings.debugToolsEnabled`，重启不重置）+ 用户显式要求 + `audit.jsonl` | 支持任意会话的**改标题 / 调模型与思考强度 / 调权限 / 归档 / 触发上下文压缩**；**不设 TTL 自动回滚**；触发压缩严格复用 DSH 原生 `/compact` 的当前会话模型解析路径 |
+| **`ria_chat_debug`** | 合并运维调试与应急授权（原 `debug + grant`） | 持久化设置开关（`settings.debugToolsEnabled`，重启不重置）+ 用户显式要求 + `audit.jsonl` | 经 `ExecutorDriver`（`updateSession / archive / compact`）按 `driverId` 路由，支持本机及未来远程 DSH 会话的**改标题 / 调模型与思考强度 / 调权限 / 归档 / 触发上下文压缩**；**不设 TTL 自动回滚**；触发压缩严格复用目标宿主原生 `/compact` 的当前会话模型解析路径 |
 
 > **`ria_chat_stop` vs `ria_chat_tickets.actions[cancel]` 清晰分工**：
 > - 任何独立的暂停、取消、范围急停或中止无工单会话 → 一律走 **`ria_chat_stop`**（结构单一极简、模型零填错、`pause` 毫秒刹车）；
@@ -46,7 +46,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 1. **统一宿主运行时只读工具 `ria_host_query`**（合并 `transcript` 与 `models`，不过 Gate）：
    - `ria_host_query({ kind: 'transcript', target, maxChars? })`：透传 `ExecutorDriver.readTranscript`，供用户查看某执行者完整报错或近几轮原文；
-   - `ria_host_query({ kind: 'models' })`：查询宿主当前已授权的可用模型目录。
+   - `ria_host_query({ kind: 'models', driverId? })`：经 `ExecutorDriver.listModels()` 查询指定驱动主机（默认本机 `'dsh'`，也可按需汇总已注册驱动）当前已授权的可用模型目录，不绕过驱动层直连本机 `ctx`。
 2. **阶段 3 外围能力严格克制**（详见 [看板 / 通道 / ACP 扩展](board-channels-acp.md)）：
    - 仅保留微信 / QQ 本地图片与文件外发（强制 `.env / *.pem / *.key / .ssh/**` 敏感黑名单）+ 通道推送暂停开关 + 定期反思手动触发/调频入口；
    - **低耦合 Todo 子系统（`lib/todo/`，阶段 3 规划）**：独立外围工具 **`ria_chat_todo({ action: 'add' | 'update' | 'done' | 'cancel', ... })`**（受轻量 Gate 保护防系统回合误写入），直写 `state.sqlite` 独立 `todos` 表；**与 Ticket 调度器及 `reconcileOnBoot` 完全物理隔离**，从机制上 100% 杜绝「记个 todo」被擅自派发；用户要求开工某条待办时走正常 `ria_chat_tickets(create)` 并在派单成功后单向回标 `status='promoted', ticketId`；

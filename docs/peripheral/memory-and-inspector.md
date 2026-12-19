@@ -45,13 +45,13 @@
    - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口，也消除「全停暂停后再次触发摸底误调 `steer` 报错」的边缘裂缝。
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
    - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
-   - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（`hostId === 'local'` 走 Git `HEAD === onboardedHead` 或非 Git 时间窗；`hostId !== 'local'` 不调本地 `git`，统一走时间窗）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
+   - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（`hostId === 'local'` 走本机 Git `HEAD === onboardedHead` 或非 Git 时间窗；`hostId !== 'local'` 严禁调本机 `git`，优先调用驱动可选 `probeWorkspaceHead?(cwd)` 获取远端 HEAD，未实现则走时间窗）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
    - `unfollow` 整个工作区时同步 `cancel(activeProfileTicketId)` 并归档 Inspector 会话；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前归档，零特判）。
-4. **ACP 工作区摸底按 `hostId` 与只读能力分档（阶段 4 落地）**：
-   - **本机 ACP（`hostId === 'local'`）**：与本机 DSH 共享同一磁盘，直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与本机 DSH / ACP 会话画像；
-   - **远程 / 隔离 ACP（`hostId !== 'local'`）**：**严禁启动带本机 FS 工具的 DSH Inspector**（防误读本机同名路径）；
-     - 若目标远程 ACP 支持强约束只读模式（如实测 OpenCode `configOptions.mode='plan'`），在该远程 `driverId` 上开一次性只读临时会话摸底，结单后 `session/close + session/delete` 清理，不留脏历史；
-     - 若目标远程 ACP 无强只读模式（仅执行模式无法仅靠审批拦截保证硬只读），安全降级为无本机 FS 工具的轻量会话回查画像（仅读远程会话历史与元信息），不静默在后台拉起带写权限的远程会话。
+4. **多主机 / 远程工作区摸底按 `hostId` 与 `capabilities.supportsReadOnlyInspector` 分档**：
+   - **本机工作区（`hostId === 'local'`，含本机 DSH 与本机 stdio ACP）**：共享本机磁盘，直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与本机 DSH / ACP 会话画像；
+   - **远程工作区（`hostId !== 'local'`，含远程 DSH Relay 与远程/隔离 ACP）**：**严禁启动带本机 FS 工具的本机 DSH Inspector**（防误读本机同名路径），按目标驱动能力分档：
+     - **支持强只读 Inspector（`capabilities.supportsReadOnlyInspector === true`）**：包括远程 DSH Relay（`driverId = 'dsh:<nodeId>'`，原生支持 `create({ cwd, inspector: true })` 在远端开仅挂只读工具的专用 Inspector 会话）与支持强只读模式的远程 ACP（如 `mode='plan'`）——直接在目标远程 `driverId` 上开一次性只读临时会话摸底远端真实仓库，结单后 `archive({ permanent: true })`（DSH 归档 / ACP `session/close + session/delete`）清理，不留脏历史；
+     - **无强只读模式（`supportsReadOnlyInspector !== true`）**：如仅执行模式的远程 ACP，安全降级为无本机 FS 工具的轻量会话回查画像（仅读远程会话历史与元信息），绝不静默在后台拉起带写权限的远程会话。
 
 ---
 

@@ -134,6 +134,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ## 5. 审批与带超时提问机制（统一归属 `Supervisor.runtime`，零定时器 + 多端竞速）
 
 - **架构归属**：`LiveDecisionSlot`、风险评估协调与三端（原生 UI / Chat·微信 / 看板）同步 CAS 竞速**统一归属 `lib/supervisor/runtime/`**；`lib/executor/` 仅通过 `setInteractionBridge`（`bridge.isManaged` 绑定 Supervisor 的 `isBridgeActive(E)`：`mode !== 'unfollowed' || hasActiveDispatchedTickets(E)`）上抛原始请求与 `fallbackToNativeUi` 句柄，完全无业务耦合。
+- **远程驱动本地缓存镜像与断网 Fail-open**：当 `isBridgeActive(E)` 集合变更或远程驱动重连就绪（`onDriverReady`）时，Supervisor 通过可选的 `driver.syncManagedExecutors(ids)` 将当前受管列表镜像下发给远端驱动本地缓存；远端在网络断开时自动 Fail-open 透传 `next()` 给远端原生 UI，绝不锁死远端用户交互。
 - **三类底层互动统一桥接**：① `approval/request`（ACP `session/request_permission`）；② `user-questions/request` 结构化审批/计划审阅；③ 阻塞或带超时（`wait.timed = true`）提问。所有倒计时与超时由宿主原生提供，Ria 内严禁任何定时器。
 - **无闪烁评估 + 4 条极薄前置硬护栏**：
   - 拦截先建 `LiveDecisionSlot(state='assessing')`，**评估期绝不调 `fallbackToNativeUi()`**（防原生弹窗闪现又消失）；

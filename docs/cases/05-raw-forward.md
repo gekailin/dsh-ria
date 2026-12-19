@@ -97,8 +97,9 @@ ria_chat_forward({
                  - 属于实质可交付任务或命中已有 blocked(waitingOn='user') 老单 → 建 origin='observed' 新单或原地恢复老单进入
                    running(claimedAt=now)，回合结算把执行者完整回复原文记入 Ticket.latestReply + resolution，
                    走完全统一的标准工单通知，由 Chat 如实转告用户（与普通派单零区别）；
-                 - 未被任何工单收录（observedSlot 判 ignore 且事后归因 unrelated）→ 按已纳管执行者统一规则，
-                   turn_end 直接经 session_reply 将该轮回复交给 Chat 如实转告用户！
+                 - 未被任何工单收录（observedSlot 判 ignore 且事后归因 unrelated）→ 因本条消息由 Chat 自己转发
+                   （isRiaForward=true, isHumanDirect=false），Chat 已天然知情，**不回推 `session_user_message` 回声**；
+                   执行者 turn_end 回复仍按已纳管执行者统一规则，直接经 `session_reply` 交给 Chat 如实转告用户！
 ```
 
 ---
@@ -143,7 +144,8 @@ ria_chat_forward({
 
 ### 4.4 转发后的回复回传（`forward` 零状态，复用已纳管执行者统一规则）
 
-- **`forward` 本身完全无状态**（不维护独立转发状态表）：转发目标必已处于 `dispatch / observe`（未纳管者已自动轻量登记 `observe`），后续回复 100% 遵循全系统统一不变量——**执行者的回复要么通过 Ticket 通知到 Chat，要么直接通知到 Chat**：
+- **`forward` 本身完全无状态**（不维护独立转发状态表）：转发目标必已处于 `dispatch / observe`（未纳管者已自动轻量登记 `observe`），与全系统动向完备不变量精确对齐：
+  - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`isRiaForward = true, isHumanDirect = false`），Chat 已天然知道发了什么，因此即便未建单也**绝不回推 `session_user_message`**（该事件仅用于用户绕过 Chat 在原生会话直接发消息但未建单的场景）；
   - **出口 A（被工单收录）**：若被 `observedSlot` 建为 `origin='observed'` 新单、原地续接 `blocked` 老单或事后归因命中老单，执行者完整回复原文与结论统一记入 **`Ticket.latestReply` + `resolution`**，走统一标准工单通知由 Chat 如实转告用户（不分 `forward` 还是普通派单）；
   - **出口 B（未被任何工单收录）**：对所有 `mode = 'dispatch' | 'observe'` 的已纳管执行者，凡 `turn_end` 未被任何工单收录且有非空回复或错误，统一经 **`session_reply`**（内联 `finalText`，超长提示经 `ria_host_query(transcript)` 补读）由 Chat 如实转告用户。
 - **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，取消旧版 `coManagement` 中的合并窗口定时器。

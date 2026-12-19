@@ -56,8 +56,14 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 ## 4. 通知呈现与防失忆约定
 
-> **统一不变量**：已纳管执行者（`mode = 'dispatch' | 'observe'`）的每一次回复，**要么通过 Ticket 通知到 Chat，要么直接经 `session_reply` 通知到 Chat**（二者互斥且完备；`forward` 本身零状态）。
+> **统一动向完备不变量（让 Chat 掌握已纳管执行者的全部动向）**：
+> - **用户发给执行者的消息（输入侧，三路互斥且完备）**：对已纳管执行者（`mode = 'dispatch' | 'observe'`，`isEnrolled = true`），每一条用户侧消息要么由 **Chat 自己通过派单/`steer`/`ria_chat_forward` 发出**（Chat 已天然知情，不回声通知），要么由用户原生直发经 `observedSlot` 建单/续跑后**通过 Ticket 通知到 Chat**，要么（凡用户原生直发且**未建单 / 未续跑老单**）直接经 **`session_user_message`** 通知到 Chat；
+> - **执行者的回复（输出侧，二路互斥且完备）**：已纳管执行者的每一次 `turn_end` 回复，**要么通过 Ticket 通知到 Chat，要么直接经 `session_reply` 通知到 Chat**（`forward` 本身零状态）。
 
+- **用户直接给执行者发消息但未建单（`session_user_message`，仅知情同步、不改回复侧）**：
+  - 仅针对已纳管执行者（`isEnrolled = true`）收到的真实人类原生直发消息（**`isHumanDirect === true`**；Chat 自己经 `ria_chat_tickets` / `ria_chat_forward` 发出的消息与 DSH 内部唤醒消息**绝不触发**，避免回声）；
+  - 凡该直发消息**未建 `origin='observed'` 新单且未续跑 `blocked(waitingOn='user')` 老单**——包括：① 命中极短确认词预过滤跳过；② `observedSlot` 分类判 `ignore`（含分类异常降级或 `resume_existing` 双锁版本漂移降级）；③ 目标执行者此刻正运行 `running` 工单、用户在原生窗口直接插话——Supervisor 立即向 Chat 推送极简 **`session_user_message`**（`{ executorId, executorTitle, text, runningTicketId? }`；超长文本截断附指针，可经 `ria_host_query(kind='transcript')` 读原文）；
+  - `session_user_message` 属系统知情事件（`RecentUserBuffer.isHumanTurn = false`，受分层 Gate 硬规则保护，防 Chat 误调 `forward` 或擅自建/改单）；已取关会话（`mode = 'unfollowed'`）不再推送，`reconcileOnBoot` 启动对账亦不补发历史未建单闲聊。
 - **有工单（统一涵盖普通工单与 `origin='observed'` 工单，含 `forward` 自动建单与续接 `blocked` 老单，绝不区分来源）**：
   - 每次 `turn_end` 结算落库时，执行者最终回复原文（`latestReply`）与结构化结论（`resolution`）统一记入 Ticket；
   - Supervisor 向 Chat 发送结构化标准工单通知（含完整 `ticketId`、状态、`resolution.summary`；中短原文直接内联 `latestReply`，超长原文附长度指针由 Chat 通过 `ria_chat_query({ queries: [{ view: 'tickets', filter: { ticketId }, includeReply: true }] })` 读取完整内容，**绝不跨去读会话日志替代工单结论**）；

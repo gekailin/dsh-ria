@@ -22,7 +22,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - **`ria_chat_tickets`**：先完成声明式 Hint 解析、联合 DAG 检环、`workspace` 判定、下游 `executorHint` 静态合法性校验、以及首层同步即时单的 `resolveExecutor` 纯函数预判；
     - **跨工作区 / 跨主机 DAG 合法性**：允许 `dependsOn / follows` 跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU ACP 跑实验 → 本机汇总），静态预检不误拦跨仓/跨机依赖；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（模糊目标或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
-  - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
+  - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
   - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope` 全量 `active` 条目防重与冲突检测；
   - **`ria_chat_respond`**：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批；
   - **看板交互不做免 LLM Gate 快通道**：看板上的「说」与工单交互消息仅附带所在 Topic / Ticket 位置提示走 Chat 标准流程（防止用户点错入口误绑；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 Supervisor 的 `LiveDecisionSlot` 竞速槽）。

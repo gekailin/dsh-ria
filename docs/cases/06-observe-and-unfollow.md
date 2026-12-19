@@ -35,7 +35,7 @@
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍保持 `observe`） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
-| **用户在原生会话直发任务** | ✅ `observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单，完整回复记入 Ticket 统一汇报；未被工单收录的回复统一经 `session_reply` 转告 Chat | ✅ **完全一致**（被工单收录走 Ticket 通知，未被工单收录的回复统一经 `session_reply` 转告 Chat） | ❌ 零监听、零建单 |
+| **用户在原生会话直发任务 / 消息** | ✅ `observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单（走 Ticket 通知）；**未建单的用户原生直发**（短确认词、`ignore` 或 `running` 单期插话，`isHumanDirect=true`，不含 `forward`）即时经 **`session_user_message`** 通知 Chat；执行者回复仍按原样走 Ticket 或 `session_reply` | ✅ **完全一致**（建单走 Ticket 通知，未建单用户直发即时走 `session_user_message`，执行者回复走 Ticket 或 `session_reply`） | ❌ 零监听、零建单、零通知 |
 | **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经全局 `settings.observeAutoApproveDefault` 约定）方启用轻量 LLM 低风险代批** | ❌ **无在途 `origin='ria'` 工单时 `isBridgeActive`（即 `bridge.isManaged`）返回 `false`，waterfall 瞬间透传 `next()`，零干预（有在途已派单时仍保持桥接直至完结）** |
 | **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 

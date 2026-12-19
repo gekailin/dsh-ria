@@ -177,13 +177,17 @@ interface ObservedSlot {
   epoch: number                      // 递增代际号；unfollow/急停递增并 abort，防晚归分类建幽灵单
   msgId: string                      // 锚定本回合首条非 Ria user_message
   startSeq: number
+  text: string                       // 首条消息正文（若最终判 ignore 且 isHumanDirect=true，用于推送 session_user_message）
+  isHumanDirect: boolean             // 区分用户原生直发 vs ria_chat_forward（仅 true 在未建单时推送 session_user_message）
   abort: AbortController             // 取消进行中的分类 LLM
-  extraMessages: Array<{ msgId?: string; seq: number; text: string }> // 同回合用户连发补充消息
+  extraMessages: Array<{ msgId?: string; seq: number; text: string; isHumanDirect: boolean }> // 同回合连发补充消息
   currentTurnEndedSnapshot: TurnEndSnapshot | null // 当前正在分类的这一回合若已 turn_end，直接缓存快照
   deferredTurns: Array<{             // 分类未返期间后续早到（且可能也已结束）的多轮完整队列（按回合保序）
     msgId?: string
     startSeq: number
-    extraMessages: Array<{ msgId?: string; seq: number; text: string }>
+    text: string
+    isHumanDirect: boolean
+    extraMessages: Array<{ msgId?: string; seq: number; text: string; isHumanDirect: boolean }>
     endedSnapshot: TurnEndSnapshot | null
   }>
 }
@@ -192,9 +196,12 @@ interface ObservedSlot {
 ### 5.2 六条确定性防竞态机制
 
 1. **极薄规则预过滤 + 当前回合 `currentTurnEndedSnapshot` 缓存（消除日志切片与重复 LLM 竞态）**：
-   - **严格消息源门控**：仅响应 **`isEnrolled(E)`**（`E.mode !== 'unfollowed'`）、(`isHumanDirect === true` 或 `isRiaForward === true`) 且 `E` 当前无 `running` 单的 `user_message(msgId, seq)`（防止已取关但正收尾老单的会话期间误建新 `observed` 单）；DSH 内部唤醒消息（`tool-jobs / subagent-settled / schedule` 等，`isHumanDirect === false`）直接忽略，100% 免疫误建单；
-   - **兼顾 `blocked(waitingOn='user')` 原地续跑与完整字段产出**：向轻量分类 LLM 一并传入 `E` 当前全部 `blocked(waitingOn='user')` 工单清单（含 `ticketId, version, blockerCode, blockerMessage`），输出 **`resume_existing(ticketId) | new_task(goal, topicTitle, accessMode, acceptance?) | ignore`**（`new_task` 确定性字段补齐：`workspaceHostId=E.hostId, workspaceCwd=E.cwd, executorId=preferredExecutorId=E.executorId, autoArchive='none', dependsOn=[], follows=[], followAppliedAt=null`；`accessMode` 不确定时 Fail-closed 取 `'read'` 以保审批硬护栏）；**仅当 `E` 上不存在 `blocked(waitingOn='user')` 工单时**，才跳过极短确认词/纯标点（如「好」「ok」「谢谢」，留给 §5.3 事后归因与统一回复转告）；只要 `E` 上挂着等用户回复的 `blocked` 单，哪怕用户只回「A」「go」「继续」也立即进入实时分类；
-   - 若分类返回前本回合已到 `turn_end`：`onExecutorEvent` 在 `executorLock(E)` 内见 `observedSlot != null`，直接把冻结快照存入 `currentTurnEndedSnapshot`（或尚未结束的 `deferredTurns.at(-1).endedSnapshot`）暂不触发事后归因，待分类返回后一次性收口（若判 `new_task / resume_existing` 则建/恢复单并直接把现成 `currentTurnEndedSnapshot` 交给 `TurnVerdict`；若判 `ignore` 则先尝试 §5.3 事后归因，仍未被任何工单收录时，按统一规则由 `session_reply` 将该轮执行者回复转告 Chat）。
+   - **严格消息源门控与 `running` 期插话知情通知**：仅响应 **`isEnrolled(E)`**（`E.mode !== 'unfollowed'`）的会话（防止已取关但正收尾老单的会话期间误建新 `observed` 单或继续旁听）；DSH 内部唤醒消息（`tool-jobs / subagent-settled / schedule` 等，`isHumanDirect === false && !isRiaForward`）直接忽略，100% 免疫误建单；
+     - 若 `E` 当前**已有 `running` 单**且收到 **`isHumanDirect === true`** 的原生直发插话（排除 Chat 自己的 `isRiaDispatch / isRiaForward`）：不干扰在跑工单、不建新单，**立即向 Chat 推送 `session_user_message({ executorId, executorTitle, text, runningTicketId: T.ticketId })`** 保持动向同步；
+     - 仅当 `E` 当前无 `running` 单且满足 `isHumanDirect === true || isRiaForward === true` 时进入 `observedSlot` 流程；
+   - **兼顾 `blocked(waitingOn='user')` 原地续跑、完整字段产出与未建单即时通知**：向轻量分类 LLM 一并传入 `E` 当前全部 `blocked(waitingOn='user')` 工单清单（含 `ticketId, version, blockerCode, blockerMessage`），输出 **`resume_existing(ticketId) | new_task(goal, topicTitle, accessMode, acceptance?) | ignore`**（`new_task` 确定性字段补齐：`workspaceHostId=E.hostId, workspaceCwd=E.cwd, executorId=preferredExecutorId=E.executorId, autoArchive='none', dependsOn=[], follows=[], followAppliedAt=null`；`accessMode` 不确定时 Fail-closed 取 `'read'` 以保审批硬护栏）；**仅当 `E` 上不存在 `blocked(waitingOn='user')` 工单时**，才跳过极短确认词/纯标点（如「好」「ok」「谢谢」，若 `isHumanDirect === true` 则**立即向 Chat 推送 `session_user_message`**，并留待 §5.3 事后归因与原样 `session_reply`）；只要 `E` 上挂着等用户回复的 `blocked` 单，哪怕用户只回「A」「go」「继续」也立即进入实时分类；
+   - **未建单收口统一推送 `session_user_message`（不改 `session_reply`）**：分类判 `ignore`（含异常降级或下述 `resume_existing` 双锁版本漂移降级）且 `isEnrolled(E)` 时，凡本回合中 **`isHumanDirect === true`** 的消息（首条 + `extraMessages` 中 `isHumanDirect === true` 者，精确排除 Chat 自己转发的 `isRiaForward` 消息），立即推送 **`session_user_message`** 通知 Chat；若判 `new_task / resume_existing` 成功落地则走 Ticket 通知（不发 `session_user_message`，互斥不重复）；
+   - 若分类返回前本回合已到 `turn_end`：`onExecutorEvent` 在 `executorLock(E)` 内见 `observedSlot != null`，直接把冻结快照存入 `currentTurnEndedSnapshot`（或尚未结束的 `deferredTurns.at(-1).endedSnapshot`）暂不触发事后归因，待分类返回后一次性收口（若判 `new_task / resume_existing` 则建/恢复单并直接把现成 `currentTurnEndedSnapshot` 交给 `TurnVerdict`；若判 `ignore` 则先推送上述未建单 `session_user_message`（如有 `isHumanDirect` 消息）并尝试 §5.3 事后归因，仍未被任何工单收录时，按原样规则由 `session_reply` 将该轮执行者回复转告 Chat）。
 2. **分类期间占槽保护（防 Ria 并发新单冲入）**：
    - `hasActiveOccupancy(E)` 定义为 **「DB 存在 `E` 的 `running` 单 或 内存存在 `observedSlot(E)`」**；
    - 分类未决期间，新派往 `E` 的 Ria 工单稳态留在 `open(executorId=E)` FIFO 排队；分类判 `new_task / resume_existing` 时工单切入 `running` 无缝接管槽位；分类判 `ignore` 时释放 `observedSlot` 并**立刻调 `wakeExecutorQueue(E)`** 放行排队单（若 `deferredTurns` 非空则先按序消费下一回合）。
@@ -202,12 +209,12 @@ interface ObservedSlot {
    - `observedSlot` 存活且 `currentTurnEndedSnapshot === null` 时，同回合再到达的非 Ria `user_message` 追加至 `extraMessages[]`，**绝不覆盖原槽、绝不重开第 2 个并发分类 LLM**（单工单在途不变量下同回合最多归入 1 张单；若同回合多条消息各自指向不同 `blocked` 单产生歧义则退给 §5.3 轻提示用户）；
    - 若 `currentTurnEndedSnapshot != null`（上轮已结束但分类未返）时又到达后续新回合的 `user_message` 与 `turn_end`，按回合逐一存入 `deferredTurns[]`，绝不因多个快回合连发覆盖丢失快照；待当前槽位收口（`new_task / resume_existing` 结算或 `ignore`）后按 FIFO 出队消费，严格保序。
 4. **`slotEpoch` + `AbortController` + 目标工单版本与双锁复核（防幽灵单与并发抢占）**：
-   - `unfollow(E)`、急停 `E` 或会话 `closed` 时，在 `withExecutorLock(E)` 内递增 `epoch`、调 `slot.abort.abort()` 并清除槽位（若此时无 `origin='ria'` 已派/排队单且仅有旁听建出的 `origin='observed'` 单，直接将其标 `cancelled(session_unfollowed)`，绝不调 `driver.cancel` 杀用户原生 Turn）；
+   - `unfollow(E)`、急停 `E` 或会话 `closed` 时，在 `withExecutorLock(E)` 内递增 `epoch`、调 `slot.abort.abort()` 并清除槽位（若此时无 `origin='ria'` 已派/排队单且仅有旁听建出的 `origin='observed'` 单，直接将其标 `cancelled(session_unfollowed)`，绝不调 `driver.cancel` 杀用户原生 Turn；已取关会话 `!isEnrolled(E)` 不补发 `session_user_message`）；
    - 晚归分类结果落地时严格遵循防死锁锁序与前置复核：
      - 若判 `resume_existing(T)`：按铁律获取 **`withTicketLock(T) → withExecutorLock(E)`**，在双锁内同时复核 `slot.epoch === capturedEpoch && isEnrolled(E) && !hasRunningTicket(E)` **以及 `T.status === 'blocked' && T.waitingOn === 'user' && T.version === capturedVersion`**（防止分类期间 Chat 已经恢复、取消或暂停 `T`）；任一项漂移则安全降级按 `ignore` 收口；
      - 若判 `new_task`：在 `withExecutorLock(E)`（含同步写入事务）内复核 `slot.epoch === capturedEpoch && isEnrolled(E) && !hasRunningTicket(E)`，不符则直接丢弃。
 5. **严格 `try / finally` Fail-safe（绝不泄漏死槽）**：
-   - 分类 LLM 报错、超时或输出非法 JSON 时，确定性降级走 `ignore` 路径释放 `observedSlot`（如已有 `currentTurnEndedSnapshot` 则顺接事后归因/短回复摘要，消费 `deferredTurns` 或调 `wakeExecutorQueue(E)`），严禁槽位卡死导致 `E` 永久不可派发。
+   - 分类 LLM 报错、超时或输出非法 JSON 时，确定性降级走 `ignore` 路径释放 `observedSlot`（若仍 `isEnrolled(E)` 且含 `isHumanDirect` 消息则补发 `session_user_message`；如已有 `currentTurnEndedSnapshot` 则顺接事后归因/原样 `session_reply`，消费 `deferredTurns` 或调 `wakeExecutorQueue(E)`），严禁槽位卡死导致 `E` 永久不可派发。
 6. **审批/问答独立按 `executorId` 桥接（无惧分类未返窗口）**：
    - 审批与问答引擎（`LiveDecisionSlot`）按 `executorId` 独立运转（受 `isBridgeActive(E)` 门控）：分类未返回时 `ticket === null`，按该会话常规策略（`dispatch` 正常评估、`observe` 按 `observeAutoApprove` 门控）照常桥接；分类一旦建单/恢复入 `running`，自动将该会话当前全部活跃槽位挂接至 `running.pendingInteractions[]` 投影。
 
@@ -230,7 +237,7 @@ interface ObservedSlot {
 | **Chat 异步事件插入** | 取消未终态单（`cancel`） | `ria_chat_stop(mode='cancel')` 或 `ria_chat_tickets.actions[cancel]` | `open` 持 `ticketLock` 同步事务取消；`running` 持 `withTicketLock(T) → withExecutorLock(E)` 非阻塞调 `driver.cancel({ removeMessageIds, killJobIds: T.backgroundJobIds })` + **结清全部 `pendingInteractions[]` 弹窗**，同步置 `reviewedBy='user'` 并按 `autoArchive='on_terminal'` 归档（仅 `createdBy === 'ria'` 生效）；直接下游转 `blocked(dependency_cancelled)`；`open` 或 `claimedAt=null` 取消安全 `wakeExecutorQueue(E)`，`claimedAt != null` 取消将未冻结同 `E` 就绪排队单转 `blocked(executor_interrupted)`；迟到 `turn_end(aborted)` 幂等忽略 |
 | **Chat 异步事件插入** | 恢复 `failed / cancelled` 原单 | `ria_chat_tickets(actions: [reopen])` | 护栏：未被已生效 `follows` 指向 → 回 `open`，保留 `attempts[]`，默认优先复用 `attempts.at(-1).executorId` 原存活 Executor（因它 `blocked` 的直接下游自动退回 `open`） |
 | **Chat 异步事件插入** | 下达 Follow 新单 / 复合改计划 | `ria_chat_tickets({ create?, actions? })` | 建单期不改老单；新单先落 `pendingDispatch` 再 `driver.dispatch` 投递成功、同事务清 `pendingDispatch` 提交 `running(claimedAt=null, claimedSeq=null)` + 执行期原子 Follow：上游统一置已阅（`reviewedBy='auto_thread'`），老 `blocked` 单统一收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项 |
-| **用户直接介入目标会话** | 在原生会话直发新任务 | 非 Ria `user_message(msgId)` | §5 `observedSlot` 实时分类建 `origin='observed'` 工单直入 `running(claimedAt=now, claimedSeq=startSeq)` 并通知 Chat，6 条防竞态机制护航 |
+| **用户直接介入目标会话** | 在原生会话直发新任务 / 未建单消息 / 在跑插话 | 非 Ria `user_message(msgId)` | §5 `observedSlot` 实时分类：判 `new_task / resume_existing` 则建/续单直入 `running(claimedAt=now, claimedSeq=startSeq)` 并通过 Ticket 通知 Chat；凡用户原生直发（`isHumanDirect=true`，不含 `forward`）未建单（短词预过滤、`ignore`、降级或 `running` 单期原生插话），立即经 `session_user_message` 通知 Chat（回复侧保持 Ticket / `session_reply` 原样不变） |
 | **用户直接介入目标会话** | 原生 Web UI 抢先点审批/问答 | `LiveDecisionSlot` 同步 CAS | 原生 UI 胜出锁定 `winner='native_ui'`，撤回 Chat/看板卡片；Chat 迟到调用返回 `already_decided` |
 | **用户直接介入目标会话** | 中止当前 Turn → 插临时杂活 → 说「继续刚才的任务」 | `turn_end(aborted)` + 后续非 Ria `turn_end` | 中止瞬间原单转 `blocked(turn_aborted)`（同 `E` 就绪 `open` 排队单自动转 `blocked(executor_interrupted)`）；临时杂活归因 `unrelated` 零误触；续跑完成后经 §5.1 / §5.3 事后归因推进 `blocked → done` 并唤醒下游 |
 | **用户直接介入目标会话** | 清空收件箱 / 手工归档会话 | `inbox_discarded` / `workspace/session-archived` | 立即感知并转 `blocked(environment, 'environment_lost')` 通知 Chat；明确 `archived` 时自动将该执行者置 `mode='unfollowed'`（保留历史与标签，绝不对 `unreachable` 误退管） |

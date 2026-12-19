@@ -249,7 +249,7 @@ ria_chat_tickets({
      - 收到 `turn_end` 时若 `pendingMessageIds` 非空（且非 `aborted`），暂缓结算保持 `running` 直至清空；为空则冻结区间快照、置 **`verdictPending = true`（释放 `executorLock(E)` 但继续占槽保护直至结算落库）**，转锁外 `TurnVerdict`；
      - 未领消息被清队（`inbox_discarded`）或会话归档 → 立即转 `blocked(environment, 'environment_lost')`。
 4. **用户直发任务自动建单（`origin='observed'`，`observedSlot` 6 条防竞态机制）+ 事后归因（选项 B）与重启对账**：
-   - 已纳管会话收到非 Ria `user_message(msgId)` 且无活跃单时，经极薄短确认词预过滤后登记内存 `observedSlot(epoch++)` 占槽并锁外轻量分类；通过 `currentTurnEndedSnapshot` 缓存、分类期占槽保护、`extraMessages / deferredTurns` 多回合保序队列、`slotEpoch + AbortController` + `resume_existing` 双锁目标单 `version` 复核防幽灵单与并发抢占、`try/finally` 防死槽与独立按 `executorId` 审批桥接保障并发安全；
+   - 已纳管会话收到非 Ria `user_message(msgId)` 且无活跃单时，经极薄短确认词预过滤后登记内存 `observedSlot(epoch++)` 占槽并锁外轻量分类；通过 `currentTurnEndedSnapshot` 缓存、分类期占槽保护、`extraMessages / deferredTurns` 多回合保序队列、`slotEpoch + AbortController` + `resume_existing` 双锁目标单 `version` 复核防幽灵单与并发抢占、`try/finally` 防死槽与独立按 `executorId` 审批桥接保障并发安全；凡用户原生直发（`isHumanDirect=true`，不含 Chat 自己转发的 `forward`）未建单/未续跑老单（短词跳过、`ignore`、降级或 `running` 单期原生插话），即时经 `session_user_message` 通知 Chat，确保 Chat 完整掌握执行者动向（回复侧 `session_reply` 保持原样不变）；
    - 仅当回合判为 `ignore`（含预过滤跳过）且存在候选老单（`blocked` + 最近 1 张未 Follow `failed`）时，走无侵入事后归因兜底；
    - `reconcileOnBoot` 扫描全部 `running` 单按 `lastObservedSeq` 回放对账（含 `verdictPending` 中断补跑），同时一次性补唤醒/补阻塞 `open` 单。
 

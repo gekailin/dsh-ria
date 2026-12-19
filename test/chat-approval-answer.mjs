@@ -33,17 +33,16 @@ try {
 
   // Park the ticket on an approval nobody auto-allows: cache args, emit asked,
   // then start the live approval/request waterfall with a never-resolving next.
-  const park = async (approvalId, callId, toolName = 'write') => {
+  const park = async (approvalId, callId, toolName = 'write', signal = new AbortController().signal) => {
     await fixture.emit('tools/pre-execute', { agent: { id: executor }, name: toolName, callId, arguments: { file_path: '/tmp/xy/' + callId } }, async () => ({ kind: 'enter' }))
     asked(executor, { id: approvalId, toolName, callId, reason: 'probe needs a human' })
     await settle()
     assert.equal(ticketOf(ticketId).status, 'blocked', 'asked parks the ticket')
     assert.equal(ticketOf(ticketId).waitingOn, 'approval')
-    const pending = fixture.emit('approval/request', {
-      agent: { id: executor }, toolName, callId, reason: 'probe needs a human', signal: new AbortController().signal,
-    }, () => new Promise(() => {}))
+    const request = { agent: { id: executor }, toolName, callId, reason: 'probe needs a human', signal }
+    const pending = fixture.emit('approval/request', request, () => new Promise(() => {}))
     await settle()
-    return { pending }
+    return { pending, request }
   }
   const baseline = {
     grants: JSON.stringify(fixture.service.grants.list()),
@@ -52,7 +51,8 @@ try {
 
   // 1) approve: settle the live request, then the host's approval/decided event
   // performs the only ticket transition (blocked -> open -> working).
-  await park('approval_chat_ok', 'call-chat-ok')
+  const approvalSignal = new AbortController()
+  const parkedOk = await park('approval_chat_ok', 'call-chat-ok', 'write', approvalSignal.signal)
   const approved = await fixture.callAs(chat, 'ria_chat_approval_decide', { approvalId: 'approval_chat_ok', decision: 'approve' })
   assert.equal(approved.ok, true, JSON.stringify(approved))
   assert.equal(approved.ticketId, ticketId)
@@ -61,6 +61,8 @@ try {
   await settle()
   assert.equal(ticketOf(ticketId).status, 'working', 'approve resumes the ticket through the existing path')
   assert.equal(ticketOf(ticketId).failure, null)
+  assert.equal(parkedOk.request.signal.aborted, true, 'host decided aborts the private remote approval signal')
+  assert.equal(approvalSignal.signal.aborted, false, 'the original tool execution signal is not aborted')
   assert.equal(JSON.stringify(fixture.service.grants.list()), baseline.grants, 'no grant is created')
   assert.equal(JSON.stringify(fixture.service.store.settings()), baseline.settings, 'settings (sandbox/approval policy) are untouched')
   const chatEvents = fixture.service.routerEvents.query({ limit: 200 }).events.filter(item => item.event === 'approval.chat_decided')

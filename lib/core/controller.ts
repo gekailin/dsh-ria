@@ -3188,6 +3188,19 @@ export class Controller extends ToolRegistry {
       const role = sessionId ? this.roleFor(sessionId) : ''
       const workingTicket = sessionId ? (this.workingTicketFor(sessionId) || this.approvalBlockedTicketFor(sessionId)) : null
       const watched = this.chatNoticeAllowed(sessionId)
+      // A Chat decision settles this host waterfall without answering the browser's
+      // PendingApproval. Give downstream remote-event consumers a private signal we
+      // can abort after approval/decided; the original tool execution signal stays
+      // untouched, so an approval still cannot cancel the tool.
+      const upstreamSignal = request && request.signal
+      let approvalBridge = null
+      if (upstreamSignal && !upstreamSignal.aborted) {
+        const bridge = new AbortController()
+        approvalBridge = bridge
+        const forward = () => bridge.abort(upstreamSignal.reason)
+        upstreamSignal.addEventListener('abort', forward, { once: true })
+        try { request.signal = bridge.signal } catch { /* frozen request: leave original */ }
+      }
       const approvalDetail = {
         toolName,
         reason: text(request.reason) || '未说明',
@@ -3244,6 +3257,7 @@ export class Controller extends ToolRegistry {
           settler.requestSignal = request.signal
           if (pending && pending.record) pending.record.signal = request.signal
         }
+        if (approvalBridge) settler.remoteController = approvalBridge
         if (settler.settled) {
           this.closeApprovalSettler(settler)
           return 'allowed-once'

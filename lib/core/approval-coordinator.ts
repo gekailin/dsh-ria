@@ -141,6 +141,17 @@ export class ApprovalCoordinator extends ExecutorPool {
     const approvalId = text(data.id)
     const outcome = text(data.outcome)
     const record = approvalId ? this.pendingApprovals.get(approvalId) : null
+    const chatDecision = approvalId ? this.chatDecidedApprovals.get(approvalId) : null
+    // The Chat path settles the host waterfall without answering the browser's
+    // PendingApproval. Once the host appends approval/decided, abort the request
+    // signal so the remote waterfall/card is released too (GUI decisions already
+    // settled their own card; abort is a no-op there).
+    // Only the Ria-owned bridge controller is safe to abort; record.signal may
+    // be the tool execution signal (aborting it would cancel the approved tool).
+    const remoteController = chatDecision && chatDecision.remoteController
+    if (remoteController && !remoteController.signal.aborted) {
+      try { remoteController.abort(new Error('approval decided')) } catch { /* controller may be closed */ }
+    }
     const terminal = (approvalId && this.approvalTerminals.get(approvalId))
       || (record && record.callId && this.approvalTerminals.get(record.callId))
       || (record && record.terminal ? { decision: record.terminal } : null)
@@ -556,7 +567,8 @@ export class ApprovalCoordinator extends ExecutorPool {
     // undoing it; for deny we deliberately do NOT write approvalTerminals,
     // because onApprovalDecided must still run to record the failure.
     this.chatDecidedApprovals.set(id, { approvalId: id, decision: decision === 'approve' ? 'chat-allow' : 'chat-deny',
-      actorSource: 'chat', reason: text(reason), at: now() })
+      actorSource: 'chat', reason: text(reason), at: now(),
+      remoteController: (live && live.remoteController) || null })
     if (this.chatDecidedApprovals.size > 200) {
       const oldest = [...this.chatDecidedApprovals.entries()].sort((left, right) => (left[1].at || 0) - (right[1].at || 0))[0]
       if (oldest) this.chatDecidedApprovals.delete(oldest[0])

@@ -164,7 +164,7 @@ ria_chat_memory({
        · 「已记下 `memory-manager` 的长期规则：后续该项目的 code review 任务将自动新建 DSH 执行者，模型固定为 `deepseek-v4-pro (max)`，工单验收完成后自动归档会话（失败或取消会先保留现场以便排查）。」
 ```
 
-> **注意 `autoArchive` 默认选 `'on_done'` 而非 `'on_terminal'`**：遵循案例 02 §4.6 的保护原则——任务成功验收（`done`）自动归档；若中途 `failed` 或 `cancelled`，默认保留会话现场以便用户 `reopen` 续跑（除非用户明说“不管成败都删掉/归档”）。
+> **注意 `autoArchive` 口径与硬护栏**：工单全局默认 **`autoArchive = 'none'`**；仅当用户显式配置「新建一次性会话并自动归档」类规则时，规则推荐选 `'on_done'` 而非 `'on_terminal'`（成功验收 `done` 自动归档；若中途 `failed / cancelled` 默认保留会话现场以便 `reopen` 续跑）。且机制级强制 **`autoArchive` 仅对 `createdBy === 'ria'` 生效**——任何 `createdBy === 'user'` 的用户原生会话绝不自动归档。
 
 ---
 

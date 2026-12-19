@@ -68,8 +68,8 @@
       2. wakeExecutorQueue('sess_cheng')：
          SQL 查询：`SELECT * FROM tickets WHERE status='open' AND executor_id='sess_cheng' ORDER BY created_at ASC`
          （因未完业务 dependsOn 的单 executorId 恒为 null，查出即全量就绪队头 T-103！）
-      3. 现采最新上下文与 `concurrentPeers`（此时若阿文的 T-102 仍在跑，会注入 T-102），
-         `driver.dispatch` 成功后同事务置 T-103 = running(claimedAt=null)（如有 Follow 同步生效）！
+      3. 现采最新上下文与 `concurrentPeers`（此时若阿文的 T-102 仍在跑，会注入 T-102），先记轻量 `pendingDispatch` 意图、
+         `driver.dispatch` 成功后同事务清零并置 T-103 = running(claimedAt=null, claimedSeq=null)（如有 Follow 同步生效）！
 ```
 
 ### 2.3 前单非正常离场时的防脏现场保护（`executor_interrupted`）
@@ -79,7 +79,7 @@
 - **绝不静默把排队的 `T-103` 冲进阿程打断用户或顶着半成品硬跑**；
 - Runtime 不触发 `wakeExecutorQueue('sess_cheng')`，而是将当前排在 `sess_cheng` 名下的就绪 `open` 排队单（`T-103`）清空 `executorId=null` 并确定性切为 **`blocked(waitingOn='user', blockerCode='executor_interrupted')`**，并在通知中清晰列出：
   - 「阿程的 `T-101` 已中断/失败/卡住，原排在他后面的 `T-103` 已自动暂停以防撞车。请确认：继续让阿程跑 `T-103`、改派给其他人，还是取消？」
-- **例外（干净未开跑）**：若 `T-101` 是在 **`running(claimedAt=null)`** 阶段尚未被会话领取就被用户干净取消（原生会话一字未动），则直接安全调用 `wakeExecutorQueue('sess_cheng')` 放行 `T-103`。
+- **例外（干净未开跑）**：若 `T-101` 是在 **`running(claimedAt=null)`** 阶段尚未被会话领取就被用户暂停或取消（原生会话一字未动），则遵循槽位释放不变量必调 `wakeExecutorQueue('sess_cheng')` 放行 `T-103`（如范围急停已事先冻住 `T-103` 则自然无误放）。
 
 ### 2.4 人类手发回合 vs Ria 活跃单（统一规则）
 

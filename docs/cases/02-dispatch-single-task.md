@@ -95,7 +95,7 @@ ria_chat_tickets({
   ├─ [Step 3] Resolve 阶段：预解析 + Gate & Phase A + Phase B 预判（全程对库 0 写入）
   │    · 确定性预解析：按 executorHint='阿程' 检索已纳管会话 → 唯一命中 sess_cheng
   │      （mode='dispatch', canonicalCwd='/home/dev/proj/ticket-system'）
-  │    · 调一次 syncWorkspaceProfile('/home/dev/proj/ticket-system')（已 ready，即时 no-op）
+  │    · 只读加载目标工作区已同步画像（T_onb 结算时已由 onTicketSettled 监听器异步幂等同步；Resolve 阶段严格 0 写库）
   │    · 注入上下文：RecentUserBuffer + 已接管工作区 overview 摘要 + 近期活跃 Topics/temp 工作区
   │      + 命中长期记忆 + 同 cwd 在跑工单 + 可选 chatContext
   │    · Gate & Phase A 一次 LLM 裁决：
@@ -120,24 +120,24 @@ ria_chat_tickets({
   │    · Ticket 子系统直接派发（毫秒级快锁，零 LLM）：
   │        - withTicketLock(T-101) → withExecutorLock(sess_cheng)：
   │            · 若 sess_cheng 已有活跃占位（running 单或 observedSlot）→ 记 T-101.executorId = sess_cheng 稳态留 open（按 createdAt FIFO，不碰 dependsOn）
-  │            · 若 sess_cheng 无活跃占位（不检人类 idle）→ 分配 dispatchMessageId 直接 queue 投递
-  │            · 投递成功才同事务置 T-101 为 running(claimedAt=null, verdictPending=false)（硬拒则直接 open → failed），登记 pendingMessageIds = [M_d]
+  │            · 若 sess_cheng 无活跃占位（不检人类 idle）→ 先同锁记录轻量 pendingDispatch 意图，再分配 dispatchMessageId 直接 queue 投递
+  │            · 投递成功才同事务清 pendingDispatch 并置 T-101 为 running(claimedAt=null, claimedSeq=null, verdictPending=false)（硬拒则直接 open → failed），登记 pendingMessageIds = [M_d]
   │
   ├─ [Step 5] Chat 秒级回复用户（阶段一派发回执）
   │    · 「已建单 T-101（工单导出功能），已发给 阿程（ticket-system），完成后第一时间把结果带给你。」
   │
   └─ [Step 6] 执行者侧单调 messageId 匹配（置 claimedAt）+ 锁外 TurnVerdict 结算（零定时器）
-       · 执行者侧按单调 seq 匹配到 dispatchMessageId（claimed 或 user_message 落盘）：
-           → 在毫秒级 executorLock 内置 T-101.claimedAt = now（审批/提问留在 running.pendingInteraction，不切 blocked）
-       · 收到 turn_end 且 pendingMessageIds 为空（所有 steer 均已匹配/核销）：
-           → 在 executorLock 内冻结区间快照、置 verdictPending=true 并立即释放 executorLock（保持占槽直至 TurnVerdict 落库，防后单冲入！）
-           → 锁外异步触发 1 次无会话 TurnVerdict LLM：
-               - outcome    = 'done'
-               - summary    = '已新增 /api/tickets/export（支持 JSON/CSV），补充单元测试，typecheck 与测试全部通过。'
-               - topicTitle = null（原标题「工单导出功能」已足够清晰，无需修改）
-       · 仅拿毫秒级 withTicketLock(T-101) 复核 version 与 verdictPending=true 后经 RiaStorage.transaction() 原子结算：
-           - T-101 → done，置 verdictPending=false 释放活跃槽，写 resolution 与 finishedAt，reviewedAt=null（作为 Topic 末端叶节点保持待阅）
-           - 若产出新 topicTitle 则同事务更新 TP-01.title；随后触发 wakeDependents + wakeExecutorQueue(sess_cheng)
+        · 执行者侧按单调 seq 匹配到 dispatchMessageId（claimed 或 user_message 落盘）：
+            → 在毫秒级 executorLock 内置 T-101.claimedAt = now, claimedSeq = event.seq（正式取得回合结算权；审批/提问按 requestId 留在 running.pendingInteractions[]，不切 blocked）
+        · 收到 turn_end 且 pendingMessageIds 为空（所有 steer 均已匹配/核销）：
+            → 在 executorLock 内冻结区间快照、置 verdictPending=true 并立即释放 executorLock（保持占槽直至 TurnVerdict 落库，防后单冲入！）
+            → 锁外异步触发 1 次无会话 TurnVerdict LLM：
+                - outcome    = 'done'
+                - summary    = '已新增 /api/tickets/export（支持 JSON/CSV），补充单元测试，typecheck 与测试全部通过。'
+                - topicTitle = null（原标题「工单导出功能」已足够清晰，无需修改）
+        · 持毫秒级单向双锁 withTicketLock(T-101) → withExecutorLock(sess_cheng) 复核 version 与 verdictPending=true 后经 RiaStorage.transaction() 原子结算：
+            - T-101 → done，置 verdictPending=false 释放活跃槽，写 resolution 与 finishedAt，reviewedAt=null（作为 Topic 末端叶节点保持待阅）
+            - 若产出新 topicTitle 则同事务更新 TP-01.title；回补窗内事件并触发 wakeDependents + wakeExecutorQueue(sess_cheng)
        · 出站通知（outbox）投递给 Chat → Chat 向用户汇报交付结果与验证情况
 ```
 
@@ -195,7 +195,7 @@ ria_chat_tickets({
    - 若带 `executorHint`：先在已纳管会话（`dispatch` 与 `observe` 均允许接用户显式直派单）中精确/别名匹配；若未命中已纳管池，继续扫描宿主未归档普通会话（排除内部 Chat / Inspector 会话）——**若唯一命中且与 `workspaceHint` 无跨仓冲突，在 `ResolvedBatchPlan` 登记待轻量纳管为 `mode='observe'`（Resolve 期仍对库 0 写入，待 Gate 通过后在 `commitTicketBatch` 同事务落盘 `observe` 并挂监听，不升 `dispatch`、不触发工作区摸底）**，自动带出其 `exact canonicalCwd`；仅当找不到、重名、已归档或跨仓冲突时，才短路返回 `reject(code='need_user_confirm', candidates)`；
    - 若带 `workspaceHint`：经 `workspaceRegistry` 精确匹配工作区；
    - 若带 `dependsHint` / `followsHint`：按优先级确定性预消解——① 同批 `tempId` 精确命中（并做纯规则 DAG 检环）→ ② 已有 `ticketId` 精确命中 → ③ 自然语言线索（任务描述或已有 Topic 名；命中 Topic 时解析到其末端叶节点）交由下方 Phase A 对照 `RecentUserBuffer` 与近期工单解析（多义/找不到时 `reject(code='need_user_confirm', candidates)`）；
-   - 对命中的已有工作区先调一次 `syncWorkspaceProfile(cwd)`（消除案例 01 的摸底写回窗口）；
+   - （`syncWorkspaceProfile` 已由 `onTicketSettled` 监听器及 Runtime 入口幂等完成；Resolve 阶段严格保持 `ReadonlyRiaStorage` 只读，若极窄窗恰逢 `T_onb` 刚 `done` 未同步则在内存只读其 `resolution`，绝不写库；）
    - 加载相关上下文：`RecentUserBuffer.snapshot()` + **全部已接管工作区的简明 `overview` 摘要**（用于判断调研是否关联已有项目）+ **近期活跃 `temp` 工作区/Topic 与近期工单摘要**（用于承接强相关续跑、解析 `dependsHint / followsHint`）+ 命中长期记忆 + 同 `cwd` 在跑工单摘要 + Chat 传入的 `chatContext`。
 2. **Gate & Phase A 合并单次结构化 LLM 裁决（仍对库 0 写入）**：
    - **Gate 职责**：对照 `RecentUserBuffer`、长期记忆与 `chatContext` 核验——是否真派活（非纯知识问答）？目标/限制是否忠实原话？`chatContext` 中引用的目录约定或归档要求是否有据可查？
@@ -241,15 +241,15 @@ ria_chat_tickets({
 1. **单向毫秒级双锁 + 乐观 `version`（严格零 LLM + 防死锁断言）**：保留单向嵌套 `withTicketLock(ticketId) → withExecutorLock(executorId)`（`onExecutorEvent` 仅持 `executorLock` 严禁反向拿 `ticketLock`，每链路至多持 1+1 把锁，由 `AsyncLocalStorage` 运行时锁序断言保底防死锁）；`TurnVerdict`、实时分类与事后归因全在锁外跑，`TurnVerdict` 落库持 `withTicketLock(T) → withExecutorLock(E)` 复核 `version` 与活跃后台任务并回补窗内事件。
 2. **同执行者纯净 SQLite FIFO 排队（与 `dependsOn` / `preferredExecutorId` 彻底解耦），单工单在途不检人类 `idle`**：
    - 若目标 Executor `E` 已有活跃占位（`running` 单含 `verdictPending=true`，或 `observedSlot`），记 `executorId = E` 稳态留在 **`open`**（SQLite 按 `createdAt` 自然 FIFO 排队，**绝不写入 `dependsOn`**；改派他人零残留）；前单 `done` 释放槽位时唤醒下一单，前单已领取（`claimedAt != null`）后运行中异常离场时下一单转 `blocked(waitingOn='user', blockerCode='executor_interrupted')`；
-   - 若 `E` 无活跃占位（哪怕此刻正运行人类短闲聊回合），**不检查 `idle`**，分配唯一 `dispatchMessageId` 直接以 `queue` 模式投递给 `driver.dispatch(E, payload)`；**先投递成功再同事务落 `running(claimedAt=null)` + 执行期 Follow**（瞬态失败按 §4.6 立即重试 1 次，硬拒直接 `open → failed`，绝不进 `running`）。
+   - 若 `E` 无活跃占位（哪怕此刻正运行人类短闲聊回合），**不检查 `idle`**，分配唯一 `dispatchMessageId` 先同锁记录轻量 `pendingDispatch` 持久化意图（防进程崩溃双写窗口），再直接以 `queue` 模式投递给 `driver.dispatch(E, payload)`；**投递成功即同事务清 `pendingDispatch` 并落 `running(claimedAt=null, claimedSeq=null)` + 执行期 Follow**（瞬态失败按 §4.6 原槽重试 ≤1 次，硬拒直接 `open → failed`，绝不进 `running`）。
 3. **执行者侧极简 `pendingMessageIds` 单调匹配（不依赖 `turn` 编号，DSH / ACP 对称）**：
    - 传输层差异（DSH 待领期 `steer` 延迟排队、ACP 回合后追跑 `pendingSteers`）封装在 `ExecutorDriver` 内；Ticket 核心只维护 `pendingMessageIds: string[]`：
-     - `claimed / user_message(dispatchMessageId)` 命中 → 移除 `M_d` 并置 **`claimedAt = now`**；
-     - 审批与阻塞提问挂起期间**保持 `running`**（仅挂轻量投影 `pendingInteraction`，彻底移除 `running ⇄ blocked` 回环）；
+     - `claimed / user_message(dispatchMessageId)` 命中 → 移除 `M_d` 并置 **`claimedAt = now, claimedSeq = event.seq`**（`claimedAt === null` 时忽略任何前序残留 `turn_end`）；
+     - 审批与阻塞提问挂起期间**保持 `running`**（按 `requestId` 挂轻量投影数组 `pendingInteractions[]` 支持并行多待批项，彻底移除 `running ⇄ blocked` 回环）；
      - 收到 `turn_end` 时若 `pendingMessageIds` 非空（且非 `aborted`），暂缓结算保持 `running` 直至清空；为空则冻结区间快照、置 **`verdictPending = true`（释放 `executorLock(E)` 但继续占槽保护直至结算落库）**，转锁外 `TurnVerdict`；
      - 未领消息被清队（`inbox_discarded`）或会话归档 → 立即转 `blocked(environment, 'environment_lost')`。
 4. **用户直发任务自动建单（`origin='observed'`，`observedSlot` 6 条防竞态机制）+ 事后归因（选项 B）与重启对账**：
-   - 已纳管会话收到非 Ria `user_message(msgId)` 且无活跃单时，经极薄短确认词预过滤后登记内存 `observedSlot(epoch++)` 占槽并锁外轻量分类；通过 `endedSnapshot` 缓存、分类期占槽保护、`extraMessages / deferredNextTurnMessages` 防覆盖、`slotEpoch + AbortController` 防幽灵单、`try/finally` 防死槽与独立按 `executorId` 审批桥接保障并发安全；
+   - 已纳管会话收到非 Ria `user_message(msgId)` 且无活跃单时，经极薄短确认词预过滤后登记内存 `observedSlot(epoch++)` 占槽并锁外轻量分类；通过 `currentTurnEndedSnapshot` 缓存、分类期占槽保护、`extraMessages / deferredTurns` 多回合保序队列、`slotEpoch + AbortController` + `resume_existing` 双锁目标单 `version` 复核防幽灵单与并发抢占、`try/finally` 防死槽与独立按 `executorId` 审批桥接保障并发安全；
    - 仅当回合判为 `ignore`（含预过滤跳过）且存在候选老单（`blocked` + 最近 1 张未 Follow `failed`）时，走无侵入事后归因兜底；
    - `reconcileOnBoot` 扫描全部 `running` 单按 `lastObservedSeq` 回放对账（含 `verdictPending` 中断补跑），同时一次性补唤醒/补阻塞 `open` 单。
 
@@ -267,8 +267,8 @@ ria_chat_tickets({
   - 若 `stopReason === 'aborted'` → 直接收口为 `blocked(waitingOn='user', blockerCode='turn_aborted')`；
   - 若 `TurnVerdict` LLM 调用异常/超时/输出非法 JSON → **Fail-closed**，确定性降级为 `blocked(waitingOn='user', blockerCode='verdict_unavailable')` 并附 Executor 末轮原文，释放活跃槽绝不滞留 `running`；
 - **落库与归档顺序**：
-  - `TurnVerdict` 在**无锁**状态下对冻结快照运行（原单通过 `verdictPending=true` 保持占槽保护）；返回后仅拿毫秒级 `withTicketLock(ticketId)` 复核 `version` 与 `verdictPending=true`，在 `RiaStorage.transaction()` 内原子落库 `resolution`、工单状态、`verdictPending=false`（释放活跃槽）、`reviewedAt=null`（末端待阅），若产出新 `topicTitle` 则同事务更新 `topic.title`；
-  - 事务提交后再触发 `wakeDependents` + `wakeExecutorQueue(E)`（或异常离场时将排队单转 `executor_interrupted`），并按工单 `autoArchive`（默认为 `'none'`；仅当有约定或单独要求设为 `'on_done' | 'on_terminal'` 时）经 `withTicketLock(T) → withExecutorLock(E)` 自动归档一次性执行者（重启漏归档由 `reconcileOnBoot` 补齐）；
+  - `TurnVerdict` 在**无锁**状态下对冻结快照运行（原单通过 `verdictPending=true` 保持占槽保护）；返回后持毫秒级单向双锁 **`withTicketLock(ticketId) → withExecutorLock(E)`** 复核 `version` 与 `verdictPending=true`，在 `RiaStorage.transaction()` 内原子落库 `resolution`、工单状态、`verdictPending=false`（释放活跃槽）、`reviewedAt=null`（末端待阅），若产出新 `topicTitle` 则同事务更新 `topic.title` 并按需 `replaySince` 回补窗内新事件；
+  - 事务提交后再按统一槽位释放不变量触发 `wakeDependents` + `wakeExecutorQueue(E)`（或异常离场时将排队单转 `executor_interrupted`），并按工单 `autoArchive`（全局默认为 `'none'`；仅当有约定或单独要求且目标为 `createdBy === 'ria'` 一次性会话时才生效，用户原生会话硬禁止自动归档）经 `withTicketLock(T) → withExecutorLock(E)` 自动归档一次性执行者（重启漏归档由 `reconcileOnBoot` 补齐）；
   - 最后经出站通知（outbox）送达 Chat 汇报用户。
 
 ### 4.6 终态分层、瞬态自动重试（至多 1 次）与 `failed / cancelled` 原单恢复
@@ -278,11 +278,11 @@ ria_chat_tickets({
   - **`failed` / `cancelled`**：**软终态（可闭环、可显式恢复）**——默认算作已完结结局（满足「有始有终」），但保留审计历史 `attempts[]`，允许在护栏内显式 `reopen` 回到 `open`（同时保住下游 `dependsOn` 依赖拓扑、不刷满重试废单）。
 - **零定时器 0ms 瞬态自动重试（至多 1 次，极简续跑不污染上下文）**：
   - **严格限定触发条件**：仅当 `autoRetryCount < 1` **且**属于明确无副作用或底层瞬态故障时（如派发投递瞬态失败、LLM API 429/5xx/网络中断导致的 `turn_end(error)`、ACP 进程意外崩溃且尚未产生不可逆副作用；**绝不对** `aborted`、审批拒绝、业务验收不通过、用户反问或写操作半截失败盲目自动重试）；
-  - **执行机制（零定时器 + 极简续跑句）**：在同步 `RiaStorage.transaction()` 内将当前失败记入 `attempts[]`、递增 `autoRetryCount`（上限 1）并将工单切回 `open` 后立即重派。**若复用同一存活原会话 `E`（消息此前已进入会话），重派时绝不重贴完整 `TaskBrief`，仅发送极简续跑消息（如「继续完成工单 T-101」/「继续」）**，避免重复上下文污染；仅当首次投递根本未入队或更换了新会话时才发完整 `TaskBrief`（若第 2 次仍失败则定格 `failed`）。
+  - **执行机制（零定时器 + 零空窗原槽重试 + 极简续跑句）**：触发重试时在 `withExecutorLock(E)` 内先置 **`verdictPending=true` 继续占槽**（严禁先退回 `open` 释放槽位防插队），随即持 `withTicketLock(T) → withExecutorLock(E)` 先记 `pendingDispatch` 再原槽调用 `driver.dispatch`，投递成功后同事务清 `pendingDispatch`、追加 `attempts[]`、递增 `autoRetryCount`（上限 1）并置 `running(claimedAt=null, claimedSeq=null, verdictPending=false)`。**若复用同一存活原会话 `E`（`attempts.at(-1).claimedAt != null`），重派时绝不重贴完整 `TaskBrief`，仅发送极简续跑消息（如「继续完成工单 T-101」/「继续」）**，避免重复上下文污染；仅当首次投递根本未入队或更换了新会话时才发完整 `TaskBrief`（若第 2 次仍失败则定格 `failed`）。
 - **用户显式原单恢复（`reopen`：`failed / cancelled → open`）**：
   - **硬护栏**：仅允许**未被任何已生效 `follows` 指向**的 `failed / cancelled` 工单恢复（已被 Follow 接棒或被 Follow 收口的老单严禁恢复，避免撕裂时间线；`done` 永不可恢复）；
   - **状态与审计**：保留历史 `attempts[]`，重置状态为 `open`（若上游仍有未完 `dependsOn` 则回到等待依赖）、清空当前 `resolution`、重置 `reviewedAt = null`，可附带本次 `retryNote` 注入新一轮 `TaskBrief`；
-  - **执行者策略（优先复用原会话）**：若原绑定 Executor（`attempts.at(-1).executorId`）仍存活、未归档、仍处于纳管状态（`dispatch` 或 `observe`）且用户未显式要求换人，**直接复用原 Executor**（保留现场上下文）；若原会话已归档/失联/已取关或用户明确要求换人，则解绑旧会话并重新走 Phase B `resolveExecutor`；因此普通业务一次性规则推荐用 `autoArchive = 'on_done'`（失败/取消先保留会话便于原单恢复）。
+  - **执行者策略（优先复用原会话）**：若原绑定 Executor（`attempts.at(-1).executorId`）仍存活、未归档、仍处于纳管状态（`dispatch` 或 `observe`）且用户未显式要求换人，**直接复用原 Executor**（保留现场上下文）；若原会话已归档/失联/已取关或用户明确要求换人，则解绑旧会话并重新走 Phase B `resolveExecutor`；因此当用户配置“新建一次性（`createdBy='ria'`）会话并在结束后自动归档”的长期规则时，该规则推荐用 `autoArchive = 'on_done'`（全局默认仍为 `'none'`，且用户原生会话绝不自动归档）。
 
 ---
 

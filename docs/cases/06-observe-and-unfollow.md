@@ -36,7 +36,7 @@
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍保持 `observe`） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
 | **用户在原生会话直发任务** | ✅ `observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单，完整回复记入 Ticket 统一汇报；未被工单收录的回复统一经 `session_reply` 转告 Chat | ✅ **完全一致**（被工单收录走 Ticket 通知，未被工单收录的回复统一经 `session_reply` 转告 Chat） | ❌ 零监听、零建单 |
-| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经全局 `settings.observeAutoApproveDefault` 约定）方启用轻量 LLM 低风险代批** | ❌ **driver 调 `bridge.isManaged` 返回 `false`，waterfall 瞬间透传 `next()`，零干预** |
+| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，先问用户是否授权代批）**：默认跳过自动代批直入 `LiveDecisionSlot`；若该会话尚未明确代批意向，Chat 在 `observe` 回复或首次审批时主动询问用户，**用户明确同意后写入 `observeAutoApprove = true`（会话级或经全局 `settings.observeAutoApproveDefault` 约定）方启用轻量 LLM 低风险代批** | ❌ **无在途 `origin='ria'` 工单时 `isBridgeActive`（即 `bridge.isManaged`）返回 `false`，waterfall 瞬间透传 `next()`，零干预（有在途已派单时仍保持桥接直至完结）** |
 | **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 
 ---
@@ -138,7 +138,7 @@
    - Gate 核验用户原话无歧义后**直接 `approve`**，Runtime 在同步事务内立刻将 `sess_cheng.mode` 置为 `'unfollowed'`（立即移出纳管池：不再参与后续自动派活、不再接收新的原生直发 `observedSlot` 建单、不再旁听无关原生消息）；
 2. **已派单善始善终，跑完自动彻底脱钩**：
    - `T-204(running)` 与已排队的 `T-205(open, executorId='sess_cheng')` **完全不受影响**，保留极薄的善后监听继续跑完结算、唤醒下游并向用户汇报结果（严守「有始有终」；如用户确实想同时停掉在跑单，可随时另说一句走 `ria_chat_stop`）；
-   - 一旦 `sess_cheng` 上最后一张已派 Ria 单进入终态，自动彻底摘除全部监听（此后对用户原生消息/审批零监听、`waterfall` 首行 O(1) `return next()` 零干扰；若为 ACP 会话则此时释放子进程）；
+    - 期间保留 `isBridgeActive(sess_cheng)=true`（而 `isEnrolled=false`），一旦 `sess_cheng` 上最后一张已派 `origin='ria'` 单进入终态，`isBridgeActive` 自动转 `false`，彻底摘除全部监听（此后对用户原生消息/审批零监听、`waterfall` 首行 O(1) `return next()` 零干扰；若为 `createdBy='ria'` 的 ACP 会话则此时仅对该单会话调 `session/close`，绝不关闭 `createdBy='user'` 历史会话，也不影响同 ACP 实例兄弟会话）；
    - Chat 秒级回复：「已取关阿程（后续不再纳管或自动派活，也不会旁听你的原生对话）。已派出去的 `T-204` 和排队的 `T-205` 不受影响，会在跑完汇报结果后彻底断开连接。」
 
 ---
@@ -154,10 +154,12 @@
 
 ### 4.2 严守无侵入退出铁律（DSH vs ACP 差异）
 - **标准 DSH 会话（`driver='dsh'`）**：无论 `createdBy='user'` 还是 `createdBy='ria'`，`unfollow` **一律不归档、不发消息、不篡改任何会话配置**——用户打开原生 Web UI 时它跟没被 Ria 碰过一样完整存在。
-- **外部 ACP 会话（`driver='acp'`）**：由于 ACP 子进程是 Ria 自己拉起并持有的 stdio 连接，`unfollow` 无已派 Ria 单时立即 `driver.archive/close` 释放子进程；若有已派 Ria 单则等最后一单跑完结算后再自动释放子进程，既不中断已派单也杜绝孤儿进程泄漏。
+- **外部 ACP 会话（`driver='acp'`，会话级与传输级生命周期严格解耦）**：
+  - **`createdBy === 'user'` 的 ACP 历史会话**：与标准 DSH 会话同等保护——仅摘除 Ria 监听、**绝不调 `session/close` 或 `session/delete`**；
+  - **`createdBy === 'ria'` 的 ACP 会话**：`unfollow` 无在途 `origin='ria'` 已派/排队单时（若有则等最后一单跑完结算后），**仅对该单会话调 `session/close`**（绝不牵连同 ACP 实例的兄弟会话）；仅当 Ria 自拉起的本地 stdio ACP 子进程会话引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
 - **审批/问答 `LiveDecisionSlot` 安全脱钩**：
   - 摘除监听时若该会话正有 `waiting_human` 的 `LiveDecisionSlot`，Ria **绝不向宿主返回 `reject`**，而是撤销 Chat/看板待批卡片，把控制权静默留给已打开的原生 UI `next()` 分支，直到用户在原生 UI 点击或宿主自然超时；
-  - 对所有未纳管或已取关的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 调用 `bridge.isManaged()` 返回 `false` 即直接 `return next()`，零性能与交互开销。
+  - 对所有未纳管或已取关且无在途 `origin='ria'` 工单的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 调用 `bridge.isManaged()`（即 `isBridgeActive`）返回 `false` 即直接 `return next()`，零性能与交互开销。
 
 ### 4.3 工作区级取关 vs 会话级取关的精确定义
 - **`unfollow` 单个会话**：仅移出该会话；同工作区下其他已纳管会话照常运行，工作区本身保持纳管与画像可用。
@@ -179,7 +181,7 @@
 | **2. 对根本未纳管的会话/工作区发「取关 X」** | Net Diff 判定本来就未纳管，幂等回复“当前并未接管或关注该目标”，不报错不落脏日志 |
 | **3. 复合命令「接管 ticket-system，但阿测只关注，且取关 sandbox-test」** | 单次 `ria_chat_scope({ ops: [...] })` 按序叠加算 Net Diff：阿程/阿文 → `dispatch`，阿测 → `observe`，临时压测 → `unfollow`；整批过一次 Gate 后逐工作区独立落地 |
 | **4. 降级 `dispatch → observe` 时，该会话正在跑 `T-204(running)` 且后面排着 `T-205(open)`** | **均不受影响**：仅改 `mode='observe'` 停止后续自动派活，`T-204` 与已排队的 `T-205` 照常跑完结算（不解绑、不切 `blocked`） |
-| **5. `unfollow` 时目标会话正有已派 Ria 单 `T-204(running)` / 排队 `T-205(open)`（无论原为 `dispatch` 还是 `observe`）** | **一律直接 `unfollow`**（不弹确认、不废单）：立刻移出纳管池并停止新原生直发旁听，但保留善后追踪让已派的 `T-204`、`T-205` 照常跑完结算并汇报，全部终结后自动彻底摘除监听（若是仅旁听的 `origin='observed'` 无已派 Ria 单，则直接静默停止旁听、审批槽 `passthrough_to_native` 交还原生 UI，绝不杀用户原生 Turn） |
+| **5. `unfollow` 时目标会话正有已派 Ria 单 `T-204(running)` / 排队 `T-205(open)`（无论原为 `dispatch` 还是 `observe`）** | **一律直接 `unfollow`**（不弹确认、不废单）：立刻置 `isEnrolled=false` 移出纳管池并停止新原生直发旁听，但保持 `isBridgeActive=true` 保留善后监听与审批桥接，让已派的 `T-204`、`T-205` 照常跑完结算并汇报，全部终结后自动彻底摘除监听（若无 `origin='ria'` 单、仅存在用户原生直发建出的 `origin='observed'` 旁听单，则直接静默停止旁听并将该旁听记录标 `cancelled(session_unfollowed)` 防滞留僵尸 `running`，审批槽 `passthrough_to_native` 交还原生 UI，绝不调 `driver.cancel` 杀用户原生 Turn） |
 | **6. `unfollow` 时目标会话恰有挂起中的审批或 `ask_user_question`** | 撤销 Ria 侧 Chat/看板待批卡片，将 `LiveDecisionSlot` 静默交给原生 UI 分支继续等待，**绝不误向宿主返回 `reject`** |
 | **7. `unfollow` 工作区时，该工作区的 `T_onb` 只读摸底单仍在跑** | 同步调用 Ticket 子系统 `cancel(T_onb)` 中止并按 `autoArchive='on_terminal'` 自动归档一次性 Inspector 会话 |
 | **8. `unfollow` 某会话后，用户在原生会话发新消息** | 因监听已彻底摘除，Ria 零响应、零建单、不拦截任何审批/问答 |

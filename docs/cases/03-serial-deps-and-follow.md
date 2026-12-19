@@ -107,7 +107,7 @@ ria_chat_tickets({
   │        - 校验 tempId 唯一性与引用存在性；对 create + actions 联合做纯规则 DAG 检环
   │          （有环或非法引用 → reject(code='invalid_intent') 让 Chat 修正重调）
   │        - 对全部 3 单做静态硬预检：
-  │            · t1/t2/t3 均指向 ticket-system（exact cwd 命中，调 syncWorkspaceProfile → ready）
+  │            · t1/t2/t3 均指向 ticket-system（exact cwd 命中；Resolve 只读已由 onTicketSettled 同步好的 ready 画像）
   │            · t3 的 executorHint='阿测' 提前校验 → 唯一命中未归档普通会话 sess_ce (cwd 一致；未纳管时自动计划轻量登记 observe)
   │              （若写错名/重名/已归档/跨仓 → 此刻立刻整批 reject(code='need_user_confirm')，
   │               绝不等 t1、t2 跑完才在 t3 暴露低级错误！）
@@ -141,7 +141,7 @@ ria_chat_tickets({
   │
   ├─ [Step 4] T-201 完成 → 自动唤醒 T-202 → 执行期原子 Follow（T-201 自动已阅）
   │    · sess_cheng 收到 turn_end → executorLock 内冻结快照、置 verdictPending=true 并立刻释放 executorLock（保槽至 TurnVerdict 落库）→ 锁外 TurnVerdict 判 done
-  │    · withTicketLock(T-201) 同步事务复核 version & verdictPending=true 落库：T-201 → done（清 verdictPending 释放活跃槽）, resolution, reviewedAt=null
+  │    · withTicketLock(T-201) → withExecutorLock(sess_cheng) 同步事务复核 version & verdictPending=true 落库：T-201 → done（清 verdictPending 释放活跃槽）, resolution, reviewedAt=null
   │    · 按标准工单流程出站汇报 T-201 结算结果给 Chat
   │    · 事务提交后立即触发 wakeDependents('T-201')（零定时器）：
   │        1. 命中 T-202（dependsOn=['T-201'] 已全部 done）
@@ -151,10 +151,10 @@ ria_chat_tickets({
   │        4. 进入 withTicketLock(T-202) → withExecutorLock(sess_cheng)（零 LLM 毫秒双锁）：
   │           · 复核 T-202 仍为 open、dependsOn 全 done、sess_cheng 无活跃占位
   │             （若此刻 sess_cheng 已有活跃占位 → 记 T-202.executorId=sess_cheng 留 open 按 createdAt 排队，不碰 dependsOn，不触发 Follow！）
-  │           · 先调 driver.dispatch(sess_cheng, brief)（queue 投递）：
-  │             - 若投递失败 → 瞬态重试 ≤1 或 open→failed，T-201 保持未阅、0 污染
+  │           · 先记轻量 pendingDispatch 意图，再调 driver.dispatch(sess_cheng, brief)（queue 投递）：
+  │             - 若投递失败 → 清 pendingDispatch，瞬态重试 ≤1 或 open→failed，T-201 保持未阅、0 污染
   │             - 若投递成功 → 同一次同步 RiaStorage.transaction() 原子提交：
-  │                 · T-202: open → running(claimedAt=null)（写 dispatchMessageId、followAppliedAt=now 冻结 follows=['T-201']）
+  │                 · T-202: 清 pendingDispatch，open → running(claimedAt=null, claimedSeq=null)（写 dispatchMessageId、followAppliedAt=now 冻结 follows=['T-201']）
   │                 · T-201: reviewedAt=now, reviewedBy='auto_thread'（过程节点自动已阅！）
   │        5. 释放双锁，按标准工单流程出站通知 Chat 已接力派发 T-202 给阿程
   │
@@ -199,11 +199,11 @@ ria_chat_tickets({
 3. **锁内复核 + 投递**：
    - 复核 `T_new.status === 'open'` 且全部 `dependsOn` 已 `done`；
    - 若 `E` 上已有活跃占位（`running` 单或 `observedSlot`）→ 记 `T_new.executorId = E` 稳态留 `open`（按 `createdAt` 自然 FIFO 排队，**绝不写入 `dependsOn`**，**0 副作用，不触发 Follow**）；
-   - 若 `E` 无活跃占位 → 分配唯一 `dispatchMessageId` 并调用 `driver.dispatch(E, payload)`（`queue` 模式）：
-     - **投递失败**：按状态机规则瞬态重试 ≤1 次或直接落 `T_new: open → failed`；**所有上游单状态与 `reviewedAt` 原封不动**。
+   - 若 `E` 无活跃占位 → 分配唯一 `dispatchMessageId` 先落 `pendingDispatch` 持久化意图，再调用 `driver.dispatch(E, payload)`（`queue` 模式）：
+     - **投递失败**：清 `pendingDispatch`，按状态机规则瞬态重试 ≤1 次或直接落 `T_new: open → failed`；**所有上游单状态与 `reviewedAt` 原封不动**。
 4. **投递成功后单次同步事务原子提交**：
    - 在仍持有双锁期间，于单个 `RiaStorage.transaction()` 中一次性提交：
-     - `T_new`：`open → running(claimedAt=null, verdictPending=false)`，写入 `executorId / dispatchMessageId / attemptNo / pendingMessageIds=[M_d]`，并置 **`followAppliedAt = now`**（冻结 `follows` 生效）；
+     - `T_new`：清 `pendingDispatch`，`open → running(claimedAt=null, claimedSeq=null, verdictPending=false)`，写入 `executorId / dispatchMessageId / attemptNo / pendingMessageIds=[M_d]`，并置 **`followAppliedAt = now`**（冻结 `follows` 生效）；
      - `T_new.follows` 中的全部上游（无论 `done / failed / cancelled / blocked`）：设 `reviewedAt = now, reviewedBy = 'auto_thread'`；
      - 若某上游处于 `blocked`（见案例 04）：同事务收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项；
    - 释放双锁后，`onExecutorEvent` 才可获取 `executorLock(E)` 消费 `claimed(M_d)` 置 `claimedAt = now`，彻底消除早到事件竞态。

@@ -34,7 +34,7 @@ lib/storage/
 
 1. **严格同步事务 + 乐观 `version`**：`RiaStorage.transaction(fn)` 拒绝 `AsyncFunction`（运行时断言），配合 `Ticket.version` 单调递增，保证跨表复合操作——如 `commitTicketBatch`、执行期原子 Follow、`TurnVerdict` 结算落库、纳管状态切换、记忆替换与批量急停冻结——天然原子、无 `await` 竞态。
 2. **Resolve 零副作用 + 统一 Batch 落库**：
-   - 整个提案解析阶段（确定性预解析 → Gate & Phase A → 同步即时单 `resolveExecutor`）严格只读、**对数据库 0 写入、对硬盘 0 副作用**；
+   - 整个提案解析阶段（确定性预解析 → Gate & Phase A → 同步即时单 `resolveExecutor`）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 在单个同步事务中原子落盘。
 3. **编译期读写隔离**：
    - `Supervisor.runtime` 持有完整 `RiaStorage`；
@@ -59,6 +59,7 @@ lib/storage/
 - **状态集（严格 6 状态 = 3 非终态 + 3 终态）**：`'open' | 'running' | 'blocked' | 'done' | 'failed' | 'cancelled'`（其中 `done` 为唯一不可变硬终态，`failed / cancelled` 为软终态；详见 [Ticket × Executor 状态机](ticket-executor-sm.md)）。
 - **`running` 细化字段**：
   - `claimedAt: number | null`：`null` 表示消息已入队待会话领取（原 `dispatched`）；非 `null` 表示会话已单调匹配并领取执行；
+  - `claimedSeq: number | null`：当前尝试在执行者侧实际被领取的 `seq`（`claimedAt === null` 时恒为 `null`；用于锚定 `TurnEndSnapshot` 起始边界与后台任务归属，严格隔离前序人类/残留回合的 `turn_end`）；
   - `verdictPending: boolean`：`turn_end` 冻结快照后置 `true`、释放 `executorLock(E)` 但**继续占住 `E` 的业务活跃槽**，直至 `TurnVerdict` 同步事务落地 `done / blocked / failed` 后清 `false` 释放活跃槽。
   - `backgroundJobIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待 DSH `run_in_background` 异步任务完成再续跑，填入待跟踪的 `jobId[]` 并**留驻 `running` 占槽**（静默等待 DSH `wakeup` 唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）。
 - **彻底解耦执行者字段（消除三重重载）**：
@@ -81,14 +82,16 @@ lib/storage/
   - `workspaceHostId`: 所属文件系统空间（默认 `'local'`，远程/隔离 ACP 为 `'acp:<instanceId>'` / `'remote:<hostName>'`）
   - `workspaceCwd`: 按 `workspaceHostId` 分流规范化后的严格绝对路径（与 `workspaceHostId` 共同构成 `WorkspaceLocator`）
   - `accessMode`: `'read' | 'write'`
-  - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`
+  - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`（**机制级硬护栏**：仅对 `createdBy === 'ria'` 的会话生效；任何 `createdBy === 'user'` 用户原生会话 `autoArchive` 恒被强约束忽略、绝不自动归档，除非用户单独显式指令归档）
   - `autoArchivedAt`: `number | null`（一次性会话归档完成后落盘时间戳，供 `reconcileOnBoot` 精准补齐重启漏跑的 `autoArchive`）
   - `inspector?: boolean`（一次性只读 Inspector 模板标记）
   - `dispatchSpec?: { policy: 'create'; driverId: string; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，如 `driverId: 'dsh'` 或 `'acp:opencode'`，供 Phase B P1 零 LLM 照单新建执行者；Resolve 期校验 `driver.hostId === ticket.workspaceHostId`；归档策略统一以顶层 `autoArchive` 为唯一事实源）
+  - `pendingDispatch`: `{ attemptNo: number; executorId: string; dispatchMessageId: string; dispatchedAt: number; trigger: AttemptTrigger } | null`（防“先投递后落库”进程崩溃双写窗口的轻量持久化意图：先同双锁极快同步写库登记，再调 `driver.dispatch`，投递成功立即清零并晋升 `running`；重启 `reconcileOnBoot` 优先按 `dispatchMessageId` 对账）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
   - `latestReply: string | null` 与 `AttemptRecord.finalReply?: string`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 Ticket**（与 `resolution.summary` 并存，不区分普通派单或 `forward` 自动建单），供 Chat 如实转告用户与看板工单详情弹板直接展示。
-  - `pendingInteraction`: `running` 态轻量审批/提问投影（审批/提问不切出 `running`）
+  - `pendingInteractions`: `PendingInteraction[]`（默认 `[]`，按 `requestId` 索引的 `running` 态轻量审批/提问投影数组；支持同一 Turn 并行发起多个不同 `requestId` 的待批项，审批/提问不切出 `running`）
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
+  - **事件联动边界**：Ticket 子系统保持 100% 通用纯粹，仅在结算同步事务提交**之后**向外发送只读通知事件 `onTicketSettled(ticket)`，供 `WorkspaceProfileSyncer` 等外围业务订阅者执行幂等同步（绝不在 Ticket 事务内嵌入业务回调）。
 
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
@@ -128,7 +131,8 @@ lib/storage/
    - `done` 为唯一不可变硬终态；
    - `failed / cancelled` 仅在 `!existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))` 成立时允许显式 `reopen → open`。
 4. **状态字段正交不变量（每次写事务落库前校验）**：
-   - `status !== 'running'` ⇒ 必满足 `claimedAt === null`（历史领取时间存于 `attempts[]`）、`verdictPending === false`、`backgroundJobIds.length === 0`、`pendingMessageIds.length === 0`、`pendingInteraction === null`；
+   - `status !== 'running'` ⇒ 必满足 `claimedAt === null`、`claimedSeq === null`（历史领取时间存于 `attempts[]`）、`verdictPending === false`、`backgroundJobIds.length === 0`、`pendingMessageIds.length === 0`、`pendingInteractions.length === 0`；
+   - `pendingDispatch !== null` ⇒ 仅允许在 `status === 'open'` 或 `status === 'running' && verdictPending === true`（0ms 原槽重试 handoff 期）短暂持有；
    - `status === 'blocked'` ⇒ 必满足 `executorId === null`、`waitingOn != null`、`blockerCode != null`；
    - `status ∈ {'done', 'failed', 'cancelled'}` ⇒ 必满足 `executorId === null`、`finishedAt != null`。
 5. **日切审计日志分离**：`supervisor-events` 与 `audit.jsonl`（审批自动放行、原文转发、调试操作审计）通过 `sqlite/logs.ts` 只追加写入，与事务库 `state.sqlite` 物理隔离。

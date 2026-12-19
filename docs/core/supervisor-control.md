@@ -18,7 +18,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ### 1.2 先展开再审核的二元语义 LLM Gate（`approve / reject`）
 - **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 `scope` 纯自然语言长期记忆 + 运行时开关（如 `contextAssist`）。
 - **审核前完整展开（对库 0 写入、对硬盘 0 副作用）**：
-  - **`ria_chat_scope`**：先完成工作区 `(hostId, cwd)` 解析、严格 `exact (hostId, cwd)` 会话扫描（支持按可选 `driverId` 过滤；同名路径命中多个 `hostId` 未指明时 `reject(need_user_confirm)`）与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再二次扫描；
+  - **`ria_chat_scope`**：先完成工作区 `(hostId, cwd)` 解析、严格 `exact (hostId, cwd)` 会话扫描（支持按可选 `driverId` 过滤；同名路径命中多个 `hostId` 未指明时 `reject(need_user_confirm)`）与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再做发散二次扫描；
   - **`ria_chat_tickets`**：先完成声明式 Hint 解析、联合 DAG 检环、`workspace` 判定、下游 `executorHint` 静态合法性校验、以及首层同步即时单的 `resolveExecutor` 纯函数预判；
     - **跨工作区 / 跨主机 DAG 合法性**：允许 `dependsOn / follows` 跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU ACP 跑实验 → 本机汇总），静态预检不误拦跨仓/跨机依赖；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（模糊目标或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
@@ -27,7 +27,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - **`ria_chat_respond`**：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批；
   - **看板交互不做免 LLM Gate 快通道**：看板上的「说」与工单交互消息仅附带所在 Topic / Ticket 位置提示走 Chat 标准流程（防止用户点错入口误绑；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 Supervisor 的 `LiveDecisionSlot` 竞速槽）。
 - **统一二元返回**：
-  - **`approve(resolvedPlan)`**：一切明确，Runtime 单事务落地；
+  - **`approve(resolvedPlan)`（含读时前置版本摘要防并发漂移）**：`ResolvedScopePlan / ResolvedBatchPlan` 携带受影响实体的读时状态摘要（目标 `ticket.version`、目标 `executorId` 的 `{ mode, archived, hostId, cwd }`、目标 `workspace` 存在性）；Runtime 在落盘同步事务内（并对受影响新入池/目标会话做 0-LLM `probe().status !== 'archived'` 检查）复核前置条件，若 Gate 耗时期间发生冲突漂移则整批原子拒绝、零部分写入并返回 `need_user_confirm`；
   - **`reject({ ok: false, code, reason, question?, options?, candidates? })`**：零落盘、零脏目录：
     - `code: 'invalid_intent'`：Chat 调错（误把问答当派活、把补充回答误开 Follow、篡改原文、非法环等）→ Chat 当轮修正重调或直接回复；
     - `code: 'need_user_confirm'`：用户原话存疑、新项目目录未约定、通用调研与已有项目领域相关、指定会话找不到/重名/已归档/跨仓、同仓明显写撞车、或同步单 Phase B 选人分歧 → **禁止 Chat 猜测重调**，原样呈现选项交由用户拍板。
@@ -51,7 +51,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 │       - temp(scratchDir)    <riaRoot>/scratch/… 默认不归档   │
 │       - need_user_confirm   含「通用调研与已有项目领域相关」  │
 │     · 产出：accessMode('read'|'write')、acceptance、         │
-│             preferredExecutorId?、autoArchive、              │
+│             preferredExecutorId?、autoArchive(仅ria建生效)、 │
 │             dispatchSpec?({ policy, model? })                │
 │             （结合项目自然语言规则与原话直接产出，供 P1 零 LLM │
 │               照单执行，彻底告别 structuredRule DSL）、       │
@@ -74,8 +74,8 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
    自动转 blocked(user))           · withTicketLock(T) → withExecutorLock(E)（0 LLM）：
                                        - 若 E 有活跃占位（running 单或 observedSlot）
                                          → 记 executorId=E 稳态留 open（纯净 FIFO 排队）
-                                       - 否则不检人类 idle，先调 driver.dispatch 成功，
-                                         再同事务置 running(claimedAt=null) + followAppliedAt=now
+                                       - 否则不检人类 idle，先落 pendingDispatch 再调 driver.dispatch
+                                         成功，随即同事务清零并置 running(claimedAt=null) + followAppliedAt=now
 ```
 
 ### Phase B 确定性优先 6 级选人漏斗（`judge.resolveExecutor` 纯函数）
@@ -97,8 +97,10 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 - **`dependsOn: string[]` 100% 纯业务化**，系统永不注入内部排队边或写冲突边。
 - **纯净队列不变量**：待依赖的 `open` 单 `executorId` 恒为 `null`（静态指定记在 `preferredExecutorId`）；仅当业务 `dependsOn` 全部 `done` 且目标 `E` 已有活跃占位（`running` 单含 `verdictPending=true`，或 `observedSlot`）时，才写 `executorId = E` 稳态留 `open`（按 `createdAt ASC` 排队）。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC`** 100% 纯净等价于 `E` 的就绪 FIFO 队列；中途改派、改需求或取消只需更新 SQLite 一行，零断链风险；DSH 与 ACP 100% 对称且永不与 `steer` 串台。
 - **唤醒与防脏现场保护**：
-  - 前单正常 `done`（`TurnVerdict` 同步事务提交并释放活跃槽后）→ 依次调用 `wakeDependents(T)` + `wakeExecutorQueue(E)`，现采最新上下文派发队头；
-  - 前单在已领取执行（`claimedAt != null`）后非正常离场（`failed / cancelled / blocked`，含 `turn_aborted / user_paused`）→ 将排在 `E` 名下的就绪 `open` 排队单清空 `executorId=null` 并确定性转 **`blocked(waitingOn='user', blockerCode='executor_interrupted')`** 防冲入半成品现场（`claimedAt === null` 未领取即取消时直接安全放行）。
+  - 严格执行统一**槽位释放不变量**：
+    - 会话已 `archived / closed` → 排队单转 `blocked(environment, 'environment_lost')`；
+    - 前单已领取（`claimedAt != null`）后非正常离场（`failed / cancelled / blocked`，含 `turn_aborted / user_paused`）→ 将未在阶段 A 冻结的同 `E` 就绪 `open` 排队单清空 `executorId=null` 并确定性转 **`blocked(waitingOn='user', blockerCode='executor_interrupted')`** 防冲入半成品现场；
+    - 其余释放（`done`、`claimedAt === null` 暂停/取消、`observedSlot → ignore`）→ 依次触发 `wakeDependents(T)`（如有）+ **`wakeExecutorQueue(E)`** 现采最新上下文派发队头。
 
 ### 3.2 同项目并发写协作（轻量双层防撞，零重型锁）
 1. **零额外开销的明显撞车识别**：读+写直接并行；写+写且模块可区分允许并行；同步单在 Gate & Phase A（0 额外调用）、异步单在命中 P6 时顺带输出 `concurrentWriteConflict`。识别到明显同文件/同核心撞车时**不偷建 `dependsOn`**，同步单 `reject(need_user_confirm)`、异步单转 `blocked(waitingOn='user', blockerCode='concurrent_write_conflict')`。
@@ -111,7 +113,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ### 4.1 执行期原子 Follow（先投递成功，再同事务提交）
 - **零提前副作用**：建单期、排队期、投递失败期均对上游零影响；**绝不静默中止 `running` 老单**（老单在跑需用户明示，经双桶 `ria_chat_tickets({ actions:[cancel], create:[follow] })` 显式两步顺序执行：① 先在 `withTicketLock(T_old) → withExecutorLock(E)` 内对目标 `running` 单执行非阻塞 `driver.cancel({ removeMessageIds, killJobIds: T_old.backgroundJobIds })` 并结挂起审批；② 再单次同步 `storage.commitTicketBatch()` 原子落库取消、改挂下游与新建 Follow 单，事务提交后再派发就绪新单——严守同步事务 0 `await` 且零误杀新单）。
 - **锁外现采 `followsContext`**：同执行者接棒注直接上游精简结论；跨执行者接棒附直接上游详摘 + `readTranscript` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 **3 跳祖先简摘**；跨执行者 Follow 异常 `write` 老单（`blocked / failed`）额外提示先以 `git status / git diff` 核查工作区残留未提交改动。
-- **双锁内先 `driver.dispatch` 投递成功 → 同一次同步 `RiaStorage.transaction()` 原子提交**：`T_new` 切 `running(claimedAt=null)` 并置 `followAppliedAt = now`（冻结 `follows` 生效）→ 所有 `follows` 上游设 `reviewedBy = 'auto_thread'`（分叉互不误伤兄弟叶节点）→ 仅 `blocked` 上游统一收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项（**绝不伪造 `done`**）；`failed` 上游保持 `failed` 不变并永久关闭 `reopen`。
+- **双锁内先记轻量 `pendingDispatch` 意图、再调 `driver.dispatch` 投递成功 → 同一次同步 `RiaStorage.transaction()` 原子提交**：`T_new` 清 `pendingDispatch` 切 `running(claimedAt=null, claimedSeq=null)` 并置 `followAppliedAt = now`（冻结 `follows` 生效）→ 所有 `follows` 上游设 `reviewedBy = 'auto_thread'`（分叉互不误伤兄弟叶节点）→ 仅 `blocked` 上游统一收口为 `cancelled(superseded_by_follow)` 并核销残留 `continued` 待答项（**绝不伪造 `done`**）；`failed` 上游保持 `failed` 不变并永久关闭 `reopen`（投递失败清 `pendingDispatch` 对上游零污染）。
 
 ### 4.2 `blocked / failed` 四象限动作边界
 - `blocked` 原地恢复（回答问题 / 选人 / 解除依赖 / 暂停续跑）→ `ria_chat_tickets.actions[update]`（`blocked → open`）；
@@ -120,10 +122,10 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 - `failed` 换方案 → `ria_chat_tickets.create + followsHint`（老单保持 `failed` 审计事实并永久关闭 `reopen`）。
 
 ### 4.3 叫停与暂停体系（`ria_chat_stop`，案例 10）
-- **`pause` vs `cancel`**：紧急停止统一由独立高优先级工具 **`ria_chat_stop`** 承载，默认**一律统一走 `pause`**（`open / running → blocked(waitingOn='user', blockerCode='user_paused')`，含一次性只读摸底/反思单也一并 `pause` 不提前归档，零例外；取消或更换方向全靠用户后续指令）。`pause` 保持直接 `dependsOn` 下游在 `open` 不炸红点，一句「继续」走 `ria_chat_tickets.actions[update]` 原地恢复。
+- **`pause` vs `cancel` 与 `includeQueued` 契约**：紧急停止统一由独立高优先级工具 **`ria_chat_stop`** 承载，默认**一律统一走 `pause`**（`open / running → blocked(waitingOn='user', blockerCode='user_paused')`，含一次性只读摸底/反思单也一并 `pause` 不提前归档，零例外；取消或更换方向全靠用户后续指令）。`pause` 保持直接 `dependsOn` 下游在 `open` 不炸红点，一句「继续」走 `ria_chat_tickets.actions[update]` 原地恢复。其中：`scope='ticket'` 不连带暂停同执行者排队单（按槽位释放不变量走 `executor_interrupted` 或 `wakeExecutorQueue`）；`scope ∈ {'executor','workspace','all'}` 且 `includeQueued=true`（`pause` 默认）时阶段 A 先把目标排队 `open` 单冻为 `user_paused`（`cancel` 同理直落 `cancelled`），阶段 B 不再覆写为 `executor_interrupted`。
 - **4 道防跑偏护栏**：
   1. `DshSessionDriver.cancel({ removeMessageIds, killJobIds })` **非阻塞发射中止 + 同步清空本单收件箱残留 + 非阻塞终止本单追踪的 `backgroundJobIds`**（绝不在 `executorLock` 内 `await` 不可打断工具结束，必要时由驱动层挂一次性 `softGuardActive` 确保下一步前终止）；
-  2. 范围急停先单同步事务冻结目标 `open` 单防 `wakeExecutorQueue` 抢跑，再逐个持 `withTicketLock(T) → withExecutorLock(E)` 非阻塞刹车并覆盖无工单活跃会话；
+  2. 范围急停先单同步事务冻结目标 `open` 单防 `wakeExecutorQueue` 抢跑，再逐个持 `withTicketLock(T) → withExecutorLock(E)` 非阻塞刹车并遍历结清全部 `pendingInteractions[]` 挂起槽位，覆盖无工单活跃会话；
   3. 并发的 `dispatch` 与 `stop` 经单向双锁 `withTicketLock(T) → withExecutorLock(E)` 串行互斥，消除停止窗误杀新单；
   4. 异步迟到 `turn_end(aborted)` 按已收口 `attemptNo` 幂等丢弃。
 
@@ -131,7 +133,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ## 5. 审批与带超时提问机制（统一归属 `Supervisor.runtime`，零定时器 + 多端竞速）
 
-- **架构归属**：`LiveDecisionSlot`、风险评估协调与三端（原生 UI / Chat·微信 / 看板）同步 CAS 竞速**统一归属 `lib/supervisor/runtime/`**；`lib/executor/` 仅通过 `setInteractionBridge` 上抛原始请求与 `fallbackToNativeUi` 句柄，完全无业务耦合。
+- **架构归属**：`LiveDecisionSlot`、风险评估协调与三端（原生 UI / Chat·微信 / 看板）同步 CAS 竞速**统一归属 `lib/supervisor/runtime/`**；`lib/executor/` 仅通过 `setInteractionBridge`（`bridge.isManaged` 绑定 Supervisor 的 `isBridgeActive(E)`：`mode !== 'unfollowed' || hasActiveDispatchedTickets(E)`）上抛原始请求与 `fallbackToNativeUi` 句柄，完全无业务耦合。
 - **三类底层互动统一桥接**：① `approval/request`（ACP `session/request_permission`）；② `user-questions/request` 结构化审批/计划审阅；③ 阻塞或带超时（`wait.timed = true`）提问。所有倒计时与超时由宿主原生提供，Ria 内严禁任何定时器。
 - **无闪烁评估 + 4 条极薄前置硬护栏**：
   - 拦截先建 `LiveDecisionSlot(state='assessing')`，**评估期绝不调 `fallbackToNativeUi()`**（防原生弹窗闪现又消失）；
@@ -145,5 +147,5 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - 同步开放原生 UI（`downstreamAbort` 包装 `fallbackToNativeUi()`）、Chat/微信/QQ、看板三路入口，同步 CAS 保证唯一胜者：Chat/看板先赢立刻 `downstreamAbort.abort()` 撤原生弹窗；原生 UI 先赢撤回卡片并对迟到 `ria_chat_respond` 返回 `already_decided`；
   - **纯手机保活**：无活跃浏览器时 `fallbackToNativeUi()` 返回 `'unavailable'` 绝不提前结束槽位，静默继续等手机/看板批复或上游 `signal` 超时；
   - **拒绝透传理由与继续观测**：拒绝审批时通过 `note` 优先透传给宿主审批接口返回给执行者（不强发 `steer` 打架），工单保持 `running` 继续观测本轮直至 `turn_end + TurnVerdict`；
-  - **带超时提问转 `continued`**：前台超时不误判失败，保留 `callId` 供用户迟到经 `driver.answerContinuedQuestion` 补答，原生直答由 `user-question-reply` 事件核销；
+  - **带超时提问转 `continued`**：仅当 `req.timed === true` 且 `req.signal.reason?.code === 'ASK_TIMED_OUT'` 时识别为 `continued`（保留 `callId` 并原样透抛 `signal.reason` 使 DSH 返回 `{ pending: true, callId }`），迟到经 `driver.answerContinuedQuestion` 补答，原生直答由 `user-question-reply` 事件核销；Turn 中止（`ASK_ABORTED`）或普通阻塞提问超时（`timed !== true`，含可选 `timeout.hold()`）一律收口 `'cancelled'`；
   - **`pause / cancel` vs `unfollow` 分流**：工单 `pause / cancel` 主动拒绝并撤弹窗中止 Turn；会话 `unfollow` 仅撤 Ria 侧卡片并返回 `'passthrough_to_native'` 将槽位静默交给原生 UI，**绝不误拒**。

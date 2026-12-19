@@ -31,7 +31,7 @@
 ### 先展开到具体 Session 再过 Gate 二元裁决（`approve / reject`）
 - **先解析、扫描并算净变更（Approve 之前）**：
   - 收到 `ria_chat_scope({ ops, chatContext? })` 后，先解析工作区 `exact canonicalCwd`、**扫描目标工作区下当前已存在且未归档的标准会话（严格 `exact` 匹配）**，并按 `ops` 顺序叠加计算净变更（Net Diff），生成精确到具体 `workspace + sessionId + targetMode` 的待审变更清单（`ResolvedScopePlan`）。
-  - 这样「Gate 审什么」与「Runtime 做什么」100% 一致，审计日志直接落到具体会话，Runtime 拿到批准后不再二次扫描或猜测。
+  - 这样「Gate 审什么」与「Runtime 做什么」100% 一致，审计日志直接落到具体会话，且 `ResolvedScopePlan` 随附读时前置状态摘要（目标 `executor` 状态/`archived`、`workspace` 存在性），Runtime 拿到批准后做 0 LLM 前置复核（含 `probe().status !== 'archived'`）照单落地，不再做发散二次扫描或猜测（发生并发漂移则返回 `need_user_confirm`）。
 - **Gate 只返回 2 种裁决**（不再单设 `ask_user` 或 `transform`）：
   - **`approve(resolvedPlan)`**：校验通过，批准载荷精确到每个工作区及其具体的 `sessionId → targetMode` 变更；
   - **`reject`**：驳回、不执行、不落盘，返回 `{ ok: false, code, reason, candidates? }` 退回给 Chat：
@@ -94,7 +94,7 @@
 
 - **Ticket 子系统**：
   - 内置严格同步事务（带乐观 `version`）与单向毫秒双锁（`withTicketLock` → `withExecutorLock`，含 `AsyncLocalStorage` 锁序防死锁断言），对外部完全透明；外部不接触底层 `storage` 事务细节；
-  - 保持**100% 通用纯粹**：不嵌入 Workspace 回调钩子；统一负责工单 6 状态流转、`steer` 与 `turn_end` 竞态、`resolution` 落盘，以及通用的**一次性会话自动归档（`autoArchive: 'none' | 'on_done' | 'on_terminal'`）**与 **`inspector?: boolean` 专用只读模板**（Inspector 必定只读；其他普通会话不设 `readOnly` 硬开关，严守无侵入原则，需要只读时由 `TaskBrief` 提示词约定）。
+  - 保持**100% 通用纯粹**：不嵌入 Workspace 业务逻辑；仅在结算事务提交**之后**向外发送只读 `onTicketSettled(ticket)` 事件，统一负责工单 6 状态流转、`steer` 与 `turn_end` 竞态、`resolution` 落盘，以及通用的**一次性会话自动归档（`autoArchive: 'none' | 'on_done' | 'on_terminal'`，机制级硬护栏仅对 `createdBy === 'ria'` 生效）**与 **`inspector?: boolean` 专用只读模板**（Inspector 必定只读；其他普通会话不设 `readOnly` 硬开关，严守无侵入原则，需要只读时由 `TaskBrief` 提示词约定）。
 - **Workspace 业务侧（解决「工单已 `done` 但结论还没写到 workspace」的窗口）**：
   - `T_onb` 变 `done` **不自动释放** Workspace 的 `profileStatus='profiling'` 与 `activeProfileTicketId`；只有业务侧把 `T_onb.resolution` 真正写完到 Workspace 与各会话后，才清空 `activeProfileTicketId` 并置 `profileStatus='ready'`；
   - 业务侧提供极轻的**幂等同步函数 `syncWorkspaceProfile(cwd)`**（完全不碰 `ExecutorDriver`，只读 `T.resolution`）：
@@ -106,10 +106,10 @@
          - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`，允许后续正常重开摸底；
        - 若 `T` 已为 **`done`** → **当场把 `T.resolution` 幂等写入** `workspaces`（`overview / onboardedAt / onboardedHead`）、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`，再置 `profileStatus='ready'`、`activeProfileTicketId=null`，并触发发简报（因 `activeProfileTicketId` 已被清空，并发/重复调用天然 no-op，绝不重复写入或重发简报）；
        - 若 `T` 已为 **`failed / cancelled`** → 清空 `activeProfileTicketId`，并将 `profileStatus` 回退为 `'ready'`（若有旧 `overview`）或 `'unprofiled'`。
-  - **四个入口在读 Workspace 画像前统一先调一行 `syncWorkspaceProfile(cwd)`**：
-    1. `T_onb` 结束的 `ticket.done / failed / cancelled` 业务监听器（正常主路径）；
-    2. 增量摸底入口 `ensureWorkspaceRecon(cwd)`（即使新请求抢在事件监听器之前到达，也会先把刚 `done` 的结论同步落盘，**绝不会因结论未写而误判重跑**；也不会误对已 `user_paused` 的 `blocked` 单调 `steer`）；
-    3. Phase B 读该 Workspace 画像选执行者前（确保已 `done` 的新鲜画像立刻可见）；
+  - **`WorkspaceProfileSyncer` 的四个执行入口（严守 Resolve 阶段零写库）**：
+    1. 订阅通用 `onTicketSettled` 的事后监听器（正常主路径：`T_onb` 结算事务提交后即刻同步落盘并推送简报）；
+    2. Runtime 增量摸底入口 `ensureWorkspaceRecon(locator)`（先补齐再算增量，绝不会因结论未写而误判重跑，也不会误对 `user_paused` 单调 `steer`）；
+    3. 异步唤醒执行期 Phase B 读该 Workspace 画像前（Runtime 侧确保刚 `done` 画像立刻可见；**同步 Resolve / `Supervisor.judge` 严格只读不调写库，极窄窗下仅内存只读 `T_onb.resolution` 视图**）；
     4. 启动对账 `reconcileOnBoot`（即使上次进程恰好在 `T_onb -> done` 后、写 Workspace 前崩溃，重启后直接从 `T_onb.resolution` 补写落盘，无需重跑摸底）。
 
 ### 4.2 Workspace 级 `profileStatus` 与极简两态 Lazy 增量摸底
@@ -150,7 +150,7 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 
 - **未完成前**：陌生会话 `tags = []`、`roleNote = ''`、`profiledAt = null`，保留原会话 `title`；已有画像或 `pinnedTags` 原样保留。
 - **期间收到业务任务（完全复用常规 Phase B 逻辑，不做特殊排队）**：
-  - Supervisor 先调一次 `syncWorkspaceProfile(cwd)`，然后**简单按当前已知状态走正常 Phase B 决策**：
+  - 异步唤醒执行期先调一次 `syncWorkspaceProfile(locator)`（同步 Resolve 阶段严格只读不写库），然后**简单按当前已知状态走正常 Phase B 决策**：
     - 依据充分（明确指定执行者 / 命中分工规则 / 0 或 1 个候选 / 会话标题强匹配）→ 立即正常派发；
     - 依据不足、分不清该派给谁（比如工作区还在摸底，多个泛名会话的 `tags` 尚为空）→ **直接按正常流程返回 ask**（向用户说明“当前工作区仍在摸底中，暂不确定派给谁——你可以先直接指定候选会话/新建会话，也可以稍等摸底完成后再发”），不做特殊的 `dependsOn(T_onb)` 自动挂单逻辑。
 
@@ -184,7 +184,7 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 | **3. 复合命令混合接管/关注/取关** | 单次 `ria_chat_scope({ ops, chatContext? })` 先完成工作区/会话扫描展开并算 Net Diff 生成精确到 `sessionId` 的清单 → 过 Gate 审核 `approve(resolvedPlan)` → 按工作区独立照单登记并调 `ensureWorkspaceRecon()`；`unfollow` 同步取消对应未完摸底单 |
 | **4. 工作区曾调研过且无新会话 / 新增会话** | `ensureWorkspaceRecon()` 先调 `syncWorkspaceProfile`，再自动判定 `skip` 或 `sessions_only` 增量单 |
 | **5. 同一工作区摸底正在跑时又有新调研/新会话接入** | 只分「正在跑 / 没在跑」两态：正在跑直接 `steer` 给 `activeProfileTicketId`，没在跑则新建单；`steer` 与 `turn/end` 等竞态由 Ticket 子系统内部锁与事务透明解决 |
-| **6. 摸底单已 `done`，但结论尚未写回 Workspace（含崩溃重启窗口）或摸底单被 `user_paused`** | 业务侧通过幂等 `syncWorkspaceProfile(cwd)` 闭环：`done` 立即补写后清空 `activeProfileTicketId`；`blocked(user_paused)` 保留锚点避免对 `blocked` 单误调 `steer`；增量入口、Phase B、重启对账入口读前均先调一次 `syncWorkspaceProfile`，零撕裂、零重跑、不耦合 Ticket 事务 |
+| **6. 摸底单已 `done`，但结论尚未写回 Workspace（含崩溃重启窗口）或摸底单被 `user_paused`** | `WorkspaceProfileSyncer` 通过幂等 `syncWorkspaceProfile(locator)` 闭环：`done` 立即补写后清空 `activeProfileTicketId`；`blocked(user_paused)` 保留锚点避免对 `blocked` 单误调 `steer`；由 `onTicketSettled` 监听器、Runtime `ensureWorkspaceRecon`、异步 Phase B 与 `reconcileOnBoot` 执行（Resolve 严格零写库），零撕裂、零重跑、不耦合 Ticket 事务 |
 | **7. 多工作区同时接管** | 不同工作区的 `onboard` 工单直接**并行执行**（各自一次性只读 Inspector 会话，做完归档） |
 | **8. 摸底未完时来了业务单** | 不做特殊挂单逻辑；Supervisor 简单按当前已知状态走正常 Phase B 决策：能定则直接派发，信息不足分不清派给谁就直接返回 ask（列出候选并提示“工作区仍在摸底，可直接指定或稍等摸底完再派”） |
 | **9. 摸底完成发简报后用户有异议** | 简报发出即闭环；用户提出异议后走正常新工单/记忆更新修正 |

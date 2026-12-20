@@ -1,13 +1,16 @@
-# 案例 03：动态计划推进（`Plan`）+ 执行期 `follows` + 仅末端待阅
+# 案例 03：动态计划推进与条件/定时/重启触发（`Plan`）+ 日志快照 + 仅末端待阅
 
 > **主案例原话（含验收分支与返工循环）**：
 > - 「帮我实现这个功能，分 3 个模块（鉴权、限流、审计）；每个模块先让阿程开发，再让阿测 review，有问题就让阿程返工，没问题再做下一个模块」
 > **扩展原话**：
 > - **并行分支 + 动态汇合**：「先同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，两边都改完后再让阿测跑全量回归」
 > - **待办备忘与后续开工**：「记个 todo：下周重构一下设置页样式」 → 几天后：「把重构设置页那个 todo 开始做吧」
+> - **定时/周期预约执行（委托 DSH `ctx.schedule`，零定时器）**：「今天上午 10 点开始让阿程重构导出接口」 / 「每天早上 10 点帮我巡检一次测试覆盖率」
+> - **DSH 重启后执行**：「等下次 DSH 重启后，在 `ticket-system` 里跑一遍全量回归」
+> - **前置工单验证跑通后执行**：「等 `T-301`（`yyy`）验证跑通后，再执行 `xxx`（或通知我上线）」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：彻底取消静态期货 `dependsOn` 建图，全面转向 **极简统一 `Plan`（`pending` = 普通待办 Todo，`active` = Chat 动态推进计划，`paused / done / cancelled`）+ 即时 `Ticket`（只建当下真正要执行的单）**；单字段 `follows + followAppliedAt`（永远指向已存在真实历史单、天然无环、允许跨工作区/跨主机）；`Plan.notes` 采用纯自然语言/Markdown 清单（零刚性子表、零人为步数或返工硬上限）；工单经 `tickets.plan_id` 单向关联并在结算通知时自动附带 `Plan` 全文与同 `planId` 下全部关联工单状态简表（防 compaction 失忆 + 并行汇合一眼看全）；系统回调回合（`!isHumanTurn`）仅在命中关联 `active Plan` 时放行动态推进（`pending` 待办绝不自动开工）；**执行期原子 Follow**（先 `driver.dispatch` 投递成功 → 同事务提交 `running(claimedAt=null)` + `followAppliedAt = now` + 上游自动标已阅）；以及分叉/返工/汇合下的**仅末端待阅**数学不变量。
+> **涉及要点**：彻底取消静态期货 `dependsOn` 建图，全面转向 **统一 `Plan`（无独立 `title`、复用 `Topic.title`；`plan_events` 只追加日志 100% 还原现态；`pending` = 普通待办 Todo，`active` = 即时动态推进 + `schedule / on_boot / on_tickets / on_driver_ready` 4 类事件触发器；`paused / done / cancelled`）+ 即时 `Ticket`（`ticket_events` 只追加日志 100% 还原现态，带 `planId` 建单自动绑定 `planEventSeq` 指向建单瞬间计划日志）**；单字段 `follows + followAppliedAt`（永远指向已存在真实历史单、天然无环、允许跨工作区/跨主机）；`Plan.notes` 采用纯自然语言/Markdown 清单（零刚性子表、零人为步数或返工硬上限）；系统回调回合（`!isHumanTurn`）新建工单须严格满足 3 条硬规则（`active` + 非 `'armed'` + 命中当前回合因果唤醒源 `activeTurnWakePlanIds`）；**执行期原子 Follow**（先 `driver.dispatch` 投递成功 → 同事务提交 `running(claimedAt=null)` + `followAppliedAt = now` + 上游自动标已阅）；以及分叉/返工/汇合下的**仅末端待阅**数学不变量。
 
 ---
 
@@ -28,16 +31,27 @@
 取消静态期货 `dependsOn` 建图后，多步编排与待办清单统一由 **`ria_chat_plan`** 承载，而 **`ria_chat_tickets`** 只用于创建当下真正要执行的即时工单与维护既有单：
 
 ```ts
-// 1. 统一计划与待办工具（pending = 普通待办 Todo；active = 动态推进计划）
+// 1. 统一计划与待办工具（pending = 普通待办 Todo；active = 动态推进与事件触发计划；无独立 title，复用 Topic.title）
 ria_chat_plan({
   ops: Array<{
-    action: 'create' | 'update' | 'set_status'
-    planId?: string             // update / set_status 必填（声明式标题或 ID）
-    title?: string
+    action: 'create' | 'update' | 'set_status' | 'set_trigger' | 'clear_trigger'
+    planId?: string             // update / set_status / set_trigger / clear_trigger 必填（声明式 Topic 标题或 planId）
+    topicId?: string            // create 可选：复用既有 Topic；默认新开 Topic
+    topicTitle?: string         // 新建 Topic 标题，或顺带重命名关联 Topic（Plan 无独立 title，统一用 Topic.title）
     notes?: string              // 纯自然语言 / Markdown 清单（目标、步骤、验收/返工记录，随时自由更新）
     status?: 'pending' | 'active' | 'paused' | 'done' | 'cancelled'
+    reason?: string             // paused / done / cancelled 说明
     workspaceHint?: string
-    topicId?: string
+    trigger?: {                 // create（可选）或 set_trigger（必填）
+      kind: 'schedule' | 'on_boot' | 'on_tickets' | 'on_driver_ready'
+      once?: boolean            // 默认 true（周期定时/每次重启可设 false）
+      timing?: ScheduleTiming   // kind='schedule'：映射 DSH ctx.schedule（at/after/every/daily/weekly/cron/rrule）
+      watchTicketHints?: string[] // kind='on_tickets'：监听的既有工单线索（Resolve 精确消解为 ticketIds[]）
+      mode?: 'all' | 'any'      // kind='on_tickets'：默认 'all'
+      match?: 'done' | 'terminal' // kind='on_tickets'：默认 'done'
+      condition?: string        // kind='on_tickets'：可选自然语言条件（如「yyy 验证跑通」）
+      driverHint?: string       // kind='on_driver_ready'：远端驱动名/ID
+    }
   }>,
   chatContext?: string
 })
@@ -87,14 +101,14 @@ ria_chat_tickets({
   │        ops: [{
   │          action: 'create',
   │          status: 'active',
-  │          title: '鉴权 / 限流 / 审计三模块开发与 Review',
+  │          topicTitle: '鉴权 / 限流 / 审计三模块开发与 Review',
   │          workspaceHint: 'ticket-system',
   │          notes: '规则：每模块先阿程开发 → 阿测 review → 有问题返工 → 通过再下一模块\n'
   │               + '- [~] 模块 1：鉴权（开发中）\n'
   │               + '- [ ] 模块 2：限流\n'
   │               + '- [ ] 模块 3：审计'
   │        }]
-  │      }) → Gate 核验用户明确授权，落盘 PL-01 (status='active')
+  │      }) → Gate 核验用户明确授权，单事务创建 Topic TP-02 + 追加 plan.created (seq=10) 落盘 PL-01 (status='active', topicId='TP-02', lastEventSeq=10)
   │    · ria_chat_tickets({
   │        create: [{
   │          goal: '实现模块 1：接口鉴权功能并补齐单元测试',
@@ -103,7 +117,7 @@ ria_chat_tickets({
   │          planId: 'PL-01',
   │        }]
   │      })
-  │    · Resolve（0 写库）→ commitTicketBatch 落库 T-201(open, topicId='TP-02', planId='PL-01', follows=[])
+  │    · Resolve（0 写库）→ commitTicketBatch 落库 T-201(open, topicId='TP-02', planId='PL-01', planEventSeq=10, follows=[])
   │      → 立即派发给阿程 running(claimedAt=null)（不提前建模块 2 / 3 期货单！）
   │    · Chat 秒级回复：「已建好推进计划 PL-01，并派出首单 T-201 让阿程先开发模块 1（鉴权），做完我会安排阿测 review。」
 
@@ -111,8 +125,8 @@ ria_chat_tickets({
   │
   ├─ [Step 2] 阿程完成模块 1，TurnVerdict 判 T-201 = done，落盘 latestReply + resolution
   │    · Supervisor 发送标准工单通知给 Chat，并因 T-201.planId = 'PL-01'（active），**自动附带**：
-  │        - Plan PL-01 全文（title / status='active' / notes）
-  │        - 同 Plan 关联工单简表：[T-201: done]
+  │        - Plan PL-01 全文（Topic.title / status='active' / lastEventSeq / trigger / notes）
+  │        - 同 Plan 关联工单简表：[T-201(seq=10): done]
   │
   ├─ [Step 3] Chat 看到 T-201 已完成，按计划现建精准的 Review 工单（带真实改动范围）
   │    · ria_chat_tickets({
@@ -168,10 +182,36 @@ ria_chat_tickets({
 
 ### 4.2 待办备忘（`status='pending'`）与后续开工
 1. 用户说「记个 todo：下周重构一下设置页样式」：
-   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'pending', title: '重构设置页样式', notes: '...' }] })`；
+   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'pending', topicTitle: '重构设置页样式', notes: '...' }] })`（新建 `Topic` + `PL-03(status='pending')`，绝不向 DSH `ctx.schedule` 建任务）；
    - **机制级硬隔离**：`status === 'pending'` 绝不在系统回调回合被当作建单授权，也绝不被 `reconcileOnBoot` 派发。
 2. 几天后用户说「把重构设置页那个 todo 开始做吧」：
    - 人类回合（`isHumanTurn = true`）：Chat 将该 `Plan` 置为 `active`（若只是单步小事也可直接建单关联该 `planId`，待单据完成后标 `Plan` 为 `done`），立即派发真实工单，零数据搬迁、零冗余状态。
+
+### 4.3 定时 / 周期预约执行（「今天上午 10 点开始做 xxx」/「每天早上 10 点巡检」，零定时器）
+1. 人类回合（`07:48`）：用户说「今天上午 10 点开始让阿程重构导出接口」：
+   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'active', topicTitle: '10:00 重构导出接口', notes: '到点后让阿程在 ticket-system 重构导出接口', workspaceHint: 'ticket-system', trigger: { kind: 'schedule', once: true, timing: { kind: 'at', at: { date: '2026-12-20', time: '10:00', time_zone: 'Asia/Shanghai' } } } }] })`（若用户仅模糊说「10 点」且当前时间有上午/晚上歧义，Gate 拦截 `need_user_confirm` 先确认时间）；
+   - Gate 校验 `isHumanTurn === true` 与宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）；Runtime 预分配 `PL-04` → 调 `ctx.schedule.create({ title: 'Ria Plan: 10:00 重构导出接口', prompt: '[RIA_PLAN_SCHEDULE planId=PL-04 triggerVersion=1] ...', timing, target: { kind: 'session', sessionId: chatSessionId } }, chatSessionId)` → 单事务落盘 `Topic` + `plan.created(seq=20, trigger.state='armed')`；
+   - **07:48–10:00 期间**：`trigger.state === 'armed'`，任何无关工单结算回调回合均被 0 LLM 硬规则拒绝动用 `PL-04`。
+2. 到点 `10:00`：DSH `ctx.schedule` 向 `chatSessionId` 投递 `[SCHEDULE REMINDER]`（`source.kind === 'schedule'`，`isHumanTurn = false`）：
+   - **`agent/pre-step`** 拦截解包 `[RIA_PLAN_SCHEDULE planId=PL-04 triggerVersion=1]`：校验版本与 `lastOccurrenceKey` 未重复后，在 `withPlanLock('PL-04')` 同步事务追加 `plan.trigger_fired(seq=21, state='fired')`，把 `PL-04` 加入本回合 `activeTurnWakePlanIds`，并用最新完整 `Plan` 上下文替换提示消息，同时异步删除已完成的一次性 DSH `scheduleId`；
+   - Chat 立即调 `ria_chat_tickets({ create: [{ goal: '重构导出接口', executorHint: '阿程', workspaceHint: 'ticket-system', planId: 'PL-04' }] })` → 满足 3 条系统回合硬规则与 Gate 核验，落库 `T-401(topicId=PL-04.topicId, planId='PL-04', planEventSeq=21)`（自动绑定点火瞬间的日志位置 `seq=21`！）并立刻派发给阿程；
+   - 若是周期计划（`once: false`），本轮所派工单全部完结、无 `open / running / blocked` 关联单且 Chat 回合结束时，Runtime 自动追加 `plan.trigger_rearmed` 回到 `'armed'` 等待明天 10:00。
+
+### 4.4 重启后执行（「等下次 DSH 重启后执行 xxx」）
+1. 人类回合：用户说「等下次 DSH 重启后，在 `ticket-system` 里跑一遍全量回归」：
+   - Chat 创建 `PL-05`（`status='active'`，`topicTitle='重启后全量回归'`，`trigger: { kind: 'on_boot', once: true, armedBootId: currentBootId }`），落盘 `plan.created(seq=30, trigger.state='armed')`；当前进程生命周期内绝不误触。
+2. 下次 `dsh web` 重启启动（新进程 `currentBootId !== armedBootId`）：
+   - `reconcileOnBoot` 在全部在线驱动完成 `reconcileDriver` 后扫描 `PL-05`，追加 `plan.trigger_fired(seq=31, lastFiredBootId=currentBootId, state='fired')` 并唤醒 Chat（携带 `wakeMeta: { planId: 'PL-05' }`）；
+   - Chat 立即建单 `T-501(planId='PL-05', planEventSeq=31)` 派发回归；即使重启刚触发 `seq=31` 来不及建单就二次崩溃，再重启时 `reconcileOnBoot` 见到 `trigger.state='fired'` 且无在跑关联单仍会主动续推提醒，零丢单。
+
+### 4.5 前置工单验证跑通后执行（「等 `yyy` 验证跑通后执行 `xxx`」）与多阶段触发串联
+1. **场景 A（`yyy` 已是既有工单 `T-301`，可能位于另一 Topic / 工作区 / 原生 `observed` 会话）**：
+   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'active', topicTitle: 'yyy 验证跑通后执行 xxx', notes: '等待 T-301 验证跑通后派发 xxx', trigger: { kind: 'on_tickets', watchTicketHints: ['T-301'], mode: 'all', match: 'done', condition: 'yyy 验证跑通（测试与校验无报错）' } }] })`（落盘 `seq=40, state='armed'`，不篡改 `T-301` 自身归属）；
+   - **当 `T-301` 落入 `done`**：`PlanTriggerEngine` 订阅通用 `onTicketSettled` 触发，追加 `plan.trigger_fired(seq=41, settledSnapshot)` 并连带 `T-301.latestReply` 唤醒 Chat：
+     - 若 `T-301.latestReply` 确认测试全绿 → Chat 建单 `xxx`（`planId='PL-06', planEventSeq=41`，按需附 `followsHint: ['T-301']`）；
+     - 若 `T-301` 虽状态 `done` 但 `latestReply` 写出「验证发现 3 个失败项」→ Chat 与 Gate 对照 `condition` 拦截，不派 `xxx` 并向用户汇报失败详情；
+   - **当 `T-301` 落入 `failed / blocked / cancelled`**：`PlanTriggerEngine` 保持 `PL-06` 为 `'armed'`（绝不误点火，若 `T-301` 随后被修复恢复并 `done` 可继续无缝接上），并立即推 `plan_watch_degraded` 告警交用户决策。
+2. **场景 B（同计划多阶段条件串联）**：如「先等 `T-301` 验证跑通，跑通后今晚 10 点发布」→ `T-301` 跑通触发 `PL-06` 后，Chat 先更新 `notes` 并调用 `ria_chat_plan(set_trigger: { kind: 'schedule', ... })` 将同一 `PL-06` 切入下一阶段定时器（追加 `plan.trigger_set(seq=42, triggerVersion=2)`），22:00 到点点火追加 `plan.trigger_fired(seq=43)` 后，后续发布单自动指向 `planEventSeq=43`，全程留在同一条连续 `plan_events` 历史链中。
 
 ---
 
@@ -180,9 +220,10 @@ ria_chat_tickets({
 ### 5.1 系统回调回合的极简门控（不过度设计）
 - **创建 `active Plan` 或将 `pending / paused → active`**：严格要求 **`isHumanTurn === true`**（必须用户亲口授权，杜绝系统回合自启自动计划或误开工 `pending` 待办）；
 - **系统回调回合（`!isHumanTurn`）调用 `ria_chat_tickets(create)`**：
-  - 未命中任何关联 `status === 'active'` 的 `Plan` → **0 LLM 硬规则直接拒绝**；
-  - 命中关联 `active Plan` → 照常走现有二元 Gate（结合该 `Plan` 与刚结算工单结果核验是否符合计划范围、有无明显跑偏或需请示用户；**不引入人为步数上限或返工次数硬上限**）。
-- **与 `ria_chat_stop(mode='pause')` 的联动**：用户对某单、某工作区或全局喊停时，Runtime 同步将受影响的 `active Plan` 置为 **`paused`**，彻底掐断后续回调自动续派。
+  - 须同时满足 3 条确定性硬规则，缺一即 **0 LLM 直接拒绝**：① `plan.status === 'active'`；② `plan.trigger === null || plan.trigger.state === 'fired'`（`armed` 未来计划绝不提前抢跑）；③ `planId ∈ activeTurnWakePlanIds`（命中本回合真实因果唤醒源）；
+  - 满足后照常走现有二元 Gate（结合该 `Plan` 全文、`trigger.condition` 与刚结算工单 `latestReply` 核验条件与计划范围，**不引入人为步数上限或返工次数硬上限**）。
+- **自动绑定 `planEventSeq` 与 `Append-Only Log`**：任何通过 `commitTicketBatch` 创建且关联 `planId` 的工单，存储层同事务自动写入 `planEventSeq = plan.lastEventSeq`（指向当时 `plan_events.seq`）；`Plan` 与 `Ticket` 所有变更均先写 `plan_events / ticket_events` 再归约物化，任意时刻可从日志 100% 重建并经 `getPlanStateAt(planId, seq)` 回溯建单瞬间的计划快照。
+- **与 `ria_chat_stop(mode='pause')` 的联动**：用户对某单、某工作区或全局喊停时，Runtime 同步将受影响工单关联及当前执行中（`trigger === null || trigger.state === 'fired'`）的 `active Plan` 置为 **`paused`**（并同步停用 DSH `scheduleId`），彻底掐断后续回调自动续派；尚处 `'armed'` 静待触发的未来计划不被静默抹除。
 
 ### 5.2 执行期原子 Follow（「先投递成功，再同事务提交 `running` + `followAppliedAt`」）
 1. 建单落库期：`followAppliedAt = null`，对所有上游工单 **0 副作用**（不标已阅、不收口 `blocked`）；
@@ -202,9 +243,9 @@ needsReview(T) =
 - 无论线性推进、Review 返工循环、分叉探索还是多路汇合，过程工单一旦被已投递成功的后续单 `follows` 接棒即自动标已阅，始终只把真正的末端节点呈报待阅。
 
 ### 5.4 重启续推兜底（`reconcileOnBoot`，零定时器）
-- `reconcileOnBoot` 完成全部驱动对账与 `open` 排队唤醒后，扫描 `plans WHERE status = 'active'`：
-  - 若某 `active Plan` 已有至少 1 张关联工单，且全部关联工单均已离开 `open / running`（例如崩溃恰好发生在工单落 `done` 之后、通知送达 Chat 之前），发送一条极简待续提醒给 Chat（附 `Plan` 全文与关联单简表），由 Chat 续推下一步或收口；
-  - `status = 'pending' / 'paused'` 的 `Plan` 启动对账绝不触碰。
+- `reconcileOnBoot` 完成全部驱动对账与 `open` 排队唤醒后，执行两步对账（`status = 'pending' / 'paused'` 的 `Plan` 绝不触发）：
+  1. **触发器对账与补点火**：与 DSH `ctx.schedule` 对账并清理孤儿 `[RIA_PLAN_SCHEDULE]`；对 `status='active' AND trigger.state='armed'` 的计划按条件触发 `on_boot`（`armedBootId !== currentBootId && lastFiredBootId !== currentBootId`）、已完成条件的 `on_tickets` 及已在线的 `on_driver_ready`（追加 `plan.trigger_fired` 并唤醒 Chat）；
+  2. **已可执行计划防丢失续推**：扫描尚未在本轮被唤醒的 `status='active'` 计划，若（a）`trigger === null` 且已有 ≥1 张关联单且全离开 `open / running`（结算通知跨重启丢失），或（b）`trigger != null && trigger.state === 'fired'` 且无任何 `open / running` 关联单（触发刚点火即崩溃，哪怕 0 张关联单），发送极简待续提醒给 Chat（附 `Plan` 全文与关联单简表）由 Chat 续推或收口。
 
 ---
 
@@ -220,3 +261,7 @@ needsReview(T) =
 | **6. 无 `active Plan` 时某张独立工单 `done` 通知到 Chat，Chat 想顺手再派一张优化单** | 系统回调回合（`!isHumanTurn`）未命中关联 `active Plan` → 硬规则 0 LLM 直接拒绝 `ria_chat_tickets(create)`，严守不擅自加码底线 |
 | **7. 存在 `pending` 待办 Todo 时，其他工单结算唤醒 Chat** | `pending` 绝不视为 `active` 授权，Chat 不得在系统回调回合自行把 `pending` 切 `active` 或为其建单 |
 | **8. 跨工作区 / 跨主机多步推进（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机写报告）** | 同一个 `Plan` 下每张动态建出的工单各自指定目标 `(hostId, cwd)` 与 `followsHint`，允许跨机 `follows` 传递上游交付摘要，全程无静态跨机 DAG 脆弱依赖 |
+| **9. 存在 `armed` 未来计划（「10 点做 xxx」/「等 yyy 跑通后做 xxx」），但另一张无关工单先结算唤醒 Chat** | 虽为 `status='active'`，但因 `trigger.state === 'armed'` 且未命中 `activeTurnWakePlanIds`，0 LLM 硬规则拦截 `ria_chat_tickets(create)`，绝不提前抢跑 |
+| **10. `schedule` 定时到点在关机错失时间窗内，或 DSH 崩溃重投同一 occurrence** | DSH `ctx.schedule` 在启动时补投最新错失 occurrence，`agent/pre-step` 命中 `lastOccurrenceKey` 幂等键防双触发（重复则 `{ kind: 'reject' }` 拦截空跑）；若在 Gate 审核期 `on_tickets` 目标单恰巧提前完成，`commitPlanBatch` 后同期复核立即点火，零丢失窗 |
+| **11. `on_tickets` 监听中的前置单因 Follow 被新单替代（`cancelled(superseded_by_follow)`）** | `PlanTriggerEngine` 维持 `armed` 并推送 `plan_watch_degraded`，Chat 通知用户并可调 `ria_chat_plan(set_trigger)` 将监听列表更新为 Follow 新单（或暂停/取消计划） |
+| **12. 事后需要审计「某工单当年是按哪一版计划建出来的」** | 直接读取 `ticket.planId + ticket.planEventSeq` 并调用 `getPlanStateAt(planId, ticket.planEventSeq)`，从只追加 `plan_events` 100% 精确还原当时计划的 `notes / trigger / status`，不受后续改稿影响 |

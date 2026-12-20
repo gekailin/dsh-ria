@@ -130,3 +130,4 @@
 | **6. 并发写时，两张原本模块不重叠的工单中途意外改到了同一个公共文件（如 `package.json` / `index.ts`）** | 执行者遵循 `TaskBrief` 礼仪停下回报冲突 → `TurnVerdict` 判 `blocked(waitingOn='user')` 并附上冲突详情，绝不强行 `git reset --hard` 毁掉同伴产出 |
 | **7. 外部 ACP 执行者（`driver='acp'`）正忙时再派新单** | 与 DSH 100% 走完全相同的 SQLite `open + executorId` 排队与 `wakeExecutorQueue` 唤醒，无任何驱动层特判 |
 | **8. 用户显式说「不管撞不撞车，就让阿文和阿程同时改」** | 用户在 `need_user_confirm` 后明确确认并行（或原话显式要求强行并行）→ Gate 放行，仍完整注入 `concurrentPeers` 与 Git 安全礼仪提示 |
+| **2. 需要等另一张正在跑的 `T-99` 做完才让阿程做 `T-103`** | 不提前建期货 `T-103` 空占坑：用 `ria_chat_plan(status='active', trigger={ kind: 'on_tickets', watchTicketHints: ['T-99'] })` 记下 `T-99` 完成后接着派 `T-103`（若 `T-99` 本就在同一 Plan 下也可直接跟进结算回传），`T-99 done` 触发后 Chat 再即时建单派给阿程（自动记入当时 `planEventSeq`，上下文最新、零断链） |

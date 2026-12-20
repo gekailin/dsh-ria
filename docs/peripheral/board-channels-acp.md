@@ -18,11 +18,11 @@
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
   - **虚线预览**：排队中尚未开跑的 `open` 单（`followAppliedAt === null` 且带 `follows`）以虚线挂在预期上游下方，并附执行者排队位置胶囊（无未来期货单杂乱堆积）；
   - **`running` 阶段细化展示**：通过 `claimedAt === null` 展示「已入队待领」、`claimedAt != null && backgroundJobIds.length === 0 && !verdictPending` 展示「执行中」、`backgroundJobIds.length > 0` 展示「等待后台任务」、`verdictPending === true` 展示「结算中」，无需额外状态枚举；
-  - **工单详情弹板原文呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并与 Chat 转告保持单一事实源一致；
+  - **工单详情弹板原文与双日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId + planEventSeq`，展示「建单时 Plan 快照（`#seq`）」，可点击查看当时精确归约出的 Plan 状态及与当前 Plan 状态的对比；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
-  - **统一「计划与待办（Plans）」面板**：直接投影 `plans` 表，按 `active`（推进中，展示进度 `notes` 与关联工单胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现；支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：直接投影 `plans JOIN topics`（复用 `Topic.title`，无双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，并支持查看 `plan_events` 只追加演进日志及一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
 - **「说」与工单控制交互统一走 Chat 标准流程**：

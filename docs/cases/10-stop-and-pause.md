@@ -180,3 +180,4 @@ ria_chat_stop({
 | **6. 叫停时目标为外部 ACP Agent（`driver='acp'`）** | `AcpDriver.cancel()` 清空驱动内 `pendingSteers[]` 并发送 ACP `session/cancel` 中止当前 `session/prompt`；若挂起 `session/request_permission` 则同步返回拒绝结案 |
 | **7. 底层工具正卡在不可打断的同步步骤** | `driver.cancel()` 非阻塞立即返回并释放 `executorLock`，驱动层标记一次性 `softGuardActive` 确保当前步骤结束后立即终止，工单立即收口状态并如实告知用户 |
 | **8. `pause` 之后用户忘记回复，直接去原生会话接着聊完把任务做完了** | 因为 `pause` 落的是标准 `blocked(waitingOn='user', blockerCode='user_paused')`，无缝兼容状态机 §5.1 / §5.3 事后归因——用户在原生会话做完后自动识别 `done` 并通知 Chat（若用户要继续后续 `PL-02(paused)` 计划，经人类确认即可恢复推进）！ |
+| **关联的 `active Plan`** | **同步置为 `paused`**（覆盖受影响工单关联及当前执行中 `trigger === null \|\| trigger.state === 'fired'` 的 `active Plan`，若绑定 DSH `scheduleId` 同步停用，掐断回调继续派下一步；尚处 `armed` 静待触发的未来计划不静默抹除，在回执中列出由用户按需另停） | 保持原态或按用户指令同步更新 `notes` / 标 `cancelled`（若取消 Plan 同步删除 DSH `scheduleId`） |

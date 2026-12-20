@@ -9,7 +9,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 ## 1. `RecentUserBuffer`（内存热更新，仅重启冷启动回填一次）
 
-- **数据结构**：固定上限环形缓冲（默认保留最近 **10 条**真实人类用户消息，总字符上限 **12,000**），每条 `{ seq, turn, at, channel: 'web' | 'wechat' | 'qq' | 'board', text, attachments }`，并记录当前 `activeTurn` 与 `isHumanTurn: boolean`（用于分层 Gate 硬规则识别系统通知自发回合，以及放行 0 LLM 急停快门禁）。
+- **数据结构**：固定上限环形缓冲（默认保留最近 **10 条**真实人类用户消息，总字符上限 **12,000**），每条 `{ seq, turn, at, channel: 'web' | 'wechat' | 'qq' | 'board', text, attachments }`，并记录当前 `activeTurn`、`isHumanTurn: boolean`（DSH `schedule` 到点提醒带 `source.kind === 'schedule'` 恒保持 `isHumanTurn = false`，用于分层 Gate 硬规则识别系统回调回合以及放行 0 LLM 急停快门禁），以及由本回合实际领取的唤醒消息与 `agent/pre-step` 点火消息严格派生的 **`activeTurnWakePlanIds: Set<string>`**（回合结束清空，防多计划并发唤醒串台）。
 - **运行期内存自动更新（0 次日志读）**：
   - 实时订阅 Chat 会话 `session/event`，仅采集人类 `user/message`（过滤系统/宿主通知注入）；
   - 即使 Chat 会话发生 context compaction，内存缓冲仍保留完整近期原话；仅在 Chat `sessionId` 重建时重置缓冲。
@@ -25,10 +25,10 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 | 工具 | 职责 | 门禁层级 | 签名摘要 |
 |---|---|---|---|
-| **`ria_chat_query`** | Ria 领域多视角只读查询 | 不过 Gate | `({ queries: Array<{ view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'plans' \| 'cognition', filter?, limit?, includeReply?: boolean }> })` |
+| **`ria_chat_query`** | Ria 领域多视角只读查询 | 不过 Gate | `({ queries: Array<{ view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'plans' \| 'cognition', filter?, limit?, includeReply?: boolean, includeLog?: boolean, planStateAtSeq?: number }> })`（`plans` 联查 `Topic.title / trigger / lastEventSeq` 及关联单；`includeLog=true` 可读 `ticket_events / plan_events` 只追加日志；`planStateAtSeq` 可按日志号还原历史快照） |
 | **`ria_chat_scope`** | 声明式纳管变更（接管 / 仅关注 / 取关 / 关注代批开关） | 先展开 + LLM Gate | `({ ops: Array<{ action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve', targetType: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean }>, chatContext? })` |
-| **`ria_chat_plan`** | **统一计划与待办入口**（`status='pending'` 即待办 Todo；`status='active'` 即由 Chat 动态推进的计划） | 创建/切入 `active` 必过 `isHumanTurn` + Gate；系统回调回合仅可更新既有 `active` 计划 `notes` 或标 `done` | `({ ops: Array<{ action: 'create' \| 'update' \| 'set_status', planId?, title?, notes?, status?: 'pending' \| 'active' \| 'paused' \| 'done' \| 'cancelled', workspaceHint?, topicId? }>, chatContext? })` |
-| **`ria_chat_tickets`** | **双桶即时工单入口**（只建当下真正要执行的单 + 既有单维护：`update / steer / cancel / reopen / mark_reviewed`） | `mark_reviewed` 0 LLM；系统回调 `create` 必有关联 `active Plan`；其余过 Gate（建单合并 Phase A） | `({ create?: [{ goal, acceptance?, workspaceHint?, executorHint?, followsHint?, planId?, attachments? }], actions?: [{ action: 'update' \| 'steer' \| 'cancel' \| 'reopen' \| 'mark_reviewed', ticketId, message?, reason?, patch? }], chatContext? })` |
+| **`ria_chat_plan`** | **统一计划与待办入口**（无独立 `title`、复用 `Topic.title`；`pending` 为待办 Todo；`active` 承接即时动态推进及 `schedule / on_boot / on_tickets / on_driver_ready` 条件触发） | 创建/切入 `active` 必过 `isHumanTurn` + Gate；系统回调回合仅可更新当前唤醒 `active` 计划 `notes`、标 `done` 或按既定计划设下一阶段 `trigger` | `({ ops: Array<{ action: 'create' \| 'update' \| 'set_status' \| 'set_trigger' \| 'clear_trigger', planId?, topicId?, topicTitle?, notes?, status?: 'pending' \| 'active' \| 'paused' \| 'done' \| 'cancelled', reason?, workspaceHint?, trigger?: { kind: 'schedule' \| 'on_boot' \| 'on_tickets' \| 'on_driver_ready', once?: boolean, timing?: ScheduleTiming, watchTicketHints?: string[], mode?: 'all' \| 'any', match?: 'done' \| 'terminal', condition?: string, driverHint?: string } }>, chatContext? })` |
+| **`ria_chat_tickets`** | **双桶即时工单入口**（只建当下真正要执行的单 + 既有单维护：`update / steer / cancel / reopen / mark_reviewed`；带 `planId` 自动绑定当时 `planEventSeq` 与 `plan.topicId`） | `mark_reviewed` 0 LLM；系统回调 `create` 须命中 `active` + 可执行态（非 `'armed'`）+ `activeTurnWakePlanIds`；其余过 Gate（建单合并 Phase A） | `({ create?: [{ goal, acceptance?, workspaceHint?, executorHint?, followsHint?, planId?, attachments? }], actions?: [{ action: 'update' \| 'steer' \| 'cancel' \| 'reopen' \| 'mark_reviewed', ticketId, message?, reason?, patch? }], chatContext? })` |
 | **`ria_chat_stop`** | **独立高优先级叫停与急停入口**（单单 / 执行者 / 工作区 / 全停，含无工单活跃会话中止；默认 `pause`） | `isHumanTurn` + 目标精确的 `pause` **0 LLM 毫秒快门禁**；模糊或 `cancel` 过 LLM Gate | `({ mode: 'pause' \| 'cancel', scope: 'ticket' \| 'executor' \| 'workspace' \| 'all', target?: string, includeQueued?: boolean, reason?: string, chatContext? })` |
 | **`ria_chat_forward`** | 严守逐字忠实的原文直接转发 | 两级严格防绕过 Gate | `({ target, content, attachments?, chatContext? })` |
 | **`ria_chat_respond`** | 合并远程工具审批 + 提问/续答作答 | 硬规则拦截非人回合 + LLM Gate | `({ responses: [{ targetHint?, kind?, decision?: 'allow_once' \| 'reject', answers?, note? }], chatContext? })` |
@@ -38,6 +38,8 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 > **`ria_chat_stop` vs `ria_chat_tickets.actions[cancel]` 清晰分工**：
 > - 任何独立的暂停、取消、范围急停或中止无工单会话 → 一律走 **`ria_chat_stop`**（结构单一极简、模型零填错、`pause` 毫秒刹车）；
 > - `ria_chat_tickets.actions` 彻底去掉 `pause` 与 `stopScope`，仅保留单单 `cancel` 供「取消在跑老单 + 建 Follow 新单」的**同批双桶原子换方案**（如案例 04）使用。
+>
+> **同回合先建计划再立即派首单约定**：若用户同时要求建立 `Plan` 并立即派第 1 张工单，Chat 先调 `ria_chat_plan` 取得新铸造的 `planId`（与 `topicId`、`lastEventSeq`），再在下一步调用 `ria_chat_tickets(create)` 传入该 `planId`——存储层自动关联 `plan.topicId` 并固化写入 `ticket.planEventSeq = plan.lastEventSeq`。
 
 ---
 
@@ -67,7 +69,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 - **有工单（统一涵盖普通工单与 `origin='observed'` 工单，含 `forward` 自动建单与续接 `blocked` 老单，绝不区分来源）**：
   - 每次 `turn_end` 结算落库时，执行者最终回复原文（`latestReply`）与结构化结论（`resolution`）统一记入 Ticket；
   - Supervisor 向 Chat 发送结构化标准工单通知（含完整 `ticketId`、状态、`resolution.summary`；中短原文直接内联 `latestReply`，超长原文附长度指针由 Chat 通过 `ria_chat_query({ queries: [{ view: 'tickets', filter: { ticketId }, includeReply: true }] })` 读取完整内容，**绝不跨去读会话日志替代工单结论**）；
-  - **动态计划防失忆自动附带**：若该工单关联了 `planId` 且对应 `Plan` 处于 `active`（或刚暂停），标准工单通知自动附带该 `Plan` 的全文（`planId / title / status / notes`）以及同 `planId` 下全部真实工单的状态简表（`ticketId / goal / status`），确保即使 Chat 经历 compaction 或重启也始终掌握全局进度，并据此动态决定下一步（发返工单、进下一模块、等待并行同伴或请示用户）；
+  - **动态计划防失忆自动附带**：若该工单关联了 `planId` 且对应 `Plan` 处于 `active`（或刚暂停），标准工单通知自动附带该 `Plan` 的全文（`planId / topicTitle / status / lastEventSeq / trigger / notes`）以及同 `planId` 下全部真实工单的状态简表（`ticketId / goal / status / planEventSeq`），确保即使 Chat 经历 compaction 或重启也始终掌握全局进度与计划演进差异，并据此动态决定下一步（发返工单、设下一阶段触发器、进下一模块、等待并行同伴或请示用户）；触发器点火（`schedule / on_boot / on_tickets / on_driver_ready`）或监听告警（`plan_watch_degraded`）同样附带完整 `Plan` 及触发源工单 `latestReply`；
   - **Chat 如实转告铁律**：Chat 须如实把工单中记录的执行者回复与结论转告用户（事实与原文结论在前，不擅自隐瞒关键细节或夹带私货；如需发表评论或建议，另起一段附在最后）。
 - **未被工单收录的执行者回复（全系统统一规则，`forward` 零状态）**：
   - 对于所有已纳管执行者（`mode = 'dispatch' | 'observe'`，含 `forward` 顺手登记 `observe` 者），凡一轮 `turn_end` **未被任何工单收录**（既无绑定 `running` 单、也未被 `observedSlot` 建单/续跑、也未被事后归因收进老单）且产生非空回复或明确错误，Supervisor 统一推送极简 **`session_reply`**（`{ executorId, executorTitle, finalText, stopReason, error? }`；超长提示经 `ria_host_query(kind='transcript')` 读原文），由 Chat 如实转告用户；

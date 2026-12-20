@@ -57,9 +57,9 @@
 
 ## 3. 定期反思闭环（`Inspector audit`：全系统唯一 `scheduler` 周期任务）
 
-遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的周期任务与看门狗，Ria 内严禁任何业务定时器**。
+遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**（用户主动预约的定时 `Plan` 同理委托 DSH `ctx.schedule`，绝不用周期任务轮询修补状态漏洞）。
 
-1. **只读承载方式**：到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储查询，严禁 `bash / write / edit`，不占用任何业务 Executor。
+1. **只读承载方式**：到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储查询（含 `ticket_events / plan_events` 历史回查与 `verifyLogProjections()` 物化一致性核验），严禁 `bash / write / edit`，不占用任何业务 Executor。
 2. **三类结构化产出**：
    - **① 项目经验草稿（`kind='experience', source='inspector_audit', status='pending_review'`）**：
      - 从反复失败、卡住或返工的工单中提炼候选避坑经验（带 `sourceRef='T-xxx'` 溯源指针）；

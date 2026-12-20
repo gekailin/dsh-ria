@@ -18,3 +18,4 @@
 | [08](08-approvals-and-questions.md) | 审批与带超时提问（多端竞速与临界情况） | 轻量 LLM 代批 / 微信远程批 / 原生 UI 抢先点 / 前台超时转 continued | 已定稿 |
 | [09](09-queueing-and-concurrent-writes.md) | 同 Executor 排队与同项目并发写协作 | 目标会话正忙（SQLite `open + executorId` 排队）/ 同仓多写 `concurrentPeers` 防撞 | 已定稿 |
 | [10](10-stop-and-pause.md) | 叫停与暂停体系（单单 / 批量急停 / 防跑偏） | 「让阿程先停一下」/「全停！」/「把 T-201 取消掉」 | 已定稿 |
+| [03](03-serial-deps-and-follow.md) | 动态计划推进与触发（`Plan`：定时/重启/条件）+ 日志快照 + 仅末端待阅 | 「3 个模块开发→review」/「10 点做」/「重启后执行」/「yyy 跑通后做 xxx」 | 已定稿 |

@@ -7,7 +7,7 @@
 > - 「跑一下缓存命中率对比实验」（独立实验 → `temp` 临时隔离工作区，会话默认不归档以承接后续强相关任务）
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：统一双桶即时工单工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（含 `update / steer / cancel / reopen / mark_reviewed`；独立叫停拆出 **`ria_chat_stop`**；原 `ria_chat_debug / ria_chat_grant` 合并为 `ria_chat_debug`；多步动态编排与待办统一交 **`ria_chat_plan`**）、`planId / follows / Topic` 极简正交设计（取消静态期货 `dependsOn`、单字段 `follows + followAppliedAt`、极简 `Topic { topicId, title, createdAt, updatedAt }` 随 Phase A / `TurnVerdict` / Gate 顺带更新零额外 LLM 重算）、Gate+Phase A（直接产出 `dispatchSpec`）+ `resolveExecutor` 全解析阶段对库零写入、统一批量落库接口（`commitTicketBatch`）、Phase B 六级确定性优先选人漏斗（`idle/busy` 仅作多候选参考；并发写靠 `concurrentPeers` 提示词与明显撞车 `ask`）、Ticket 子系统真正 6 状态（`open / running / blocked / done / failed / cancelled`，用 `claimedAt / verdictPending` 细化 `running`）+ 单向毫秒双锁（`withTicketLock → withExecutorLock`，含运行时锁序防死锁断言与 `verdictPending` 锁槽解耦）、`preferredExecutorId / executorId` 解耦、0ms 瞬态续跑（原会话仅发极简「继续」句）、用户直发 `origin='observed'` 经 `observedSlot` 6 条防竞态机制实时建单 + 事后归因兜底、`temp` 会话默认不归档且可续接强相关任务、`brief-builder` 无侵入组装、`TurnVerdict` 结算 + 末端待阅 + 通用 `autoArchive`。
+> **涉及要点**：统一双桶即时工单工具 **`ria_chat_tickets({ create?, actions?, chatContext? })`**（含 `update / steer / cancel / reopen / mark_reviewed`；独立叫停拆出 **`ria_chat_stop`**；原 `ria_chat_debug / ria_chat_grant` 合并为 `ria_chat_debug`；多步动态编排、待办与定时/重启/条件触发统一交 **`ria_chat_plan`**）、`Plan / follows / Topic` 极简正交设计（取消静态期货 `dependsOn`、单字段 `follows + followAppliedAt`、极简 `Topic { topicId, title, createdAt, updatedAt }` 统一作为 Ticket 与 Plan 的唯一标题系统且随 `ria_chat_plan` / Phase A / `TurnVerdict` / Gate 顺带更新零额外 LLM 重算；`ticket_events` 与 `plan_events` 只追加日志全量还原现态，且带 `planId` 建单自动记入 `planEventSeq`）、Gate+Phase A（直接产出 `dispatchSpec`）+ `resolveExecutor` 全解析阶段对库零写入、统一批量落库接口（`commitTicketBatch`）、Phase B 六级确定性优先选人漏斗（`idle/busy` 仅作多候选参考；并发写靠 `concurrentPeers` 提示词与明显撞车 `ask`）、Ticket 子系统真正 6 状态（`open / running / blocked / done / failed / cancelled`，用 `claimedAt / verdictPending` 细化 `running`）+ 单向毫秒双锁（`withTicketLock → withExecutorLock`，含运行时锁序防死锁断言与 `verdictPending` 锁槽解耦）、`preferredExecutorId / executorId` 解耦、0ms 瞬态续跑（原会话仅发极简「继续」句）、用户直发 `origin='observed'` 经 `observedSlot` 6 条防竞态机制实时建单 + 事后归因兜底、`temp` 会话默认不归档且可续接强相关任务、`brief-builder` 无侵入组装、`TurnVerdict` 结算 + 末端待阅 + 通用 `autoArchive`。
 
 ---
 
@@ -56,11 +56,11 @@ ria_chat_tickets({
    - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：永远只指向已存在的真实历史 `ticketId`（天然无环），单字段统一表达线性、返工、分叉（1 对多）与汇合（多对 1）；`followAppliedAt === null` 为排队期意向边（`open` 期可改，看板画虚线），派发成功同事务置 `followAppliedAt = now` 即冻结生效；末端叶节点 = 没有任何已生效 `follows` 指向它的工单；
    - **极简 Topic 归属（两步就地判定，零图论推理）**：
      1. 先找语义上游（`follows`，0 个、1 个或多个）；
-     2. **无上游（0 个）** → 确定性新开 Topic（绝不凭“看起来像”自由 `attach` 已有 Topic）；**有上游（≥1 个）** → 仅可在 **`{ 这些上游工单所属的 Topic } ∪ { 新开 Topic }`** 中选一个（常态沿用其中一个上游 Topic；若需求已演化为独立大目标或跨多主题汇合，也可新开 Topic 并照常保留跨 Topic `follows`）；
+     2. **无上游（0 个）** → 若带 `planId` 则确定性归属 `plan.topicId`（无 `planId` 则新开 Topic，绝不凭“看起来像”自由 `attach` 已有 Topic）；**有上游（≥1 个）** → 仅可在 **`{ 这些上游工单所属的 Topic } ∪ (planId ? { plan.topicId } : ∅) ∪ { 新开 Topic }`** 中选一个（常态沿用其中一个上游 Topic；若需求已演化为独立大目标或跨多主题汇合，也可新开 Topic 并照常保留跨 Topic `follows`）；
    - **极简 Topic 元信息（零额外重算 LLM、单事务同步落库）**：
-     - `Topic = { topicId, title, createdAt, updatedAt }`（去掉 `desc`、`titleLocked` 以及异步 `proposals` 重算链路）；
-     - 凡可能影响标题的入口——**Phase A（新建/Follow 建单）、`TurnVerdict`（回合结算）、Gate（用户显式改名）**——本身都在执行 LLM 且输入已带旧 `topic.title`，直接顺带返回 `topicTitle?: string | null`（默认 `null` 保持不变），在同一次同步 SQLite 事务内原子更新 `topic.title`，彻底省掉额外的异步重算 LLM 调用与单调计数 CAS；
-     - **零库副作用解析 + 统一 Batch 同步落库**：整个 ticket resolve 阶段（预解析 → Gate & Phase A → `resolveExecutor`）**对数据库 0 写入**；落库统一收口到单个批量事务接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`**（建单、调单与纯改名复用同一同步事务）；
+     - `Topic = { topicId, title, createdAt, updatedAt }`（`Plan` 与 `Ticket` 共享唯一标题系统，去掉 `desc`、`titleLocked` 以及异步 `proposals` 重算链路）；
+     - 凡可能影响标题的入口——**`ria_chat_plan`（新建/更新计划）、Phase A（新建/Follow 建单）、`TurnVerdict`（回合结算）、Gate（用户显式改名）**——本身都在执行 LLM 且输入已带旧 `topic.title`，直接顺带返回 `topicTitle?: string | null`（默认 `null` 保持不变），在同一次同步 SQLite 事务内原子更新 `topic.title`，彻底省掉额外的异步重算 LLM 调用与单调计数 CAS；
+     - **零库副作用解析 + 统一 Batch 同步落库**：整个 ticket resolve 阶段（预解析 → Gate & Phase A → `resolveExecutor`）**对数据库 0 写入**；落库统一收口到单个批量事务接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`**（建单、调单与纯改名复用同一同步事务，先落 `ticket_events` 再同事务更新物化 `tickets`；带 `planId` 自动绑定当时 `planEventSeq = plan.lastEventSeq`）；
    - 由此取消 Chat 自由 `topicHint`：用户说「继续工单导出那个事」时直接填进 `followsHint`，显式给主题命名/改名则放进 `chatContext`（或纯改名动作）。
 
 ### 统一二元裁决（`approve / reject`）与「Resolve 阶段对库 0 影响 + Batch 同步落库」
@@ -202,7 +202,7 @@ ria_chat_tickets({
      - `workspace`（`existing / create / temp / need_user_confirm`）、`accessMode ('read' | 'write')`、精炼 `acceptance`、`autoArchive`（默认 `'none'`，仅在有约定或用户单独要求时设 `'on_done' | 'on_terminal'`）；
      - `dispatchSpec?`（结合自然语言长期规则直接产出的新建/模型/归档指令，供 P1 零 LLM 照单执行）与 `preferredExecutorId?`；
      - 确定 **`follows: string[]`**（建单期 `followAppliedAt = null`，纯语义接棒，永远指向已存在的真实历史单 `done / failed / cancelled / blocked`，天然无环）与可选 **`planId: string | null`**；
-     - **`topic` 两步就地判定与顺带定名（零图论、零二次 LLM）**：无 `follows`（0 个上游）→ 确定性新开 Topic 并直接输出 `title`（禁止自由 `attach` 老 Topic）；有 `follows`（≥1 个上游）→ 仅在 `{ 上游所属 Topic } ∪ { 新开 Topic }` 中择一；沿用上游 Topic 且新任务使需求更清晰或用户显式改名时，顺带输出更新后的 `topicTitle`（默认 `null` 不改，防抖动）。
+     - **`topic` 确定性判定与顺带定名（零图论、零二次 LLM）**：无 `follows` 且无 `planId` → 确定性新开 Topic 并直接输出 `title`（禁止自由 `attach` 老 Topic）；无 `follows` 但带 `planId` → 确定性归属 `plan.topicId`；有 `follows`（≥1 个上游）→ 仅在 `{ 上游所属 Topic } ∪ (planId ? { plan.topicId } : ∅) ∪ { 新开 Topic }` 中择一；沿用 Topic 且新任务使需求更清晰或用户显式改名时，顺带输出更新后的 `topicTitle`（默认 `null` 不改，防抖动）。
 3. **统一 Batch 同步落库（`storage.commitTicketBatch`）**：
    - Resolve 阶段全部通过（含 `resolveExecutor` 预判）后，为本批预先分配 `ticketId`（与新建 `topicId`）；
    - 通过统一的批量事务接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 在单次同步事务内原子写入本批新建 Topics、标题更新、新建 Tickets 与既有单 `actions`（零额外异步重算 LLM）。

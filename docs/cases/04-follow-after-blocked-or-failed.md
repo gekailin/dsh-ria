@@ -18,7 +18,7 @@
 
 | Topic / Plan | 工单 | 状态 | 执行者 | 语义关系 | 现场说明 |
 |---|---|---|---|---|---|
-| `TP-02`「接口鉴权重构、限流中间件与回归测试」<br>`PL-02 (active)`（后续限流与回归留在 `PL-02.notes`） | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='need_clarification'`<br>`blockerMessage='要继续保留 Cookie 还是切纯无状态方案？'` | `null`（`attempts[-1].executorId='sess_cheng'`） | `planId='PL-02'`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅）；因无静态期货单，无下游脏单需要维护 |
+| `TP-02`「接口鉴权重构、限流中间件与回归测试」<br>`PL-02 (active, topicId='TP-02')`（后续限流与回归留在 `PL-02.notes`） | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='need_clarification'`<br>`blockerMessage='要继续保留 Cookie 还是切纯无状态方案？'` | `null`（`attempts[-1].executorId='sess_cheng'`） | `planId='PL-02'`<br>`planEventSeq=5`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅）；因无静态期货单，无下游脏单需要维护 |
 | `TP-01`「工单导出功能」 | `T-301`（补做 Excel 流式导出） | **`failed`** | `null`（`attempts[-1].executorId='sess_cheng'`） | `follows=['T-101']`<br>`followAppliedAt=t0` | 因 Excel 导出依赖版本不兼容、测试未通过，经 `TurnVerdict` 落 `failed`；`reviewedAt=null`（末端待阅，尚无任何已生效 Follower） |
 
 ---
@@ -72,8 +72,8 @@
   │
   ├─ [Step 3] Batch 原子同步落库（此时 T-201 纹丝不动！）
   │    · storage.commitTicketBatch() 单事务写入：
-  │        - T-204: status='open', topicId='TP-02', planId='PL-02', follows=['T-201'], followAppliedAt=null
-  │        - TP-02.title 更新为 'JWT 鉴权重构、限流中间件与回归测试'
+  │        - T-204: status='open', topicId='TP-02', planId='PL-02', planEventSeq=PL-02.lastEventSeq, follows=['T-201'], followAppliedAt=null（自动绑定当时计划日志序号）
+  │        - TP-02.title 更新为 'JWT 鉴权重构、限流中间件与回归测试'（TP-02 同时作为 PL-02 与 T-204 的统一标题）
   │    · 护栏校验：此刻 T-201 仍为 blocked（未阅）
   │
   ├─ [Step 4] 锁外现采 followsContext + 双锁「先投递成功 → 同事务提交 running + 原子收口老单」

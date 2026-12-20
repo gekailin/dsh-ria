@@ -22,6 +22,7 @@
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
+  - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`pinnedTags`（正向专长标签）、`negTags`（负向禁区标签，如「不接 review」）与 `roleNote`，让分工与禁区一目了然、绝非黑盒隐藏规则。
   - **统一「计划与待办（Plans）」面板**：直接投影 `plans JOIN topics`（复用 `Topic.title`，无双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，并支持查看 `plan_events` 只追加演进日志及一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）

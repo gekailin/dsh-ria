@@ -12,8 +12,8 @@
 ### 1.1 写入与优先级规则
 - **极简纯自然语言数据模型**：单表 `cognition_entries`（`scope ∈ {'user', 'project:<id>', 'executor:<id>'}`，`kind ∈ {'preference', 'rule', 'fact', 'experience'}`，`source ∈ {'user', 'inspector_onboard', 'inspector_audit'}`，`status ∈ {'pending_review', 'active', 'retired'}` + `replacedBy` + `title / body / sourceRef`）。
   - **彻底砍掉 `structuredRule` 及脆弱的模式匹配 DSL**：全局开关型配置（如 `observeAutoApproveDefault`）直接存于 `settings` 表；涉及「新建执行者 / 模型 / 归档」等业务路由规则直接以清晰自然语言 `body` 存库，在建单必跑的 **Gate & Phase A 单次 LLM 调用**中结合项目规则直接产出本单的 `dispatchSpec`，由 Phase B P1 零 LLM 照单执行——零额外 LLM、语义覆盖率远高于字符串正则、省掉一整套规则 DSL 维护成本。
-- **同步直写**：用户表达持续意图（如快捷口令、分工/模型/归档规则、默认落盘目录）→ `ria_chat_memory` 预检模型授权可用性 + 同 `scope` 全量 `active` 查重/冲突检测 → 二元 Gate 通过后单事务原子直写 `state.sqlite`，下一轮立刻生效；涉及执行者分工时同步写入 `executors.pinned_tags / role_note`。
-- **优先级铁律**：**`source='user'` 与 `pinnedTags` 永远高于 `inspector_onboard / inspector_audit`**，任何自动摸底或反思均禁止覆盖或静默废弃用户规则。
+- **同步直写**：用户表达持续意图（如快捷口令、分工/禁区/模型/归档规则、默认落盘目录）→ `ria_chat_memory` 预检模型授权可用性 + 同 `scope` 全量 `active` 查重/冲突检测 → 二元 Gate 通过后单事务原子直写 `state.sqlite`，下一轮立刻生效；涉及执行者正向分工或类别禁区（如「review 类型的任务不要派给阿程」）时同事务投影至 `executors.pinned_tags / neg_tags / role_note`（`retire` 解除时同事务移除，复杂条件禁区仅留纯自然语言规则不硬塞标签）。
+- **优先级铁律**：**`source='user'` 与 `pinnedTags / negTags` 永远高于 `inspector_onboard / inspector_audit`**，任何自动摸底或反思均禁止自动写入、覆盖或静默废弃用户规则与正/负标签。
 - **一次性临时要求不入长期库**：仅持续性偏好/约定可入库，一次性口头要求（如「这次简短点」）由 Gate 拦截。
 
 ### 1.2 按角色精准注入矩阵（严格只读 `status='active'`，绝不注入 `pending_review` 草稿）
@@ -21,8 +21,8 @@
 | 消费方 | 注入哪些 `active` 条目 | 目的 |
 |---|---|---|
 | **Chat 会话** | `scope='user' AND kind='preference'` + 活跃工作区规则 `title` 索引 | 响应快捷口令与沟通风格，防上下文膨胀 |
-| **Gate & Phase A** | `scope='user' AND kind='rule'` + 候选项目 `overview` 与 `kind IN ('rule','fact')` | 判定新建目录约定、项目相关性、项目级验收命令，并**直接产出本单 `dispatchSpec`（新建/模型/归档）与指向性 `preferredExecutorId`** |
-| **Phase B** | 同 `cwd` 候选执行者的 `executor:<id>` 规则与 `pinnedTags / roleNote`（`dispatchSpec` 已由 Phase A 直接带入 P1） | P1 零 LLM 照单新建/配模型/设归档；P5/P6 遵守专长与禁区 |
+| **Gate & Phase A** | `scope='user' AND kind='rule'` + 候选项目 `overview` 与 `kind IN ('rule','fact')` + **目标工作区 `dispatch` 执行者精简画像（`sandboxMode / pinnedTags / negTags / roleNote` 与 `executor:<id>` `active rule`）** | 判定新建目录约定、项目相关性、验收命令，并**直接产出本单 `dispatchSpec`（新建/模型/归档）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（`negTags` 严禁子串/正则硬匹配；点名撞禁区时拦截确认） |
+| **Phase B** | 同 `cwd` 候选执行者的 `sandboxMode`、`executor:<id>` 规则与 `pinnedTags / negTags / roleNote`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`reopen` 遇 `negTags` 或 `executor:<id>` 规则自动交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
 | **`TaskBrief`（`brief-builder`）** | 目标 `project:<id>` 的 `overview` + 高相关 `fact` 与已审查转 `active` 的 `experience`（带溯源指针） | 让无侵入会话少踩历史坑，不泄露无关项目记忆 |
 | **审批风险评估 LLM** | `user` 与目标 `project:<id>` 中审批/权限相关 `rule`（及 `settings` 全局开关） | 遵守审批松紧约定与特定禁令 |
 
@@ -40,7 +40,7 @@
      - **`blocked`**：
        - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
        - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`，允许后续正常重开摸底；
-     - **`done`** → 当场把 `T.resolution` 幂等写入 `workspaces`、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `pinnedTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId` 并向 Chat 发「接管摸底简报」（发完即闭环）；
+     - **`done`** → 当场把 `T.resolution` 幂等写入 `workspaces`、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `pinnedTags / negTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId` 并向 Chat 发「接管摸底简报」（发完即闭环）；
      - **`failed / cancelled`** → 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`；
    - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口，也消除「全停暂停后再次触发摸底误调 `steer` 报错」的边缘裂缝。
 3. **两态极简入口（`ensureWorkspaceRecon`）**：

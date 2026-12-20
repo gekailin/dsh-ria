@@ -60,6 +60,7 @@ export interface SessionSnapshot {
   cwd: string                    // 按 hostId 规范化后的绝对路径，严格 (hostId, cwd) exact 匹配
   archived: boolean
   model?: { provider?: string; model?: string; reasoningEffort?: string }
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 宿主会话当前真实文件沙箱档位（DSH 读自 sandboxPolicy / session 投影，供 Phase B 与审批护栏同步）
   capabilities: ExecutorCapabilities
 }
 
@@ -133,6 +134,7 @@ export interface ExecutorDriver {
     preset?: string
     inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: { provider?: string; model?: string; reasoningEffort?: string }
+    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 可选初始文件沙箱档位（因 DSH 默认 permissionPresets 仅含 workspace-write/danger-full-access、不含 read-only，DshSessionDriver.create 按 sessionController.create → resolveAgent → rename → selectModel → session.append('sandbox/mode', { mode }) 分步初始化并保持默认 approval='ask'；不支持强只读模式的 ACP 驱动须 Fail-closed 拒绝）
   }): Promise<SessionSnapshot>
 
   dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }>
@@ -162,7 +164,7 @@ export interface ExecutorDriver {
   // 按 driverId 查询目标主机已授权模型目录（支撑 ria_host_query(models) 与跨机模型路由）
   listModels?(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>>
   // 支撑 ria_chat_debug 跨主机改标题 / 换模型 / 调权限，以及复用目标宿主原生 /compact 路径触发压缩
-  updateSession?(executorId: string, patch: { title?: string; model?: { provider?: string; model?: string; reasoningEffort?: string }; permission?: string }): Promise<void>
+  updateSession?(executorId: string, patch: { title?: string; model?: { provider?: string; model?: string; reasoningEffort?: string }; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void>
   compact?(executorId: string): Promise<void>
   // 可选：查询目标主机指定 cwd 的 Git HEAD（供远程工作区摸底新鲜度判断；未实现时优雅回退时间窗）
   probeWorkspaceHead?(cwd: string): Promise<string | null>

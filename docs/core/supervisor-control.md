@@ -19,6 +19,9 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 - **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 `scope` 纯自然语言长期记忆 + 运行时开关（如 `contextAssist`）。
 - **审核前完整展开（对库 0 写入、对硬盘 0 副作用）**：
   - **`ria_chat_scope`**：先完成工作区 `(hostId, cwd)` 解析、严格 `exact (hostId, cwd)` 会话扫描（支持按可选 `driverId` 过滤；同名路径命中多个 `hostId` 未指明时 `reject(need_user_confirm)`）与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再做发散二次扫描；
+    - **同工具内支持 `create_executor`（在目标工作区批量新建专用执行者，如「`xxx` 工作区新建执行者阿文（负责文档）、阿审（负责 review，模型用 `yyy`，只读）」）**：
+      - Resolve 期（0 写库、0 建会话）解析目标工作区 `(hostId, cwd)`（优先命中已纳管工作区，其次唯一命中宿主 `workspaceRegistry` 可随批准一并登记，找不到/多义则 `reject(need_user_confirm)`）、按 `driverHint` 或 `hostId` 默认驱动定驱动、将声明式 `modelHint` 对照 `driver.listModels()` 消解为精确已授权模型（不匹配/多义列选项 `reject(need_user_confirm)`）、校验目标驱动支持所需 `sandboxMode`（如 `'read-only'`；不支持强只读模式的 ACP 驱动 Fail-closed 拒绝）并检查同名会话碰撞；
+      - Gate 批准后，Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（DSH 按 `sessionController.create → resolveAgent → rename → selectModel → session.append('sandbox/mode', { mode })` 初始化；若批内任一项创建失败则立即尽力 `driver.archive` 补偿清理已建会话，严守整批原子、零孤儿会话），随后单同步事务写入 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode`, `pinnedTags`, `negTags`, `roleNote`, `profiledAt=now`）及对应 `source='user'` 的 `executor:<id>` 规则；若目标工作区已 `ready` 不再对空白新会话白跑摸底，未 `ready` 时仅按需摸底仓库 `overview` 且严禁覆盖其 `pinnedTags / negTags / roleNote`；
   - **`ria_chat_plan`**：统一管理待办（`status='pending'`）与动态推进/触发计划（`status='active' | 'paused' | 'done' | 'cancelled'`；**无独立 `title`，统一由 Gate 解析归属 `Topic` 并通过 `topicTitle` 命名或改名**；支持可选 `trigger`：`schedule` / `on_boot` / `on_tickets` / `on_driver_ready`）：
     - **人类授权铁律**：创建 `active Plan` 或将 `pending / paused` 切为 `active` 必须 **`isHumanTurn === true`**（经 Gate 核验用户明确授权，绝不允许系统回调回合自启计划或把 `pending` 待办开工）；
     - **触发器前置展开与校验（Resolve 0 写库）**：
@@ -57,15 +60,17 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 │  1. 确定性预解析：Hint 匹配（follows/planId 存在性校验，天然无环）│
 │     + 系统回合（!isHumanTurn）必须命中关联 active Plan 硬门控  │
 │  2. Gate & Phase A（合并 1 次无会话结构化 LLM，注入纯自然语言 │
-│     rule 记忆与关联 Plan，零规则匹配 DSL）：                   │
+│     rule 记忆、目标工作区执行者画像（含 pinnedTags/negTags/    │
+│     sandboxMode/executor:<id> 规则）与关联 Plan，零匹配 DSL）： │
 │     · Workspace 四选一：                                     │
 │       - existing(projectId, cwd)                             │
 │       - create(name, path)  默认先确认目录，有约定直建空目录ready │
 │       - temp(scratchDir)    <riaRoot>/scratch/… 默认不归档   │
 │       - need_user_confirm   含「通用调研与已有项目领域相关」  │
 │     · 产出：accessMode('read'|'write')、acceptance、         │
-│             preferredExecutorId?、autoArchive(仅ria建生效)、 │
-│             dispatchSpec?({ policy, model? })                │
+│             preferredExecutorId?、ruleTargetExecutorId?、    │
+│             excludedExecutorIds?（语义评判 negTags 与禁区）、 │
+│             autoArchive(仅ria建生效)、dispatchSpec?({ … })   │
 │             （结合项目自然语言规则与原话直接产出，供 P1 零 LLM │
 │               照单执行，彻底告别 structuredRule DSL）、       │
 │             planId?、follows[]、Topic 归属 + 可选 topicTitle、│
@@ -93,11 +98,15 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 | 优先级 | 命中条件 | 决策 | 是否调 LLM |
 |---|---|---|---|
 | **P1** | 本单 `dispatchSpec` 明确要求「新建执行者」（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出，精确指明 `driverId` 与可选模型；归档统一由顶层 `Ticket.autoArchive` 控制） | `create(driverId, spec)`（经 `ExecutorRegistry` 路由至目标驱动） | **否（0 次）** |
-| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact (hostId, cwd)` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓/跨机→`need_user_confirm`） | **否（0 次）** |
-| **P3** | Phase A 结合 `executor:<id>` 长期分工规则直接唯一定向某 `dispatch` 候选执行者 `E` 且无冲突 | `dispatch(E)` | **否（0 次）** |
-| **P4** | 该 `exact (hostId, cwd)` 可派活候选池为空（0 个，如 `create` / 新建 `temp` / 空工作区） | 按 `workspaceHostId` 选默认驱动：`hostId==='local'` 默认 `create('dsh')`；非 `local` 唯一注册驱动直接 `create(driverId)`，同机 ≥2 驱动则 `ask`，0 驱动报错（严禁将远程单误落本机 DSH） | **否（0 次）** |
-| **P5** | 候选池仅 1 个执行者 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突 | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
-| **P6** | 候选池 ≥ 2（或唯一候选存在定位冲突） | 调 **1 次无会话 Phase B LLM**（参考 `tags / pinnedTags / roleNote / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create(driverId)` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
+| **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact (hostId, cwd)` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话；**若点名命中该执行者负向禁区或 `write` 点名只读会话且用户未明示破例，Gate 先 `reject(need_user_confirm)` 确认破例或换人**） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓/跨机→`need_user_confirm`） | **否（0 次）** |
+| **P3** | Phase A 结合 `executor:<id>` 长期分工规则产出 `ruleTargetExecutorId`（且未被排除、沙箱权限兼容） | `dispatch(E)` | **否（0 次）** |
+| **P4** | **原始** `dispatch` 候选池为空（`rawPool.length === 0`，如 `create` / 新建 `temp` / 空工作区） | 按 `workspaceHostId` 选默认驱动：`hostId==='local'` 默认 `create('dsh')`；非 `local` 唯一注册驱动直接 `create(driverId)`，同机 ≥2 驱动则 `ask`，0 驱动报错（严禁将远程单误落本机 DSH） | **否（0 次）** |
+| **P5** | 经确定性预过滤（剔除 `excludedExecutorIds` 及 `accessMode==='write' && sandboxMode==='read-only'`）后仅剩 1 个候选 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突；**若本次属 `update / reopen` 恢复重选（未经过 Phase A），仅当 `E.negTags.length === 0` 且无 `active` `executor:<id>` 规则时才 0 LLM 直派，否则转 P6 把关** | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
+| **P6** | 过滤后候选池 ≥ 2，或过滤后为 0 但原池非空（`rawPool.length > 0 && filteredPool.length === 0` → 直接 `ask` 请用户决定新建或破例，绝不静默乱建或硬派），或 `reopen` 唯一候选带 `negTags / executor:<id>` 规则 | 调 **1 次无会话 Phase B LLM**（仅在过滤后候选池上参考 `tags / pinnedTags / negTags / roleNote / executor:<id> 正负向规则 / sandboxMode / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create(driverId)` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
+
+> **负向禁区（`negTags` + 规则）与只读沙箱（`sandboxMode`）双护栏**：
+> - `negTags` 仅作高显著性语义信号交由 Phase A / Phase B LLM 判定并输出本单 `excludedExecutorIds`（**严禁做子串/正则硬匹配**，既不漏判“审一下这个 PR”等隐式 review，也不误伤“开发商品 review 评价接口”等业务词）；
+> - `sandboxMode === 'read-only'` 对 `accessMode === 'write'` 工单在 Phase B 走 **0 LLM 机械硬过滤**；若全仓原有执行者均被排除（`rawPool.length > 0 && filteredPool.length === 0`），直接返回 `ask(need_user_confirm)` 问用户「新建执行者」还是「本次破例」，绝不违背用户禁区硬派。
 
 ---
 
@@ -180,7 +189,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
     1. Inspector 只读会话提权 → `hard_deny`；
     2. 全局 `strict` 策略 → 直转 `ask_human`；
     3. `mode='observe'` 且未获用户代批授权（`observeAutoApprove=false` 且全局默认开关 `settings.observeAutoApproveDefault=false`）→ 直转 `ask_human`；
-    4. **只读工单硬防线**：当前工单 `accessMode === 'read'` 时，对任何写文件 / 改库 / 破坏性变更类工具调用禁止低风险自动代批、强制 `ask_human`；
+    4. **只读工单 / 只读执行者硬防线**：当前工单 `accessMode === 'read'` **或目标执行者 `sandboxMode === 'read-only'`**（含未建单/`observed` 回合）时，对任何写文件 / 改库 / 沙箱提权 / 破坏性变更类工具调用禁止低风险自动代批、强制 `ask_human`；
   - 其余走透传 `request.signal` 的无会话轻量 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`）：Fail-closed（报错/超时/`high` 一律 `ask_human`），自动代批**永远只给 `allow_once`**（含 ACP 也强映射 `allow_once`），**静默写 `audit.jsonl` 不向 Chat/微信刷屏**。
 - **`LiveDecisionSlot` 同步 CAS 多端竞速与临界闭环**：
   - 同步开放原生 UI（`downstreamAbort` 包装 `fallbackToNativeUi()`）、Chat/微信/QQ、看板三路入口，同步 CAS 保证唯一胜者：Chat/看板先赢立刻 `downstreamAbort.abort()` 撤原生弹窗；原生 UI 先赢撤回卡片并对迟到 `ria_chat_respond` 返回 `already_decided`；

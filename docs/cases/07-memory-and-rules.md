@@ -3,7 +3,7 @@
 > **典型用户原话**：
 > - **快捷口令 / 沟通偏好**：「以后我单发一个 s，你就把当前所有在跑和待确认的工单状态简洁报给我」
 > - **分工 + 模型 + 归档复合规则**：「以后 memory-manager 的 code review 都新建一个执行者，模型用 deepseek v4 pro (max)，做完就归档」
-> - **已有执行者分工锁定（`pinnedTags`）**：「阿程以后专门负责 ticket-system 的后端接口和数据库迁移，别把前端样式派给他」
+> - **已有执行者分工锁定与负向禁区（`pinnedTags` / `roleNote`）**：「阿程以后专门负责 ticket-system 的后端接口和数据库迁移，别把前端样式派给他」 / 「review 类型的任务不要派给阿程」
 > - **改写 / 废弃旧规则**：「以后不用单发 s 报状态了，改成发 status」 / 「memory-manager 的 code review 改回普通默认模型，也不用自动归档了」
 > - **非规则的普通对话（边界反例）**：「今天有点累，先这样吧」 / 「这次顺手帮我把结果总结短一点」
 >
@@ -168,10 +168,11 @@ ria_chat_memory({
 
 ---
 
-### 3.3 锁定已有执行者分工（「阿程以后专门负责 ticket-system 的后端接口和数据库迁移，别把前端样式派给他」）
+### 3.3 锁定已有执行者分工与负向禁区（「阿程以后专门负责 ticket-system 的后端接口和数据库迁移，别把前端样式派给他」/「review 类型的任务不要派给阿程」）
 
 ```text
 用户发话：「阿程以后专门负责 ticket-system 的后端接口和数据库迁移，别把前端样式派给他」
+（或单独一句：「review 类型的任务不要派给阿程」）
   │
   ├─ [Step 1] Chat 调 ria_chat_memory({ ops: [{ action: 'upsert', scopeHint: '阿程', kind: 'rule', ... }] })
   │
@@ -179,15 +180,23 @@ ria_chat_memory({
   │    · 预解析 scopeHint='阿程' → 唯一命中 executor:sess_cheng (cwd='/home/dev/proj/ticket-system')
   │    · Gate 同步产出两项原子联动写入：
   │        1. cognition_entries: 新增 mem_12 (scope='executor:sess_cheng', kind='rule', 正文含负责范围与明确禁区)
-  │        2. executorPinUpdate: sess_cheng.pinnedTags = ['backend', 'api', 'db-migration']，
-  │           roleNote 更新为包含「负责后端接口与数据库迁移；不接前端样式」的用户锁定描述
+  │        2. executorPinUpdate:
+  │           - sess_cheng.pinnedTags = ['backend', 'api', 'db-migration']
+  │           - sess_cheng.negTags    = ['frontend', 'review']（与 pinnedTags 对称的用户锁定负向标签；
+  │             简单类别禁区同步投影到 negTags，复杂时态/条件禁区仅留 cognition_entries + roleNote）
+  │           - roleNote 更新为包含「负责后端接口与数据库迁移；不接前端样式与 review 任务」的用户锁定描述
   │
   ├─ [Step 3] Runtime 单次同步事务原子提交 cognition_entries + executors 表更新
-  │    · 后续任何 Inspector 摸底写回见 `pinnedTags` 非空，严禁覆盖用户锁定标签与分工描述；
-  │    · 后续 Phase B 派活见前端样式任务时，结合 `executor:sess_cheng` 规则与 `pinnedTags` 确定性排除阿程。
+  │    · 后续任何 Inspector 摸底写回见 pinnedTags / negTags，严禁写入或覆盖用户锁定标签与分工描述；
+  │    · 后续 Phase A 注入目标工作区执行者画像（含 pinnedTags / negTags / sandboxMode / executor:<id> 规则），
+  │      对「帮我审一下这个 PR」等语义命中 review 的任务输出 excludedExecutorIds=['sess_cheng']（**绝不对 negTags 做子串/正则硬匹配**，
+  │      从而既不漏判隐式 review、也不误伤「开发商品 review 评价接口」类后端开发单）；
+  │    · Phase B 过滤掉 excludedExecutorIds（若原池非空但过滤后无人可用 → 直接 ask 请用户决定新建或破例，绝不硬派；
+  │      若 reopen 唯一候选带 negTags / executor:<id> 规则则自动转 P6 把关；若用户事后点名阿程做 review 且未明示破例，Gate 先 need_user_confirm）；
+  │    · 后续通过 ria_chat_memory(retire) 废除该禁区规则时，同事务从 executors.negTags 移除对应标签。
   │
   └─ [Step 4] Chat 回复确认
-       · 「已锁定「阿程」的分工：专责 `ticket-system` 的后端接口与数据库迁移，后续不再向他派发前端样式任务。」
+       · 「已锁定「阿程」的分工与禁区：专责 `ticket-system` 的后端接口与数据库迁移，后续不再向他派发前端样式与 review 类任务。」
 ```
 
 ---
@@ -232,8 +241,8 @@ ria_chat_memory({
 | 消费方 | 注入哪些 `active` 记忆 | 注入目的 |
 |---|---|---|
 | **Chat 会话（每轮动态上下文）** | `scope='user' AND kind='preference'` + 与当前活跃工作区相关的精简规则索引（仅 `title`） | 响应快捷口令（如 `status`）、沟通风格、汇报习惯；不把大段项目源码事实塞爆 Chat 上下文 |
-| **Gate & Phase A（建单期）** | `scope='user' AND kind='rule'` + 候选工作区的 `workspaces.overview` 与 `kind IN ('rule','fact')` | 判断新项目默认落盘目录、是否归档、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`），并**直接产出本单 `dispatchSpec`（新建/模型/归档）与 `preferredExecutorId`** |
-| **Phase B（选执行者）** | 该 `exact cwd` 下所有候选执行者的 `executor:<id>` 规则与 `pinnedTags/roleNote`（新建/模型/归档规则已由 Phase A 直接带入本单 `dispatchSpec`） | P1 零 LLM 照单执行 `dispatchSpec`；P5/P6 遵守执行者专长与禁区 |
+| **Gate & Phase A（建单期）** | `scope='user' AND kind='rule'` + 候选工作区的 `workspaces.overview` 与 `kind IN ('rule','fact')` + **目标工作区 `dispatch` 执行者画像（`sandboxMode / pinnedTags / negTags / roleNote` 与 `executor:<id>` `active rule`）** | 判断新项目默认落盘目录、是否归档、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`），并**直接产出本单 `dispatchSpec`（新建/模型/归档）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（点名撞禁区时拦截确认） |
+| **Phase B（选执行者）** | 该 `exact cwd` 下所有候选执行者的 `sandboxMode`、`executor:<id>` 规则与 `pinnedTags / negTags / roleNote`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`reopen` 遇 `negTags` 或 `executor:<id>` 规则交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
 | **`TaskBrief`（派发给 Executor）** | 目标 `project:<id>` 的 `workspaces.overview` + 高相关 `kind IN ('fact','experience')`（精简摘要 + 来源指针） | 让无侵入标准会话少踩项目历史坑、遵守仓库构建测试与规范红线，**不泄露无关项目的记忆** |
 | **审批风险评估 LLM（案例 08）** | `scope='user' AND kind='rule'` 与目标 `project:<id>` 中与审批/权限/危险操作相关的 `rule` | 遵守用户的审批松紧约定（如「所有关注会话低风险可代批」「绝不自动批准 `git push`」） |
 

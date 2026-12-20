@@ -22,7 +22,7 @@ lib/storage/
    ├─ ticket-repo.ts     # 工单（append-only ticket_events + 同步物化投影 tickets、version 乐观校验、planId+planEventSeq、attempts[]、follows+followAppliedAt、执行期 Follow 事务）
    ├─ topic-repo.ts      # 统一极简 Topic { topicId, title, createdAt, updatedAt }（Ticket 与 Plan 共享唯一标题系统）与 Thread 投影
    ├─ workspace-repo.ts  # workspaces（exact (hostId, cwd) 唯一键、profileStatus、activeProfileTicketId、overview）
-   ├─ executor-repo.ts   # executors（driverKind/driverId/hostId/cwd、mode、observeAutoApprove、tags/pinnedTags/roleNote、lastObservedSeq）
+   ├─ executor-repo.ts   # executors（driverKind/driverId/hostId/cwd、mode、sandboxMode、observeAutoApprove、tags/pinnedTags/negTags/roleNote、lastObservedSeq）
    ├─ cognition-repo.ts  # 单表纯自然语言 cognition_entries（pending_review / active / retired）
    ├─ control-repo.ts    # settings（含 observeAutoApproveDefault、debugToolsEnabled 等持久化开关）、chatSessionId、continued 问答索引
    ├─ plan-repo.ts       # 统一 Plan（append-only plan_events + 同步物化投影 plans，无独立 title 复用 Topic.title；支持 trigger：schedule / on_boot / on_tickets / on_driver_ready）
@@ -127,14 +127,14 @@ lib/storage/
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 **`UNIQUE(host_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`hostId`、`cwd`、`kind ('existing' | 'create' | 'temp')`、`profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`cognition_entries` 按 `project:<workspaceId>` 索引，天然免疫跨机同名路径碰撞）。
-- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<nodeId>'` 与 `'acp:<instanceId>'` 统一为 `${driverId}:${rawSessionId}`）、`driverKind ('dsh' | 'acp')`、`driverId ('dsh' | 'dsh:<nodeId>' | 'acp:<instanceId>')`、`hostId`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定，任何自动流程禁止覆盖）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除该会话监听）。
+- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<nodeId>'` 与 `'acp:<instanceId>'` 统一为 `${driverId}:${rawSessionId}`）、`driverKind ('dsh' | 'acp')`、`driverId ('dsh' | 'dsh:<nodeId>' | 'acp:<instanceId>')`、`hostId`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`（反映宿主会话真实文件沙箱档位，同步支撑 Phase B 只读不接 `write` 单与审批硬护栏）、`observeAutoApprove (boolean)`、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定正向专长标签，任何自动流程禁止覆盖）、`negTags`（与 `pinnedTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognition_entries`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但已派单善始善终跑完后自动彻底摘除该会话监听）。
 
 ### 3.4 `cognition_entries`（单表纯自然语言自持记忆，零规则 DSL）
 
 暂不接入外部认知插件（如 `dsh-mnemon`），全量自持在单表 `cognition_entries` 中，**彻底移除 `structuredRule` 及易碎的模式匹配 DSL**（开关型全局配置如 `observeAutoApproveDefault` 直接存放 `settings` 表）：
 - `scope`: `'user' | 'project:<id>' | 'executor:<id>'`
 - `kind`: `'preference' | 'rule' | 'fact' | 'experience'`
-- `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（`source='user'` 与 `pinnedTags` 优先级严格高于自动产出）
+- `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（`source='user'` 与 `pinnedTags / negTags` 优先级严格高于自动产出）
 - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy`（软废弃保留审计链；Inspector 反思产出的 `experience` 一律先落 `pending_review`，经用户审查确认后才转 `active`）
 - `title`、`body`、`sourceRef`
 

@@ -243,7 +243,7 @@ ria_chat_memory({
 
 ## 5. 定期反思闭环（`Inspector audit`：全系统唯一 `scheduler` 看门狗）
 
-遵循 [DESIGN.md](../../DESIGN.md) 原则 4（定期反思）与 [AGENTS.md](../../AGENTS.md) 红线（**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的周期任务**）：
+遵循 [DESIGN.md](../../DESIGN.md) 原则 4（定期反思）与 [AGENTS.md](../../AGENTS.md) 红线（**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**；用户显式预约的定时/周期 `Plan` 同理委托 DSH 原生 `ctx.schedule`，绝不以定时轮询兜底状态机）：
 
 1. **触发机制（零业务定时器）**：
    - 用户可在插件设置中配置反思频率（或通过 Chat 明确要求开启/调整定期反思，映射为一条 DSH 原生 `scheduler` 定时任务）；

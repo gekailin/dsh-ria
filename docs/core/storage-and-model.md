@@ -16,7 +16,7 @@ lib/storage/
 ├─ types.ts              # Ticket / TicketEvent / Topic / Plan / PlanEvent / PlanTrigger / Workspace / Executor / Cognition / Control 等领域类型
 ├─ reducers.ts           # 纯确定性事件归约器 applyTicketEvent / replayTicket 与 applyPlanEvent / replayPlan（零 Date.now / 零 IO）
 ├─ rules.ts              # 纯同步不变量（6 状态机转移、follows/planId↔planEventSeq 引用校验、PlanTrigger 合法性、needsReview、reopen 护栏，无 IO）
-├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch / commitPlanBatch / rebuildFromLog / verifyLogProjections）与 ReadonlyRiaStorage（只读，含 getPlanStateAt）
+├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch / commitPlanBatch / rebuildProjectionsFromLog / verifyLogProjections）与 ReadonlyRiaStorage（只读，含 getPlanStateAt）
 └─ sqlite/               # 唯一实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
    ├─ db.ts              # 连接管理、洁净建表 schema（含 ticket_events / plan_events 只追加防改删触发器）、严格同步 transaction()
    ├─ ticket-repo.ts     # 工单（append-only ticket_events + 同步物化投影 tickets、version 乐观校验、planId+planEventSeq、attempts[]、follows+followAppliedAt、执行期 Follow 事务）
@@ -38,7 +38,7 @@ lib/storage/
    - **`Ticket` 与 `Plan` 均各自维护严格只追加事件日志表**（`ticket_events`、`plan_events`，由 SQLite `BEFORE UPDATE / BEFORE DELETE` 触发器在数据库层物理禁止 `UPDATE / DELETE`）；
    - 为保证 O(1) 查询与队列索引效率，同库同步维护当前状态物化表 **`tickets`** 与 **`plans`**；
    - **单一写入口铁律**：任何对 `Ticket` 或 `Plan` 的状态修改都**禁止**绕过日志直接 `UPDATE` 物化表，必须在同一次同步 `RiaStorage.transaction()` 内先向 `ticket_events / plan_events` 追加 1 条不可变事件（经 `INSERT ... RETURNING seq` 获得全局单调不可变日志号 `seq`），再用纯确定性归约函数 `applyTicketEvent(prev, event)` / `applyPlanEvent(prev, event)`（零 `Date.now()`、零随机、零外部 IO）计算出下一完整状态并校验不变量，最后原子写入物化表对应行；
-   - **完全可恢复不变量**：仅凭 `plan_events`（按 `(plan_id, version ASC)` 重放）即可 100% 逐字段还原整张 `plans` 表；仅凭 `ticket_events`（按 `(ticket_id, version ASC)` 重放）即可 100% 逐字段还原整张 `tickets` 表（含 `attempts[]`、`pendingDispatch`、`pendingInteractions[]`、`planEventSeq` 等全部字段）。存储层暴露 `rebuildPlansFromLog()`、`rebuildTicketsFromLog()` 与 `verifyLogProjections()`，供自动化测试、启动诊断与定期反思校验「物化当前态 === 日志重放态」。
+   - **完全可恢复不变量**：仅凭 `plan_events`（按 `(plan_id, version ASC)` 重放）即可 100% 逐字段还原整张 `plans` 表；仅凭 `ticket_events`（按 `(ticket_id, version ASC)` 重放）即可 100% 逐字段还原整张 `tickets` 表（含 `attempts[]`、`pendingDispatch`、`pendingInteractions[]`、`planEventSeq` 等全部字段）。因 `tickets(plan_id)` 外键依赖 `plans(plan_id)`，在开启 `PRAGMA foreign_keys = ON` 下存储层暴露单事务原子的 **`rebuildProjectionsFromLog()`**（按 `DELETE tickets → DELETE plans → replay plan_events → replay ticket_events` 顺序重建，绝不关闭外键约束）与纯只读内存深等价校验 **`verifyLogProjections()`**，供自动化测试、启动诊断与定期反思校验「物化当前态 === 日志重放态」。
 3. **Resolve 零副作用 + 统一 Batch 落库**：
    - 整个提案解析阶段（确定性预解析 → Gate & Phase A → `resolveExecutor` 选人）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 与 **`storage.commitPlanBatch({ newTopics?, topicTitleUpdates?, planEvents })`** 在单个同步事务中原子落盘（建单关联 `planId` 时在同事务内自动写入 `planEventSeq = plan.lastEventSeq`）。
@@ -80,7 +80,7 @@ lib/storage/
   - `blockerMessage: string | null`：面向人类展示的具体卡点说明或用户暂停理由。
 - **`planId: string | null` + `planEventSeq: number | null`（动态计划归属 + 创建时 Plan 状态日志不可变引用，取代静态期货 `dependsOn`）**：
   - `planId` 指向 `plans.plan_id`；系统**彻底取消静态期货 `dependsOn` 建图**，每张 Ticket 只代表当下真正要执行的单子（立即开跑，或在目标执行者忙时进其 FIFO 队列）；
-  - **`planEventSeq` 自动指向创建/绑定瞬间 `plan_events.seq`**：在 `commitTicketBatch` 同步事务中创建（或更新关联）带 `planId` 的 Ticket 时，存储层**自动**读取目标 `Plan` 当前最新的 `plan.lastEventSeq` 并写入 `ticket.created`（或 `ticket.updated`）事件载荷与物化列 `tickets.plan_event_seq`（Chat 无需手工传参）。因 `plan_events` 严格只追加不可变，即便后续 `Plan.notes`、`trigger` 或 `status` 继续演进，调用只读接口 **`getPlanStateAt(planId, ticket.planEventSeq)`** 即可 100% 精确还原该工单创建那一刻的 `Plan` 完整状态（便于看板、Gate 与定期反思对照「建单时计划快照 `#seqA` vs 当前计划 `#seqB`」）；
+  - **`planId + planEventSeq` 建单期一次性固化不可变溯源**：在 `commitTicketBatch` 同步事务中创建带 `planId` 的 Ticket 时，存储层**自动**读取目标 `Plan` 当前最新的 `plan.lastEventSeq` 并写入 `ticket.created` 事件载荷与物化列 `tickets.plan_event_seq`（Chat 无需手工传参；建单后 `planId` 与 `planEventSeq` 不可改绑，如需归属新计划一律另开 Follow 单）。因 `plan_events` 严格只追加不可变，即便后续 `Plan.notes`、`trigger` 或 `status` 继续演进，调用只读接口 **`getPlanStateAt(planId, ticket.planEventSeq)`** 即可 100% 精确还原该工单创建那一刻的 `Plan` 完整状态（便于看板、Gate 与定期反思对照「建单时计划快照 `#seqA` vs 当前计划 `#seqB`」）；
   - 带 `planId` 的工单结算或卡住通知 Chat 时，Supervisor 自动附带该 `Plan` 全文（含 `Topic.title`、`notes`、`trigger`、当前 `lastEventSeq`）与同 `planId` 下全部关联工单的简表（含各自 `planEventSeq`，O(1) 索引查询，无 JSON 数组同步问题）。
 - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：
   - 永远只指向**已存在的真实历史 `ticketId`**（天然无环），单字段统一支持线性、返工、分叉（1 对多）与汇合（多对 1），允许跨工作区/跨主机与跨 Topic；
@@ -98,25 +98,28 @@ lib/storage/
   - `dispatchSpec?: { policy: 'create'; driverId: string; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，如 `driverId: 'dsh' | 'dsh:<nodeId>' | 'acp:opencode'`，供 Phase B P1 零 LLM 照单新建执行者；Resolve 期校验 `driver.hostId === ticket.workspaceHostId`；归档策略统一以顶层 `autoArchive` 为唯一事实源）
   - `pendingDispatch`: `{ attemptNo: number; executorId: string; dispatchMessageId: string; dispatchedAt: number; trigger: AttemptTrigger } | null`（防“先投递后落库”进程崩溃双写窗口的轻量持久化意图：先同双锁极快同步写库登记，再调 `driver.dispatch`，投递成功立即清零并晋升 `running`；启动期与驱动重连期 `reconcileDriver` 优先按 `dispatchMessageId` 对账；远端驱动离线 `unreachable` 时原地保留绝不误清重发）
   - `dispatchMessageId`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount`
+  - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明，供 `brief-builder` 注入下一轮 `TaskBrief`，在 `ticket.dispatched` 消费投递后归约清 `null`）
+  - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
   - `latestReply: string | null` 与 `AttemptRecord.finalReply?: string`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 Ticket**（与 `resolution.summary` 并存，不区分普通派单或 `forward` 自动建单），供 Chat 如实转告用户与看板工单详情弹板直接展示。
   - `pendingInteractions`: `PendingInteraction[]`（默认 `[]`，按 `requestId` 索引的 `running` 态轻量审批/提问投影数组；支持同一 Turn 并行发起多个不同 `requestId` 的待批项，审批/提问不切出 `running`）
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
+  - `finishedAt: number | null`、`createdAt: number`、`updatedAt: number`（全部由归约器严格取自对应 `event.at`，零 `Date.now()`）
   - **事件联动边界**：Ticket 子系统保持 100% 通用纯粹，仅在结算同步事务提交**之后**向外发送只读通知事件 `onTicketSettled(ticket)`，供 `WorkspaceProfileSyncer`、`PlanTriggerEngine` 等外围业务订阅者执行幂等同步或条件触发（绝不在 Ticket 事务内嵌入业务回调）。
 - **Append-Only 日志表 `ticket_events` 与归约事件集**：
   - 表结构：`ticket_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(ticket_id, version))`，配 `BEFORE UPDATE / BEFORE DELETE` 触发器强制只追加；
   - 完整事件集合（覆盖 `Ticket` 全部字段与 6 状态机转移，确保 `replayTicket(events)` 逐字段等价于物化表 `tickets`）：
-    - `ticket.created`（完整初始字段，含自动落盘的 `planId + planEventSeq`、`retryNote=null`；`origin='observed'` 直入 `running` 含首条 `attempt` 与当时挂接的 `pendingInteractions[]`）
-    - `ticket.updated`（修改需求/验收/偏好/未生效 `follows`/`planId`+自动 `planEventSeq`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`）
+    - `ticket.created`（完整初始字段，含自动落盘的不可变 `planId + planEventSeq`、`retryNote=null`；`origin='observed'` 直入 `running` 含首条 `attempt` 与当时挂接的 `pendingInteractions[]`）
+    - `ticket.updated`（修改需求/验收/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；禁止改绑 `planId / planEventSeq`）
     - `ticket.queued`（排入 `E` 的 FIFO 队列，`status='open', executorId=E`）
     - `ticket.dispatch_prepared` / `ticket.dispatch_aborted`（写入/清零 `pendingDispatch` 崩溃防双发意图；投递瞬态失败记入 `attempts[]` 并按 `incrementAutoRetry` 递增 `autoRetryCount`）
-    - `ticket.dispatched`（清 `pendingDispatch` 切 `running`，记录 `executorId / dispatchMessageId / pendingMessageIds / claimedAt / claimedSeq`、0ms 重试时同步收口上一条尝试为 `transient_error` 并递增 `autoRetryCount`、追加新 `attempt`、生效 `followAppliedAt=event.at`、复位已阅）
+    - `ticket.dispatched`（清 `pendingDispatch` 与 `retryNote=null` 切 `running`，记录 `executorId / dispatchMessageId / pendingMessageIds / claimedAt / claimedSeq`、0ms 重试时同步收口上一条尝试为 `transient_error` 并递增 `autoRetryCount`、追加新 `attempt`、生效 `followAppliedAt=event.at`、复位已阅）
     - `ticket.claimed`（单调匹配 `dispatchMessageId`，置 `claimedAt=event.at, claimedSeq=seq` 并更新当前 `attempt.claimedAt`）
     - `ticket.steered` / `ticket.message_settled`（向 `pendingMessageIds` 追加 `steer` 或按 `claimed / user_message / discarded` 单调移除）
     - `ticket.interaction_opened` / `ticket.interaction_updated` / `ticket.interaction_settled`（维护 `pendingInteractions[]` 挂起审批/提问投影及审计链）
     - `ticket.verdict_started`（置 `verdictPending=true` 并记 `endSeq`）
     - `ticket.background_waiting` / `ticket.background_job_settled`（清 `verdictPending=false` 并维护 `backgroundJobIds[]`）
     - `ticket.resumed_observed`（`observedSlot` 识别 `resume_existing` 将 `blocked → running`，绑定直发消息设 `claimedAt=event.at, claimedSeq`、追加 `AttemptRecord(trigger='human_direct')` 并挂接当前 `pendingInteractions[]`）
-    - `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / pendingDispatch / claimedAt / claimedSeq / verdictPending / backgroundJobIds / pendingMessageIds / pendingInteractions`、写入 `resolution / blocker / latestReply / finishedAt`、收口当前 `attempt`、按指定写入或复位 `reviewedAt / reviewedBy`）
+    - `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / pendingDispatch / claimedAt / claimedSeq / verdictPending / backgroundJobIds / pendingMessageIds / pendingInteractions`、写入 `resolution / blocker / latestReply / finishedAt`、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
     - `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]`、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed`）
     - `ticket.reviewed`（写入 `reviewedAt=event.at, reviewedBy`）
     - `ticket.auto_archived`（写入 `autoArchivedAt=event.at`）
@@ -141,11 +144,11 @@ lib/storage/
   `Plan = { planId, version, lastEventSeq, topicId, notes, status: 'pending' | 'active' | 'paused' | 'done' | 'cancelled', trigger: PlanTrigger | null, workspaceHostId: string | null, workspaceCwd: string | null, pauseReason: string | null, closeReason: string | null, createdAt, updatedAt }`
   - **无独立 `title`，统一使用 `Topic.title`**：`topicId` 为非空外键指向 `topics.topic_id`，所有查询、看板、Chat 通知与 DSH 定时任务名称均统一关联 `Topic.title`；
   - **`notes` 为纯自然语言 / Markdown 清单**：记录目标、模块步骤、验收与返工笔记，Chat 可随真实执行结果自由增删改，零刚性 `steps[]` 子表、零人为步数或返工硬上限字段；
-  - **`status = 'pending'` 即普通待办（Todo）**：机制级硬隔离——绝不向 DSH `ctx.schedule` 注册生效任务、绝不自动触发、绝不作为系统回调回合的建单授权、也绝不被 `reconcileOnBoot` 唤醒；用户要求开工时在人类回合转 `active`；
+  - **`status = 'pending'` 即普通待办（Todo）**：机制级硬隔离——**硬不变量要求 `trigger === null`**（杜绝悬挂未生效/过期触发器），绝不向 DSH `ctx.schedule` 注册任务、绝不自动触发、绝不作为系统回调回合的建单授权、也绝不被 `reconcileOnBoot` 唤醒；用户要求开工或设触发器时在人类回合转 `active`；
   - **`status = 'active'` 即用户授权生效的计划**：仅允许在人类回合（`isHumanTurn === true`）创建为 `active` 或由 `pending / paused` 切回 `active`：
     - 当 `trigger === null`：立即生效的动态多步计划（靠关联工单 `tickets.plan_id` 结算回调持续推进）；
     - 当 `trigger != null && trigger.state === 'armed'`：已授权但**正在等待触发条件达成**（尚未点火前**严禁**被无关系统回调提前建单）；
-    - 当 `trigger != null && trigger.state === 'fired'`：触发器已点火，进入可执行态（周期性触发器 `once === false` 在本轮完结且已无 `open / running / blocked` 关联单时自动经 `plan.trigger_rearmed` 回到 `'armed'` 等待下一轮）；
+    - 当 `trigger != null && trigger.state === 'fired'`：触发器已点火，进入可执行态（周期性触发器 `once === false` 通过 `plan_event_seq >= trigger.lastFiredEventSeq` 隔离本轮周期工单，本轮关联单已无 `open / running / blocked` 且 Chat 回合结束时自动经 `plan.trigger_rearmed` 回到 `'armed'` 等待下一轮，绝不被昨日历史 `blocked` 单永久卡死）；
   - **`status = 'paused'`**（人工暂停或 `ria_chat_stop(mode='pause')` 联动暂停）：同步停用触发器（若绑定 DSH `scheduleId` 则同步将其置 `active: false`）；`status ∈ {'done', 'cancelled'}`（终态）同步删除绑定的 DSH `scheduleId`，绝不遗留孤儿定时任务。
 - **统一触发器模型 `PlanTrigger`（取代静态 `dependsOn`，零 Ria 内部定时器）**：
   ```ts
@@ -154,13 +157,15 @@ lib/storage/
     | {
         kind: 'schedule'                  // 「10点开始做xxx」「2小时后压测」「每天9点巡检」——100% 委托 DSH 原生 ctx.schedule，零 setTimeout
         timing: ScheduleTiming            // 直接复用 DSH ctx.schedule 的 at / after / every / daily / weekly / cron / rrule
-        scheduleId: string | null         // 绑定的 DSH 原生 ScheduleId（仅 status='active' 时启用；pending 为 null）
+        scheduleId: string | null         // 绑定的 DSH 原生 ScheduleId（paused 保持 ID 且 active:false；终态删除后清 null）
         triggerVersion: number            // 每次重设触发器递增，防旧定时消息误触
         once: boolean                     // true = 一次性定时；false = 周期性重复
         state: PlanTriggerState
         fireCount: number
         lastFiredAt: number | null
+        lastFiredEventSeq: number | null  // 最近一次 plan.trigger_fired 的 event.seq（用于周期工单隔离与重启续推判定）
         lastOccurrenceKey: string | null  // DSH scheduleId + occurrenceAt 幂等键，防崩溃重复投递双触发
+        lastDeliveryMessageId: string | null // 最近一次触发对应的 Chat UserMessage.id，精准区分 returnClaims() 未提交重试 vs 崩溃重复投递
         nextScheduledAt: string | null
       }
     | {
@@ -170,6 +175,7 @@ lib/storage/
         state: PlanTriggerState
         fireCount: number
         lastFiredAt: number | null
+        lastFiredEventSeq: number | null
         lastFiredBootId: string | null    // 防同进程重复触发
       }
     | {
@@ -182,6 +188,7 @@ lib/storage/
         state: PlanTriggerState
         fireCount: number
         lastFiredAt: number | null
+        lastFiredEventSeq: number | null
         settledSnapshot?: Record<string, { status: TicketStatus; version: number }>
       }
     | {
@@ -191,6 +198,7 @@ lib/storage/
         state: PlanTriggerState
         fireCount: number
         lastFiredAt: number | null
+        lastFiredEventSeq: number | null
       }
   ```
 - **Append-Only 日志表 `plan_events` 与 8 类归约事件**：
@@ -202,7 +210,7 @@ lib/storage/
     4. `plan.trigger_set`（新建或替换触发器，递增 `triggerVersion`，供单计划多阶段动态衔接如「先跑验证 → 再预约今晚 10 点发布」）
     5. `plan.trigger_cleared`（移除触发器切回手动/即时）
     6. `plan.trigger_synced`（同步 DSH `ctx.schedule` 的 `scheduleId / timing / nextScheduledAt / once / lastOccurrenceKey` 元信息）
-    7. `plan.trigger_fired`（记录点火事实与幂等键 `lastOccurrenceKey / lastFiredBootId / settledSnapshot`，置 `state='fired', fireCount+=1, lastFiredAt=event.at`）
+    7. `plan.trigger_fired`（记录点火事实与幂等键 `lastOccurrenceKey / lastDeliveryMessageId / lastFiredBootId / settledSnapshot`，置 `state='fired', fireCount+=1, lastFiredAt=event.at, lastFiredEventSeq=event.seq`）
     8. `plan.trigger_rearmed`（周期触发器 `once=false` 本轮收口后自动重武装回 `state='armed'`，若为 `on_boot` 同步刷新 `armedBootId`）
 
 ---
@@ -213,9 +221,9 @@ lib/storage/
 
 1. **`follows`、`planId ↔ planEventSeq` 与 `PlanTrigger` 引用校验**：
    - `follows` 仅允许指向已存在且不等于自身的真实 `ticketId`（天然无环，彻底取消 DAG 检环）；
-   - `planId` 与 `planEventSeq` 严格成对：`(T.planId === null) === (T.planEventSeq === null)`；非空时 `planId` 须命中已存在 `Plan`，且 `plan_events` 须存在 `(seq = T.planEventSeq, plan_id = T.planId)`；
-   - `Plan.topicId` 恒非空且须命中 `topics`；`Plan.trigger.kind === 'on_tickets'` 时 `ticketIds` 须非空且全部命中已存在真实 `ticketId`；`Plan.status ∈ {'done', 'cancelled'}` 时 `trigger` 不得处于 `'armed'`。
-2. **日志可重放等价不变量（`reducers.ts`）**：`applyTicketEvent / applyPlanEvent` 严格纯函数（零 `Date.now()` / 零外部状态），每次事务写后物化行必与从 `ticket_events / plan_events` 从头归约结果深等价（由 `verifyLogProjections()` 在测试与定期反思中校验）；重建顺序为先 `plans`（依赖 `topics`）再 `tickets`（依赖 `topics / plans / plan_events`）。
+   - `planId` 与 `planEventSeq` 严格成对且建单后不可变：`(T.planId === null) === (T.planEventSeq === null)`；非空时 `planId` 须命中已存在 `Plan`，且 `plan_events` 须存在 `(seq = T.planEventSeq, plan_id = T.planId)`；
+   - `Plan.topicId` 恒非空且须命中 `topics`；**`Plan.status === 'pending'` ⇒ 必满足 `trigger === null`**；`Plan.trigger.kind === 'on_tickets'` 时 `ticketIds` 须非空且全部命中已存在真实 `ticketId`；`Plan.status ∈ {'done', 'cancelled'}` 时 `trigger` 不得处于 `'armed'`。
+2. **日志可重放等价不变量（`reducers.ts`）**：`applyTicketEvent / applyPlanEvent` 严格纯函数（零 `Date.now()` / 零外部状态），每次事务写后物化行必与从 `ticket_events / plan_events` 从头归约结果深等价（由纯只读 `verifyLogProjections()` 在测试与定期反思中校验）；`rebuildProjectionsFromLog()` 在单事务内按 `DELETE tickets → DELETE plans → replay plan_events → replay ticket_events` 严格保外键重建。
 3. **仅末端待阅公式（零冗余列）**：
    ```ts
    needsReview(T) =

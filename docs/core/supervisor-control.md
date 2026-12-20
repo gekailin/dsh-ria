@@ -22,14 +22,16 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - **`ria_chat_plan`**：统一管理待办（`status='pending'`）与动态推进/触发计划（`status='active' | 'paused' | 'done' | 'cancelled'`；**无独立 `title`，统一由 Gate 解析归属 `Topic` 并通过 `topicTitle` 命名或改名**；支持可选 `trigger`：`schedule` / `on_boot` / `on_tickets` / `on_driver_ready`）：
     - **人类授权铁律**：创建 `active Plan` 或将 `pending / paused` 切为 `active` 必须 **`isHumanTurn === true`**（经 Gate 核验用户明确授权，绝不允许系统回调回合自启计划或把 `pending` 待办开工）；
     - **触发器前置展开与校验（Resolve 0 写库）**：
-      - `schedule`：校验宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）与时间/时区无歧义且具未来触发点（歧义时间如未说明上午/晚上的“10 点”先 `reject(need_user_confirm)`）；批准后在 Runtime **先预分配 `planId` → 调 `ctx.schedule.create({ title: 'Ria Plan: ' + topicTitle, prompt: '[RIA_PLAN_SCHEDULE planId=... triggerVersion=1] ...', timing, target: { kind: 'session', sessionId: chatSessionId } }, chatSessionId)`（传 `chatSessionId` 作 `actorSessionId` 避免产生冗余 `[SCHEDULE CHANGE]` 通知） → 单次同步事务落盘 `Topic + plan.created(scheduleId)`**（若落库失败立即补偿删除 `scheduleId`）；`pending` 暂不向 `ctx.schedule` 建任务（转 `active` 时再创建），`paused` 同步停用 `ctx.schedule`（`active: false`），`done / cancelled` 同步删除 `ctx.schedule`；
+      - **`pending` 硬隔离**：`status === 'pending'` 严禁携带 `trigger`（`trigger === null`）；凡用户明确预约定时/重启/条件触发即建为 `status='active'` + `trigger(state='armed')`；
+      - `schedule`：校验宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）与时间/时区无歧义且具未来触发点（歧义时间如未说明上午/晚上的“10 点”先 `reject(need_user_confirm)`；**从 `paused → active` 恢复已过期的一次性 `schedule` 时同样返回 `reject(need_user_confirm)`** 请用户选择「清触发器立即执行」或「改约新时间」，避免底层 `ctx.schedule.edit({ active: true })` 抛 `not_future`）；
       - `on_boot`：绑定当前进程 `armedBootId = currentBootId`（确保不在当前进程误触，仅下次重启触发）；
-      - `on_tickets`：将声明式 `watchTicketHints` 预消解为精确已存在 `ticketIds[]`（找不到/多义或全部已满足则 `reject(need_user_confirm / invalid_intent)`，防武装死触发器或空等已完工单）；
+      - `on_tickets`：将声明式 `watchTicketHints` 预消解为精确已存在 `ticketIds[]`（找不到/多义或创建时已全满足则 `reject(need_user_confirm / invalid_intent)`，防武装死触发器或空等已完工单）；
       - `on_driver_ready`：校验 `driverId` 存在且当前确为离线（已在线则提示用户可直接派发）；
+    - **两阶段批量落地与外部宿主同步（零半提交脏库）**：`ria_chat_plan` 批内按单计划串行（同一链路至多同时持 1 把 `withPlanLock(P)`）：① 预分配新建 `planId / topicId` → 先对新增 `schedule` 调 `ctx.schedule.create(..., chatSessionId)`（任一失败立即补偿删除已建项、对库 0 写入）；② 单同步事务 `commitPlanBatch` 原子校验读时 `plan.version` 并写入 `Topic + plan_events + plans`（事务失败亦补偿删除刚建的 DSH `scheduleId`）；③ 提交后对既有 `scheduleId` 异步应用 `ctx.schedule.edit(..., chatSessionId)`（暂停 `active:false` / 恢复 `active:true` / 改时 / 改标题 / 终态 `delete`，全程传 `chatSessionId` 作 `actorSessionId` 以跳过向 Chat 注入冗余 `[SCHEDULE CHANGE]`）；④ 凡进入 `status='active' && trigger.state==='armed'`（含 `create / set_trigger / paused → active`）立即执行一次同期复核（防 Gate 期间或 `paused` 期间目标工单/远端驱动已就绪造成永久搁浅）；
     - **系统回调回合（`!isHumanTurn`）权限边界**：仅当该 `Plan` 已为 `active` 且命中本回合因果唤醒源 `activeTurnWakePlanIds` 时，允许更新其 `notes`、标 `done`，或按 `Plan.notes` 既有授权设置下一阶段 `trigger`（经语义 Gate 核验用户原计划确有此安排，如「先跑验证 → 再预约今晚 10 点发布」）；
   - **`ria_chat_tickets`**：只建当下真正要执行的即时工单（取消静态期货 `dependsOn` 与 DAG 检环）；先完成声明式 Hint 解析（`followsHint` 须命中已存在真实历史单、`planId` 须命中已存在 `Plan`）、`workspace` 判定、以及 `resolveExecutor` 纯函数预判；
-    - **系统回调回合（`!isHumanTurn`）动态推进三条件门控**：`create` 必须同时满足 3 条确定性硬规则，否则 0 LLM 直接拒绝：① 关联 `Plan` 处于 **`status === 'active'`**；② 该 `Plan` 处于可执行态（**`trigger === null || trigger.state === 'fired'`**，彻底杜绝「10 点定时 / 等重启 / 等条件」仍处 `'armed'` 的未来计划被无关回调提前抢跑）；③ 命中本回合因果唤醒源 **`activeTurnWakePlanIds`**（由本回合实际领取的唤醒消息及 `agent/pre-step` 点火消息严格派生，即本回合确由该 `planId` 的触发器点火、关联单结算或 `reconcileOnBoot` 续推唤醒）。满足 3 条硬规则后，照常走二元语义 Gate（结合 `Plan` 全文、`trigger.condition` 与最新工单 `latestReply` 核验条件是否真正满足、是否符合计划范围或需请示用户，**零人为步数/返工硬上限**）；
-    - **自动引用 Plan 日志快照**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时，**自动**将目标 `Plan` 当时的 `lastEventSeq` 写入 `ticket.created` 与 `tickets.plan_event_seq`（不可变历史日志引用）；
+    - **系统回调回合（`!isHumanTurn`）动态推进三条件门控**：`create` 必须同时满足 3 条确定性硬规则，否则 0 LLM 直接拒绝：① 关联 `Plan` 处于 **`status === 'active'`**；② 该 `Plan` 处于可执行态（**`trigger === null || trigger.state === 'fired'`**，彻底杜绝「10 点定时 / 等重启 / 等条件」仍处 `'armed'` 的未来计划被无关回调提前抢跑）；③ 命中本回合因果唤醒源 **`activeTurnWakePlanIds`**（严禁在通知入队时写入，**仅在 Chat 会话 `agent/pre-step` 按本回合实际 `claimed` 到的 `UserMessage[]` 精确派生**——覆盖 `[RIA_PLAN_SCHEDULE]` 与 Supervisor 出站通知 `messageId → wakePlanIds[]` 映射表，回合 `turn/end` 清空回收，彻底杜绝并发回合串台或误拒）。满足 3 条硬规则后，照常走二元语义 Gate（结合 `Plan` 全文、`trigger.condition` 与最新工单 `latestReply` 核验条件是否真正满足、是否符合计划范围或需请示用户，**零人为步数/返工硬上限**）；
+    - **自动引用 Plan 日志快照**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时，**自动**将目标 `Plan` 当时的 `lastEventSeq` 写入 `ticket.created` 与 `tickets.plan_event_seq`（建单期一次性固化，不可变历史日志引用）；
     - **跨工作区 / 跨主机 `follows` 与 `Plan` 合法性**：允许 `follows` 与同一 `Plan` 下的多步工单跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机汇总）；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（模糊目标或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
   - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
@@ -116,26 +118,31 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ### 3.3 `PlanTriggerEngine`（事件驱动触发与防重防漏闭环，零 Ria 内部定时器）
 
-承接原 `dependsOn` 及定时/重启/条件编排需求，完全复用现有事件机制与 DSH 原生能力，不侵入 Ticket 通用状态机（如需串行 `ctx.schedule` 异步调用与 SQLite 写库，使用 `withPlanLock(P)`，锁序严格外置于 `withTicketLock(T) → withExecutorLock(E)`，0 LLM 持锁并受 `AsyncLocalStorage` 锁序断言保护）：
+承接原 `dependsOn` 及定时/重启/条件编排需求，完全复用现有事件机制与 DSH 原生能力，不侵入 Ticket 通用状态机（全系统遵守三层单向锁序 **`withPlanLock(P) → withTicketLock(T) → withExecutorLock(E)`** 且每层至多同时持 1 把锁，0 LLM 持锁并受 `AsyncLocalStorage` 运行时锁序断言保护）：
 
 1. **定时/周期触发（`schedule` · 对接 DSH 原生 `ctx.schedule` + `agent/pre-step`）**：
    - 计划激活时由 Runtime 在 DSH 原生 `ctx.schedule` 注册指向 `chatSessionId` 的任务（提示词携带 `[RIA_PLAN_SCHEDULE planId=... triggerVersion=...]`，以 `chatSessionId` 为 `actorSessionId`）；
-   - 到点投递到达 Chat 会话时（DSH `source.kind === 'schedule'`，保持 `RecentUserBuffer.isHumanTurn = false`），通过 DSH 原生 **`agent/pre-step`** waterfall 逐条解包 `[SCHEDULE REMINDER]` / `[SCHEDULE REMINDER BATCH]`（保留同批中非本引擎管理的反射/用户提醒及同步骤真实人类消息，绝不误吞）：
-     - 若对应 `Plan` 已非 `active`、`triggerVersion` 过期或 `lastOccurrenceKey` 命中重复投递（DSH at-least-once 崩溃重发）→ 剥离该过时条目（若剥离后已无剩余消息则直接返回 `{ kind: 'reject' }` 拦截空跑；若已暂停/终态顺手异步清理/停用孤儿 `scheduleId`）；
-     - 若校验通过且 `trigger.state === 'armed'` → `withPlanLock(planId)` 内同步事务追加 `plan.trigger_fired`（记 `lastOccurrenceKey`、置 `state = 'fired'`）、登记 `planId ∈ activeTurnWakePlanIds`，并把该条目替换为完整的最新 `Plan` 上下文（`Topic.title / notes / trigger / 关联单简表`，免疫 Chat compaction；若 `once === true` 事后异步删除已完结的 DSH 一次性 `scheduleId`）；
-     - 若 `once === false && trigger.state === 'fired'`（上一周期仍有未完/阻塞工单尚未收口时新一周期又到点）→ 更新 `lastOccurrenceKey` 并将条目替换为非破坏性提示，交 Chat 决定继续等待或汇报，不重复叠加点火；
-   - 订阅 DSH **`schedule/changed`** 与启动期 `reconcileOnBoot` 双向对账：仅在 `trigger.state === 'armed'`（或周期任务尚未终止）时将用户在 DSH 原生界面做出的删除/暂停/改时同步反映到 `plan_events`（**明确忽略一次性任务点火后 DSH 正常的 `'ended'` 变迁**），并清理无主 `[RIA_PLAN_SCHEDULE]` 孤儿条目；
-   - 周期性计划（`once === false`）在唤醒回合或后续关联单全部结算的 Chat 回合结束时，若 `Plan.status === 'active' && trigger.state === 'fired'` 且关联单已无 `open / running / blocked`，Runtime 自动追加 `plan.trigger_rearmed` 回到 `'armed'` 等待下一周期。
+   - 到点投递到达 Chat 会话时（DSH `source.kind === 'schedule'`，含 `[SCHEDULE CHANGE]` 在内一律保持 `RecentUserBuffer.isHumanTurn = false`），通过 DSH 原生 **`agent/pre-step`** waterfall **严格遵循下游优先**：
+     - 先执行 `const decision = await next()`，若 `decision.kind !== 'enter'` 直接原样透返（**零写库**）；否则仅扫描本步已领取的 `decision.messages`，非 `[RIA_PLAN_SCHEDULE]` 的消息（含 `[SCHEDULE CHANGE]`、定期反思提醒及真实人类消息）完整保留、绝不误吞；
+     - 对命中 `[RIA_PLAN_SCHEDULE planId=... triggerVersion=...]` 的条目分类处理：
+       - **过时或真重复**：`Plan` 非 `active`、`triggerVersion` 过期，或命中 `lastOccurrenceKey` 且为**不同 `message.id`（或原 `lastDeliveryMessageId` 已写入 Chat 日志）** → 剥离该条目（顺手异步清理/停用孤儿 `scheduleId`）；若剥离后已无任何非 `runtime-context` 业务消息，则**连同 `runtime-context` 一并清空返回 `{ ...decision, messages: [] }`**（0 LLM 调用、以 `completed` 干净结束），且若此时 `agent.inbox.hasPending === true`（队列里还排着真实人类消息或其他通知），在紧随其后的 `agent/status('idle')` 边界执行 `remove(head.id) + followup(head)` 无定时器续唤醒队列，彻底杜绝 `{ kind: 'reject' }` / 空批次导致后续用户消息搁浅；
+       - **`returnClaims()` 提交前重试**：若 `lastOccurrenceKey` 与 `lastDeliveryMessageId === msg.id` 均命中且该 `msg.id` 尚未落入 Chat 持久日志（如前次 `prepareCall()` 报错/取消被退回重领）→ 不重复写 `plan.trigger_fired`，直接重新登记 `planId ∈ activeTurnWakePlanIds` 并替换为最新完整 `Plan` 上下文；
+       - **首次有效点火（`trigger.state === 'armed'`）**：在 `withPlanLock(planId)` 内同步事务追加 `plan.trigger_fired`（记 `lastOccurrenceKey`、`lastDeliveryMessageId = msg.id`、`lastFiredEventSeq = event.seq`、置 `state = 'fired'`）、登记 `planId ∈ activeTurnWakePlanIds`，并替换为完整最新 `Plan` 上下文（`Topic.title / notes / trigger / 关联单简表`，免疫 Chat compaction；若 `once === true` 事后异步删除已完结的 DSH 一次性 `scheduleId`）；
+       - **周期重叠（`once === false && trigger.state === 'fired'`）**：上轮周期仍有未完/阻塞工单时新一周期到点 → 更新 `lastOccurrenceKey / lastDeliveryMessageId` 并替换为非破坏性提示交 Chat 决策，不叠加点火；
+   - 订阅 DSH **`schedule/changed`** 与启动期 `reconcileOnBoot` 双向对账：
+     - 实时 `schedule/changed` 仅同步仍在 `'armed'` 或周期未终结计划的外部删除/暂停/改时（忽略一次性任务正常送达后的 `'ended'`）；
+     - **`reconcileOnBoot` 补救 DSH 收据后丢失投递窗口**：若某 `active` 一次性 `schedule` 计划仍为 `trigger.state === 'armed'`，而 `ctx.schedule.view(scheduleId)` 已呈 `status === 'ended'` 且带 `lastDelivery`——检查若 `lastDelivery.messageId` **既不在 Chat `inbox` 中、又未命中 `lastOccurrenceKey`**（DSH 优雅停机丢弃未执行收件箱消息），当场补写 `plan.trigger_fired` 并唤醒 Chat，彻底闭合丢单窗；同时清理无主 `[RIA_PLAN_SCHEDULE]` 孤儿条目；
+   - 周期性计划（`once === false`）按 **`plan_event_seq >= trigger.lastFiredEventSeq`** 严格隔离本轮周期工单：在唤醒回合或本轮关联单结算的 Chat `turn/end` 时，若 `Plan.status === 'active' && trigger.state === 'fired'` 且本轮周期工单已无 `open / running / blocked`，Runtime 自动追加 `plan.trigger_rearmed` 回到 `'armed'` 等待下一周期。
 2. **重启触发（`on_boot` · 对接 `reconcileOnBoot`）**：
    - 武装时写入当前进程唯一 `armedBootId = currentBootId`（确保当次进程绝不误触）；
-   - 下次 DSH 启动运行 `reconcileOnBoot`（在全部在线驱动 `reconcileDriver` 追平之后），扫描 `status='active' AND trigger.kind='on_boot' AND trigger.state='armed'` 且 `armedBootId !== currentBootId && lastFiredBootId !== currentBootId` 的计划 → 同步追加 `plan.trigger_fired({ lastFiredBootId: currentBootId })` 并推送唤醒消息到 Chat（携带 `wakeMeta: { planId }` 供领取回合写入 `activeTurnWakePlanIds`）；`once=false` 同理在周期收口后重武装并更新 `armedBootId = currentBootId`。
+   - 下次 DSH 启动运行 `reconcileOnBoot`（在全部在线驱动 `reconcileDriver` 追平之后），扫描 `status='active' AND trigger.kind='on_boot' AND trigger.state='armed'` 且 `armedBootId !== currentBootId && lastFiredBootId !== currentBootId` 的计划 → 同步追加 `plan.trigger_fired({ lastFiredBootId: currentBootId })` 并推送唤醒消息到 Chat（经 `messageId → wakePlanIds[]` 映射表供领取回合的 `agent/pre-step` 写入 `activeTurnWakePlanIds`）；`once=false` 同理在周期收口后重武装并更新 `armedBootId = currentBootId`。
 3. **既有工单/条件触发（`on_tickets` · 订阅纯通用 `onTicketSettled`）**：
-   - 与 `WorkspaceProfileSyncer` 并列订阅通用 `onTicketSettled(ticket)`（Ticket 子系统零业务耦合），并在 `commitPlanBatch` 提交后立即对新武装的 `on_tickets` 计划做一次同期复核（消除 Gate 期间工单恰巧结算的竞态窗）；
+   - 与 `WorkspaceProfileSyncer` 并列订阅通用 `onTicketSettled(ticket)`（Ticket 子系统零业务耦合），并在任意入口使计划进入 `active(armed)`（含 `create / set_trigger / paused → active`）后立即做一次同期复核（消除 Gate 或 `paused` 期间目标单已结算导致的永久搁浅）；
    - 监听单结算时检查全部 `status='active' AND trigger.kind='on_tickets' AND trigger.state='armed'` 且包含该 `ticketId` 的计划：
      - 当目标集合按 `mode ('all' | 'any')` 与 `match ('done' | 'terminal')` 满足点火条件时 → 同步追加 `plan.trigger_fired({ settledSnapshot })` 并立即唤醒 Chat（附 `Plan` 全文、`trigger.condition` 与各监听单最终 `status / summary / latestReply`，由 Chat + Gate 语义核验如「yyy 验证是否真的跑通」后再决定派发 `xxx` 或汇报拦截）；
      - 当 `match === 'done'` 且某监听单落入 **`blocked / failed / cancelled`** 时 → **绝不误点火，也不静默烂尾**：保留 `armed`（允许后续 `blocked` 恢复或 `failed` `reopen` 后无缝继续等待）并立即向 Chat 推送 `plan_watch_degraded` 提示由用户决定是否 `reopen`、改听 Follow 新单或取消计划。
 4. **远端驱动上线触发（`on_driver_ready` · 挂接 `ExecutorRegistry.onDriverReady`）**：
-   - 当离线远端 DSH Relay / ACP 驱动重新就绪并完成 `reconcileDriver(driverId)` 后，自动点火监听该 `driverId` 的 `armed` 计划并唤醒 Chat。
+   - 当离线远端 DSH Relay / ACP 驱动重新就绪并完成 `reconcileDriver(driverId)`（或从 `paused → active` 同期复核见驱动已在线）后，自动点火监听该 `driverId` 的 `armed` 计划并唤醒 Chat。
 
 ---
 

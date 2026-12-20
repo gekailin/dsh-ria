@@ -46,7 +46,7 @@ ria_chat_stop({
 | **`open` 单** | 切入 `blocked(user_paused)`（跳过自动唤醒与排队派发） | 切入 `cancelled` |
 | **`running`（`claimedAt=null` 待领）** | 撤回收件箱 `dispatchMessageId` 及未领 `steer` → `blocked(user_paused)` | 撤回收件箱 `dispatchMessageId` 及未领 `steer` → `cancelled` |
 | **`running`（`claimedAt!=null` 已领，含 `backgroundJobIds` 后台任务）** | 非阻塞中止当前 Turn + 清未领 `steer` + 终止本单追踪的 `backgroundJobIds` + **遍历结清全部 `pendingInteractions[]` 挂起项**（`reject` 撤弹窗）→ `blocked(user_paused)` | 非阻塞中止当前 Turn + 清未领 `steer` + 终止本单追踪的 `backgroundJobIds` + **遍历结清全部 `pendingInteractions[]` 挂起项**（`reject` 撤弹窗）→ `cancelled` |
-| **关联的 `active Plan`** | **同步置为 `paused`**（掐断系统回调继续自动派下一步，保留 `notes` 待恢复） | 保持原态或按用户指令同步更新 `notes` / 标 `cancelled` |
+| **关联的 `active Plan`** | **同步置为 `paused`**（覆盖受影响工单关联及当前执行中 `trigger === null \|\| trigger.state === 'fired'` 的 `active Plan`，若绑定 DSH `scheduleId` 同步停用，掐断回调继续派下一步；尚处 `armed` 静待触发的未来计划不静默抹除，在回执中列出由用户按需另停） | 保持原态或按用户指令同步更新 `notes` / 标 `cancelled`（若取消 Plan 同步删除 DSH `scheduleId`） |
 | **同 Executor 后续 `open` 排队单（`includeQueued` 优先级契约）** | ① 若在 `includeQueued=true` 范围急停内（`scope='executor'\|'workspace'\|'all'` 默认）：阶段 A **直接置 `blocked(user_paused)`**（阶段 B 不覆写为 `executor_interrupted`）；<br>② 若未在范围急停内（如 `scope='ticket'` 或显式 `includeQueued=false`）：遵循槽位释放不变量——前单 **`claimedAt!=null`** 则排队单转 **`blocked(executor_interrupted)`**，前单 **`open / claimedAt=null`** 则**必调 `wakeExecutorQueue(E)`** 放行 | 同左：① 在 `includeQueued=true` 范围内直接取消落 `cancelled`；② 未在范围内时，前单 `claimedAt!=null` 取消 → 排队单转 `blocked(executor_interrupted)`；`open / claimedAt=null` 取消 → **必调 `wakeExecutorQueue(E)`** 放行 |
 | **一次性会话 `autoArchive`** | **不归档**（含一次性只读摸底/反思单也一并 `pause` 保留现场，绝不提前归档；取消或换方向等用户后续指令） | 仅 `autoArchive='on_terminal'`（且限于 `createdBy==='ria'`，如 Inspector `onboard/audit`）触发归档；`on_done` 保留现场以支持 `reopen` |
 | **如何恢复** | 用户一句「继续」→ 走既有 `actions.update` 原地 `blocked → open` 优先复用原会话；不想做了再 `cancel` | 仅当未被已生效 `follows` 指向时可显式 `actions.reopen` |
@@ -180,4 +180,3 @@ ria_chat_stop({
 | **6. 叫停时目标为外部 ACP Agent（`driver='acp'`）** | `AcpDriver.cancel()` 清空驱动内 `pendingSteers[]` 并发送 ACP `session/cancel` 中止当前 `session/prompt`；若挂起 `session/request_permission` 则同步返回拒绝结案 |
 | **7. 底层工具正卡在不可打断的同步步骤** | `driver.cancel()` 非阻塞立即返回并释放 `executorLock`，驱动层标记一次性 `softGuardActive` 确保当前步骤结束后立即终止，工单立即收口状态并如实告知用户 |
 | **8. `pause` 之后用户忘记回复，直接去原生会话接着聊完把任务做完了** | 因为 `pause` 落的是标准 `blocked(waitingOn='user', blockerCode='user_paused')`，无缝兼容状态机 §5.1 / §5.3 事后归因——用户在原生会话做完后自动识别 `done` 并通知 Chat（若用户要继续后续 `PL-02(paused)` 计划，经人类确认即可恢复推进）！ |
-| **关联的 `active Plan`** | **同步置为 `paused`**（覆盖受影响工单关联及当前执行中 `trigger === null \|\| trigger.state === 'fired'` 的 `active Plan`，若绑定 DSH `scheduleId` 同步停用，掐断回调继续派下一步；尚处 `armed` 静待触发的未来计划不静默抹除，在回执中列出由用户按需另停） | 保持原态或按用户指令同步更新 `notes` / 标 `cancelled`（若取消 Plan 同步删除 DSH `scheduleId`） |

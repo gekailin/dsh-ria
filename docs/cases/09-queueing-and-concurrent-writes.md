@@ -123,11 +123,10 @@
 | 边界场景 | 预期行为 |
 |---|---|
 | **1. 同一执行者连续排了 3 张单 `T2 / T3 / T4`，用户要求「先做 T4 再做 T2」** | 无隐藏依赖图可拆：直接取消/暂存未跑的中间单进 `Plan` 稍后再推（或改派给空闲执行者），调度器严格按 `open + executorId + createdAt ASC` 顺次执行 |
-| **2. 需要等另一张正在跑的 `T-99` 做完才让阿程做 `T-103`** | 不提前建期货 `T-103` 空占坑：用 `ria_chat_plan(status='active')` 记下 `T-99` 完成后接着派 `T-103`，`T-99 done` 回传后 Chat 再即时建单派给阿程（上下文最新、零断链） |
+| **2. 需要等另一张正在跑的 `T-99` 做完才让阿程做 `T-103`** | 不提前建期货 `T-103` 空占坑：用 `ria_chat_plan(status='active', trigger={ kind: 'on_tickets', watchTicketHints: ['T-99'] })` 记下 `T-99` 完成后接着派 `T-103`（若 `T-99` 本就在同一 Plan 下也可直接跟进结算回传），`T-99 done` 触发后 Chat 再即时建单派给阿程（自动记入当时 `planEventSeq`，上下文最新、零断链） |
 | **3. 排队期间阿程被降级为 `observe` 或被 `unfollow`（衔接案例 06）** | **绝不影响已派单**：降级或直接 `unfollow` 均立即移出自动派活/纳管池，但已排队的 `open(executorId='sess_cheng')` 单与在跑 `running` 单照常跑完结算（`unfollow` 待最后一单终结后自动彻底脱钩；用户若想改派或停单可随时另发指令） |
 | **4. 排队期间用户直接取消已领取 `T-101(claimedAt!=null)` vs 未领取 `T-101(claimedAt=null)`** | 已领取取消 → `T-103` 转 `blocked(executor_interrupted)` 防撞脏现场；未领取即撤回 → 直接 `wakeExecutorQueue` 安全放行 `T-103` |
 | **5. `T-101` 完结瞬间 `dsh web` 重启，来不及触发 `wakeExecutorQueue`** | 启动期 `reconcileOnBoot` 回放补结 `T-101 → done` 后，对全部 `open` 单执行一次性唤醒扫描，自动将就绪队头 `T-103` 派发上机 |
 | **6. 并发写时，两张原本模块不重叠的工单中途意外改到了同一个公共文件（如 `package.json` / `index.ts`）** | 执行者遵循 `TaskBrief` 礼仪停下回报冲突 → `TurnVerdict` 判 `blocked(waitingOn='user')` 并附上冲突详情，绝不强行 `git reset --hard` 毁掉同伴产出 |
 | **7. 外部 ACP 执行者（`driver='acp'`）正忙时再派新单** | 与 DSH 100% 走完全相同的 SQLite `open + executorId` 排队与 `wakeExecutorQueue` 唤醒，无任何驱动层特判 |
 | **8. 用户显式说「不管撞不撞车，就让阿文和阿程同时改」** | 用户在 `need_user_confirm` 后明确确认并行（或原话显式要求强行并行）→ Gate 放行，仍完整注入 `concurrentPeers` 与 Git 安全礼仪提示 |
-| **2. 需要等另一张正在跑的 `T-99` 做完才让阿程做 `T-103`** | 不提前建期货 `T-103` 空占坑：用 `ria_chat_plan(status='active', trigger={ kind: 'on_tickets', watchTicketHints: ['T-99'] })` 记下 `T-99` 完成后接着派 `T-103`（若 `T-99` 本就在同一 Plan 下也可直接跟进结算回传），`T-99 done` 触发后 Chat 再即时建单派给阿程（自动记入当时 `planEventSeq`，上下文最新、零断链） |

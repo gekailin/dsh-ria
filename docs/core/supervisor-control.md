@@ -13,7 +13,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ### 1.1 确定性硬规则快门禁（0 LLM，毫秒级放行）
 - **`ria_chat_tickets(actions: [mark_reviewed])`**：纯 UI 阅读态，校验 `ticketId` 合法直接同步落库，0 LLM；
-- **明确目标的紧急刹车 `ria_chat_stop(mode='pause')`**：当 `RecentUserBuffer.isHumanTurn === true`（确为用户本轮亲口发话，非系统通知回合）且目标唯一明确或为显式全停（如 `scope='all'` / 精确命中单张工单或单个会话）时，**0 LLM 瞬间放行立刻刹车止损**（仅在原话模糊无法定范围或涉及 `mode='cancel'` 废单时才进入语义 LLM Gate）。
+- **明确目标或最近项目的紧急刹车 `ria_chat_stop(mode='pause')`**：当 `RecentUserBuffer.isHumanTurn === true`（确为用户本轮亲口发话，非系统通知回合）且命中以下任一情况时，**0 LLM 瞬间放行立刻刹车止损**：① `scope='all'`（显式全停）；② 精确命中单张工单、单个会话或单个工作区；③ `scope='workspace'` 且省略 `target`（如用户单发「停」——Chat 若能从近期对话直接明确当前焦点工作区则传该 `target`，否则省略由 Resolve 确定性锁定最近活跃的有在跑/排队任务的工作区，仅暂停该工作区并在回执中列出其他仍在运行的工作区）。仅在显式 `target` 多义/未命中，或涉及 `mode='cancel'` 废单时才进入语义 LLM Gate。
 
 ### 1.2 先展开再审核的二元语义 LLM Gate（`approve / reject`）
 - **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 `scope` 纯自然语言长期记忆 + 运行时开关（如 `contextAssist`）。
@@ -36,7 +36,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
     - **系统回调回合（`!isHumanTurn`）动态推进三条件门控**：`create` 必须同时满足 3 条确定性硬规则，否则 0 LLM 直接拒绝：① 关联 `Plan` 处于 **`status === 'active'`**；② 该 `Plan` 处于可执行态（**`trigger === null || trigger.state === 'fired'`**，彻底杜绝「10 点定时 / 等重启 / 等条件」仍处 `'armed'` 的未来计划被无关回调提前抢跑）；③ 命中本回合因果唤醒源 **`activeTurnWakePlanIds`**（严禁在通知入队时写入，**仅在 Chat 会话 `agent/pre-step` 按本回合实际 `claimed` 到的 `UserMessage[]` 精确派生**——覆盖 `[RIA_PLAN_SCHEDULE]` 与 Supervisor 出站通知 `messageId → wakePlanIds[]` 映射表，回合 `turn/end` 清空回收，彻底杜绝并发回合串台或误拒）。满足 3 条硬规则后，照常走二元语义 Gate（结合 `Plan` 全文、`trigger.condition` 与最新工单 `latestReply` 核验条件是否真正满足、是否符合计划范围或需请示用户，**零人为步数/返工硬上限**）；
     - **自动引用 Plan 日志快照**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时，**自动**将目标 `Plan` 当时的 `lastEventSeq` 写入 `ticket.created` 与 `tickets.plan_event_seq`（建单期一次性固化，不可变历史日志引用）；
     - **跨工作区 / 跨主机 `follows` 与 `Plan` 合法性**：允许 `follows` 与同一 `Plan` 下的多步工单跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机汇总）；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
-  - **`ria_chat_stop`（模糊目标或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
+  - **`ria_chat_stop`（显式目标多义或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
   - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
   - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope` 全量 `active` 条目防重与冲突检测；
   - **`ria_chat_respond`**：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批；
@@ -169,7 +169,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 - `failed` 换方案 → `ria_chat_tickets.create + followsHint`（老单保持 `failed` 审计事实并永久关闭 `reopen`）。
 
 ### 4.3 叫停与暂停体系（`ria_chat_stop`，案例 10）
-- **`pause` vs `cancel` 与 `includeQueued` 契约**：紧急停止统一由独立高优先级工具 **`ria_chat_stop`** 承载，默认**一律统一走 `pause`**（`open / running → blocked(waitingOn='user', blockerCode='user_paused')`，含一次性只读摸底/反思单也一并 `pause` 不提前归档，并**同步将受影响工单关联及当前执行中（`trigger === null || trigger.state === 'fired'`）的 `active Plan` 置为 `paused`**，若绑定了 DSH `scheduleId` 则在释放票/执行者锁后异步停用，彻底掐断回调继续自动派下一步；尚处 `trigger.state === 'armed'` 且无在跑工单的未来定时/重启/条件计划不被急停静默抹除，仅在停机回执中列出提示由用户按需用 `ria_chat_plan` 单独暂停/取消）。一句「继续」走 `ria_chat_tickets.actions[update]` 与 `ria_chat_plan(set_status='active')` 原地恢复。其中：`scope='ticket'` 不连带暂停同执行者排队单（按槽位释放不变量走 `executor_interrupted` 或 `wakeExecutorQueue`）；`scope ∈ {'executor','workspace','all'}` 且 `includeQueued=true`（`pause` 默认）时阶段 A 先把目标排队 `open` 单冻为 `user_paused`（`cancel` 同理直落 `cancelled`），阶段 B 不再覆写为 `executor_interrupted`。
+- **`pause` vs `cancel`、单发「停」与 `includeQueued` 契约**：紧急停止统一由独立高优先级工具 **`ria_chat_stop`** 承载，默认**一律统一走 `pause`**（`open / running → blocked(waitingOn='user', blockerCode='user_paused')`，含一次性只读摸底/反思单也一并 `pause` 不提前归档，并**同步将受影响工单关联及当前执行中（`trigger === null || trigger.state === 'fired'`）的 `active Plan` 置为 `paused`**，若绑定了 DSH `scheduleId` 则在释放票/执行者锁后异步停用，彻底掐断回调继续自动派下一步；尚处 `trigger.state === 'armed'` 且无在跑工单的未来定时/重启/条件计划不被急停静默抹除，仅在停机回执中列出提示由用户按需用 `ria_chat_plan` 单独暂停/取消）。当用户单发「停」且未点名对象时，默认走 `mode='pause', scope='workspace'`（优先按当前对话焦点或省略 `target` 由 Resolve 锁定最近活跃工作区，0 LLM 秒停且不误停未点名的无单 `observe` 原生回合，回执一并列出其他仍在运行的工作区）。一句「继续」走 `ria_chat_tickets.actions[update]` 与 `ria_chat_plan(set_status='active')` 原地恢复。其中：`scope='ticket'` 不连带暂停同执行者排队单（按槽位释放不变量走 `executor_interrupted` 或 `wakeExecutorQueue`）；`scope ∈ {'executor','workspace','all'}` 且 `includeQueued=true`（`pause` 默认）时阶段 A 先把目标排队 `open` 单冻为 `user_paused`（`cancel` 同理直落 `cancelled`），阶段 B 不再覆写为 `executor_interrupted`。
 - **4 道防跑偏护栏**：
   1. `DshSessionDriver.cancel({ removeMessageIds, killJobIds })` **非阻塞发射中止 + 同步清空本单收件箱残留 + 非阻塞终止本单追踪的 `backgroundJobIds`**（绝不在 `executorLock` 内 `await` 不可打断工具结束，必要时由驱动层挂一次性 `softGuardActive` 确保下一步前终止）；
   2. 范围急停先单同步事务冻结目标 `open` 单防 `wakeExecutorQueue` 抢跑，再逐个持 `withTicketLock(T) → withExecutorLock(E)` 非阻塞刹车并遍历结清全部 `pendingInteractions[]` 挂起槽位，覆盖无工单活跃会话；

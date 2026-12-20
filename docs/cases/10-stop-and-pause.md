@@ -1,9 +1,10 @@
 # 案例 10：叫停与暂停体系（单单 `pause/cancel`、批量急停、无单会话中止与防跑偏护栏）
 
 > **典型用户原话**：
-> - **单单暂停（不废单、保现场）**：「让阿程**先停一下**，我看看他改了什么再决定继不继续」 / 「先把限流那单暂停，别自动开跑」
+> - **单单 / 单执行者暂停（不废单、保现场）**：「暂停阿程的工作」 / 「让阿程**先停一下**，我看看他改了什么再决定继不继续」 / 「先把限流那单暂停，别自动开跑」
+> - **单发「停」（暂停最近活跃项目）**：「**停**」（未点名对象时，立刻暂停当前对话焦点或最近活跃工作区的在跑与排队任务，并在回执中列出其余仍在运行的工作区）
 > - **单单取消（强停废单）**：「别做了，把工单导出那单取消掉」
-> - **紧急全停 / 按范围急停**：「**全停！把现在在跑的都停掉**」 / 「先把 `ticket-system` 里所有在跑和排队的任务都停下来」
+> - **紧急全停 / 按范围急停**：「**全停**」 / 「**全停！把现在在跑的都停掉**」 / 「先把 `ticket-system` 里所有在跑和排队的任务都停下来」
 > - **叫停无工单的在跑会话**（含 `observe` 会话或刚 `forward` 出去的短回合）：「把“前端样式排查”正在跑的那轮停掉」
 > - **暂停后恢复**：「看完了没问题，让阿程接着跑吧」 / 「不用接着做了，直接取消掉吧」
 >
@@ -33,7 +34,7 @@
 ria_chat_stop({
   mode: 'pause' | 'cancel'            // 紧急停止默认一律传 'pause'
   scope: 'ticket' | 'executor' | 'workspace' | 'all'
-  target?: string                     // scope 为 ticket / executor / workspace 时填声明式名称或 ID
+  target?: string                     // scope 为 ticket / executor / workspace 时填声明式名称或 ID；仅当 mode='pause' 且 scope='workspace' 时允许省略（如用户单发「停」），由 Resolve 自动锁定最近活跃工作区（对话上下文明确指向某在跑工作区时 Chat 直接传该 target，否则省略由 Resolve 取最近活跃工作区）
   includeQueued?: boolean             // 仅当 scope 为 'executor' | 'workspace' | 'all' 时生效：是否一并冻结/取消目标排队 open 单（pause 默认 true，cancel 按原话语义；scope='ticket' 不连带处理兄弟排队单，转由槽位释放不变量判定）
   reason?: string                     // 暂停/取消原因，写入 blockerMessage / resolution.reason
   chatContext?: string                // 可选 ≤300 字自然语言背景线索
@@ -111,7 +112,7 @@ ria_chat_stop({
   │        - open 排队: [T-205(排在阿程)]；active Plan: [PL-02]
   │    · 同步探针检查已纳管会话中「无活跃 Ria 单但宿主正在 running」的会话：如命中则一并列入 abortSessions[]
   │    · 命中 0 LLM 硬规则快门禁：RecentUserBuffer.isHumanTurn === true 且 scope='all' → **0 LLM 立刻放行**
-  │      （仅在用户只说模糊「停一下」且有多单在跑无法判断范围时才进语义 Gate 返回 reject(need_user_confirm)）
+  │      （若用户只单发一个「停」，Chat 传 mode='pause', scope='workspace'（对话焦点明确则传该工作区 target，否则省略由 Resolve 取最近活跃工作区），同样走 0 LLM 无损秒停并在回执里列出其他仍在运行的工作区；仅在显式目标多义或涉及 mode='cancel' 模糊废单时才进语义 Gate 返回 reject(need_user_confirm)）
   │
   ├─ [Step 3] Runtime「先冻队列、再逐个刹车」两步防抢跑执行
   │    · 阶段 A（单同步事务先冻结全部目标 open 单，优先级高于 executor_interrupted）：
@@ -175,7 +176,7 @@ ria_chat_stop({
 | **1. 叫停瞬间工单刚好正常 `turn_end(completed)` 并落库 `done`** | 单向双锁 + 乐观 `version` 互斥保证先后有序：`done` 是唯一不可变硬终态 → `pause / cancel` 返回清晰提示「该单已于刚才完成交付（`done`），未做取消，结果如下…」，绝不把已完成的单覆写为 `cancelled` |
 | **2. 重复叫停同一张单**（连续发两次「停掉阿程」或看板与微信同时点取消） | 天然幂等：已处于 `cancelled` 再次 `cancel`、或已处于 `blocked(user_paused)` 再次 `pause` 均返回 `{ ok: true, idempotent: true }`，零二次状态转移、零重复通知 |
 | **3. 叫停 `T-201(running)` 时，恰有一条迟到的 `steer` 也在发往 `T-201`** | 两者争抢同一 `withTicketLock('T-201')`：`pause/cancel` 先赢则后到的 `steer` 见工单已非 `running` 直接干净拒绝；`steer` 先赢则 `pause/cancel` 连同该条未领 `steer` 一并从收件箱清除 |
-| **4. 模糊叫停（「停一下」但当前有 3 个工作区同时在跑 4 张单）** | Gate 返回 `reject(code='need_user_confirm')`，列出全部在跑任务（标题 + 执行者）让用户点选单个或确认「全部暂停」 |
+| **4. 单发「停」（未点名，当前有多个工作区同时在跑）** | 默认走 `mode='pause', scope='workspace'`（Chat 优先按当前对话焦点传 `target`，否则省略由 Resolve 取最近活跃工作区），**0 LLM 立刻无损暂停该工作区的在跑/排队单与关联执行中 `Plan`**（不擅自误停未点名的无单 `observe` 原生回合），并在回执中列出其他仍在运行的工作区供用户按需补停或喊「全停」；若为模糊**取消**（`mode='cancel'` 且无法唯一定位）则仍由语义 Gate 返回 `reject(code='need_user_confirm')` 列出候选请用户确认 |
 | **5. 「全停」命中了后台正在跑的 `onboard` 摸底单或 `audit` 反思单** | **一视同仁全部走 `pause`**：`onboard / audit` 单同样落 `blocked(waitingOn='user', blockerCode='user_paused')`、中止当前 Turn 且**暂不触发 `autoArchive='on_terminal'`**（零特判；`syncWorkspaceProfile` 会保留暂停中的 `activeProfileTicketId` 防止后续摸底触发误 `steer`），后续由用户决定「继续」恢复或「取消」归档 |
 | **6. 叫停时目标为外部 ACP Agent（`driver='acp'`）** | `AcpDriver.cancel()` 清空驱动内 `pendingSteers[]` 并发送 ACP `session/cancel` 中止当前 `session/prompt`；若挂起 `session/request_permission` 则同步返回拒绝结案 |
 | **7. 底层工具正卡在不可打断的同步步骤** | `driver.cancel()` 非阻塞立即返回并释放 `executorLock`，驱动层标记一次性 `softGuardActive` 确保当前步骤结束后立即终止，工单立即收口状态并如实告知用户 |

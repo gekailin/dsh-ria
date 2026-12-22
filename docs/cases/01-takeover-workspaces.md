@@ -26,13 +26,13 @@
 | 工具 | 定位 | 签名与防误用规则 |
 |---|---|---|
 | `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition', filter?, limit? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
-| `ria_chat_scope` | **声明式批量纳管 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve', targetType: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean }`<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
+| `ria_chat_scope` | **声明式批量纳管 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve' \| 'create_executor', targetType?: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean, ... }`（其中 `set_observe_auto_approve` 为单一全局开关 `settings.observeAutoApprove`，仅传 `enabled`，不按单会话配置）<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
 
 ### 先展开到具体 Session 再过 Gate 二元裁决（`approve / reject`）
 - **先解析、扫描并算净变更（Approve 之前）**：
   - 收到 `ria_chat_scope({ ops, chatContext? })` 后，先解析工作区 `exact canonicalCwd`、**扫描目标工作区下当前已存在且未归档的标准会话（严格 `exact` 匹配）**，并按 `ops` 顺序叠加计算净变更（Net Diff），生成精确到具体 `workspace + sessionId + targetMode` 的待审变更清单（`ResolvedScopePlan`）。
   - 这样「Gate 审什么」与「Runtime 做什么」100% 一致，审计日志直接落到具体会话，且 `ResolvedScopePlan` 随附读时前置状态摘要（目标 `executor` 状态/`archived`、`workspace` 存在性），Runtime 拿到批准后做 0 LLM 前置复核（含 `probe().status !== 'archived'`）照单落地，不再做发散二次扫描或猜测（发生并发漂移则返回 `need_user_confirm`）。
-- **Gate 只返回 2 种裁决**（不再单设 `ask_user` 或 `transform`）：
+- **Gate 二元裁决**：
   - **`approve(resolvedPlan)`**：校验通过，批准载荷精确到每个工作区及其具体的 `sessionId → targetMode` 变更；
   - **`reject`**：驳回、不执行、不落盘，返回 `{ ok: false, code, reason, candidates? }` 退回给 Chat：
     - `code: 'invalid_intent'`：Chat 调用方式或参数有误（如把工作区误展开成 `sessionIds`），Chat 可当轮修正参数重调；
@@ -181,14 +181,14 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 |---|---|
 | **1. Chat 调用方式出错**（如把工作区误展开成 `sessionIds`） | Gate 返回 `reject(code='invalid_intent')` 并写明原因，由 Chat 当轮改用正确参数重调 |
 | **2. 用户原话里任一名字发错/找不到/重名或有歧义** | **暂缓整个操作（不部分落地）**；Gate 返回 `reject(code='need_user_confirm', candidates)`，禁止 Chat 猜测重调，由 Chat 一次性列出全部存疑项向用户确认后再一起开始 |
-| **3. 复合命令混合接管/关注/取关** | 单次 `ria_chat_scope({ ops, chatContext? })` 先完成工作区/会话扫描展开并算 Net Diff 生成精确到 `sessionId` 的清单 → 过 Gate 审核 `approve(resolvedPlan)` → 按工作区独立照单登记并调 `ensureWorkspaceRecon()`；`unfollow` 同步取消对应未完摸底单 |
+| **3. 复合命令混合接管/关注/取关** | 单次 `ria_chat_scope({ ops, chatContext? })` 先完成工作区/会话扫描展开并算 Net Diff 生成精确到 `sessionId` 的清单 → 过 Gate 审核 `approve(resolvedPlan)` → 按工作区独立照单登记并调 `ensureWorkspaceRecon()`；`unfollow` 不中止正在跑的摸底单（跑完沉淀 `overview` 并跳过已取关会话绝不复活） |
 | **4. 工作区曾调研过且无新会话 / 新增会话** | `ensureWorkspaceRecon()` 先调 `syncWorkspaceProfile`，再自动判定 `skip` 或 `sessions_only` 增量单 |
 | **5. 同一工作区摸底正在跑时又有新调研/新会话接入** | 只分「正在跑 / 没在跑」两态：正在跑直接 `steer` 给 `activeProfileTicketId`，没在跑则新建单；`steer` 与 `turn/end` 等竞态由 Ticket 子系统内部锁与事务透明解决 |
 | **6. 摸底单已 `done`，但结论尚未写回 Workspace（含崩溃重启窗口）或摸底单被 `user_paused`** | `WorkspaceProfileSyncer` 通过幂等 `syncWorkspaceProfile(locator)` 闭环：`done` 立即补写后清空 `activeProfileTicketId`；`blocked(user_paused)` 保留锚点避免对 `blocked` 单误调 `steer`；由 `onTicketSettled` 监听器、Runtime `ensureWorkspaceRecon`、异步 Phase B 与 `reconcileOnBoot` 执行（Resolve 严格零写库），零撕裂、零重跑、不耦合 Ticket 事务 |
 | **7. 多工作区同时接管** | 不同工作区的 `onboard` 工单直接**并行执行**（各自一次性只读 Inspector 会话，做完归档） |
 | **8. 摸底未完时来了业务单** | 不做特殊挂单逻辑；Supervisor 简单按当前已知状态走正常 Phase B 决策：能定则直接派发，信息不足分不清派给谁就直接返回 ask（列出候选并提示“工作区仍在摸底，可直接指定或稍等摸底完再派”） |
 | **9. 摸底完成发简报后用户有异议** | 简报发出即闭环；用户提出异议后走正常新工单/记忆更新修正 |
-| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活；用户 `pinnedTags` / 手动 `roleNote` 绝不覆盖 |
+| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活（若工作区已无在管会话则静默落盘 `overview` 不再发简报）；用户 `pinnedTags / negTags` / 手动 `roleNote` 绝不覆盖 |
 | **11. 摸底期间 `dsh web` 重启** | 复用工单统一的 `reconcileOnBoot` 按 `seq` 回放对账 + 业务侧 `syncWorkspaceProfile` 补写已 `done` 未落盘的结论 |
 | **12. 子目录会话与未来新开会话** | 严格 `exact` cwd 不自动吞子目录（仅回复提示）；仅纳管当前已有会话，未来用户新开会话不自动收编 |
 | **13. 用户用口头别名/简称指代会话** | Chat 在 `chatContext`（自然语言，≤300 字）说明线索；Gate 结合 `RecentUserBuffer`、长期记忆与真实会话列表核实，合理则 `approve`，模糊/无据/多义则 `reject(code='need_user_confirm')` |

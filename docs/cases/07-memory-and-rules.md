@@ -8,7 +8,7 @@
 > - **非规则的普通对话（边界反例）**：「今天有点累，先这样吧」 / 「这次顺手帮我把结果总结短一点」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / approve_draft / retire`，全程对库零副作用预解析 + Gate 防重/冲突裁决 + 同步原子直写 `state.sqlite`）、极简纯自然语言记忆数据模型（**`cognition_entries`** 统一承载 `user / project:<id> / executor:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，彻底砍掉 `structuredRule` 及易碎的规则匹配 DSL，改由 Gate & Phase A 既有 LLM 直接产出本单 `dispatchSpec` 供 Phase B P1 零 LLM 执行）、分工规则同时投影到 `executors.pinned_tags / role_note` 供 Phase B 确定性优先命中、规则与偏好的**精准按需注入路径**（Chat 系统提示 / Phase A / Phase B / `TaskBrief` / 审批评估各自只读对应 `active` 子集，防止 prompt 膨胀）、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（自动提取的 `experience` 一律先落 `pending_review` 经用户审查确认后才转 `active` 入库生效 + 死规/机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
+> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / approve_draft / retire`，全程对库零副作用预解析 + Gate 防重/冲突裁决 + 同步原子直写 `state.sqlite`）、极简纯自然语言记忆数据模型（**`cognition_entries`** 统一承载 `user / project:<id> / executor:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，无模式匹配 DSL，由 Gate & Phase A 既有 LLM 直接产出本单 `dispatchSpec` 供 Phase B P1 零 LLM 执行）、分工规则同时投影到 `executors.pinned_tags / neg_tags / role_note` 供 Phase B 确定性优先命中与语义禁区过滤、规则与偏好的**精准按需注入路径**（Chat 系统提示 / Phase A / Phase B / `TaskBrief` / 审批评估各自只读对应 `active` 子集，防止 prompt 膨胀）、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（自动提取的 `experience` 一律先落 `pending_review` 经用户审查确认后才转 `active` 入库生效 + 死规/机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
 
 ---
 
@@ -17,7 +17,7 @@
 承接案例 01–06 的现场状态：
 - 已纳管工作区：`ticket-system`（`sess_cheng` 阿程、`sess_wen` 阿文、`sess_ce` 阿测）、`memory-manager`（`sess_mem1` 向量索引优化）；
 - `state.sqlite` 中现有少量初始认知条目（主要为案例 01 接管摸底写入的 `project:ticket-system`、`project:memory-manager` 架构事实，暂无用户的快捷口令与 code review 规则）；
-- 本案例明确**暂不接入**外部认知插件（如 `dsh-mnemon`），全量自持在 `<riaRoot>/state.sqlite` 中，保持极简、确定性、零外部服务依赖。
+- 长期记忆全量自持在 `<riaRoot>/state.sqlite` 中，保持极简、确定性与零外部服务依赖。
 
 ---
 
@@ -54,9 +54,9 @@ export interface CognitionEntry {
 }
 ```
 
-> **为什么砍掉 `structuredRule` DSL，全部保持纯自然语言 `title + body`？**
-> - 字符串模式匹配（如 `matchTaskPattern: "code review"`）很难可靠匹配“代码评审 / 审一下 PR / CR 一下”，反而平添一整套脆性 DSL；而建单期必跑的 **Gate & Phase A 单次 LLM 调用**本身已注入 `project:<id>` 的全部自然语言 `rule`，直接顺带输出本单的 `dispatchSpec`（如 `{ policy: 'create_dsh', model }`）与顶层 `autoArchive = 'on_done'`，Phase B **P1** 仍可零 LLM 照单确定性执行——语义覆盖率更高且零额外调用；
-> - 开关型全局配置（如是否默认允许关注会话低风险代批 `observeAutoApproveDefault`）直接存于 `settings` 表；
+> **为什么全部采用纯自然语言 `title + body`（零模式匹配 DSL）？**
+> - 字符串模式匹配很难可靠覆盖“代码评审 / 审一下 PR / CR 一下”等自然表达；而建单期必跑的 **Gate & Phase A 单次 LLM 调用**本身已注入 `project:<id>` 的全部自然语言 `rule`，直接顺带输出本单的 `dispatchSpec`（如 `{ policy: 'create', driverId: 'dsh', model }`）与顶层 `autoArchive = 'on_done'`，Phase B **P1** 仍可零 LLM 照单确定性执行——语义覆盖率更高且零额外调用；
+> - 开关型全局配置（如允许全部关注会话低风险代批的单一全局开关 `settings.observeAutoApprove`，不做单会话独立开关）直接存于 `<riaRoot>/state.json` 的 `settings` 段；
 > - 涉及具体执行者分工时（`scope = 'executor:sess_cheng'`），同步把提取的锁定标签写入 `executors.pinned_tags` 与 `role_note`（绝不被后续摸底覆盖）。
 
 ### 2.2 Chat 侧正交工具契约：`ria_chat_memory`
@@ -258,7 +258,7 @@ ria_chat_memory({
    - 用户可在插件设置中配置反思频率（或通过 Chat 明确要求开启/调整定期反思，映射为一条 DSH 原生 `scheduler` 定时任务）；
    - 到点后由 `scheduler` 触发 Supervisor 在专用只读 `Inspector` 模板上创建一张 `audit` 工单（`inspector: true, autoArchive: 'on_terminal'`），不占用任何业务 Executor。
 2. **只读巡检输入**：
-   - 上次反思至今的新增完结/失败/阻塞工单摘要、`supervisor-events` 与审批审计日志、当前 `cognition_entries` 活跃条目、以及 Chat 近期反馈；
+   - 上次反思至今的新增完结/失败/阻塞工单摘要、`state.sqlite` 中的 `ticket_events / plan_events`、`logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl` 按日分文件过程/LLM 裁决上下文/安全审计日志、当前 `cognition_entries` 活跃条目、以及 Chat 近期反馈；
    - 严守只读铁律（仅 `read / glob / grep / ria_session_list / ria_session_events` + 只读存储查询，绝不改业务代码）。
 3. **三类结构化产出（经 Supervisor 校验后落盘，经验草稿先审后入库）**：
    - **① 任务经验草稿（`kind = 'experience'`, `source = 'inspector_audit'`, `status = 'pending_review'`）**：从反复失败、多次卡住或返工的工单中提炼候选避坑经验（带 `sourceRef = 'T-xxx'` 溯源指针），经防重检查后**一律先落为 `pending_review` 草稿，绝不注入任何 `TaskBrief` / LLM 提示词**；随反思简报逐条呈报给用户审查，用户回复「采纳第 1 条，第 2 条删掉 / 第 1 条改成…」后由 Chat 经 `ria_chat_memory(approve_draft / retire)` 正式转 `active` 或废弃（避免自动提取的不靠谱经验污染后续派单）；

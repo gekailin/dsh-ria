@@ -18,7 +18,7 @@
 
 | Topic / Plan | 工单 | 状态 | 执行者 | 语义关系 | 现场说明 |
 |---|---|---|---|---|---|
-| `TP-02`「接口鉴权重构、限流中间件与回归测试」<br>`PL-02 (active, topicId='TP-02')`（后续限流与回归留在 `PL-02.notes`） | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='need_clarification'`<br>`blockerMessage='要继续保留 Cookie 还是切纯无状态方案？'` | `null`（`attempts[-1].executorId='sess_cheng'`） | `planId='PL-02'`<br>`planEventSeq=5`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅）；因无静态期货单，无下游脏单需要维护 |
+| `TP-02`「接口鉴权重构、限流中间件与回归测试」<br>`PL-02 (active, topicId='TP-02')`（后续限流与回归留在 `PL-02.notes`） | `T-201`（重构接口鉴权模块） | **`blocked`**<br>`waitingOn='user'`<br>`blockerCode='need_clarification'`<br>`blockerMessage='要继续保留 Cookie 还是切纯无状态方案？'` | `null`（`attempts[-1].executorId='sess_cheng'`） | `planId='PL-02'`<br>`planEventSeq=5`<br>`follows=[]` | 阿程改造前发现旧代码混用了 Session Cookie 与 API Key，在回复中反问「要继续保留 Cookie 还是切纯无状态方案？」后结束了 Turn；`reviewedAt=null`（末端待阅） |
 | `TP-01`「工单导出功能」 | `T-301`（补做 Excel 流式导出） | **`failed`** | `null`（`attempts[-1].executorId='sess_cheng'`） | `follows=['T-101']`<br>`followAppliedAt=t0` | 因 Excel 导出依赖版本不兼容、测试未通过，经 `TurnVerdict` 落 `failed`；`reviewedAt=null`（末端待阅，尚无任何已生效 Follower） |
 
 ---

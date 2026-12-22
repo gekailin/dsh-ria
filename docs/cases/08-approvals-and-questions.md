@@ -8,7 +8,7 @@
 > - **带超时提问前台转后台（`wait.timed = true`）**：用户 2 分钟没回，DSH 原生倒计时结束、问题转 `continued`、阿程继续跑，5 分钟后用户在微信补答 → 经 `ctx.userQuestions.answer` 精准投递。
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：合并后的正交工具 **`ria_chat_respond`**（统一承接工具审批、结构化审批卡/计划审阅与 `ask_user_question` 作答；拒绝时支持透传 `note` 作为拒绝理由给执行者）、严格**零定时器红线**（所有倒计时与超时均由 DSH 原生或 ACP 提供，Ria 仅消费 `AbortSignal` 与事件）、审批/提问期间工单**始终停留在 `running`（按 `requestId` 维护轻量投影数组 `pendingInteractions[]`，原生支持单 Turn 并行多待批项，绝不切 `blocked`）**、轻量级 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`，绑定 `request.signal`、永远只放行 `allow_once`、自动放行静默入 `audit.jsonl` 不刷屏 Chat、遵循案例 06 的 `observeAutoApprove` 门控）、统一归属 `Supervisor.runtime` 的单次性原子多端竞速槽 **`LiveDecisionSlot`**（`ExecutorDriver` 纯透传 `fallbackToNativeUi` 句柄；同步 CAS 保证唯一胜者 + 无前端 `'unavailable'` 保活等待手机端）、以及全部 10 类并发/超时/重启/ACP 临界情况的确定性闭环。
+> **涉及要点**：合并后的正交工具 **`ria_chat_respond`**（统一承接工具审批、结构化审批卡/计划审阅与 `ask_user_question` 作答；拒绝时支持透传 `note` 作为拒绝理由给执行者）、严格**零定时器红线**（所有倒计时与超时均由 DSH 原生或 ACP 提供，Ria 仅消费 `AbortSignal` 与事件）、审批/提问期间工单**始终停留在 `running`（按 `requestId` 维护轻量投影数组 `pendingInteractions[]`，原生支持单 Turn 并行多待批项，绝不切 `blocked`）**、轻量级 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`，绑定 `request.signal`、永远只放行 `allow_once`、自动放行静默入 `audit.jsonl` 不刷屏 Chat、遵循案例 06 的单一全局开关 `settings.observeAutoApprove` 门控）、统一归属 `Supervisor.runtime` 的单次性原子多端竞速槽 **`LiveDecisionSlot`**（`ExecutorDriver` 纯透传 `fallbackToNativeUi` 句柄；同步 CAS 保证唯一胜者 + 无前端 `'unavailable'` 保活等待手机端）、以及全部 10 类并发/超时/重启/ACP 临界情况的确定性闭环。
 
 ---
 
@@ -16,7 +16,7 @@
 
 承接案例 01–07 的现场状态：
 - `sess_cheng`（阿程，`driver='dsh'`，`mode='dispatch'`）正在执行 `T-101(running, claimedAt!=null)`（「实现工单导出功能」）；
-- `sess_ui`（前端样式排查，`driver='dsh'`，`mode='observe'`，`observeAutoApprove=false`）正在运行用户直发回合；
+- `sess_ui`（前端样式排查，`driver='dsh'`，`mode='observe'`；当前全局开关 `settings.observeAutoApprove=false`）正在运行用户直发回合；
 - `acp_opencode_1`（OpenCode-重构，`driver='acp'`，`mode='dispatch'`）正在执行 `T-301(running, claimedAt!=null)`；
 - 用户同时挂载了 Web GUI、看板与手机微信/QQ 远程通道（部分时刻可能**关闭了所有浏览器标签页**，仅在手机微信收消息）。
 
@@ -38,7 +38,7 @@
 
 ### 2.2 统一合并工具：`ria_chat_respond`
 
-将原 `ria_chat_approval_decide` 与 `ria_chat_answer` 合并为单一正交工具 **`ria_chat_respond`**（声明式线索，不要求 Chat 先查 `requestId`；仍过 Gate 核验用户原话明确授权）：
+统一由单一正交工具 **`ria_chat_respond`** 承接远程工具审批与执行者提问作答（声明式线索，不要求 Chat 先查 `requestId`；仍过 Gate 核验用户原话明确授权）：
 
 ```ts
 ria_chat_respond({
@@ -67,14 +67,14 @@ ria_chat_respond({
 阿程（sess_cheng, mode='dispatch'）执行 T-101，触发 bash("npm test") 审批
   │
   ├─ [Step 1] DshSessionDriver 极薄拦截 approval/request waterfall（prepend: true）→ 上抛 Supervisor.runtime
-  │    · 首行 O(1) 调用 bridge.isManaged('sess_cheng')（即 isBridgeActive：未取关或仍有在途 origin='ria' 工单）→ true（否则直接 return next()，零延迟）
+  │    · 首行 O(1) 调用 bridge.isManaged('sess_cheng')（即 isBridgeActive：未取关或仍有在途工单，所有在途工单统一处理不分叉；延长监听期无关回合直接透传 next()）→ true（否则直接 return next()，零延迟）
   │    · 通过 bridge.onInteraction 将纯请求 + fallbackToNativeUi 句柄交给 Supervisor.runtime
   │    · Supervisor.runtime 构造 LiveDecisionSlot（初始 state = 'assessing'），**此时绝不调用 fallbackToNativeUi()**（防止浏览器弹窗闪一下又消失！）
   │
   ├─ [Step 2] 极薄硬护栏（0ms，仅 4 条确定性前置）
   │    1. Inspector 只读会话任何提权 → hard_deny（绝不放行）；
   │    2. 全局审批策略为 'strict' → 跳过 LLM，直接转 ask_human；
-  │    3. mode='observe' 且未获用户代批授权（observeAutoApprove=false 且 settings.observeAutoApproveDefault=false，见案例 06）→ 跳过 LLM，直接转 ask_human；
+  │    3. mode='observe' 且单一全局开关 settings.observeAutoApprove=false（不做单会话独立开关，见案例 06）→ 跳过 LLM，直接转 ask_human；
   │    4. 当前工单 accessMode='read' 且目标操作涉及写文件 / 改库 / 变更副作用 → 禁止自动代批，强制转 ask_human；
   │    · 本例 sess_cheng 为 dispatch、accessMode='write' 且策略为 default → 进入轻量级 LLM 风险评估
   │
@@ -160,9 +160,9 @@ ria_chat_respond({
    - `T-101` **保持 `running`**（仅记一条 `approval_denied` 事件与审计），继续观察本轮：
      - 若阿程顺势改为仅做本地 `git commit` 并正常 `turn_end(completed)` → `TurnVerdict` 结合验收标准直接判 `done`；
      - 若阿程因被拒确实无法继续、停下来向用户说明卡点后 `turn_end` → `TurnVerdict` 自然落为 `blocked(waitingOn='user')` 汇报给用户。
-2. **`observe` 未授权会话的审批**（衔接案例 06）：
-   - `sess_ui`（`observe`, `observeAutoApprove=false`）触发工具审批 → 硬护栏跳过自动代批直入 `LiveDecisionSlot`；
-   - 推送 Chat 审批卡片时顺带一句提示（仅首次，不反复刷屏）：“如希望后续对「前端样式排查」的低风险审批由我自动代批，回复我一声即可。”
+2. **`observe` 全局代批开关关闭时的审批**（衔接案例 06）：
+   - `sess_ui`（`observe`，此时全局 `settings.observeAutoApprove=false`）触发工具审批 → 硬护栏跳过自动代批直入 `LiveDecisionSlot`；
+   - 推送 Chat 审批卡片时顺带一句提示（仅首次，不反复刷屏）：“如希望后续所有仅关注会话的低风险审批都由我自动代批，回复我开启即可。”
 
 ---
 

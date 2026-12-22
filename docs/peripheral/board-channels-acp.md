@@ -23,7 +23,8 @@
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`pinnedTags`（正向专长标签）、`negTags`（负向禁区标签，如「不接 review」）与 `roleNote`，让分工与禁区一目了然、绝非黑盒隐藏规则。
-  - **统一「计划与待办（Plans）」面板**：直接投影 `plans JOIN topics`（复用 `Topic.title`，无双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，并支持查看 `plan_events` 只追加演进日志及一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：聚合展示 `<riaRoot>/state.json` 的 `todos[]`（待办 Todo 分组，不入库、不记日志、不关联 `Topic`，可随时编辑）与 `state.sqlite` `plans LEFT JOIN topics`（已产单计划展示 `Topic.title`，尚未产单的等待触发计划展示 `notes` 首行摘要，零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，已落库计划支持查看 `plan_events` 只追加演进日志，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 或 `[来自待办: TD-xxx]` 锚点走 Chat 标准流程）。
+  - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）与 `status`（`pending_review / active / retired`）筛选，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
 - **「说」与工单控制交互统一走 Chat 标准流程**：
@@ -32,6 +33,20 @@
 - **挂起审批/问答卡片直连 Supervisor `LiveDecisionSlot`**：
   - 看板上的「允许一次 / 拒绝」审批卡片与问答提交与目标会话原生 Web UI 等价，直接接入 `Supervisor.runtime` 持有的 `LiveDecisionSlot` 同步 CAS 竞速（获胜即自动撤回其他端弹窗与待批态）。
 - **已阅标记**：纯 UI 阅读态（写入 `reviewedAt / reviewedBy='user'`，0 LLM），无任务执行副作用。
+
+### 1.4 设置页（Settings，直接映射 `<riaRoot>/state.json` 的 `settings` 段）
+Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改经 `state-config.ts` 原子写入 `<riaRoot>/state.json`（变更关键安全开关同步记 `audit.jsonl`）：
+- **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、运维调试工具开关（`debugToolsEnabled`，默认关闭，开启二次确认）。
+- **定期反思与 `Inspector audit` 行为选择（`reflection`）**：
+  - **调度排期**：启用开关（`enabled`）、周期（`cadence: 'daily' | 'weekly'`）、星期与时刻（`weekday / time`，对接 DSH 原生 `scheduler`）以及「立即运行一次」按钮；
+  - **反思经验审查开关（`requireExperienceReview`，默认开启）**：控制 `Inspector audit` 提炼的 `experience` 是先落 `pending_review` 待用户审查后才转 `active`（默认），还是关闭审查直接落为 `active` 生效（仍留全量 `cognition_events` 日志与反思简报）；
+  - **`audit` 行为选择（`reflection.audit`）**：
+    - 提炼避坑经验开关（`extractExperiences`，默认开启，覆盖 `global / project:<id>`）；
+    - 记忆健康维护策略（`cognitionMaintenance`：默认 `'suggest'` 仅附证据提议 / `'auto_non_user'` 自动合并或软废弃非 `source='user'` 过时重复条目，严禁触碰 `source='user'` / `'off'` 关闭）；
+    - 机制与日志一致性检查开关（`checkSystemHealth`，默认开启，`verifyLogProjections()` + 异常暴露，绝不静默热修）；
+    - 面向 `dsh-ria` 开发者改进建议开关（`includeDevSuggestions`，默认开启）；
+    - 反思简报推送策略（`notifyChat`：`'always'` 每次推送 / `'on_findings'` 仅发现异常或待审项时推送 / `'never'` 静默）与 Markdown 报告归档开关（`archiveReport`，默认开启）。
+- **互动与外围偏好**：说话风格（`style` 预设与自定义）、外部通道推送暂停与摘要上限（`channels`）、以及日切日志保留天数（`logRetentionDays`，统一默认 90 天，跨天自动 zstd 压缩）。
 
 ---
 
@@ -55,7 +70,7 @@
 基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 及实测（`opencode v2.6.3 acp`），在阶段 4 实现多实例本地/远程 ACP v1 Client + `AcpDriver`，通过 `ExecutorRegistry` 注册 1..N 个驱动实例，严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
 
 - **多实例 + 1:N 多会话 + `(hostId, cwd)` 隔离**：
-  - 每个注册的 ACP 驱动携带唯一 `driverId`（`'acp:<instanceId>'`）与所属文件系统空间 `hostId`（本机直连 stdio 默认 `'local'` 与 DSH 共享仓库与并发写保护；远程/容器/隔离默认 `'acp:<instanceId>'`，同远程机多 ACP 可共享 `'remote:<hostName>'`）；
+  - 每个注册的 ACP 驱动（**无论本地 stdio 还是远程端口连接**）统一以用户配置的稳定逻辑名 `<name>` 命名，携带唯一 `driverId = 'acp:<name>'` 与 `hostId = 'acp:<name>'`（不绑定进程 PID 或 IP/port，重启换 PID、改端口或调整连接配置时工作区与历史会话主键保持稳定不断链）；
   - 单个 `AcpDriver` 实例可同时管理 1..N 个不同 `cwd` 的并发会话（按 `sessionId` 多路复用 `session/update`，`executorId = ${driverId}:${rawSessionId}`），经 `session/list` 发现已有历史会话、经 `session/new` 新建会话；
 - **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
   - 能力声明：按 `initialize` 返回动态协商（基线 `rawForward = false`、`hostSandboxGrant = false`、`backgroundJobs = false`、`canArchive = true`、`supportsImages = promptCapabilities.image`、`supportsReadOnlyInspector` 按是否具备强只读 `mode='plan'` 动态协商；支持 `_meta.steering` 等扩展时按能力协商，否则驱动内以 `pendingSteers[]` 追跑兜底）；支持通过 `session/set_config_option` 映射 `model / effort / mode`；
@@ -65,7 +80,7 @@
 - **权限与生命周期安全**：
   - `session/request_permission` 经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
   - 本机 stdio 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；远程持久化 ACP 服务端网络闪断发 `status_anomaly('unreachable')`（绝不扇出 `closed`、不自动 `unfollow`），重连后经 `onDriverReady + reconcileDriver` 追平；
-  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响已派单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待已派单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`）；仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
+  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响所有在途工单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待在途工单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`）；仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
 
 ---
 
@@ -76,13 +91,13 @@
 - **双角色分离，严守「全局唯一」**：
   - `dsh-ria` 插件配置支持 `role: 'master' | 'relay'`（默认 `'master'`）；
   - 远端机器上的 DSH 安装 `dsh-ria` 并切为 `role: 'relay'` 后，**仅运行本机极薄 `DshSessionDriver` + `RelayAgent` 传输代理**，**严禁启动 Chat 会话、Supervisor、`state.sqlite` 业务库或反思 `scheduler`**；全网仍严格只有一个阿汐（Master），避免多头调度与记忆分裂。
-- **反向长连接 + 节点注册**：
-  - 推荐由远端 `RelayAgent` 主动通过 WSS（反向 WebSocket）长连接 Master（天然穿透 NAT/内网防火墙）并完成预共享 Token 与 `nodeId` 身份校验；
-  - Master 为每个在线节点向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<nodeId>', hostId='remote:<nodeId>')`（完整保留 `midTurnSteer / rawForward / backgroundJobs / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<nodeId>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
+- **反向长连接 + 逻辑名注册**：
+  - 推荐由远端 `RelayAgent` 主动通过 WSS（反向 WebSocket）长连接 Master（天然穿透 NAT/内网防火墙）并完成预共享 Token 与稳定逻辑名 `<name>` 身份校验（不绑定 IP/port，换机/改地址改配置重连不丢历史主键）；
+  - Master 为每个在线远程 DSH 向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<name>', hostId='remote:<name>')`（完整保留 `midTurnSteer / rawForward / backgroundJobs / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<name>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
 - **四项协议层关键契约（已在阶段 1 抽象层对齐）**：
   1. **全能力 RPC 与增量事件流**：直接透传 `ExecutorDriver` 全部 JSON 异步方法（含 `listModels / updateSession / compact / probeWorkspaceHead`）与基于远端持久化单调 `seq` 的实时事件流；
   2. **审批/问答 4 帧双向竞速 + 断网 Fail-open**：
      - Master 通过 `syncManagedExecutors(ids)` 将 `isBridgeActive` 白名单镜像下发至远端 `RelayAgent` 本地缓存，远端 waterfall 在本地 O(1) 同步判断 `isManaged`；**若与 Master 断网则自动 Fail-open 直接 `return next()` 放行给远端原生 UI**，绝不锁死远端用户操作；
      - 在线命中受管会话时，通过 4 个轻量协议帧（`interaction/request`、`interaction/native_settled`、`interaction/decision`、`interaction/abort_native`）把远端 `bridge.signal` 与 Master 侧 `LiveDecisionSlot` 桥接起来，实现「远端原生 Web UI ↔ Master Chat / 微信 / 看板」毫秒级多端竞速与自动撤卡；
   3. **附件透明中转**：`dispatch / forward` 的 `attachments[].path` 恒为 Master 侧可读路径，由 `RemoteDshDriver` 在传输层随请求上传到远端 Relay 暂存目录再注入远端会话；
-  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `status_anomaly('unreachable')`（**绝不发 `closed`、不误清 `pendingDispatch`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<nodeId>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<nodeId>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。
+  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `status_anomaly('unreachable')`（**绝不发 `closed`、不误清 `pendingDispatch`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<name>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<name>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。

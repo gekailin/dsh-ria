@@ -152,7 +152,7 @@ ria_chat_stop({
 
 ## 4. 四道底层防跑偏与并发硬护栏
 
-吸取旧版 `ticket-control.ts` 踩过的真实工程坑，在驱动与状态机层建立 4 道不可违背的护栏：
+在驱动与状态机层建立 4 道不可违背的并发与防跑偏护栏：
 
 1. **护栏 1 · `DshSessionDriver.cancel` 必须非阻塞发中止、同步撤回收件箱残留并终止本单后台任务**：
    - DSH `sessionController.cancel()` 只中断当前运行中的 Turn，**不会自动清空 `next-turn` 收件箱**里已入队的 `dispatchMessageId` 或未领取的 `steer`；

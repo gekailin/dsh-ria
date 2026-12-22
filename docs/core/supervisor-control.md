@@ -9,7 +9,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ## 1. 分层 Gate（0 LLM 硬规则快门禁 + 先展开再审核二元语义门禁）
 
-彻底告别“所有写工具一刀切走重 LLM Gate”，按风险与歧义分层处理：
+按操作风险与语义歧义实行分层门禁，避免所有写操作一刀切走重 LLM Gate：
 
 ### 1.1 确定性硬规则快门禁（0 LLM，毫秒级放行）
 - **`ria_chat_tickets(actions: [mark_reviewed])`**：纯 UI 阅读态，校验 `ticketId` 合法直接同步落库，0 LLM；
@@ -19,26 +19,28 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 - **独立取证**：读取 `RecentUserBuffer.snapshot()` + 预解析展开结果 + 活跃 Topic / 近期工单 + 同 `scope` 纯自然语言长期记忆 + 运行时开关（如 `contextAssist`）。
 - **审核前完整展开（对库 0 写入、对硬盘 0 副作用）**：
   - **`ria_chat_scope`**：先完成工作区 `(hostId, cwd)` 解析、严格 `exact (hostId, cwd)` 会话扫描（支持按可选 `driverId` 过滤；同名路径命中多个 `hostId` 未指明时 `reject(need_user_confirm)`）与 Net Diff，生成精确到 `workspace + sessionId + targetMode` 及影响面（在跑单/`open` 排队单）的 `ResolvedScopePlan` 再送审；任一项有误暂缓整体不部分落地，Runtime 照单落地不再做发散二次扫描；
-    - **同工具内支持 `create_executor`（在目标工作区批量新建专用执行者，如「`xxx` 工作区新建执行者阿文（负责文档）、阿审（负责 review，模型用 `yyy`，只读）」）**：
+    - **同工具内支持 `create_executor`（在目标工作区批量新建专用执行者，如「在 `ticket-system` 工作区新建执行者阿文（负责文档）、阿审（负责 review，模型用 `deepseek v4 pro`，只读）」）**：
       - Resolve 期（0 写库、0 建会话）解析目标工作区 `(hostId, cwd)`（优先命中已纳管工作区，其次唯一命中宿主 `workspaceRegistry` 可随批准一并登记，找不到/多义则 `reject(need_user_confirm)`）、按 `driverHint` 或 `hostId` 默认驱动定驱动、将声明式 `modelHint` 对照 `driver.listModels()` 消解为精确已授权模型（不匹配/多义列选项 `reject(need_user_confirm)`）、校验目标驱动支持所需 `sandboxMode`（如 `'read-only'`；不支持强只读模式的 ACP 驱动 Fail-closed 拒绝）并检查同名会话碰撞；
-      - Gate 批准后，Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（DSH 按 `sessionController.create → resolveAgent → rename → selectModel → session.append('sandbox/mode', { mode })` 初始化；若批内任一项创建失败则立即尽力 `driver.archive` 补偿清理已建会话，严守整批原子、零孤儿会话），随后单同步事务写入 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode`, `pinnedTags`, `negTags`, `roleNote`, `profiledAt=now`）及对应 `source='user'` 的 `executor:<id>` 规则；若目标工作区已 `ready` 不再对空白新会话白跑摸底，未 `ready` 时仅按需摸底仓库 `overview` 且严禁覆盖其 `pinnedTags / negTags / roleNote`；
-  - **`ria_chat_plan`**：统一管理待办（`status='pending'`）与动态推进/触发计划（`status='active' | 'paused' | 'done' | 'cancelled'`；**无独立 `title`，统一由 Gate 解析归属 `Topic` 并通过 `topicTitle` 命名或改名**；支持可选 `trigger`：`schedule` / `on_boot` / `on_tickets` / `on_driver_ready`）：
-    - **人类授权铁律**：创建 `active Plan` 或将 `pending / paused` 切为 `active` 必须 **`isHumanTurn === true`**（经 Gate 核验用户明确授权，绝不允许系统回调回合自启计划或把 `pending` 待办开工）；
+      - Gate 批准后，Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（DSH 按 `sessionController.create → resolveAgent → rename → selectModel → session.append('sandbox/mode', { mode })` 初始化；若批内任一项创建失败则立即尽力 `driver.archive` 补偿清理已建会话，严守整批原子、零孤儿会话），随后单同步事务写入 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode`, `pinnedTags`, `negTags`, `roleNote`, `profiledAt=now`），并按需将成员分工/禁区约定同步记入对应工作区 `project:<workspaceId>` 的 `source='user'` 规则；若目标工作区已 `ready` 不再对空白新会话白跑摸底，未 `ready` 时仅按需摸底仓库 `overview` 且严禁覆盖其 `pinnedTags / negTags / roleNote`；
+  - **`ria_chat_plan`**：统一管理 Todo 待办（`status='pending'`，存于 `<riaRoot>/state.json` 的 `todos[]` 段，不落 SQLite、不记 `plan_events`、不关联 `Topic`、不挂 `trigger`，内容可随时增删改）与正式实施的动态推进/触发计划（`status='active' | 'paused' | 'done' | 'cancelled'`，落盘 `state.sqlite`；无独立 `title`，落库初期 `topicId=null`、实际生产首张工单时由 `commitTicketBatch` 原子绑定 `Topic` 并共享 `Topic.title`，支持可选 `trigger`：`schedule` / `on_boot` / `on_tickets` / `on_driver_ready`）：
+    - **人类授权铁律**：创建 `active Plan` 或将 `state.json.todos` 待办（`pending`）/ `paused` 切入 `active` 必须 **`isHumanTurn === true`**（经 Gate 核验用户明确授权，绝不允许系统回调回合自启计划或把待办开工）；
     - **触发器前置展开与校验（Resolve 0 写库）**：
-      - **`pending` 硬隔离**：`status === 'pending'` 严禁携带 `trigger`（`trigger === null`）；凡用户明确预约定时/重启/条件触发即建为 `status='active'` + `trigger(state='armed')`；
+      - **Todo（`pending`）物理隔离**：`status === 'pending'` 仅存 `<riaRoot>/state.json` 的 `todos[]`，严禁携带 `trigger` 或 `topicId`；凡用户明确预约定时/重启/条件触发即直接落库为 `status='active'` + `trigger(state='armed')`；
       - `schedule`：校验宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）与时间/时区无歧义且具未来触发点（歧义时间如未说明上午/晚上的“10 点”先 `reject(need_user_confirm)`；**从 `paused → active` 恢复已过期的一次性 `schedule` 时同样返回 `reject(need_user_confirm)`** 请用户选择「清触发器立即执行」或「改约新时间」，避免底层 `ctx.schedule.edit({ active: true })` 抛 `not_future`）；
       - `on_boot`：绑定当前进程 `armedBootId = currentBootId`（确保不在当前进程误触，仅下次重启触发）；
       - `on_tickets`：将声明式 `watchTicketHints` 预消解为精确已存在 `ticketIds[]`（找不到/多义或创建时已全满足则 `reject(need_user_confirm / invalid_intent)`，防武装死触发器或空等已完工单）；
       - `on_driver_ready`：校验 `driverId` 存在且当前确为离线（已在线则提示用户可直接派发）；
-    - **两阶段批量落地与外部宿主同步（零半提交脏库）**：`ria_chat_plan` 批内按单计划串行（同一链路至多同时持 1 把 `withPlanLock(P)`）：① 预分配新建 `planId / topicId` → 先对新增 `schedule` 调 `ctx.schedule.create(..., chatSessionId)`（任一失败立即补偿删除已建项、对库 0 写入）；② 单同步事务 `commitPlanBatch` 原子校验读时 `plan.version` 并写入 `Topic + plan_events + plans`（事务失败亦补偿删除刚建的 DSH `scheduleId`）；③ 提交后对既有 `scheduleId` 异步应用 `ctx.schedule.edit(..., chatSessionId)`（暂停 `active:false` / 恢复 `active:true` / 改时 / 改标题 / 终态 `delete`，全程传 `chatSessionId` 作 `actorSessionId` 以跳过向 Chat 注入冗余 `[SCHEDULE CHANGE]`）；④ 凡进入 `status='active' && trigger.state==='armed'`（含 `create / set_trigger / paused → active`）立即执行一次同期复核（防 Gate 期间或 `paused` 期间目标工单/远端驱动已就绪造成永久搁浅）；
+    - **两阶段批量落地与外部宿主同步（零半提交脏库）**：
+      - 纯 Todo 操作（`pending` 新建/改稿/取消删除）直接原子写 `<riaRoot>/state.json` 的 `todos[]`，0 SQLite 写、0 `plan_events` 日志；
+      - 已实施 `Plan` 及 Todo 转正（`pending → active`）批内按单计划串行（同一链路至多同时持 1 把 `withPlanLock(P)`）：① 预分配新建 `planId` → 先对新增 `schedule` 调 `ctx.schedule.create(..., chatSessionId)`（任务名取 `planDisplayTitle = topic?.title ?? firstLinePreview(notes)`；任一失败立即补偿删除已建项、对库 0 写入）；② 单同步事务 `commitPlanBatch` 原子校验读时 `plan.version` 并写入 `plan_events + plans`（若为已绑定 `Topic` 的计划且产出 `topicTitle` 则同事务更新 `topics.title`；若由 Todo 转正则写入 `sourceTodoId`；事务失败亦补偿删除刚建的 DSH `scheduleId`）；③ 若为 Todo 转正，落库成功后原子更新 `<riaRoot>/state.json` 从 `todos[]` 中移出该 `todoId`（重启对账亦按 `sourceTodoId` 幂等防残留）；④ 提交后对既有 `scheduleId` 异步应用 `ctx.schedule.edit(..., chatSessionId)`（暂停 `active:false` / 恢复 `active:true` / 改时 / 改标题 / 终态 `delete`，全程传 `chatSessionId` 作 `actorSessionId` 以跳过向 Chat 注入冗余 `[SCHEDULE CHANGE]`）；⑤ 凡进入 `status='active' && trigger.state==='armed'`（含 `create / set_trigger / paused → active`）立即执行一次同期复核（防 Gate 期间或 `paused` 期间目标工单/远端驱动已就绪造成永久搁浅）；
     - **系统回调回合（`!isHumanTurn`）权限边界**：仅当该 `Plan` 已为 `active` 且命中本回合因果唤醒源 `activeTurnWakePlanIds` 时，允许更新其 `notes`、标 `done`，或按 `Plan.notes` 既有授权设置下一阶段 `trigger`（经语义 Gate 核验用户原计划确有此安排，如「先跑验证 → 再预约今晚 10 点发布」）；
-  - **`ria_chat_tickets`**：只建当下真正要执行的即时工单（取消静态期货 `dependsOn` 与 DAG 检环）；先完成声明式 Hint 解析（`followsHint` 须命中已存在真实历史单、`planId` 须命中已存在 `Plan`）、`workspace` 判定、以及 `resolveExecutor` 纯函数预判；
+  - **`ria_chat_tickets`**：只建当下真正要执行的即时工单；先完成声明式 Hint 解析（`followsHint` 须命中已存在真实历史单、`planId` 须命中已存在 `state.sqlite` `Plan`）、`workspace` 判定、以及 `resolveExecutor` 纯函数预判；
     - **系统回调回合（`!isHumanTurn`）动态推进三条件门控**：`create` 必须同时满足 3 条确定性硬规则，否则 0 LLM 直接拒绝：① 关联 `Plan` 处于 **`status === 'active'`**；② 该 `Plan` 处于可执行态（**`trigger === null || trigger.state === 'fired'`**，彻底杜绝「10 点定时 / 等重启 / 等条件」仍处 `'armed'` 的未来计划被无关回调提前抢跑）；③ 命中本回合因果唤醒源 **`activeTurnWakePlanIds`**（严禁在通知入队时写入，**仅在 Chat 会话 `agent/pre-step` 按本回合实际 `claimed` 到的 `UserMessage[]` 精确派生**——覆盖 `[RIA_PLAN_SCHEDULE]` 与 Supervisor 出站通知 `messageId → wakePlanIds[]` 映射表，回合 `turn/end` 清空回收，彻底杜绝并发回合串台或误拒）。满足 3 条硬规则后，照常走二元语义 Gate（结合 `Plan` 全文、`trigger.condition` 与最新工单 `latestReply` 核验条件是否真正满足、是否符合计划范围或需请示用户，**零人为步数/返工硬上限**）；
-    - **自动引用 Plan 日志快照**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时，**自动**将目标 `Plan` 当时的 `lastEventSeq` 写入 `ticket.created` 与 `tickets.plan_event_seq`（建单期一次性固化，不可变历史日志引用）；
+    - **首次产单原子绑定 `Topic` + 自动引用 Plan 日志快照**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时（当需回绑 `plan.topicId` 时按锁序先持 `withPlanLock(planId)`），若目标 `Plan.topicId === null` 则先在同事务追加 `plan.updated({ topicId })` 将其绑定至本批工单的 `Topic`，再**自动**将目标 `Plan` 最新的 `lastEventSeq` 写入 `ticket.created` 与 `tickets.plan_event_seq`（建单期一次性固化，不可变历史日志引用）；
     - **跨工作区 / 跨主机 `follows` 与 `Plan` 合法性**：允许 `follows` 与同一 `Plan` 下的多步工单跨越不同的 `(hostId, cwd)`（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机汇总）；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (hostId, cwd)`，且 `dispatchSpec.driverId` 必须满足 `driver.hostId === ticket.workspaceHostId`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（显式目标多义或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
-  - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 `queue` 模式不破坏在跑工单 `pendingMessageIds` 并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
-  - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope` 全量 `active` 条目防重与冲突检测；
+  - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 DSH **`steer` 模式尽快送达**（空闲立即开回合，在跑于最近 step 边界插入，不写入在跑工单 `pendingMessageIds`）并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
+  - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope`（`global / user / project:<id>`）全量 `active` 条目防重、合并与冲突检测，经 `commitCognitionBatch` 追加 `cognition_events`（写清 `source / source_ref / reason`）并同步物化 `cognitions`；
   - **`ria_chat_respond`**：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批；
   - **看板交互不做免 LLM Gate 快通道**：看板上的「说」与工单交互消息仅附带所在 Topic / Ticket 位置提示走 Chat 标准流程（防止用户点错入口误绑；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 Supervisor 的 `LiveDecisionSlot` 竞速槽）。
 - **统一二元返回**：
@@ -60,8 +62,8 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 │  1. 确定性预解析：Hint 匹配（follows/planId 存在性校验，天然无环）│
 │     + 系统回合（!isHumanTurn）必须命中关联 active Plan 硬门控  │
 │  2. Gate & Phase A（合并 1 次无会话结构化 LLM，注入纯自然语言 │
-│     rule 记忆、目标工作区执行者画像（含 pinnedTags/negTags/    │
-│     sandboxMode/executor:<id> 规则）与关联 Plan，零匹配 DSL）： │
+│     global/user/project:<id> 规则、目标工作区执行者画像（含  │
+│     pinnedTags/negTags/roleNote/sandboxMode）与关联 Plan）： │
 │     · Workspace 四选一：                                     │
 │       - existing(projectId, cwd)                             │
 │       - create(name, path)  默认先确认目录，有约定直建空目录ready │
@@ -72,7 +74,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 │             excludedExecutorIds?（语义评判 negTags 与禁区）、 │
 │             autoArchive(仅ria建生效)、dispatchSpec?({ … })   │
 │             （结合项目自然语言规则与原话直接产出，供 P1 零 LLM │
-│               照单执行，彻底告别 structuredRule DSL）、       │
+│               照单执行，零模式匹配 DSL）、                   │
 │             planId?、follows[]、Topic 归属 + 可选 topicTitle、│
 │             同仓并发写明显撞车识别 concurrentWriteConflict    │
 │  3. 当场调纯函数 resolveExecutor() 选人                       │
@@ -99,10 +101,10 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 |---|---|---|---|
 | **P1** | 本单 `dispatchSpec` 明确要求「新建执行者」（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出，精确指明 `driverId` 与可选模型；归档统一由顶层 `Ticket.autoArchive` 控制） | `create(driverId, spec)`（经 `ExecutorRegistry` 路由至目标驱动） | **否（0 次）** |
 | **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact (hostId, cwd)` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话；**若点名命中该执行者负向禁区或 `write` 点名只读会话且用户未明示破例，Gate 先 `reject(need_user_confirm)` 确认破例或换人**） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓/跨机→`need_user_confirm`） | **否（0 次）** |
-| **P3** | Phase A 结合 `executor:<id>` 长期分工规则产出 `ruleTargetExecutorId`（且未被排除、沙箱权限兼容） | `dispatch(E)` | **否（0 次）** |
+| **P3** | Phase A 结合目标工作区 `project:<id>` 长期分工规则与执行者画像产出 `ruleTargetExecutorId`（且未被排除、沙箱权限兼容） | `dispatch(E)` | **否（0 次）** |
 | **P4** | **原始** `dispatch` 候选池为空（`rawPool.length === 0`，如 `create` / 新建 `temp` / 空工作区） | 按 `workspaceHostId` 选默认驱动：`hostId==='local'` 默认 `create('dsh')`；非 `local` 唯一注册驱动直接 `create(driverId)`，同机 ≥2 驱动则 `ask`，0 驱动报错（严禁将远程单误落本机 DSH） | **否（0 次）** |
-| **P5** | 经确定性预过滤（剔除 `excludedExecutorIds` 及 `accessMode==='write' && sandboxMode==='read-only'`）后仅剩 1 个候选 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突；**若本次属 `update / reopen` 恢复重选（未经过 Phase A），仅当 `E.negTags.length === 0` 且无 `active` `executor:<id>` 规则时才 0 LLM 直派，否则转 P6 把关** | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
-| **P6** | 过滤后候选池 ≥ 2，或过滤后为 0 但原池非空（`rawPool.length > 0 && filteredPool.length === 0` → 直接 `ask` 请用户决定新建或破例，绝不静默乱建或硬派），或 `reopen` 唯一候选带 `negTags / executor:<id>` 规则 | 调 **1 次无会话 Phase B LLM**（仅在过滤后候选池上参考 `tags / pinnedTags / negTags / roleNote / executor:<id> 正负向规则 / sandboxMode / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create(driverId)` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
+| **P5** | 经确定性预过滤（剔除 `excludedExecutorIds` 及 `accessMode==='write' && sandboxMode==='read-only'`）后仅剩 1 个候选 `E`（含已有 `temp` 续跑），且 `pinnedTags / roleNote` 无定位冲突；**若本次属 `update / reopen` 恢复重选（未经过 Phase A），仅当 `E.negTags.length === 0` 且目标工作区无 `active` `project:<id>` 分工/路由规则时才 0 LLM 直派，否则转 P6 把关** | `dispatch(E)`（即便 `E` 正忙也不变） | **否（0 次）** |
+| **P6** | 过滤后候选池 ≥ 2，或过滤后为 0 但原池非空（`rawPool.length > 0 && filteredPool.length === 0` → 直接 `ask` 请用户决定新建或破例，绝不静默乱建或硬派），或 `reopen` 唯一候选带 `negTags` / 所在项目含 `project:<id>` 分工规则 | 调 **1 次无会话 Phase B LLM**（仅在过滤后候选池上参考 `tags / pinnedTags / negTags / roleNote / project:<id> 分工规则 / sandboxMode / idle 参考状态 / 同仓在跑 write 摘要`）→ `dispatch(E)` / `create(driverId)` / `ask`（顺带识别明显写撞车） | **是（1 次）** |
 
 > **负向禁区（`negTags` + 规则）与只读沙箱（`sandboxMode`）双护栏**：
 > - `negTags` 仅作高显著性语义信号交由 Phase A / Phase B LLM 判定并输出本单 `excludedExecutorIds`（**严禁做子串/正则硬匹配**，既不漏判“审一下这个 PR”等隐式 review，也不误伤“开发商品 review 评价接口”等业务词）；
@@ -113,7 +115,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ## 3. 同 Executor 排队与同项目并发写协作
 
 ### 3.1 纯净 SQLite FIFO 排队（`open + executorId`，与 `preferredExecutorId` 解耦）
-- **零期货依赖，每张单即刻就绪**：多步任务编排由 `Plan(status='active')` + Chat 动态建单驱动，不再维护静态 `dependsOn` 期货图；
+- **每张工单即刻就绪**：多步任务编排由 `Plan(status='active')` + Chat 动态建单驱动，SQLite 中每张 Ticket 均代表当下真正要派发或排队的真实工单；
 - **纯净队列不变量**：静态指定记在 `preferredExecutorId`；仅当目标 `E` 已有活跃占位（`running` 单含 `verdictPending=true`，或 `observedSlot`）时，才写 `executorId = E` 稳态留 `open`（按 `createdAt ASC` 排队）。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC`** 100% 纯净等价于 `E` 的就绪 FIFO 队列；中途改派、改需求或取消只需更新 SQLite 一行，零断链风险；DSH 与 ACP 100% 对称且永不与 `steer` 串台。
 - **唤醒与防脏现场保护**：
   - 严格执行统一**槽位释放不变量**：
@@ -127,7 +129,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ### 3.3 `PlanTriggerEngine`（事件驱动触发与防重防漏闭环，零 Ria 内部定时器）
 
-承接原 `dependsOn` 及定时/重启/条件编排需求，完全复用现有事件机制与 DSH 原生能力，不侵入 Ticket 通用状态机（全系统遵守三层单向锁序 **`withPlanLock(P) → withTicketLock(T) → withExecutorLock(E)`** 且每层至多同时持 1 把锁，0 LLM 持锁并受 `AsyncLocalStorage` 运行时锁序断言保护）：
+负责定时、重启、前置工单与远端驱动就绪等计划触发编排，复用统一事件机制与 DSH 原生能力，不侵入 Ticket 通用状态机（全系统遵守三层单向锁序 **`withPlanLock(P) → withTicketLock(T) → withExecutorLock(E)`** 且每层至多同时持 1 把锁，0 LLM 持锁并受 `AsyncLocalStorage` 运行时锁序断言保护）：
 
 1. **定时/周期触发（`schedule` · 对接 DSH 原生 `ctx.schedule` + `agent/pre-step`）**：
    - 计划激活时由 Runtime 在 DSH 原生 `ctx.schedule` 注册指向 `chatSessionId` 的任务（提示词携带 `[RIA_PLAN_SCHEDULE planId=... triggerVersion=...]`，以 `chatSessionId` 为 `actorSessionId`）；
@@ -136,7 +138,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
      - 对命中 `[RIA_PLAN_SCHEDULE planId=... triggerVersion=...]` 的条目分类处理：
        - **过时或真重复**：`Plan` 非 `active`、`triggerVersion` 过期，或命中 `lastOccurrenceKey` 且为**不同 `message.id`（或原 `lastDeliveryMessageId` 已写入 Chat 日志）** → 剥离该条目（顺手异步清理/停用孤儿 `scheduleId`）；若剥离后已无任何非 `runtime-context` 业务消息，则**连同 `runtime-context` 一并清空返回 `{ ...decision, messages: [] }`**（0 LLM 调用、以 `completed` 干净结束），且若此时 `agent.inbox.hasPending === true`（队列里还排着真实人类消息或其他通知），在紧随其后的 `agent/status('idle')` 边界执行 `remove(head.id) + followup(head)` 无定时器续唤醒队列，彻底杜绝 `{ kind: 'reject' }` / 空批次导致后续用户消息搁浅；
        - **`returnClaims()` 提交前重试**：若 `lastOccurrenceKey` 与 `lastDeliveryMessageId === msg.id` 均命中且该 `msg.id` 尚未落入 Chat 持久日志（如前次 `prepareCall()` 报错/取消被退回重领）→ 不重复写 `plan.trigger_fired`，直接重新登记 `planId ∈ activeTurnWakePlanIds` 并替换为最新完整 `Plan` 上下文；
-       - **首次有效点火（`trigger.state === 'armed'`）**：在 `withPlanLock(planId)` 内同步事务追加 `plan.trigger_fired`（记 `lastOccurrenceKey`、`lastDeliveryMessageId = msg.id`、`lastFiredEventSeq = event.seq`、置 `state = 'fired'`）、登记 `planId ∈ activeTurnWakePlanIds`，并替换为完整最新 `Plan` 上下文（`Topic.title / notes / trigger / 关联单简表`，免疫 Chat compaction；若 `once === true` 事后异步删除已完结的 DSH 一次性 `scheduleId`）；
+       - **首次有效点火（`trigger.state === 'armed'`）**：在 `withPlanLock(planId)` 内同步事务追加 `plan.trigger_fired`（记 `lastOccurrenceKey`、`lastDeliveryMessageId = msg.id`、`lastFiredEventSeq = event.seq`、置 `state = 'fired'`）、登记 `planId ∈ activeTurnWakePlanIds`，并替换为完整最新 `Plan` 上下文（`displayTitle(Topic.title 或 notes 摘要) / notes / trigger / 关联单简表`，免疫 Chat compaction；若 `once === true` 事后异步删除已完结的 DSH 一次性 `scheduleId`）；
        - **周期重叠（`once === false && trigger.state === 'fired'`）**：上轮周期仍有未完/阻塞工单时新一周期到点 → 更新 `lastOccurrenceKey / lastDeliveryMessageId` 并替换为非破坏性提示交 Chat 决策，不叠加点火；
    - 订阅 DSH **`schedule/changed`** 与启动期 `reconcileOnBoot` 双向对账：
      - 实时 `schedule/changed` 仅同步仍在 `'armed'` 或周期未终结计划的外部删除/暂停/改时（忽略一次性任务正常送达后的 `'ended'`）；
@@ -180,7 +182,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ## 5. 审批与带超时提问机制（统一归属 `Supervisor.runtime`，零定时器 + 多端竞速）
 
-- **架构归属**：`LiveDecisionSlot`、风险评估协调与三端（原生 UI / Chat·微信 / 看板）同步 CAS 竞速**统一归属 `lib/supervisor/runtime/`**；`lib/executor/` 仅通过 `setInteractionBridge`（`bridge.isManaged` 绑定 Supervisor 的 `isBridgeActive(E)`：`mode !== 'unfollowed' || hasActiveDispatchedTickets(E)`）上抛原始请求与 `fallbackToNativeUi` 句柄，完全无业务耦合。
+- **架构归属**：`LiveDecisionSlot`、风险评估协调与三端（原生 UI / Chat·微信 / 看板）同步 CAS 竞速**统一归属 `lib/supervisor/runtime/`**；`lib/executor/` 仅通过 `setInteractionBridge`（`bridge.isManaged` 绑定 Supervisor 的 `isBridgeActive(E)`：`mode !== 'unfollowed' || hasActiveTickets(E)`，所有在途工单统一处理不分叉；延长监听期 `!isEnrolled(E) && hasActiveTickets(E)` 仅桥接归属已有活跃工单的交互，与已有工单无关的回合直接 `passthrough_to_native` 不转发）上抛原始请求与 `fallbackToNativeUi` 句柄，完全无业务耦合。
 - **远程驱动本地缓存镜像与断网 Fail-open**：当 `isBridgeActive(E)` 集合变更或远程驱动重连就绪（`onDriverReady`）时，Supervisor 通过可选的 `driver.syncManagedExecutors(ids)` 将当前受管列表镜像下发给远端驱动本地缓存；远端在网络断开时自动 Fail-open 透传 `next()` 给远端原生 UI，绝不锁死远端用户交互。
 - **三类底层互动统一桥接**：① `approval/request`（ACP `session/request_permission`）；② `user-questions/request` 结构化审批/计划审阅；③ 阻塞或带超时（`wait.timed = true`）提问。所有倒计时与超时由宿主原生提供，Ria 内严禁任何定时器。
 - **无闪烁评估 + 4 条极薄前置硬护栏**：
@@ -188,7 +190,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - 4 条前置硬护栏：
     1. Inspector 只读会话提权 → `hard_deny`；
     2. 全局 `strict` 策略 → 直转 `ask_human`；
-    3. `mode='observe'` 且未获用户代批授权（`observeAutoApprove=false` 且全局默认开关 `settings.observeAutoApproveDefault=false`）→ 直转 `ask_human`；
+    3. `mode='observe'` 且全局开关 `settings.observeAutoApprove === false`（不做单会话独立开关）→ 直转 `ask_human`；
     4. **只读工单 / 只读执行者硬防线**：当前工单 `accessMode === 'read'` **或目标执行者 `sandboxMode === 'read-only'`**（含未建单/`observed` 回合）时，对任何写文件 / 改库 / 沙箱提权 / 破坏性变更类工具调用禁止低风险自动代批、强制 `ask_human`；
   - 其余走透传 `request.signal` 的无会话轻量 LLM 风险评估（`Supervisor.judge.assessApprovalRisk`）：Fail-closed（报错/超时/`high` 一律 `ask_human`），自动代批**永远只给 `allow_once`**（含 ACP 也强映射 `allow_once`），**静默写 `audit.jsonl` 不向 Chat/微信刷屏**。
 - **`LiveDecisionSlot` 同步 CAS 多端竞速与临界闭环**：

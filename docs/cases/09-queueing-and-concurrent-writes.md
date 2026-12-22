@@ -7,7 +7,7 @@
 > - **同项目不同执行者明显撞车**（阿程正重构数据库迁移与 `schema.sql` 时）：「再开个新会话把 `schema.sql` 里的索引也一起改了」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：彻底取消静态期货 `dependsOn` 与 `scheduleOnly` 隐藏排队边，并将静态指定分离至 `preferredExecutorId`，使 **SQLite `status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**（多步条件/串行改由 `Plan` 动态推进）；物理在途**每执行者至多 1 张活跃单**（`running` 含 `verdictPending=true` 占槽保护，或 `observedSlot` 分类占槽；DSH 与 ACP 100% 对称、绝不与 `steer` 串台、人类短闲聊回合不阻断派发）；前单已领取（`claimedAt != null`）后异常离场（`failed / cancelled / blocked`）时防脏现场自动将同执行者就绪排队 `open` 单清空 `executorId` 并转 `blocked(executor_interrupted)`；以及**轻量双层同项目并发写协作**（复用既有 Phase A / Phase B LLM 顺带识别明显撞车主动 `ask`、零额外复杂调用，并由 `brief-builder` 注入 `concurrentPeers` + 共享仓库 Git 安全礼仪提示词兜底，不做重型目录锁或自动 Worktree）。
+> **涉及要点**：静态执行者偏好分离至 `preferredExecutorId`，使 **SQLite `status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**（多步条件/串行由 `Plan` 动态推进）；物理在途**每执行者至多 1 张活跃单**（`running` 含 `verdictPending=true` 占槽保护，或 `observedSlot` 分类占槽；DSH 与 ACP 100% 对称、绝不与 `steer` 串台、人类短闲聊回合不阻断派发）；前单已领取（`claimedAt != null`）后异常离场（`failed / cancelled / blocked`）时防脏现场自动将同执行者就绪排队 `open` 单清空 `executorId` 并转 `blocked(executor_interrupted)`；以及**轻量双层同项目并发写协作**（复用既有 Phase A / Phase B LLM 顺带识别明显撞车主动 `ask`、零额外复杂调用，并由 `brief-builder` 注入 `concurrentPeers` + 共享仓库 Git 安全礼仪提示词兜底，不做重型目录锁或自动 Worktree）。
 
 ---
 
@@ -24,15 +24,15 @@
 
 ## 2. 同 Executor 排队机制（SQLite 原生 FIFO，与 `preferredExecutorId` 解耦）
 
-### 2.1 为什么彻底放弃静态 `dependsOn(scheduleOnly)` 与底层 `prompt(mode='queue')` 叠单？
+### 2.1 为什么采用 SQLite `open + executorId` 原生排队而非底层 `prompt(mode='queue')` 叠单？
 
-| 方案对比 | 隐藏 `dependsOn(scheduleOnly)`（旧方案） | 底层 `prompt(mode='queue')` 多单叠发 | **SQLite `open + executorId` 原生排队（最终定型）** |
-|---|---|---|---|
-| **语义纯度** | 污染静态依赖图，必须处处过滤 `scheduleOnly` | 绕过 Ticket 状态机 | **零期货依赖图、零特殊标志**，排队即表态 |
-| **中途改派 / 取消 / 改需求** | 必须断链、重接前后节点的隐藏边，极易出 bug | 已塞进底层收件箱难以撤回与修改 | **直接改 SQLite 一行**：改派换 `executorId` 立刻开跑；取消删一行，后续单自然顶上 |
-| **防 `steer` 与下一单串台** | 需额外维护锁序 | 下一单与本单 `steer` 共用收件箱极易合批错乱 | 物理线上每执行者**至多 1 张活跃 Ria 单**，`steer` 永远只属于当前单 |
-| **DSH 与 ACP 对称性** | 一致但重 | ACP v1 无收件箱，必须分叉实现 | **100% 对称**（`AcpDriver` 无需任何跨单队列） |
-| **执行期上下文新鲜度** | 需靠依赖唤醒 | 派发时就提前冻结了旧上下文 | 排到队头真正开跑那一刻才现采 `followsContext` 与 `concurrentPeers` |
+| 对比维度 | 底层 `prompt(mode='queue')` 多单叠发 | **SQLite `open + executorId` 原生排队** |
+|---|---|---|
+| **语义纯度** | 绕过 Ticket 状态机 | 排队即状态表态，零隐藏边与特殊标志 |
+| **中途改派 / 取消 / 改需求** | 已塞进底层收件箱难以撤回与修改 | **直接改 SQLite 一行**：改派换 `executorId` 立刻开跑；取消即释放，后续单自然顶上 |
+| **防 `steer` 与下一单串台** | 下一单与本单 `steer` 共用收件箱极易合批错乱 | 物理线上每执行者**至多 1 张活跃 Ria 单**，`steer` 永远只属于当前单 |
+| **DSH 与 ACP 对称性** | ACP v1 无收件箱，必须分叉实现 | **100% 对称**（`AcpDriver` 无需任何跨单队列） |
+| **执行期上下文新鲜度** | 派发时就提前冻结了旧上下文 | 排到队头真正开跑那一刻才现采 `followsContext` 与 `concurrentPeers` |
 
 ### 2.2 端到端排队、改派与唤醒流程
 

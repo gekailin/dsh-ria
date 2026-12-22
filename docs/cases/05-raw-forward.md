@@ -10,7 +10,7 @@
 >   - Chat 擅自改写/润色/扩写用户的原话后再调 `ria_chat_forward`
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `observedSlot` 实时建 `origin='observed'` 工单 + `turn_end` 观察回传（零合并窗口定时器）、与在跑工单的无冲突 `queue` 边界、ACP 与 DSH 能力对称、以及全链路审计记录。
+> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `observedSlot` 实时建 `origin='observed'` 工单 + `turn_end` 观察回传（零合并窗口定时器）、**统一以 DSH `steer` 模式尽快送达**及与在跑工单的无污染边界、ACP 与 DSH 能力对称、以及全链路审计记录。
 
 ---
 
@@ -85,7 +85,7 @@ ria_chat_forward({
   │    · 生成唯一请求标识 requestId = 'ria_fwd_<uuid>'
   │    · 获取 withExecutorLock('sess_cheng')（零 LLM 快锁）：
   │        - 调用 driver.forward('sess_cheng', content, { requestId, attachments })
-  │          → DSH 底层以 queue 模式原样注入 user/message（不改系统提示、不包 TaskBrief）
+  │          → DSH 底层一律以 steer 模式原样注入 user/message，尽快送达（空闲立即开回合，在跑于最近 step 边界插入；不改系统提示、不包 TaskBrief）
   │        - 记入审计日志 audit.jsonl（event='forward.sent', executorId, requestId, contentHash/preview）
   │    · 释放 executorLock
   │    · Chat 秒级回复用户：「已将你的原话直接转给阿程（ticket-system），收到回复后会第一时间转达给你。」
@@ -108,7 +108,7 @@ ria_chat_forward({
 
 ### 4.1 两级 Gate 防绕过铁律（核心安全边界）
 
-为什么 `ria_chat_forward` 是最容易被模型滥用的后门？因为旧版实践里模型经常在以下 3 种情况“偷渡”调用 `forward`：
+`ria_chat_forward` 是最容易被模型误用或绕过的通道，常见 3 类风险场景如下：
 1. `contextAssist = false` 时，Chat 觉得“我顺手提醒一下阿程”，调 `steer(assist)` 被拒后转头调 `forward` 绕过开关；
 2. 用户说“让阿程改一下接口”或“催一下阿程”，Chat 偷懒不建单/不走 `steer`，直接 `forward`；
 3. 用户说“把这段转给阿程”，Chat 顺手把原话改写润色了一通，甚至加了自己的揣测。
@@ -136,11 +136,11 @@ ria_chat_forward({
 ### 4.3 当目标会话正运行 Ria 活跃工单（`running`）时的边界
 
 假设阿程此刻正在运行工单 `T-204(running)`，而用户发「把这句话直接转给阿程：先别动数据库 schema，先只把接口契约写出来给我看」：
-- **底层投递方式**：`driver.forward()` 使用 DSH **`queue` 模式**（绝不强行 `steer` 打断正在执行中的工具或把非工单消息混入 `T-204.pendingMessageIds`），保证：
-  1. `T-204` 的 `pendingMessageIds` 与 `TurnVerdict` 边界保持 100% 干净（绝不串台）；
-  2. 如果用户实质上是想给正在跑的 `T-204` 纠偏（如原话直接针对 `T-204` 的改动内容），Gate 在审核时能看到 `sess_cheng` 正跑着相关工单 `T-204`——
-     - 若用户只是说「告诉阿程别动数据库」→ Gate 判为工单纠偏，`reject(code='invalid_intent', reason='阿程正在跑相关工单 T-204，请使用 ria_chat_tickets(actions:[steer])')`；
-     - 若用户明确强调「**原话直转**」且确是独立一句话 → 放行 `queue` 排在 `T-204` 回合之后送达，**绝不打断 `T-204` 结算**。
+- **底层投递方式**：`driver.forward()` 统一使用 DSH **`steer` 模式**（`sessionController.prompt({ mode: 'steer', ... })`），以便**尽快送达**：会话空闲时立即开启新回合；正在运行回合时进入 `next-step`，在当前步骤结束后**最近的 step 边界立刻插入**（不强行中止正在执行的工具，也不把非工单消息混入 `T-204.pendingMessageIds`，`forward` 层仍保持零状态）：
+  1. `T-204` 的 `pendingMessageIds` 保持 100% 干净；若 `T-204` 仍在跑，该转发原话会在最近 step 边界立即被阿程看到，并随 `T-204` 本轮 `TurnVerdict` 统一结算把最终回复带回给用户；若 `T-204` 恰在送达前收尾，则由 `steer` 立即开启新回合走统一 `observedSlot / session_reply` 路径；
+  2. 如果用户实质上是想给正在跑的 `T-204` 纠偏，Gate 在审核时仍能看到 `sess_cheng` 正跑着相关工单 `T-204`——
+     - 若用户只是说「告诉阿程别动数据库」（未要求原文直转）→ Gate 判为工单纠偏，`reject(code='invalid_intent', reason='阿程正在跑相关工单 T-204，请使用 ria_chat_tickets(actions:[steer])')`；
+     - 若用户明确强调「**原话直转**」→ 放行 `driver.forward` 以 `steer` 模式原样尽快送达。
 
 ### 4.4 转发后的回复回传（`forward` 零状态，复用已纳管执行者统一规则）
 
@@ -148,7 +148,7 @@ ria_chat_forward({
   - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`isRiaForward = true, isHumanDirect = false`），Chat 已天然知道发了什么，因此即便未建单也**绝不回推 `session_user_message`**（该事件仅用于用户绕过 Chat 在原生会话直接发消息但未建单的场景）；
   - **出口 A（被工单收录）**：若被 `observedSlot` 建为 `origin='observed'` 新单、原地续接 `blocked` 老单或事后归因命中老单，执行者完整回复原文与结论统一记入 **`Ticket.latestReply` + `resolution`**，走统一标准工单通知由 Chat 如实转告用户（不分 `forward` 还是普通派单）；
   - **出口 B（未被任何工单收录）**：对所有 `mode = 'dispatch' | 'observe'` 的已纳管执行者，凡 `turn_end` 未被任何工单收录且有非空回复或错误，统一经 **`session_reply`**（内联 `finalText`，超长提示经 `ria_host_query(transcript)` 补读）由 Chat 如实转告用户。
-- **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，取消旧版 `coManagement` 中的合并窗口定时器。
+- **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，不使用合并窗口定时器。
 
 ---
 
@@ -159,7 +159,7 @@ ria_chat_forward({
 | **1. `contextAssist=false` 时，系统通知唤醒 Chat，Chat 想顺手给阿程发背景提示** | Level 1 硬规则发现本轮非人类主动发话（或 Level 2 发现用户未要求直转）→ 瞬间 `reject(code='invalid_intent')`，彻底封死绕过路径 |
 | **2. 用户正常派活「让阿程把接口契约写出来」，Chat 误调 `ria_chat_forward`** | Gate Level 2 核对原话为普通任务派发而非原文直转 → `reject(code='invalid_intent')`，引导 Chat 改调 `ria_chat_tickets(create)` |
 | **3. 用户说「把这句转给阿程：别动 schema」，Chat 擅自润色/加了额外建议** | Gate Level 2 比对 `RecentUserBuffer` 识破篡改/夹带 → `reject(code='invalid_intent')`，要求严格还原用户原文重调 |
-| **4. 用户在阿程正跑相关工单 `T-204` 时说「告诉阿程先别动数据库」** | Gate 识别为在跑工单纠偏 → `reject(code='invalid_intent')` 引导改用 `ria_chat_tickets(actions: [steer])`；若用户明确坚持原文直转则走 `queue` 排在本轮后，不污染 `T-204` |
+| **4. 用户在阿程正跑相关工单 `T-204` 时说「告诉阿程先别动数据库」** | Gate 识别为在跑工单纠偏 → `reject(code='invalid_intent')` 引导改用 `ria_chat_tickets(actions: [steer])`；若用户明确坚持原文直转则放行 `driver.forward` 以 `steer` 模式在最近 step 边界尽快原样送达（不写入 `T-204.pendingMessageIds`，`forward` 层零状态） |
 | **5. 对 `observe` 会话（如「临时压测」）显式原文直转** | **允许放行**：原样投递、不自动升级为 `dispatch`，收到 `turn_end` 回复后转达给用户 |
 | **6. 对未纳管普通会话（如「前端样式排查」）原文直转** | 唯一命中且未归档时，Gate 通过后 Runtime 顺手将其登记为 `mode='observe'`（仅挂监听，不升 `dispatch`、不触发工作区摸底）并立即原样投递，回执中明确说明已顺手加入仅关注 |
 | **7. 对内部角色会话（Chat 自身 / Inspector）或已归档会话直转** | Level 1 硬规则直接拒绝，零投递 |

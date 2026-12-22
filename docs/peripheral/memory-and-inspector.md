@@ -32,16 +32,16 @@
 
 `onboard` 统一由**纯通用 Ticket 子系统**以一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）承载，无需独立摸底队列；不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态走正常 Phase B，能定直派、分不清直接 `ask`）。
 
-1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (hostId, cwd)` 唯一索引，维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt`。
+1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (hostId, cwd)` 唯一索引，维护 `kind ('project' | 'temp')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（不落冗余 `profileStatus` 列，统一由 `workspaceProfileStatus(W)` 纯函数派生 `'unprofiled' | 'profiling' | 'ready'`）；会话仅记 `profiledAt`。
 2. **业务侧幂等 `syncWorkspaceProfile(locator)`（完整覆盖 6 状态，含 `blocked` 分支）**：
    - Ticket 子系统保持 100% 通用，仅在事务提交**之后**向外发出通用 `onTicketSettled(ticket)` 事件，不嵌入工作区业务逻辑；
    - 由 `WorkspaceProfileSyncer` 订阅 `onTicketSettled` 在 `T_onb` 落库后即刻自动执行幂等 `syncWorkspaceProfile(locator)`，并在 **`ensureWorkspaceRecon`（Runtime）、Runtime 执行期读画像前、与 `reconcileOnBoot`** 入口先调一次作幂等补齐；**严格禁止在只读的 Resolve / `Supervisor.judge` 阶段调用（严守 Resolve 零写库与 `ReadonlyRiaStorage` 编译隔离）**，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
      - **`open / running`** → 确实还在跑，直接返回；
      - **`blocked`**：
        - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
-       - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`，允许后续正常重开摸底；
-     - **`done`** → 当场把 `T.resolution` 幂等写入 `workspaces`、`cognition_events + cognitions`（经 `commitCognitionBatch` 记录 `source='inspector_onboard'`、溯源工单号与缘由）与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `source='user'` 认知条目及 `pinnedTags / negTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId`；若该工作区当前仍有在管会话则向 Chat 发「接管摸底简报」（发完即闭环），若已全部取关则静默落盘不发简报打扰；
-     - **`failed / cancelled`** → 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`；
+       - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`），允许后续正常重开摸底；
+     - **`done`** → 当场把 `T.resolution` 幂等写入 `workspaces`（含 `onboardedAt / onboardedHead / overview`）、`cognition_events + cognitions`（经 `commitCognitionBatch` 记录 `source='inspector_onboard'`、溯源工单号与缘由）与各会话 `tags / roleNote / profiledAt`（跳过已取关会话防复活、绝不覆盖 `source='user'` 认知条目及 `pinnedTags / negTags / 手动 roleNote`），完成后才清空 `activeProfileTicketId`；若该工作区当前仍有在管会话则向 Chat 发「接管摸底简报」（发完即闭环），若已全部取关则静默落盘不发简报打扰；
+     - **`failed / cancelled`** → 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`）；
    - 彻底消除「工单已 `done` 但结论未写回工作区」的崩溃撕裂窗口，也消除「全停暂停后再次触发摸底误调 `steer` 报错」的边缘裂缝。
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
    - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
@@ -60,19 +60,20 @@
 遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**（用户主动预约的定时 `Plan` 同理委托 DSH `ctx.schedule`，绝不用周期任务轮询修补状态漏洞）。
 
 1. **只读承载方式 + 运行时按设置页落地**：
-   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / plan_events / cognition_events` 历史回查、`verifyLogProjections()` 物化一致性核验，以及 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
-   - 工单 `done` 结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled`，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.requireExperienceReview` 与 `settings.reflection.audit.*` 行为选择，确定性将结构化 `T.resolution` 经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
+   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查、`verifyLogProjections()` 物化一致性核验、`state.json.plans[]` 与 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
+   - 工单 `done` 结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled` 并对照 `reflection_runs` 控制表识别反思单，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.audit.*` 行为选择，确定性将结构化 `T.resolution` 经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
 2. **可配置的 `audit` 行为与产出（均在设置页独立选择）**：
-   - **① 经验提炼（`audit.extractExperiences`，默认开启）与全局审查开关（`requireExperienceReview`，默认 `true`）**：
-     - 从反复失败、卡住或返工的工单中提炼 `global`（跨项目通用避坑，如 Agent 常犯的错误）或 `project:<id>` 避坑 `experience`（在 `cognition_events` 中记录 `source='inspector_audit'`、`source_ref='T-xxx / audit:<runId>'` 与提炼缘由 `reason`）；
-     - **`requireExperienceReview === true`（默认）**：一律先落 `status='pending_review'` 草稿，**绝不注入任何 LLM 提示词**；随反思简报逐条呈报用户，仅经用户审查同意后通过 `ria_chat_memory(approve_draft / retire)`（可顺手微调文案）才正式转 `active` 生效；
-     - **`requireExperienceReview === false`（用户可在设置页关闭）**：经防重/冲突校验后可直接落为 `status='active'` 生效，仍完整写入 `cognition_events` 日志并在反思简报中明示，方便用户随时回查、修改、合并或废弃。
+   - **① 经验提炼策略（`audit.experiences`，可在设置页选 `'review' | 'auto' | 'off'`，默认 `'review'`）**：
+     - 开启（`'review'` 或 `'auto'`）时，从反复失败、卡住或返工的工单中提炼 `global`（跨项目通用避坑，如 Agent 常犯的错误）或 `project:<id>` 避坑 `experience`（在 `cognition_events` 中记录 `source='inspector_audit'`、`source_ref='T-xxx / audit:<runId>'` 与提炼缘由 `reason`）；
+     - **`'review'`（默认）**：一律先落 `status='pending_review'` 草稿，**绝不注入任何 LLM 提示词**；随反思简报逐条呈报用户，仅经用户审查同意后通过 `ria_chat_memory(approve_draft / retire)`（可顺手微调文案）才正式转 `active` 生效；
+     - **`'auto'`**：经防重/冲突校验后直接落为 `status='active'` 生效，仍完整写入 `cognition_events` 日志并在反思简报中明示，方便用户随时回查、修改、合并或废弃；
+     - **`'off'`**：关闭经验提炼。
    - **② 记忆健康巡检与维护策略（`audit.cognitionMaintenance`，可在设置页选 `'suggest' | 'auto_non_user' | 'off'`，默认 `'suggest'`）**：
      - **`'suggest'`（默认）**：发现过时、矛盾或重复的认知条目时，仅在反思简报中列出证据与清理/合并建议交用户确认，不动库；
      - **`'auto_non_user'`**：允许 `ReflectionResultApplier` 对非 `source='user'` 的自动产出条目经 `commitCognitionBatch` 执行 `cognition.merged / cognition.retired`（全量写入 `cognition_events` 留存来源、溯源指针与缘由）；**硬不变量保护：无论选哪一档，严禁自动修改、合并或废弃 `source='user'` 条目与 `pinnedTags / negTags`**；
      - **`'off'`**：跳过记忆健康巡检。
    - **③ 机制健康与一致性检查（`audit.checkSystemHealth`，默认开启）**：
-     - 执行 `verifyLogProjections()`（核验 `ticket_events / plan_events / cognition_events` 三张日志与物化表一致）并排查异常卡死、状态不一致或事件漏收——**绝不搞静默热修掩盖 bug**，完整输出根因与证据链以修复机制本身；
+     - 执行 `verifyLogProjections()`（核验 `ticket_events / cognition_events` 两张日志与物化表一致）并排查异常卡死、状态不一致或事件漏收——**绝不搞静默热修掩盖 bug**，完整输出根因与证据链以修复机制本身；
    - **④ 面向 `dsh-ria` 开发者的改进建议与报告交付（`audit.includeDevSuggestions`、`audit.notifyChat`、`audit.archiveReport`）**：
      - `includeDevSuggestions`（默认开启）：汇总路由/Gate/审批/状态机摩擦与面向 `dsh-ria` 开发者的改进建议；
      - `notifyChat`（默认 `'always'`，可选 `'always' | 'on_findings' | 'never'`）：控制将反思简报推送至 Chat 的时机；

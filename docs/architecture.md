@@ -11,7 +11,7 @@
 | 层级 | 文档 | 定位与覆盖内容 |
 |---|---|---|
 | **总体架构** | [architecture.md](architecture.md)（本文） | 三层全景、静态依赖红线、全局工程红线与文档总导航 |
-| **核心设计**（`docs/core/`） | [storage-and-model.md](core/storage-and-model.md) | `lib/storage/` 分层持久化：`state.sqlite` 唯一事务库（`ticket_events` / `plan_events` / `cognition_events` 只追加日志与同步物化还原、`cognitions` 含 `global` 作用域且投影不含 `sourceRef`、`Plan` 产单时绑定 `Topic.title`、`Ticket.planEventSeq`、`PlanTrigger`）、`state.json` 非事务简单配置与 Todo 待办草稿（`settings` 含设置页反思经验审查开关与 `audit` 行为选择；`todos[]` 不落库不记日志）、`logs/YYYY-MM-DD/*.jsonl` 按日分文件过程/裁决上下文/审计日志、同步事务与纯规则不变量 |
+| **核心设计**（`docs/core/`） | [storage-and-model.md](core/storage-and-model.md) | `lib/storage/` 分层持久化：`state.sqlite` 唯一事务库（`ticket_events` / `cognition_events` 只追加日志与同步物化还原、`cognitions` 含 `global` 作用域且投影不含 `sourceRef`、`Ticket.planSnapshot({ planId, notes })`、3 张运行时控制表）、`state.json` 非事务简单配置与统一轻量计划 `plans[]`（合一承载 `pending` 待办与 `active / paused` 计划，`settings` 含设置页反思经验审查与 `audit` 行为选择）、`logs/YYYY-MM-DD/*.jsonl(.zstd)` 按日分文件 zstd 压缩与统一 90 天保留日志、同步事务与纯规则不变量 |
 | **核心设计**（`docs/core/`） | [executor-driver.md](core/executor-driver.md) | `lib/executor/` 极薄纯传输抽象契约（0 业务规则）、`ExecutorRegistry`（含 `onDriverReady`）、严格 `(hostId, cwd)` 隔离、本机/远程 DSH Relay 与多 ACP（1:N 会话）对称协议预留与 5 道无遗漏事件闭环 |
 | **核心设计**（`docs/core/`） | [ticket-executor-sm.md](core/ticket-executor-sm.md) | 真正 6 状态 Ticket × Executor 联动状态机（`open / running / blocked / done / failed / cancelled`）、单向毫秒双锁 `withTicketLock → withExecutorLock`（含运行时防死锁断言）、`pendingMessageIds` 单调匹配、SQLite FIFO 排队、极简 0ms 瞬态续跑与 `observedSlot` 实时直发建单（6 条防竞态机制） |
 | **核心设计**（`docs/core/`） | [supervisor-control.md](core/supervisor-control.md) | 分层 Gate（0 LLM 硬规则快门禁 + 语义 LLM 门禁）、`Plan` 动态编排与 `PlanTriggerEngine`（`schedule` 对接 DSH `ctx.schedule` / `on_boot` / `on_tickets` / `on_driver_ready`）、Phase A 产出 `dispatchSpec` + Phase B 纯函数 6 级选人、执行期原子 Follow、并发写防撞、`pause/cancel` 叫停体系、审批 4 条硬护栏与 `LiveDecisionSlot` |
@@ -49,7 +49,7 @@
 │  │   · Approval Risk：4 条硬护栏 + 轻量 LLM 评估（透传 AbortSignal）      │
 │  ├─ runtime/    确定性控制面、TaskBrief 渲染、审批竞速与 6 状态 Ticket    │
 │  │   · 单向双锁 withTicketLock → withExecutorLock（0 LLM + 锁序断言）     │
-│  │   · TaskBrief 渲染（brief-builder）+ commitTicket/Plan/CognitionBatch│
+│  │   · TaskBrief 渲染（brief-builder）+ commitTicket/CognitionBatch     │
 │  │   · PlanTriggerEngine（schedule/on_boot/on_tickets/on_driver_ready） │
 │  │   · LiveDecisionSlot 零定时器多端审批/问答竞速（统一归属 Supervisor）   │
 │  │   · 执行期原子 Follow + SQLite 原生 FIFO 排队 + 极简 0ms 瞬态续跑      │
@@ -76,7 +76,7 @@
 
 | 目录 | 层次归属 | 定位与职责 | 允许依赖 | 禁止依赖 |
 |---|---|---|---|---|
-| `lib/storage/` | **核心底座** | `RiaStorage` 严格同步事务接口、`ticket_events / plan_events / cognition_events` 只追加日志归约器（`reducers.ts`）、纯规则不变量、唯一事务库 `state.sqlite` + 非事务简单配置与 Todo 待办 `state.json` + 按日分文件日志 `logs/YYYY-MM-DD/*.jsonl` | Node 标准库 | `chat` / `supervisor` / `executor` / DSH sessionController |
+| `lib/storage/` | **核心底座** | `RiaStorage` 严格同步事务接口、`ticket_events / cognition_events` 只追加日志归约器（`reducers.ts`）、纯规则与派生函数、唯一事务库 `state.sqlite` + 非事务简单配置与轻量计划 `state.json` + 按日分文件 zstd 日志 `logs/YYYY-MM-DD/*.jsonl(.zstd)` | Node 标准库 | `chat` / `supervisor` / `executor` / DSH sessionController |
 | `lib/executor/` | **核心底座（纯传输）** | `ExecutorDriver` 极薄纯传输契约、`SessionSnapshot`、DSH/ACP 封装、单调 `seq` 事件归一化与底层审批/问答句柄上抛（**0 业务状态、0 `TaskBrief` 渲染、0 `LiveDecisionSlot`**） | Node 标准库、宿主 sessionController / ACP stdio | `lib/storage/`（运行时读写）、`lib/chat/`、`lib/supervisor/`、任何工单/记忆/纳管业务规则 |
 | `lib/supervisor/` | **核心控制面** | `judge/`、`runtime/`（含 `brief-builder`、`LiveDecisionSlot` 审批竞速、6 状态 Ticket 子系统）、`inspector/` 与工作区摸底同步 | `lib/storage/`（`runtime` 读写、`judge` 只读）、`lib/executor/`（**仅通过抽象接口**） | `lib/chat/`、直接写 SQL、直接触碰 DSH `agent.inbox` 或 ACP 子进程 |
 | `lib/chat/` | **外围交互** | Chat 会话装配、`RecentUserBuffer`、8+1 核心工具（含 `ria_chat_plan`）与 `ria_host_query` 注册、对人通知与待批渲染 | `lib/supervisor/`（Intent 提交 + 只读投影）、`lib/storage/`（只读） | `lib/executor/`、直写 SQLite、直接 `injectUserMessage` |
@@ -89,10 +89,10 @@
 ## 4. 全系统不可违背的 8 条全局红线
 
 1. **全 TypeScript、零错误**：源码全在 `lib/**/*.ts`，禁止 `// @ts-nocheck` / `// @ts-ignore`，`npm run typecheck` 始终保持 0 错误。
-2. **严禁 Ria 内任何定时器，不靠看门狗兜底**：禁止 `setTimeout` / `setInterval` 轮询或超时兜底；所有前台超时由宿主提供，**定期反思借助 DSH 原生 `scheduler` 是系统唯一的看门狗**，用户预约的定时/周期 `Plan` 同样委托 DSH 原生 `ctx.schedule` 执行（绝不以定时轮询掩盖状态机制漏洞）。
+2. **严禁 Ria 内任何定时器，不靠看门狗兜底**：禁止 `setTimeout` / `setInterval` 轮询或超时兜底；所有前台超时由宿主提供，**定期反思借助 DSH 原生 `scheduler` 是系统唯一的看门狗**，一次性定时 `Plan` 与用户周期任务同样委托 DSH 原生 `ctx.schedule` 执行（周期任务每次到点触发独立新建一次性 `Plan`，绝不以定时轮询掩盖状态机制漏洞）。
 3. **绝对无侵入调度**：不篡改标准 DSH 会话的系统提示词、工具与配置；`unfollow` 绝不归档/修改/中止用户原生 DSH 会话且静默交还原生审批 UI。
 4. **单向毫秒级双锁（0 LLM 持锁 + 运行时防死锁断言）**：所有跨工单与执行者临界区严格遵守 `withTicketLock(T) → withExecutorLock(E)`（外围 `withPlanLock(P)` 严禁在 `ticketLock / executorLock` 内反向获取），任一调用链至多同时持 `1 + 1`（或外层 `planLock`）把锁（`onExecutorEvent` 仅持 `executorLock`，严禁反向拿 `ticketLock`），由 `AsyncLocalStorage` 运行时断言防死锁；锁内严禁任何 LLM 调用与阻塞等待不可中断工具。
-5. **Resolve 零副作用 + Append-Only Log 同步事务**：预解析、Gate、Phase A 与同步 `resolveExecutor` 对库 0 写入、对硬盘 0 副作用；`Plan`、`Ticket` 与 `Cognition` 所有变更均先落 `plan_events / ticket_events / cognition_events` 只追加日志再同事务纯函数归约更新物化表（当前状态可仅用日志 100% 恢复），落库走严格同步 `RiaStorage.transaction()`、`commitPlanBatch`、`commitTicketBatch` 与 `commitCognitionBatch`。
-6. **统一动态推进与条件触发（`Plan`）+ 即时工单 + 6 状态**：Todo 阶段待办存放在 `<riaRoot>/state.json` 的 `todos[]`（不落 SQLite、不记日志、不关联 `Topic`，随时可修改），正式实施时落库为 `Plan(status='active')`（无独立 `title`，实际生产首张工单时再原子关联 `Topic`；承担即时动态推进与 `schedule / on_boot / on_tickets / on_driver_ready` 条件触发），配合即时 `Ticket`（严格 6 状态 `open / running / blocked / done / failed / cancelled`，由 `Plan` 建单自动记录 `planEventSeq` 不可变快照指针）协作；`follows + followAppliedAt` 为唯一语义接棒边（永远指向已存在历史单、天然无环、允许跨工作区/跨主机）；`open + executorId=E` 纯净表达执行者就绪 FIFO 队列（静态指定分离为 `preferredExecutorId`）。
+5. **Resolve 零副作用 + Append-Only Log 同步事务**：预解析、Gate、Phase A 与同步 `resolveExecutor` 对库 0 写入、对硬盘 0 副作用；`Ticket` 与 `Cognition` 所有变更均先落 `ticket_events / cognition_events` 只追加日志再同事务纯函数归约更新物化表（当前状态可仅用日志 100% 恢复），落库走严格同步 `RiaStorage.transaction()`、`commitTicketBatch` 与 `commitCognitionBatch`。
+6. **轻量计划（`state.json.plans[]`）+ 即时工单 + 6 状态**：待办（`pending`）与实施/触发中的计划（`active / paused`）统一存放在 `<riaRoot>/state.json` 的 `plans[]` 中（不入 SQLite、不设 `plan_events`、不存 `title / topicId`，完结 `done / cancelled` 即移出并记入 `supervisor-events.jsonl`；承担即时动态推进与 `schedule / on_boot / on_tickets / on_driver_ready` 条件触发），对外标题自动派生自首张关联工单的 `Topic.title`（未产单用 `notes` 首行）；配合即时 `Ticket`（严格 6 状态 `open / running / blocked / done / failed / cancelled`，建单时一次性固化不可变轻量快照 `planSnapshot = { planId, notes }`，0 写 `state.json`）协作；`follows + followAppliedAt` 为唯一语义接棒边（永远指向已存在历史单、天然无环、允许跨工作区/跨主机）；`open + executorId=E` 纯净表达执行者就绪 FIFO 队列（静态指定分离为 `preferredExecutorId`）。
 7. **终态纯度与安全默认**：`done` 为唯一严格不可变硬终态；审批自动放行永远只给 `allow_once` 且 Fail-closed；紧急停止统一由 `ria_chat_stop` 承载且默认走 `pause`（含只读摸底/反思单）；看板「说」统一带位置提示走 Chat 标准流程，不做免 LLM Gate 快通道。
-8. **用户主权与产品定型体验**：`source='user'` 与 `pinnedTags` 优先级严格高于 Inspector 自动产出；定期反思产出的 `experience` 默认先落 `pending_review` 草稿经用户审查后转 `active`（由全局开关 `settings.reflection.requireExperienceReview` 与 `settings.reflection.audit.*` 行为选择控制，均可在设置页修改）；**已纳管原生会话 `user/message` 实时自动建 `origin='observed'` 工单为已确认的核心产品体验**（由 `observedSlot` 6 条防竞态机制保障安全）。
+8. **用户主权与产品定型体验**：`source='user'` 与 `pinnedTags` 优先级严格高于 Inspector 自动产出；定期反思产出的 `experience` 默认先落 `pending_review` 草稿经用户审查后转 `active`（由设置页 `settings.reflection.audit.experiences`（`'review' | 'auto' | 'off'`）与其他 `audit.*` 行为选择统一配置）；**已纳管原生会话 `user/message` 实时自动建 `origin='observed'` 工单为已确认的核心产品体验**（由 `observedSlot` 6 条防竞态机制保障安全）。

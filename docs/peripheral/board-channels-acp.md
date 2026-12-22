@@ -17,13 +17,13 @@
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
   - **虚线预览**：排队中尚未开跑的 `open` 单（`followAppliedAt === null` 且带 `follows`）以虚线挂在预期上游下方，并附执行者排队位置胶囊（无未来期货单杂乱堆积）；
-  - **`running` 阶段细化展示**：通过 `claimedAt === null` 展示「已入队待领」、`claimedAt != null && backgroundJobIds.length === 0 && !verdictPending` 展示「执行中」、`backgroundJobIds.length > 0` 展示「等待后台任务」、`verdictPending === true` 展示「结算中」，无需额外状态枚举；
-  - **工单详情弹板原文与双日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId + planEventSeq`，展示「建单时 Plan 快照（`#seq`）」，可点击查看当时精确归约出的 Plan 状态及与当前 Plan 状态的对比；
+  - **`running` 阶段细化展示**：通过持久化字段（`claimedAt === null` 展示「已入队待领」、`backgroundJobIds.length > 0` 展示「等待后台任务」）与 `Supervisor.runtime` 内存实时态（`activeVerdicts` 展示「结算中」、其余展示「执行中」）呈现，无需额外状态枚举或入库易失标志；
+  - **工单详情弹板原文与日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId`，同时展示建单期固化的不可变轻量快照 `planSnapshot`（`planId + notes`），可与 `state.json.plans[]` 中该计划当前实时内容对照；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
-  - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量libstoragerulests) 的纯投影 `needsReview(T)`。
+  - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量与派生函数libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`pinnedTags`（正向专长标签）、`negTags`（负向禁区标签，如「不接 review」）与 `roleNote`，让分工与禁区一目了然、绝非黑盒隐藏规则。
-  - **统一「计划与待办（Plans）」面板**：聚合展示 `<riaRoot>/state.json` 的 `todos[]`（待办 Todo 分组，不入库、不记日志、不关联 `Topic`，可随时编辑）与 `state.sqlite` `plans LEFT JOIN topics`（已产单计划展示 `Topic.title`，尚未产单的等待触发计划展示 `notes` 首行摘要，零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，已落库计划支持查看 `plan_events` 只追加演进日志，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 或 `[来自待办: TD-xxx]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：直接读取 `<riaRoot>/state.json` 的 `plans[]`（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即移出不占空间），已产单计划自动关联派生其最早工单所属的 `Topic.title`，尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
   - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）与 `status`（`pending_review / active / retired`）筛选，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
@@ -39,9 +39,8 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 - **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、运维调试工具开关（`debugToolsEnabled`，默认关闭，开启二次确认）。
 - **定期反思与 `Inspector audit` 行为选择（`reflection`）**：
   - **调度排期**：启用开关（`enabled`）、周期（`cadence: 'daily' | 'weekly'`）、星期与时刻（`weekday / time`，对接 DSH 原生 `scheduler`）以及「立即运行一次」按钮；
-  - **反思经验审查开关（`requireExperienceReview`，默认开启）**：控制 `Inspector audit` 提炼的 `experience` 是先落 `pending_review` 待用户审查后才转 `active`（默认），还是关闭审查直接落为 `active` 生效（仍留全量 `cognition_events` 日志与反思简报）；
   - **`audit` 行为选择（`reflection.audit`）**：
-    - 提炼避坑经验开关（`extractExperiences`，默认开启，覆盖 `global / project:<id>`）；
+    - 避坑经验提炼策略（`experiences`：**默认 `'review'`** 先落 `pending_review` 经用户审查确认后才转 `active` / `'auto'` 直接落 `active` 生效并记入 `cognition_events` 与简报 / `'off'` 关闭提炼，覆盖 `global / project:<id>`）；
     - 记忆健康维护策略（`cognitionMaintenance`：默认 `'suggest'` 仅附证据提议 / `'auto_non_user'` 自动合并或软废弃非 `source='user'` 过时重复条目，严禁触碰 `source='user'` / `'off'` 关闭）；
     - 机制与日志一致性检查开关（`checkSystemHealth`，默认开启，`verifyLogProjections()` + 异常暴露，绝不静默热修）；
     - 面向 `dsh-ria` 开发者改进建议开关（`includeDevSuggestions`，默认开启）；
@@ -100,4 +99,4 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
      - Master 通过 `syncManagedExecutors(ids)` 将 `isBridgeActive` 白名单镜像下发至远端 `RelayAgent` 本地缓存，远端 waterfall 在本地 O(1) 同步判断 `isManaged`；**若与 Master 断网则自动 Fail-open 直接 `return next()` 放行给远端原生 UI**，绝不锁死远端用户操作；
      - 在线命中受管会话时，通过 4 个轻量协议帧（`interaction/request`、`interaction/native_settled`、`interaction/decision`、`interaction/abort_native`）把远端 `bridge.signal` 与 Master 侧 `LiveDecisionSlot` 桥接起来，实现「远端原生 Web UI ↔ Master Chat / 微信 / 看板」毫秒级多端竞速与自动撤卡；
   3. **附件透明中转**：`dispatch / forward` 的 `attachments[].path` 恒为 Master 侧可读路径，由 `RemoteDshDriver` 在传输层随请求上传到远端 Relay 暂存目录再注入远端会话；
-  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `status_anomaly('unreachable')`（**绝不发 `closed`、不误清 `pendingDispatch`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<name>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<name>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。
+  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `status_anomaly('unreachable')`（**绝不发 `closed`、不误清 `pending_dispatches`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<name>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<name>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。

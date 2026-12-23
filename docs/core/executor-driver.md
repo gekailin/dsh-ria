@@ -139,14 +139,13 @@ export type TurnStopReason =
   | 'interrupted'                // DSH 重启断尾补记 turn/end(interrupted)（直入 environment_lost，不误判正常完成）
   | 'refusal'
 
-// 收敛为 8 个正交语义事件（覆盖 DSH + ACP 全场景，绝不向外部泄露底层驱动机制）
+// 收敛为 7 个纯控制面正交语义事件（覆盖 DSH + ACP 全场景，不透传无 seq 瞬态流式片段，绝不向外部泄露底层驱动机制）
 export type ExecutorEvent =
   | { seq: number; type: 'input_committed'; executorId: string; origin: InputOrigin; messageId?: string; text: string; callId?: string; at: number }
   | { seq: number; type: 'input_discarded'; executorId: string; messageId: string; reason?: string; at: number }
   | { seq: number; type: 'turn_end'; executorId: string; stopReason: TurnStopReason; finalText: string; deliverables?: string[]; error?: string; activeBackground: BackgroundWorkRef[]; at: number }
   | { seq: number; type: 'background_settled'; executorId: string; settledIds: string[]; summary: string; wokeNextTurn: boolean; at: number }
   | { seq: number; type: 'meta_changed'; executorId: string; patch: { title?: string; cwd?: string; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; model?: { provider?: string; model?: string; reasoningEffort?: string }; archived?: boolean }; at: number }
-  | { seq: number; type: 'live_activity'; executorId: string; activity: { kind: 'text_delta'; text: string } | { kind: 'tool'; callId: string; name: string; status: string; diff?: { path: string; oldText?: string; newText: string } }; at: number }
   | { seq: number; type: 'anomaly'; executorId: string; kind: 'idle_without_turn_end' | 'error' | 'unreachable'; at: number }
   | { seq: number; type: 'closed'; executorId: string; reason: string; at: number }
 
@@ -186,7 +185,7 @@ export interface ExecutorDriver {
   archive(executorId: string, opts?: { permanent?: boolean }): Promise<void>
 
   answerContinuedQuestion?(executorId: string, callId: string, answers: unknown): Promise<void>
-  readTranscript(executorId: string, opts?: { maxChars?: number }): Promise<{ text: string; at?: number } | null>
+  readTranscript(executorId: string, opts?: { fromSeq?: number; toSeq?: number; maxChars?: number }): Promise<{ text: string; at?: number } | null>
   replaySince(executorId: string, afterSeq: number): Promise<ExecutorEvent[]>
   subscribe(listener: (event: ExecutorEvent) => void): () => void
   setInteractionBridge(bridge: {
@@ -215,9 +214,9 @@ export interface ExecutorDriver {
 2. **每执行体单调 `seq` + 驱动层彻底封装底层传输与宿主差异（不依赖 `turn` 编号）**：
    - DSH 事件复用持久化日志单调递增 `seq`，ACP 使用会话内单调计数；Supervisor 按 `executorId` 串行消费并持久化推进 `lastObservedSeq`；
    - **`steer` 传输差异全下沉**：`DshSessionDriver` 根据本地 `agent.inbox.nextTurn` 同步投影自动决定投递 `queue`（`afterMessageId` 仍在队尾待领时，不打断前序人类回合）还是 `steer`（执行中或后台等待间隙即时插入，自带 `requestId` 幂等去重与冷会话恢复）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`，无需感知 `mode`。
-3. **全信道封装（内部消化 DSH / ACP 复杂性，对外只吐 8 个正交事件）**：
+3. **全信道封装（内部消化 DSH / ACP 复杂性，对外只吐 7 个纯控制面正交事件）**：
    - **`DshSessionDriver` 内部订阅并归一全部宿主信号**：
-     - **`session/event` → `input_committed / input_discarded / turn_end / meta_changed / live_activity`**：
+     - **`session/event` → `input_committed / input_discarded / turn_end / meta_changed`**：
        - 对 Ria 投递的消息统一以 **`source.rpcId`** 对齐 `messageId`、`probe().pendingInputIds` 与 `cancel({ removeMessageIds })`（非 Ria 消息回退 `message.id`），并确定性归一化为 `input_committed.origin`（`'ria_dispatch' | 'ria_steer' | 'ria_forward' | 'human' | 'continued_reply' | 'internal'`）；用户原生直发与中途 `steer` 统一仅在模型步骤领取落盘 `user/message` 时触发 `origin='human'`（不监听 `agent/inbox/spliced` 入队瞬间，避免 QueueDock 撤回/改稿噪音）；`source.kind === 'user-question-reply'` 映射为 `origin='continued_reply'`（携带 `callId`）；
        - 运行期捕获 `sandbox/mode`、`permission/preset`、`session/title`、`model/selection`、`working-directory/change`、`workspace-root/change` 与 `workspace/session-archived`，统一映射为 **`meta_changed`**（防止 `executors` 的 `sandboxMode / cwd / title / model / archived` 在运行期漂移）；
        - `turn/end` 完整覆盖 DSH `TurnEndReasonMap`（`completed / aborted / error / max-tokens→limit / blocked / interrupted`），顺带汇总本轮 `deliverables/presented` 交付文件清单与当前仍活跃的后台 `job` / 异步 `subagent`（`activeBackground[]`）；
@@ -231,7 +230,7 @@ export interface ExecutorDriver {
    - **传输离线（`anomaly('unreachable')`）与会话销毁（`closed`）严格解耦**：
      - 本机 stdio ACP 子进程 `exit / error / stdout close` 表明会话进程确已销毁，向该 `driverId` 下全部活跃 `executorId` 扇出 `closed` 各自独立结算；
      - 远程持久化驱动（未来远程 DSH Relay 或远程持久化 ACP 服务端）发生网络隧道断开时，远端会话仍在独立运行并落盘日志，**严禁扇出 `closed`**，仅发 `anomaly('unreachable')`（保留在跑 `running` 单与 `pending_dispatches` 现场、绝不自动 `unfollow`、绝不误判为未送达而双发），待重连触发 `onDriverReady(driverId)` 经 `reconcileDriver(driverId)` 无损追平；
-   - **`AcpDriver` 完整协议映射**：单驱动实例按 `sessionId` 多路复用管理 1..N 个会话，硬绑定 `session/update`（`agent_message_chunk / tool_call* → live_activity`、`current_mode_update / config_option_update → meta_changed`）、`session/prompt`（含 `stopReason: 'max_turn_requests' → 'limit'`）、`session/request_permission`（`kind: 'approval'`）、可选 `elicitation/create`（`kind: 'question'`，按能力协商）与 **`$/cancel_request`**（立即 abort 对应交互的 `req.signal` 触发 `LiveDecisionSlot` 撤卡收口）。
+   - **`AcpDriver` 完整协议映射**：单驱动实例按 `sessionId` 多路复用管理 1..N 个会话，硬绑定 `session/update`（`agent_message_chunk` 在驱动内部聚合为 `turn_end.finalText` 不向外刷流式碎片、`current_mode_update / config_option_update → meta_changed`）、`session/prompt`（含 `stopReason: 'max_turn_requests' → 'limit'`）、`session/request_permission`（`kind: 'approval'`）、可选 `elicitation/create`（`kind: 'question'`，按能力协商）与 **`$/cancel_request`**（立即 abort 对应交互的 `req.signal` 触发 `LiveDecisionSlot` 撤卡收口）。
 4. **模块化对账：`reconcileDriver(driverId)` 与启动期一次性全量对账（`reconcileOnBoot`，非定时轮询）**：
    - **单驱动可复用原语 `reconcileDriver(driverId)`**：同时服务于启动期对账（逐个已注册驱动执行）与远程驱动晚到/重连事件（`onDriverReady(driverId)` 立即触发），确保零定时器追平断网期间的全部日志事件：
      - 若驱动当前在线，先同步下发 `syncManagedExecutors`（如实现），再扫描该驱动下全部已纳管会话：凡 `probe(E).status === 'archived'` 自动置 `mode='unfollowed'`（`unreachable` 保持不变防误判）；

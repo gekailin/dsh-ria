@@ -112,7 +112,7 @@ lib/storage/
   - `autoArchivedAt`: `number | null`（一次性会话归档完成后落盘时间戳，供 `reconcileOnBoot` 精准补齐重启漏跑的 `autoArchive`）
   - `inspector: boolean`（默认 `false`，一次性只读 Inspector 模板标记）
   - `dispatchSpec: { policy: 'create'; driverId: string; model?: { provider?: string; model?: string; reasoningEffort?: string } } | null`（由 Gate & Phase A 既有 LLM 结合自然语言 `rule` 直接产出，如 `driverId: 'dsh' | 'dsh:<name>' | 'acp:<name>'`，供 Phase B P1 零 LLM 照单新建执行者；Resolve 期校验 `driver.hostId === ticket.workspaceHostId`；归档策略统一以顶层 `autoArchive` 为唯一事实源）
-  - `dispatchMessageId: string | null`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount: number`（轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct', startedAt, claimedAt?, finishedAt?, outcome, error?, summary? }`，不内嵌长篇 `finalReply` 避免 JSON 膨胀；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
+  - `dispatchMessageId: string | null`、`pendingMessageIds: string[]`、`attempts: AttemptRecord[]`、`autoRetryCount: number`（轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct', startedAt, claimedAt?, claimedSeq?, endSeq?, finishedAt?, outcome, error?, summary? }`，以 `(executorId, claimedSeq, endSeq)` 作为指向执行者原生会话日志的零拷贝精确区间指针供看板/Chat/反思按需回查中间消息与工具过程，绝不把流式碎片或长篇 `finalReply` 重复塞进 `attempts[]` / `ticket_events`；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
   - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明，供 `brief-builder` 注入下一轮 `TaskBrief`，在 `ticket.dispatched` 消费投递后归约清 `null`）
   - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
   - `latestReply: string | null`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 `Ticket.latestReply`**（同时保留在 `ticket.settled` 事件载荷中供历史回查，不在 `attempts[]` 重复双存），供 Chat 如实转告用户与看板工单详情弹板直接展示。
@@ -126,13 +126,13 @@ lib/storage/
     2. `ticket.updated`（修改需求/验收/附件/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；禁止改绑 `planId / planSnapshot`）
     3. `ticket.queued`（排入 `E` 的 FIFO 队列，`status='open', executorId=E`）
     4. `ticket.dispatched`（切 `running` 并清 `retryNote=null`，记录 `executorId / dispatchMessageId / pendingMessageIds / claimedAt / claimedSeq`；若前序存在 0ms 瞬态重试失败尝试则同步追加/收口该 `transient_error` 尝试并递增 `autoRetryCount`、追加新 `attempt`、生效 `followAppliedAt=event.at`、复位已阅；同事务清除 `pending_dispatches` 意图行）
-    5. `ticket.claimed`（单调匹配 `dispatchMessageId`，置 `claimedAt=event.at, claimedSeq=seq` 并更新当前 `attempt.claimedAt`）
+    5. `ticket.claimed`（单调匹配 `dispatchMessageId`，置 `claimedAt=event.at, claimedSeq=seq` 并同步写入当前 `attempt.claimedAt / attempt.claimedSeq`）
     6. `ticket.steered`（向 `pendingMessageIds` 追加中途 `steer` 的 `messageId`）
-    7. `ticket.message_settled`（按 `claimed / user_message / discarded` 从 `pendingMessageIds` 单调移除已落地或已丢弃的 `messageId`）
+    7. `ticket.message_settled`（按 `input_committed / input_discarded` 从 `pendingMessageIds` 单调移除已落地或已丢弃的 `messageId`）
     8. `ticket.background_waiting`（`TurnVerdict` 判定等待本尝试后台工作（job / 异步 subagent），写入 `backgroundWorkIds[]` 保持 `running` 占槽）
     9. `ticket.background_work_settled`（从 `backgroundWorkIds[]` 移除已完结的后台工作 ID）
-    10. `ticket.resumed_observed`（`observedSlot` 识别 `resume_existing` 将 `blocked → running`，清空 `blockerCode / blockerMessage / reviewed`，绑定直发消息设 `claimedAt=event.at, claimedSeq`、追加 `AttemptRecord(trigger='human_direct')`）
-    11. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / claimedAt / claimedSeq / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / latestReply / finishedAt`、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
+    10. `ticket.resumed_observed`（`observedSlot` 识别 `resume_existing` 将 `blocked → running`，清空 `blockerCode / blockerMessage / reviewed`，绑定直发消息设 `claimedAt=event.at, claimedSeq`、追加 `AttemptRecord(trigger='human_direct', claimedAt, claimedSeq)`）
+    11. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / claimedAt / claimedSeq / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / latestReply / finishedAt` 及 `attempt.endSeq`（零拷贝区间指针 `(executorId, claimedSeq, endSeq)`，绝不复制中间流式碎片）、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
     12. `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]`、**重置 `autoRetryCount = 0`**、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed`）
     13. `ticket.reviewed`（写入 `reviewedAt=event.at, reviewedBy`）
     14. `ticket.auto_archived`（写入 `autoArchivedAt=event.at`）

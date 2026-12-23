@@ -17,7 +17,7 @@
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
   - **虚线预览**：排队中尚未开跑的 `open` 单（`followAppliedAt === null` 且带 `follows`）以虚线挂在预期上游下方，并附执行者排队位置胶囊（无未来期货单杂乱堆积）；
-  - **`running` 阶段细化展示**：通过持久化字段（`claimedAt === null` 展示「已入队待领」、`backgroundJobIds.length > 0` 展示「等待后台任务」）与 `Supervisor.runtime` 内存实时态（`activeVerdicts` 展示「结算中」、其余展示「执行中」）呈现，无需额外状态枚举或入库易失标志；
+  - **`running` 阶段细化展示**：通过持久化字段（`claimedAt === null` 展示「已入队待领」、`backgroundWorkIds.length > 0` 展示「等待后台工作」）与 `Supervisor.runtime` 内存实时态（`activeVerdicts` 展示「结算中」、其余展示「执行中」）呈现，无需额外状态枚举或入库易失标志；
   - **工单详情弹板原文与日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId`，同时展示建单期固化的不可变轻量快照 `planSnapshot`（`planId + notes`），可与 `state.json.plans[]` 中该计划当前实时内容对照；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
@@ -30,8 +30,8 @@
 - **「说」与工单控制交互统一走 Chat 标准流程**：
   - 由于用户在看板上可能点错某个工单节点的「说」入口，看板**不做绕过 LLM Gate 的快通道**；
   - 提交消息时仅附带当前所在看板锚点提示（如 `[来自看板: Topic TP-02 / T-201]`），直接作为人类消息送入 Chat（记入 `RecentUserBuffer(channel='board')`），走 **Chat → 声明式 Intent → Gate** 标准流程，既防误绑又保证 Chat 绝不失忆。
-- **挂起审批/问答卡片直连 Supervisor `LiveDecisionSlot`**：
-  - 看板上的「允许一次 / 拒绝」审批卡片与问答提交与目标会话原生 Web UI 等价，直接接入 `Supervisor.runtime` 持有的 `LiveDecisionSlot` 同步 CAS 竞速（获胜即自动撤回其他端弹窗与待批态）。
+- **挂起审批/提权/问答卡片直连 Supervisor `LiveDecisionSlot`**：
+  - 看板上的「允许一次 / 拒绝」审批/提权卡片与问答提交与目标会话原生 Web UI 等价，直接接入 `Supervisor.runtime` 持有的 `LiveDecisionSlot` 同步 CAS 竞速（获胜或超时即自动撤回各端弹窗与卡片；带阻塞超时的提权审批与提问透传剩余时长并在用户点击进入卡片时对称调用 `timeout.hold()` 取消过期倒计时）。
 - **已阅标记**：纯 UI 阅读态（写入 `reviewedAt / reviewedBy='user'`，0 LLM），无任务执行副作用。
 
 ### 1.4 设置页（Settings，直接映射 `<riaRoot>/state.json` 的 `settings` 段）
@@ -72,13 +72,13 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
   - 每个注册的 ACP 驱动（**无论本地 stdio 还是远程端口连接**）统一以用户配置的稳定逻辑名 `<name>` 命名，携带唯一 `driverId = 'acp:<name>'` 与 `hostId = 'acp:<name>'`（不绑定进程 PID 或 IP/port，重启换 PID、改端口或调整连接配置时工作区与历史会话主键保持稳定不断链）；
   - 单个 `AcpDriver` 实例可同时管理 1..N 个不同 `cwd` 的并发会话（按 `sessionId` 多路复用 `session/update`，`executorId = ${driverId}:${rawSessionId}`），经 `session/list` 发现已有历史会话、经 `session/new` 新建会话；
 - **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
-  - 能力声明：按 `initialize` 返回动态协商（基线 `rawForward = false`、`hostSandboxGrant = false`、`backgroundJobs = false`、`canArchive = true`、`supportsImages = promptCapabilities.image`、`supportsReadOnlyInspector` 按是否具备强只读 `mode='plan'` 动态协商；支持 `_meta.steering` 等扩展时按能力协商，否则驱动内以 `pendingSteers[]` 追跑兜底）；支持通过 `session/set_config_option` 映射 `model / effort / mode`；
-  - `dispatch`：直接发起 ACP `session/prompt`，无需伪造待领阶段（Ticket 同步置 `running(claimedAt=now)`）；
+  - 能力声明：按 `initialize` 返回动态协商（基线 `rawForward = false`、`hostSandboxGrant = false`、`backgroundWork = false`、`canArchive = true`、`supportsImages = promptCapabilities.image`、`supportsQuestions` 按 `elicitation` 能力协商、`supportsReadOnlyInspector` 按是否具备强只读 `mode='plan'` 动态协商；支持 `_meta.steering` 等扩展时按能力协商，否则驱动内以 `pendingSteers[]` 追跑兜底）；支持通过 `session/set_config_option` 映射 `model / effort / mode`，并将 `current_mode_update / config_option_update` 实时归一化为 `meta_changed`；
+  - `dispatch`：直接发起 ACP `session/prompt`（含 `stopReason: 'max_turn_requests' → 'limit'`），无需伪造待领阶段（Ticket 同步置 `running(claimedAt=now)`）；
   - `steer`：写入驱动内 `pendingSteers[]`，当前 `session/prompt` 返回时自动在驱动层内部追跑完所有 `pendingSteers[]` 后再向 Ticket 层发出最终 `turn_end`；
   - `cancel`：非阻塞清空 `pendingSteers[]`、发送 ACP `session/cancel` 中止当前 prompt 即返回，绝不阻塞 `executorLock(E)`。
-- **权限与生命周期安全**：
-  - `session/request_permission` 经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；
-  - 本机 stdio 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；远程持久化 ACP 服务端网络闪断发 `status_anomaly('unreachable')`（绝不扇出 `closed`、不自动 `unfollow`），重连后经 `onDriverReady + reconcileDriver` 追平；
+- **权限、提问与生命周期安全**：
+  - `session/request_permission`（`kind: 'approval'`）与可选 `elicitation/create`（`kind: 'question'`）均经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），权限批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；收到 Agent 发来的 **`$/cancel_request`** 时立即 abort 对应 `req.signal`，由 `LiveDecisionSlot` 同步撤卡收口；
+  - 本机 stdio 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；远程持久化 ACP 服务端网络闪断发 `anomaly('unreachable')`（绝不扇出 `closed`、不自动 `unfollow`），重连后经 `onDriverReady + reconcileDriver` 追平；
   - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响所有在途工单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待在途工单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`）；仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
 
 ---
@@ -92,11 +92,11 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
   - 远端机器上的 DSH 安装 `dsh-ria` 并切为 `role: 'relay'` 后，**仅运行本机极薄 `DshSessionDriver` + `RelayAgent` 传输代理**，**严禁启动 Chat 会话、Supervisor、`state.sqlite` 业务库或反思 `scheduler`**；全网仍严格只有一个阿汐（Master），避免多头调度与记忆分裂。
 - **反向长连接 + 逻辑名注册**：
   - 推荐由远端 `RelayAgent` 主动通过 WSS（反向 WebSocket）长连接 Master（天然穿透 NAT/内网防火墙）并完成预共享 Token 与稳定逻辑名 `<name>` 身份校验（不绑定 IP/port，换机/改地址改配置重连不丢历史主键）；
-  - Master 为每个在线远程 DSH 向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<name>', hostId='remote:<name>')`（完整保留 `midTurnSteer / rawForward / backgroundJobs / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<name>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
+  - Master 为每个在线远程 DSH 向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<name>', hostId='remote:<name>')`（完整保留 `midTurnSteer / rawForward / backgroundWork / canArchive / supportsReadOnlyInspector` 全部 DSH 原生能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('remote:<name>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
 - **四项协议层关键契约（已在阶段 1 抽象层对齐）**：
   1. **全能力 RPC 与增量事件流**：直接透传 `ExecutorDriver` 全部 JSON 异步方法（含 `listModels / updateSession / compact / probeWorkspaceHead`）与基于远端持久化单调 `seq` 的实时事件流；
   2. **审批/问答 4 帧双向竞速 + 断网 Fail-open**：
      - Master 通过 `syncManagedExecutors(ids)` 将 `isBridgeActive` 白名单镜像下发至远端 `RelayAgent` 本地缓存，远端 waterfall 在本地 O(1) 同步判断 `isManaged`；**若与 Master 断网则自动 Fail-open 直接 `return next()` 放行给远端原生 UI**，绝不锁死远端用户操作；
      - 在线命中受管会话时，通过 4 个轻量协议帧（`interaction/request`、`interaction/native_settled`、`interaction/decision`、`interaction/abort_native`）把远端 `bridge.signal` 与 Master 侧 `LiveDecisionSlot` 桥接起来，实现「远端原生 Web UI ↔ Master Chat / 微信 / 看板」毫秒级多端竞速与自动撤卡；
   3. **附件透明中转**：`dispatch / forward` 的 `attachments[].path` 恒为 Master 侧可读路径，由 `RemoteDshDriver` 在传输层随请求上传到远端 Relay 暂存目录再注入远端会话；
-  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `status_anomaly('unreachable')`（**绝不发 `closed`、不误清 `pending_dispatches`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<name>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<name>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。
+  4. **断线不杀单 + 重连无损追平**：网络隧道断开仅向 Master 报 `anomaly('unreachable')`（**绝不发 `closed`、不误清 `pending_dispatches`、不自动 `unfollow`**，远端会话照常继续执行并写日志）；隧道恢复后 `ExecutorRegistry` 触发 `onDriverReady('dsh:<name>')` → 下发白名单并执行单驱动 `reconcileDriver('dsh:<name>')`，靠 `probe + replaySince(lastObservedSeq)` 无损追平全部断网期事件（零业务定时器）。

@@ -49,7 +49,7 @@ lib/storage/
    - **`Ticket` 与 `Cognition` 均各自维护严格只追加事件日志表**（`ticket_events`、`cognition_events`，由 SQLite `BEFORE UPDATE / BEFORE DELETE` 触发器在数据库层物理禁止 `UPDATE / DELETE`）；
    - 为保证 O(1) 查询与队列/范围索引效率，同库同步维护当前状态物化表 **`tickets`** 与 **`cognitions`**；
    - **单一写入口铁律**：任何对 `Ticket` 或 `Cognition` 的状态修改都**禁止**绕过日志直接 `UPDATE` 物化表，必须在同一次同步 `RiaStorage.transaction()` 内先向 `ticket_events / cognition_events` 追加 1 条不可变事件（经 `INSERT ... RETURNING seq` 获得全局单调不可变日志号 `seq`），再用纯确定性归约函数 `applyTicketEvent(prev, event)` / `applyCognitionEvent(prev, event)`（零 `Date.now()`、零随机、零外部 IO）计算出下一完整状态并校验不变量，最后原子写入物化表对应行；
-   - **完全可恢复不变量**：仅凭 `ticket_events`（按 `(ticket_id, version ASC)` 重放）即可 100% 逐字段还原整张 `tickets` 表（含 `attempts[]`、`backgroundJobIds`、`pendingMessageIds`、`planSnapshot` 等全部领域字段）；仅凭 `cognition_events`（按 `(cognition_id, version ASC)` 重放）即可 100% 逐字段还原整张 `cognitions` 表。在开启 `PRAGMA foreign_keys = ON` 下存储层暴露单事务原子的 **`rebuildProjectionsFromLog()`**（按 `DELETE tickets → DELETE cognitions → replay ticket_events → replay cognition_events` 顺序重建，绝不关闭外键约束）与纯只读内存深等价校验 **`verifyLogProjections()`**，供自动化测试、启动诊断与定期反思校验「物化当前态 === 日志重放态」。
+   - **完全可恢复不变量**：仅凭 `ticket_events`（按 `(ticket_id, version ASC)` 重放）即可 100% 逐字段还原整张 `tickets` 表（含 `attempts[]`、`backgroundWorkIds`、`pendingMessageIds`、`planSnapshot` 等全部领域字段）；仅凭 `cognition_events`（按 `(cognition_id, version ASC)` 重放）即可 100% 逐字段还原整张 `cognitions` 表。在开启 `PRAGMA foreign_keys = ON` 下存储层暴露单事务原子的 **`rebuildProjectionsFromLog()`**（按 `DELETE tickets → DELETE cognitions → replay ticket_events → replay cognition_events` 顺序重建，绝不关闭外键约束）与纯只读内存深等价校验 **`verifyLogProjections()`**，供自动化测试、启动诊断与定期反思校验「物化当前态 === 日志重放态」。
 3. **Resolve 零副作用 + 统一 Batch 落库**：
    - 整个提案解析阶段（确定性预解析 → Gate & Phase A → `resolveExecutor` 选人）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
    - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 与 **`storage.commitCognitionBatch({ cognitionEvents, executorTagUpdates? })`** 在单个同步事务中原子落盘（建单关联 `planId` 时零写 `state.json`，仅在 `ticket.created` 中一次性固化不可变的 `planSnapshot = { planId, notes }`）。
@@ -84,7 +84,7 @@ lib/storage/
 - **`running` 持久化细化字段（易失运行态留在内存、绝不入库）**：
   - `claimedAt: number | null`：`null` 表示消息已入队待会话领取；非 `null` 表示会话已单调匹配并领取执行；
   - `claimedSeq: number | null`：当前尝试在执行者侧实际被领取的 `seq`（`claimedAt === null` 时恒为 `null`；用于锚定 `TurnEndSnapshot` 起始边界与后台任务归属，严格隔离前序人类/残留回合的 `turn_end`）；
-  - `backgroundJobIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待 DSH `run_in_background` 异步任务完成再续跑，填入待跟踪的 `jobId[]` 并**留驻 `running` 占槽**（静默等待 DSH `wakeup` 唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）；
+  - `backgroundWorkIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待本尝试产生的异步后台工作（统一涵盖 DSH `run_in_background` 任务与异步 `subagent`）完成再续跑，填入待跟踪的 `id[]` 并**留驻 `running` 占槽**（静默等待宿主唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）；
   - **两类纯内存易失态（归 `Supervisor.runtime`，严禁入 `tickets / ticket_events`）**：
     - `activeVerdicts`（`turn_end` 后到 `TurnVerdict` 落库间的 1–3 秒占槽标记，与 `observedSlot` 同为进程内内存态；崩溃后重启时 `T` 仍为 `running`，`reconcileDriver` 回放日志见到 `turn_end` 自动补跑 `TurnVerdict`）；
     - `LiveDecisionSlot` 挂起审批/提问投影（按 `requestId` 索引的实时审批卡片；跨重启存活的 `continued` 问答存于 `control` 表的 `continued_questions`，审批审计写入 `audit.jsonl`，不污染 `ticket_events` 与 `Ticket.version`）。
@@ -129,10 +129,10 @@ lib/storage/
     5. `ticket.claimed`（单调匹配 `dispatchMessageId`，置 `claimedAt=event.at, claimedSeq=seq` 并更新当前 `attempt.claimedAt`）
     6. `ticket.steered`（向 `pendingMessageIds` 追加中途 `steer` 的 `messageId`）
     7. `ticket.message_settled`（按 `claimed / user_message / discarded` 从 `pendingMessageIds` 单调移除已落地或已丢弃的 `messageId`）
-    8. `ticket.background_waiting`（`TurnVerdict` 判定等待本尝试后台任务，写入 `backgroundJobIds[]` 保持 `running` 占槽）
-    9. `ticket.background_job_settled`（从 `backgroundJobIds[]` 移除已完结 `jobId`）
+    8. `ticket.background_waiting`（`TurnVerdict` 判定等待本尝试后台工作（job / 异步 subagent），写入 `backgroundWorkIds[]` 保持 `running` 占槽）
+    9. `ticket.background_work_settled`（从 `backgroundWorkIds[]` 移除已完结的后台工作 ID）
     10. `ticket.resumed_observed`（`observedSlot` 识别 `resume_existing` 将 `blocked → running`，清空 `blockerCode / blockerMessage / reviewed`，绑定直发消息设 `claimedAt=event.at, claimedSeq`、追加 `AttemptRecord(trigger='human_direct')`）
-    11. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / claimedAt / claimedSeq / backgroundJobIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / latestReply / finishedAt`、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
+    11. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / dispatchMessageId / claimedAt / claimedSeq / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / latestReply / finishedAt`、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
     12. `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]`、**重置 `autoRetryCount = 0`**、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed`）
     13. `ticket.reviewed`（写入 `reviewedAt=event.at, reviewedBy`）
     14. `ticket.auto_archived`（写入 `autoArchivedAt=event.at`）
@@ -140,7 +140,7 @@ lib/storage/
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 **`UNIQUE(host_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`hostId`、`cwd`、`kind ('project' | 'temp')`（建目录动作完成落库后即为 `'project'`，不把动作动词 `'create'` 混入持久化枚举）、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（不落冗余 `profileStatus` 列，统一由 `rules.ts` 纯函数 **`workspaceProfileStatus(W)`** 派生：`activeProfileTicketId !== null ? 'profiling' : onboardedAt !== null ? 'ready' : 'unprofiled'`，彻底杜绝状态漂移；`cognitions` 按 `project:<workspaceId>` 索引，天然免疫跨机同名路径碰撞）。
-- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（不落冗余 `driverKind` 列，由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 派生）、`hostId ('local' | 'remote:<name>' | 'acp:<name>')`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`（反映宿主会话真实文件沙箱档位，同步支撑 Phase B 只读不接 `write` 单与审批硬护栏）、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定正向专长标签，任何自动流程禁止覆盖）、`negTags`（与 `pinnedTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
+- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（不落冗余 `driverKind` 列，由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 派生）、`hostId ('local' | 'remote:<name>' | 'acp:<name>')`、`title`、`cwd`（按 `hostId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`（反映宿主会话真实文件沙箱档位，同步支撑 Phase B 只读不接 `write` 单与审批硬护栏）、`createdBy ('user' | 'ria')`、`tags`、`pinnedTags`（用户锁定正向专长标签，任何自动流程禁止覆盖）、`negTags`（与 `pinnedTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、`roleNote`、`profiledAt`、`lastObservedSeq`、`model`（运行期经 `ExecutorEvent(type='meta_changed')` 实时同步 `title / cwd / sandboxMode / model / archived`，防配置漂移；`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
 
 ### 3.4 `cognitions`（Append-Only Event Log + 同步物化投影，纯自然语言自持记忆）
 
@@ -238,7 +238,7 @@ lib/storage/
 1. **`pending_dispatches`**：`{ ticketId (PK), attemptNo, executorId, dispatchMessageId, trigger, dispatchedAt }`
    - 防「`driver.dispatch` 投递成功但事务提交前进程崩溃」双写窗口的轻量 WAL 意图；双锁内先同步写入，投递成功在提交 `ticket.dispatched` 的**同一次同步事务**内删除（投递失败即删）；`reconcileDriver` 启动或远端重连时优先按 `dispatchMessageId` 对账（驱动 `unreachable` 时原地保留绝不误清重发）。
 2. **`continued_questions`**：`{ callId (PK), ticketId, executorId, requestId, question, optionsJson, createdAt }`
-   - 索引跨重启存活的 DSH `ASK_TIMED_OUT` 后台续答项，供 `ria_chat_respond` 经 `driver.answerContinuedQuestion` 补答，在答复完成或工单 `cancelled / done` 时同事务核销。
+   - 索引跨重启存活的 DSH `askTimed` `ASK_TIMED_OUT` 后台续答项（含前台等待期崩溃被 DSH `TOOL_OUTCOME_UNKNOWN` 自动转入 `continued`、由 `reconcileDriver` 从 DSH `userQuestions` 投影双向对账补齐的条目），供 `ria_chat_respond` 经 `driver.answerContinuedQuestion` 补答及原生 `input_committed(origin='continued_reply', callId)` 确定性衔接原工单；在答复完成或工单 `cancelled / done` 时同事务核销。
 3. **`reflection_runs`**：`{ runId (PK), forDate, ticketId, status ('running' | 'completed' | 'failed'), startedAt, finishedAt, error }`
    - 记录定期反思运行状态与当前活跃 `audit` 工单 `ticketId`（供 `ReflectionResultApplier` 识别 `onTicketSettled`、防止并发双跑、以及设置页展示最近反思状态）。
 
@@ -317,7 +317,7 @@ lib/storage/
    - `done` 为唯一不可变硬终态；
    - `failed / cancelled` 仅在 `!existsTicket(X => X.followAppliedAt !== null && X.follows.includes(T.ticketId))` 成立时允许显式 `reopen → open`（并重置 `autoRetryCount = 0`）。
 7. **状态字段正交不变量（每次写事务落库前校验）**：
-   - `status !== 'running'` ⇒ 必满足 `claimedAt === null`、`claimedSeq === null`（历史领取时间存于 `attempts[]`）、`backgroundJobIds.length === 0`、`pendingMessageIds.length === 0`；
+   - `status !== 'running'` ⇒ 必满足 `claimedAt === null`、`claimedSeq === null`（历史领取时间存于 `attempts[]`）、`backgroundWorkIds.length === 0`、`pendingMessageIds.length === 0`；
    - `status === 'blocked'` ⇒ 必满足 `executorId === null`、`blockerCode != null`；
    - `status ∈ {'done', 'failed', 'cancelled'}` ⇒ 必满足 `executorId === null`、`finishedAt != null`、`blockerCode === null`。
 8. **持久化分层职责严格分离**：

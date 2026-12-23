@@ -27,7 +27,7 @@
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍维持 `mode='observe'`，完整走 Ticket 生命周期） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许（`steer` 模式，尽快送达） | ✅ 允许（`steer` 模式，不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后以 `steer` 模式转发（不触发摸底） |
-| **原生直发建单与动向回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单或续跑老单（走 Ticket 通知）；未建单的用户原生直发（`isHumanDirect=true`，不含 `forward`）即时经 `session_user_message` 通知 Chat；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致** | ❌ 零监听、零建单、零通知 |
+| **原生直发建单与动向回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单或续跑老单（走 Ticket 通知）；未建单的用户原生直发（`input_committed(origin='human')`，不含 `ria_forward`）即时经 `session_user_message` 通知 Chat；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致** | ❌ 零监听、零建单、零通知 |
 | **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批，受单一全局开关 `settings.observeAutoApprove` 控制（默认 `false`，不做单会话独立开关；用户开启后对全部 `observe` 会话统一启用轻量 LLM 低风险代批）+ 多端竞速 | ❌ 无在途工单时 `isBridgeActive(id)` O(1) 返回 `false`，waterfall 首行直接 `return next()`，零干扰（**有在途工单时统一保持桥接直至完结，不按 `origin` 分叉；延长监听期间仅处理归属已有工单的审批/问答，无关回合直接透传 `next()`**） |
 | **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（单个会话也触发所在工作区摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 | **退出 / 取关行为** | 无论 `dispatch` 还是 `observe`，所有取关**一律直接 `unfollow`**（降级 `dispatch→observe` 亦仅停后续自动派活），**所有在途工单统一处理、零例外不分叉**（包括已派 `running / open` 单、已建 `origin='observed'` 旁听单以及正在跑的工作区只读摸底单 `T_onb`，均继续监听直至自然跑完结算交付，无需解绑、不切 `blocked`、不中止、不弹窗逼用户杀单）；`unfollow` 立即置 `isEnrolled(E)=false`（移出 Phase B、中止尚未落单的内存 `observedSlot`、停止新建旁听单与事后归因），若有在途工单则保持 `isBridgeActive(E)=true` 进入延长监听——**延长监听期间，与已有工单无关的消息（`session_user_message`）、无关回复（`session_reply`）及无关回合审批均不再转发**，全部在途工单终结后自动彻底摘除；若此刻无任何在途工单，则立刻将挂起 `LiveDecisionSlot` 静默交还原生 UI（`passthrough_to_native`，绝不误拒）并摘除监听；**会话级与驱动传输级解耦**：用户已有会话（标准 DSH 或 `createdBy='user'` 的 ACP 历史会话）**绝不归档/删除/修改/中止**，`createdBy='ria'` 的 ACP 会话等所有在途工单结完仅关闭该单会话（`session/close`），绝不牵连同 ACP 实例的兄弟会话（仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才可回收空闲子进程）；保留历史工单/Topic/`overview`/记忆；重纳管以最新 `seq` 初始化 `lastObservedSeq` 不回放旧历史 | *(与左列完全一致：直接 `unfollow`，所有在途工单统一监听到结束)* | — |
@@ -45,13 +45,21 @@ export interface WorkspaceLocator {
 }
 
 export interface ExecutorCapabilities {
-  midTurnSteer: boolean          // DSH: true, ACP v1: false（传输差异在 Driver 内部封装）
+  midTurnSteer: boolean          // DSH: true, ACP v1: false（传输差异全在 Driver 内部封装）
   rawForward: boolean            // DSH: true, ACP v1: false
   hostSandboxGrant: boolean      // DSH: true, ACP v1: false
   canArchive: boolean            // DSH: true, ACP: close/dispose
   supportsImages: boolean
-  backgroundJobs: boolean        // DSH: true（ctx.jobs / job/registered / job/settled）, ACP v1: false
+  backgroundWork: boolean        // DSH: true（统一覆盖后台 job 与异步 subagent）, ACP v1: false
+  supportsQuestions?: boolean    // DSH: true（user-questions）, ACP 按 elicitation 能力动态协商
   supportsReadOnlyInspector?: boolean // DSH（本机与远程 Relay）: true；ACP 按 mode='plan' 能力动态协商
+}
+
+export interface BackgroundWorkRef {
+  id: string                     // 后台工作唯一标识（DSH 为 jobId 或 subagentSessionId，屏蔽内部差异）
+  kind: 'job' | 'subagent'
+  label: string
+  startedDuringTurn?: boolean    // 由 Driver 内部结合本尝试边界归属判定，不向外部泄露 toolCall/startedAt 细节
 }
 
 export interface SessionSnapshot {
@@ -68,8 +76,7 @@ export interface SessionSnapshot {
 }
 
 export interface DispatchPayload {
-  ticketId: string               // 仅用于嵌入元数据，供重启无损认领
-  messageId: string              // dispatchMessageId
+  messageId: string              // dispatchMessageId（纯传输关联键，不携带业务 ticketId）
   text: string                   // 由 Supervisor brief-builder 渲染好的纯文本（含 TaskBrief 或极简续跑句）
   // 语义契约：attachments[].path 始终为 Master 侧本机可读路径；远程驱动（如 RemoteDshDriver）在传输层透明中转上传
   attachments?: Array<{ path: string; mime: string; name?: string }>
@@ -79,9 +86,18 @@ export type NativeInteractionOutcome =
   | { status: 'allowed_once' }
   | { status: 'rejected' }
   | { status: 'answered'; answers: unknown }
-  | { status: 'continued'; callId: string }
+  | { status: 'continued'; callId: string } // 驱动层已统一捕获 DSH askTimed 双路超时（req.signal 与前端 attachWait reject）
+  | { status: 'timed_out' }      // 阻塞提问 / 提权审批超时失效（Fail-closed，不转 continued）
   | { status: 'unavailable' }    // 无活跃前端浏览器（如纯手机在线），Supervisor Slot 忽略并保活等待
   | { status: 'cancelled' }
+
+// 统一交互超时契约：屏蔽 DSH attachWait / watchTimeout / req.wait.timed 与 ACP $/cancel_request 底层差异
+export interface InteractionTimeout {
+  mode: 'continue_in_background' | 'fail_closed' // continue_in_background = DSH askTimed；fail_closed = 阻塞超时提问/提权审批
+  remainingMs?: number           // 驱动层首帧读取并透传，供 Chat / 微信 / 看板展示
+  callId?: string                // mode='continue_in_background' 时的迟到续答标识
+  hold?: () => boolean | Promise<boolean> // mode='fail_closed' 且宿主支持时由看板点击进入卡片调用（DSH holdTimeout）
+}
 
 export interface ExecutorInteractionRequest {
   requestId: string
@@ -92,10 +108,8 @@ export interface ExecutorInteractionRequest {
   detail?: unknown
   question?: string
   options?: Array<{ id: string; kind?: string; label: string }>
-  timed?: boolean                // DSH ask_user_question wait.timed=true
-  callId?: string                // continued 迟到续答标识
-  timeout?: { id: string; hold?: () => boolean | Promise<boolean> } // DSH 阻塞提问可选 deadline 句柄（兼容远程异步或仅本机有效）
-  signal: AbortSignal            // 宿主原生超时 / Turn 中止信号
+  timeout?: InteractionTimeout
+  signal: AbortSignal            // 宿主原生超时（ASK_TIMED_OUT / TOOL_TIMEOUT）/ Turn 中止 / ACP $/cancel_request 统一信号
   fallbackToNativeUi?: (opts: { signal: AbortSignal }) => Promise<NativeInteractionOutcome>
 }
 
@@ -103,23 +117,37 @@ export type InteractionDecision =
   | { kind: 'allow_once' }
   | { kind: 'reject'; note?: string }
   | { kind: 'answer'; answers: unknown }
-  | { kind: 'continued'; callId: string } // wait.timed=true 且 ASK_TIMED_OUT 前台转后台续答
+  | { kind: 'continued'; callId: string } // 驱动层自动按 DSH 协议原样透抛 ASK_TIMED_OUT 映射 pending
+  | { kind: 'timed_out' }        // 阻塞提问 / 提权审批超时（Fail-closed，撤回多端卡片并通知 Chat）
   | { kind: 'passthrough_to_native' } // unfollow 时静默脱钩交还原生 UI
   | { kind: 'cancelled' }
 
+export type InputOrigin =
+  | 'ria_dispatch'               // Ria 派单输入（匹配 dispatchMessageId）
+  | 'ria_steer'                  // Ria 执行中追加 steer
+  | 'ria_forward'                // Ria 原文直转（不回推 session_user_message，但可进 observedSlot）
+  | 'human'                      // 真实人类原生直发 / 中途 steer（仅在模型步骤领取落盘 user/message 时触发，零撤回噪音）
+  | 'continued_reply'            // 原生 UI 对 continued 提问的迟到补答（DSH source.kind='user-question-reply'，携带 callId）
+  | 'internal'                   // 宿主内部唤醒（tool-jobs / subagent-settled / schedule 等，不触发 observedSlot）
+
+export type TurnStopReason =
+  | 'completed'
+  | 'aborted'
+  | 'error'
+  | 'limit'                      // DSH max-tokens 或 ACP max_turn_requests
+  | 'blocked'                    // DSH turn/end(blocked)（如被 pre-step 拦截）
+  | 'interrupted'                // DSH 重启断尾补记 turn/end(interrupted)（直入 environment_lost，不误判正常完成）
+  | 'refusal'
+
+// 收敛为 8 个正交语义事件（覆盖 DSH + ACP 全场景，绝不向外部泄露底层驱动机制）
 export type ExecutorEvent =
-  | { seq: number; type: 'message_claimed'; executorId: string; messageId: string; at: number }
-  | { seq: number; type: 'user_message'; executorId: string; messageId?: string; text: string; isHumanDirect: boolean; isRiaDispatch: boolean; isRiaForward: boolean; sourceKind?: string; at: number }
-  | { seq: number; type: 'job_registered'; executorId: string; jobId: string; kind: string; label: string; startedAt: number; toolCall?: { callId?: string; rootCallId?: string }; at: number }
-  | { seq: number; type: 'job_settled'; executorId: string; jobId: string; status: 'completed' | 'killed' | 'failed'; cause: string; detail?: string; startedAt: number; toolCall?: { callId?: string; rootCallId?: string }; at: number }
-  | { seq: number; type: 'inbox_discarded'; executorId: string; messageId: string; reason?: string; at: number }
-  | { seq: number; type: 'turn_start'; executorId: string; at: number }
-  | { seq: number; type: 'assistant_delta'; executorId: string; text: string; at: number }
-  | { seq: number; type: 'tool_activity'; executorId: string; callId: string; name: string; status: string; diff?: { path: string; oldText?: string; newText: string }; at: number }
-  | { seq: number; type: 'approval_settled'; executorId: string; requestId: string; outcome: 'allowed' | 'rejected' | 'cancelled'; at: number }
-  | { seq: number; type: 'user_question_settled'; executorId: string; requestId: string; outcome: 'answered' | 'continued' | 'cancelled'; callId?: string; at: number }
-  | { seq: number; type: 'turn_end'; executorId: string; stopReason: 'completed' | 'aborted' | 'error' | 'max_tokens' | 'refusal'; finalText: string; error?: string; at: number }
-  | { seq: number; type: 'status_anomaly'; executorId: string; reportedStatus: 'idle' | 'error' | 'archived' | 'unreachable'; at: number }
+  | { seq: number; type: 'input_committed'; executorId: string; origin: InputOrigin; messageId?: string; text: string; callId?: string; at: number }
+  | { seq: number; type: 'input_discarded'; executorId: string; messageId: string; reason?: string; at: number }
+  | { seq: number; type: 'turn_end'; executorId: string; stopReason: TurnStopReason; finalText: string; deliverables?: string[]; error?: string; activeBackground: BackgroundWorkRef[]; at: number }
+  | { seq: number; type: 'background_settled'; executorId: string; settledIds: string[]; summary: string; wokeNextTurn: boolean; at: number }
+  | { seq: number; type: 'meta_changed'; executorId: string; patch: { title?: string; cwd?: string; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; model?: { provider?: string; model?: string; reasoningEffort?: string }; archived?: boolean }; at: number }
+  | { seq: number; type: 'live_activity'; executorId: string; activity: { kind: 'text_delta'; text: string } | { kind: 'tool'; callId: string; name: string; status: string; diff?: { path: string; oldText?: string; newText: string } }; at: number }
+  | { seq: number; type: 'anomaly'; executorId: string; kind: 'idle_without_turn_end' | 'error' | 'unreachable'; at: number }
   | { seq: number; type: 'closed'; executorId: string; reason: string; at: number }
 
 export interface ExecutorDriver {
@@ -129,7 +157,13 @@ export interface ExecutorDriver {
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
-  probe(executorId: string): Promise<{ status: 'idle' | 'busy' | 'unreachable' | 'archived'; wakePending?: boolean; lastSeq?: number; queuedMessageIds?: string[]; activeJobs?: Array<{ jobId: string; kind: string; label: string; startedAt: number; toolCall?: { callId?: string; rootCallId?: string }; status: 'running' | 'stopping' }> }>
+  probe(executorId: string): Promise<{
+    status: 'idle' | 'busy' | 'unreachable' | 'archived'
+    lastSeq?: number
+    pendingInputIds?: string[]
+    activeBackground?: BackgroundWorkRef[]
+    continuedQuestions?: Array<{ callId: string; questions: unknown }>
+  }>
 
   create(spec: {
     cwd: string
@@ -137,18 +171,17 @@ export interface ExecutorDriver {
     preset?: string
     inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: { provider?: string; model?: string; reasoningEffort?: string }
-    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 可选初始文件沙箱档位（因 DSH 默认 permissionPresets 仅含 workspace-write/danger-full-access、不含 read-only，DshSessionDriver.create 按 sessionController.create → resolveAgent → rename → selectModel → session.append('sandbox/mode', { mode }) 分步初始化并保持默认 approval='ask'；不支持强只读模式的 ACP 驱动须 Fail-closed 拒绝）
+    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 可选初始文件沙箱档位（DSH 内部分步初始化；不支持强只读模式的 ACP 驱动须 Fail-closed 拒绝）
   }): Promise<SessionSnapshot>
 
   dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }>
-  // mode 由 Supervisor 按 claimedAt === null ? 'queue' : 'steer' 传入，保持 DshSessionDriver 无业务状态
-  steer(executorId: string, message: string, meta: { ticketId: string; messageId: string; mode: 'queue' | 'steer' }): Promise<{ delivered: boolean }>
+  // 驱动层内部封装队列/插队差异：DshSessionDriver 查本地 inbox.nextTurn 决定 queue/steer（afterMessageId 仍在队尾待领则 queue，否则 steer）；AcpDriver 内部追跑 pendingSteers[]
+  steer(executorId: string, message: string, meta: { messageId: string; afterMessageId?: string }): Promise<{ delivered: boolean }>
   // DSH 侧一律以 mode: 'steer' 投递以尽快送达（空闲立即开回合，在跑于最近 step 边界插入）；attachments[].path 为 Master 侧可读路径，远程驱动透明中转
   forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
 
-  // 严格非阻塞：立即发射中止信号 + 同步摘除收件箱残留 + 非阻塞终止指定后台任务即返回，绝不 await 不可中断工具结束
-  // abortTurn 默认 true；为 false 时仅按 removeMessageIds 摘除收件箱待领消息而不中止正在运行的回合
-  cancel(executorId: string, opts?: { removeMessageIds?: string[]; killJobIds?: string[]; abortTurn?: boolean }): Promise<{ signalSent: boolean; removedMessageIds: string[]; killedJobIds?: string[]; softGuardActive?: boolean }>
+  // 严格非阻塞：发射中止信号 + 摘除收件箱残留 + 非阻塞终止指定后台工作（job/subagent）即返回，绝不阻塞调用方；底层不可中断工具软护栏封装在驱动内部
+  cancel(executorId: string, opts?: { removeMessageIds?: string[]; stopBackgroundIds?: string[]; abortTurn?: boolean }): Promise<{ signalSent: boolean; removedMessageIds: string[] }>
   // permanent=true 仅用于一次性 inspector 临时会话：ACP 侧追加 session/delete 清理历史列表，DSH 忽略
   archive(executorId: string, opts?: { permanent?: boolean }): Promise<void>
 
@@ -162,14 +195,10 @@ export interface ExecutorDriver {
   }): () => void
 
   // —— 为远程 DSH Relay / 异构主机运维预留的极薄可选契约（零业务状态，上层禁止绕过驱动直连本机 ctx）——
-  // 将 Supervisor 当前 isBridgeActive 集合镜像同步给远端驱动本地缓存（供远端本地同步判断 isManaged，断网时 Fail-open 透传 next() 给远端原生 UI）
   syncManagedExecutors?(executorIds: readonly string[]): Promise<void>
-  // 按 driverId 查询目标主机已授权模型目录（支撑 ria_host_query(models) 与跨机模型路由）
   listModels?(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>>
-  // 支撑 ria_chat_debug 跨主机改标题 / 换模型 / 调权限，以及复用目标宿主原生 /compact 路径触发压缩
   updateSession?(executorId: string, patch: { title?: string; model?: { provider?: string; model?: string; reasoningEffort?: string }; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void>
   compact?(executorId: string): Promise<void>
-  // 可选：查询目标主机指定 cwd 的 Git HEAD（供远程工作区摸底新鲜度判断；未实现时优雅回退时间窗）
   probeWorkspaceHead?(cwd: string): Promise<string | null>
 }
 ```
@@ -182,25 +211,32 @@ export interface ExecutorDriver {
 
 1. **单向双锁护航 + `pending_dispatches` 控制表防崩溃双写**：
    - 在 `withTicketLock(T) → withExecutorLock(E)`（0 LLM 毫秒级快锁）内，先用极快同步事务向 `pending_dispatches` 控制表写入轻量防崩溃意图（`Ticket` 仍保持 `open`、`followAppliedAt = null`，零污染 `ticket_events` 与上游），再调 `driver.dispatch(E, payload)`，投递成功后于同一同步 `RiaStorage.transaction()` 内删 `pending_dispatches` 并提交 `running(claimedAt=null, claimedSeq=null)` + `pendingMessageIds = [M_d]` + 执行期原子 Follow（`followAppliedAt = now`）；若最后提交事务意外抛错，立刻尽力调用 `driver.cancel(E, { removeMessageIds: [M_d], abortTurn: false })` 补偿；
-   - 持有 `executorLock(E)` 保证 `onExecutorEvent` 在事务提交并释放锁后才能消费紧随其后的 `claimed(M_d)`；投递抛错删 `pending_dispatches` 直接 `open → failed`（或瞬态重试 ≤1 次），对上游零污染。
-2. **每执行体单调 `seq` + 驱动层封装传输差异（不依赖 `turn` 编号）**：
+   - 持有 `executorLock(E)` 保证 `onExecutorEvent` 在事务提交并释放锁后才能消费紧随其后的 `input_committed(M_d)`；投递抛错删 `pending_dispatches` 直接 `open → failed`（或瞬态重试 ≤1 次），对上游零污染。
+2. **每执行体单调 `seq` + 驱动层彻底封装底层传输与宿主差异（不依赖 `turn` 编号）**：
    - DSH 事件复用持久化日志单调递增 `seq`，ACP 使用会话内单调计数；Supervisor 按 `executorId` 串行消费并持久化推进 `lastObservedSeq`；
-   - `steer` 显式传入纯传输 `mode: 'queue' | 'steer'`（由 Supervisor 按 `claimedAt === null` 判定），`DshSessionDriver` 零内部状态统一直译为 `sessionController.prompt({ requestId: messageId, mode })`（`queue` 不打断人类前置回合，`steer` 在执行中即时插入且在 `backgroundJobIds` 空闲间隙亦能拉起回合，自带 `requestId` 幂等去重与冷会话恢复）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`。
-3. **全信道订阅 + 非阻塞 `cancel` 同步清理收件箱 + 底层审批句柄透明上抛**：
-   - **`DshSessionDriver` 订阅 4 路信号**：`session/event`（含持久化事件 `job/registered`、`job/settled`，透传 `startedAt` 与 `toolCall: { callId, rootCallId }`；因 DSH `dsh-jobs-local.settle()` 会先同步 `session.append("job/settled")` 再执行 `this.emit("settled")` 触发 `dsh-tool-jobs` 的 `deliverSettlement()`，驱动层/Supervisor 必须经纯微任务 `queueMicrotask` 等同步 `settle()` 调用栈走完后再通过 `probe()` 检查 `status === 'idle' && !wakePending` 判定是否无唤醒，绝不以“收件箱为空”判 `quiet`；因 DSH `sessionController.prompt` 统一写入 `source = { kind: 'user', rpcId: requestId }` 且 `message.id` 为 DSH 内部新生成，驱动层对 Ria 投递的消息统一以 **`source.rpcId`** 对齐 `ExecutorEvent.messageId`、`probe().queuedMessageIds` 与 `cancel({ removeMessageIds })`（非 Ria 消息回退 `message.id`），并严格按 **`isHumanDirect = (source.kind === 'user' && !isRiaDispatch && !isRiaForward)`** 区分真实人类直发与 Ria 派单/转发及 `tool-jobs / subagent-settled / schedule` 等 DSH 内部唤醒消息；**对用户在原生会话发送的中途 `steer` 统一仅在模型步骤领取并提交持久 `user/message` 时产生 `ExecutorEvent(type='user_message')`，不监听 `agent/inbox/spliced` 入队瞬间，避免 QueueDock 未生效草稿/撤回噪音并保证与模型实际输入 100% 一致**）、`approval/request` waterfall（`prepend: true`）、`user-questions/request` waterfall（`prepend: true`，识别 `req.timed === true && req.signal.reason?.code === 'ASK_TIMED_OUT'` 转 `continued` 并**必须原样透抛 `req.signal.reason`** 使 `askTimed` 映射返回 `{ pending: true, callId }`；Turn 中止 `ASK_ABORTED` 或阻塞提问超时 `timed !== true` 均收口 `'cancelled'` 并透抛）、以及 `workspace/session-archived` + `agent/status` 异常回落（触发事件驱动 `replaySince(lastObservedSeq)` 回补；实时收到 `archived` 时通知 Supervisor 自动将该会话置 `mode='unfollowed'`，仅保留元数据，绝不对瞬态 `unreachable` 误退管）；
-   - **waterfall 极薄桥接**：首行调 `bridge.isManaged(sessionId)`（即 Supervisor 的 **`isBridgeActive(sessionId)`**：`mode !== 'unfollowed' || hasActiveTickets(sessionId)`，所有在途工单统一处理不分叉）O(1) 判断，非纳管且无在途工单立即 `return next()` 零干扰；否则构造 `ExecutorInteractionRequest`（包装 `fallbackToNativeUi`）上抛给 Supervisor 的 `LiveDecisionSlot`（处于延长监听期 `!isEnrolled && hasActiveTickets` 且当前交互不归属任何已领取活跃工单时，Supervisor 直接 `passthrough_to_native` 透传给原生 UI，绝不向 Chat 转发无关消息）；
-     - **`fallbackToNativeUi({ signal: downstreamSignal })` 私有信号隔离（同时覆盖 `approval/request` 与 `user-questions/request`）**：因 DSH 的 `next()` 不接收参数，下游 `dsh-api-remotes / dsh-api-gateway` 直接观察同一请求对象的 `req.signal` 来向浏览器发送撤卡 `cancel` 帧；`DshSessionDriver` 必须在调 `next()` 前创建私有 `bridge = new AbortController()`（联动上游 `upstreamSignal` 与 `downstreamSignal`），**将 `req.signal` 替换为 `bridge.signal` 再调 `next()`**（于 `await next()` 的 `finally` 释放监听，**严禁直接 abort 原始 `exec.signal`**）。如此 Chat / 看板胜出或 `pause / cancel` 触发 `downstreamAbort.abort()` 时，浏览器端 `PendingApproval` 与 `PendingQuestion` 卡片瞬间自动撤销且绝不取消已放行的工具；而 `unfollow`（`passthrough_to_native`）保持 `downstreamAbort` 不中止，卡片安全留给原生 UI。
-   - **`DshSessionDriver.probe(executorId)`**：同步汇总 `status / wakePending / lastSeq / queuedMessageIds` 与 `ctx.jobs.list(executorId)` 中 `running | stopping` 的 `activeJobs`（含 `startedAt` 与 `toolCall`）；
-   - **`DshSessionDriver.cancel({ removeMessageIds, killJobIds, abortTurn })`**：`abortTurn !== false` 时非阻塞发射中止信号，同时按 `messageId`（对齐 `source.rpcId`）经 `sessionController.updateQueue({ action: { kind: 'remove' } })` 同步摘除本单残留收件箱消息（`abortTurn === false` 时仅摘除消息不中止在跑回合），并对 `killJobIds` 逐一非阻塞调用 `ctx.jobs.kill()` 后**立即返回**；若底层工具暂不可中断，记录一次性 `softGuardActive` 软停止护栏确保下一步前终止，**绝不阻塞 `executorLock(E)`**；
-    - **传输离线（`status_anomaly('unreachable')`）与会话销毁（`closed`）严格解耦**：
-      - 本机 stdio ACP 子进程 `exit / error / stdout close` 表明会话进程确已销毁，向该 `driverId` 下全部活跃 `executorId` 扇出 `closed` 各自独立结算；
-      - 远程持久化驱动（未来远程 DSH Relay 或远程持久化 ACP 服务端）发生网络隧道断开时，远端会话仍在独立运行并落盘日志，**严禁扇出 `closed`**，仅发 `status_anomaly('unreachable')`（保留在跑 `running` 单与 `pending_dispatches` 现场、绝不自动 `unfollow`、绝不误判为未送达而双发），待重连触发 `onDriverReady(driverId)` 经 `reconcileDriver(driverId)` 无损追平；
-    - **`AcpDriver`**：单驱动实例按 `sessionId` 多路复用管理 1..N 个会话，硬绑定 `session/update`、`session/request_permission`、`session/prompt` Promise 与生命周期事件。
+   - **`steer` 传输差异全下沉**：`DshSessionDriver` 根据本地 `agent.inbox.nextTurn` 同步投影自动决定投递 `queue`（`afterMessageId` 仍在队尾待领时，不打断前序人类回合）还是 `steer`（执行中或后台等待间隙即时插入，自带 `requestId` 幂等去重与冷会话恢复）；`AcpDriver` 内部封装 `pendingSteers[]` 回合后追跑；Ticket 核心只看极简 `pendingMessageIds`，无需感知 `mode`。
+3. **全信道封装（内部消化 DSH / ACP 复杂性，对外只吐 8 个正交事件）**：
+   - **`DshSessionDriver` 内部订阅并归一全部宿主信号**：
+     - **`session/event` → `input_committed / input_discarded / turn_end / meta_changed / live_activity`**：
+       - 对 Ria 投递的消息统一以 **`source.rpcId`** 对齐 `messageId`、`probe().pendingInputIds` 与 `cancel({ removeMessageIds })`（非 Ria 消息回退 `message.id`），并确定性归一化为 `input_committed.origin`（`'ria_dispatch' | 'ria_steer' | 'ria_forward' | 'human' | 'continued_reply' | 'internal'`）；用户原生直发与中途 `steer` 统一仅在模型步骤领取落盘 `user/message` 时触发 `origin='human'`（不监听 `agent/inbox/spliced` 入队瞬间，避免 QueueDock 撤回/改稿噪音）；`source.kind === 'user-question-reply'` 映射为 `origin='continued_reply'`（携带 `callId`）；
+       - 运行期捕获 `sandbox/mode`、`permission/preset`、`session/title`、`model/selection`、`working-directory/change`、`workspace-root/change` 与 `workspace/session-archived`，统一映射为 **`meta_changed`**（防止 `executors` 的 `sandboxMode / cwd / title / model / archived` 在运行期漂移）；
+       - `turn/end` 完整覆盖 DSH `TurnEndReasonMap`（`completed / aborted / error / max-tokens→limit / blocked / interrupted`），顺带汇总本轮 `deliverables/presented` 交付文件清单与当前仍活跃的后台 `job` / 异步 `subagent`（`activeBackground[]`）；
+     - **后台工作统一聚合（`job` + 异步 `subagent` → `background_settled`）**：DSH `dsh-jobs-local.settle()` 的微任务顺序（先 `append("job/settled")` 后 `deliverSettlement()`）、`probe().wakePending` 判定、`toolCall` 归属过滤以及异步 `subagent` 完结唤醒全部封装在 `DshSessionDriver` 内部；驱动层等同步栈退出后直接向 Supervisor 发出一条干净的 **`background_settled({ settledIds, summary, wokeNextTurn })`**，不向状态机暴露 `queueMicrotask`、`wakePending` 或 `job / subagent` 差异；
+     - **交互与超时统一封装（`approval/request` + `user-questions/request`）**：
+       - 入口 O(1) 检查 `bridge.isManaged(sessionId)`（绑定 Supervisor `isBridgeActive(E)`），非纳管且无在途单直接 `return next()` 零干扰；
+       - 内部封装 **`fallbackToNativeUi` 的私有 `bridge.signal` 隔离**（绝不 abort 原始 `exec.signal`）、`askTimed` 的**双路 `ASK_TIMED_OUT` 捕获**（无浏览器 `req.signal` 与有浏览器 `attachWait` 倒计时 reject `next()`，均原样透抛使 `askTimed` 映射 `{ pending: true, callId }`，严禁 Ria 空占 `attachWait`）、以及阻塞超时请求（含 CUA 提权 `intent.kind='approval'` + `timeoutMs`）的首帧 `watchTimeout` 与 `holdTimeout` 包装；对外只暴露统一的 `ExecutorInteractionRequest.timeout` 与单一路 `signal`；
+     - `agent/status` 异常回落（触发 `anomaly('idle_without_turn_end' | 'error')` 并经事件驱动 `replaySince` 回补）。
+   - **`DshSessionDriver.probe(executorId)`**：同步汇总 `{ status, lastSeq, pendingInputIds, activeBackground（聚合 job + subagent）, continuedQuestions（读自 DSH userQuestions 投影，供启动/重连双向对账） }`；
+   - **`DshSessionDriver.cancel({ removeMessageIds, stopBackgroundIds, abortTurn })`**：`abortTurn !== false` 时非阻塞发射中止信号，同步摘除 `removeMessageIds` 收件箱残留，并对 `stopBackgroundIds` 统一非阻塞终止对应后台 `job`（`ctx.jobs.kill`）或异步 `subagent`（`child.cancel`）后**立即返回**；不可中断工具的软停止护栏完全封装在驱动内部，不对外暴露，**绝不阻塞 `executorLock(E)`**；
+   - **传输离线（`anomaly('unreachable')`）与会话销毁（`closed`）严格解耦**：
+     - 本机 stdio ACP 子进程 `exit / error / stdout close` 表明会话进程确已销毁，向该 `driverId` 下全部活跃 `executorId` 扇出 `closed` 各自独立结算；
+     - 远程持久化驱动（未来远程 DSH Relay 或远程持久化 ACP 服务端）发生网络隧道断开时，远端会话仍在独立运行并落盘日志，**严禁扇出 `closed`**，仅发 `anomaly('unreachable')`（保留在跑 `running` 单与 `pending_dispatches` 现场、绝不自动 `unfollow`、绝不误判为未送达而双发），待重连触发 `onDriverReady(driverId)` 经 `reconcileDriver(driverId)` 无损追平；
+   - **`AcpDriver` 完整协议映射**：单驱动实例按 `sessionId` 多路复用管理 1..N 个会话，硬绑定 `session/update`（`agent_message_chunk / tool_call* → live_activity`、`current_mode_update / config_option_update → meta_changed`）、`session/prompt`（含 `stopReason: 'max_turn_requests' → 'limit'`）、`session/request_permission`（`kind: 'approval'`）、可选 `elicitation/create`（`kind: 'question'`，按能力协商）与 **`$/cancel_request`**（立即 abort 对应交互的 `req.signal` 触发 `LiveDecisionSlot` 撤卡收口）。
 4. **模块化对账：`reconcileDriver(driverId)` 与启动期一次性全量对账（`reconcileOnBoot`，非定时轮询）**：
    - **单驱动可复用原语 `reconcileDriver(driverId)`**：同时服务于启动期对账（逐个已注册驱动执行）与远程驱动晚到/重连事件（`onDriverReady(driverId)` 立即触发），确保零定时器追平断网期间的全部日志事件：
      - 若驱动当前在线，先同步下发 `syncManagedExecutors`（如实现），再扫描该驱动下全部已纳管会话：凡 `probe(E).status === 'archived'` 自动置 `mode='unfollowed'`（`unreachable` 保持不变防误判）；
-     - **先于 `open` 唤醒**：扫描 `pending_dispatches` 控制表中归属该驱动的全部待对账工单——若 `probe(E).status === 'unreachable'` 则**原地保留 `pending_dispatches` 等待重连对账（绝不误清重派双写）**；在线时 DSH 侧查会话日志与 `probe().queuedMessageIds` 是否存在 `dispatchMessageId`（存在则幂等补完 `running` + 执行期 Follow 并删意图后进入下步 `running` 对账，不存在则删意图恢复调度）；ACP 侧若无法经回放确认已收单，一律 Fail-closed 删意图并转 `blocked(blockerCode='environment_lost')`（绝不对 `write` 单盲目双发）；
-     - 扫描该驱动下全部 `running` 工单：若 `probe(E).status === 'unreachable'`（如远程驱动启动尚未重连），保持 `running` 静待 `onDriverReady` 追平（用户仍可随时人工 `cancel`）；在线时调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单、对照 `probe().queuedMessageIds` 确定性核对 `claimedAt === null` 仍在队的单、核对 `backgroundJobIds` 对应进程内后台任务是否因重启终止，真中断则明确标 `blocked(blockerCode='environment_lost')` 暴露）；另按 `auto_archive != 'none' AND auto_archived_at IS NULL AND status IN ('done','failed','cancelled')`（仅限 `createdBy === 'ria'` 会话）精准补齐重启/断网漏跑的 `autoArchive`；
+     - **先于 `open` 唤醒**：扫描 `pending_dispatches` 控制表中归属该驱动的全部待对账工单——若 `probe(E).status === 'unreachable'` 则**原地保留 `pending_dispatches` 等待重连对账（绝不误清重派双写）**；在线时 DSH 侧查会话日志与 `probe().pendingInputIds` 是否存在 `dispatchMessageId`（存在则幂等补完 `running` + 执行期 Follow 并删意图后进入下步 `running` 对账，不存在则删意图恢复调度）；ACP 侧若无法经回放确认已收单，一律 Fail-closed 删意图并转 `blocked(blockerCode='environment_lost')`（绝不对 `write` 单盲目双发）；
+     - 扫描该驱动下全部 `running` 工单：若 `probe(E).status === 'unreachable'`（如远程驱动启动尚未重连），保持 `running` 静待 `onDriverReady` 追平（用户仍可随时人工 `cancel`）；在线时调用 `driver.probe + replaySince(lastObservedSeq)` 喂给同一单调匹配器（补结已 `turn_end` 的单，其中 `stopReason === 'interrupted'` 直落 `blocked(environment_lost)`、对照 `probe().pendingInputIds` 确定性核对 `claimedAt === null` 仍在队的单、对照 `probe().activeBackground` 核对 `backgroundWorkIds` 是否因重启终止，真中断则明确标 `blocked(blockerCode='environment_lost')` 暴露）；同时将在线会话的 `probe().continuedQuestions`（含前台等待期崩溃被 DSH `TOOL_OUTCOME_UNKNOWN` 自动转入 `continued` 的提问）与本地 `continued_questions` 控制表双向对账补齐缺失项并清理已核销残留；另按 `auto_archive != 'none' AND auto_archived_at IS NULL AND status IN ('done','failed','cancelled')`（仅限 `createdBy === 'ria'` 会话）精准补齐重启/断网漏跑的 `autoArchive`；
    - **`reconcileOnBoot` 全局收口**：对全部已注册驱动执行 `reconcileDriver(driverId)`（离线未注册的远程驱动 `probe` 返回 `unreachable`，保留其 `pending_dispatches` 与 `running` 现场等待重连），随后同步扫描全部 `open` 工单按在线驱动与空闲槽位补调 `wakeExecutorQueue(E)` 唤醒就绪队头，并执行 `PlanTriggerEngine` 触发器对账与可执行计划续推（含 `ctx.schedule` 对账、`on_boot / on_tickets / on_driver_ready` 补点火与 `fired` 续推，详见 [Ticket × Executor 状态机](ticket-executor-sm.md)）；
    - 由 `WorkspaceProfileSyncer` 调 `syncWorkspaceProfile` 补写已 `done` 但未落盘的工作区摸底结论；跨重启存活的 `continued_questions` 问答仍经 `driver.answerContinuedQuestion`（底层 `ctx.userQuestions.answer`）承接。
 5. **结算层 Fail-closed**：

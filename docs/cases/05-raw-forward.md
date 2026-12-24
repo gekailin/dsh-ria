@@ -18,13 +18,13 @@
 
 承接案例 01–04 的现场状态：
 
-| 会话 ID | 标题 | `driver` | `mode` | 工作区 | 当前状态 |
+| 会话 ID（`executorId`） | 标题 | `driverId` | `mode` | 工作区 `cwd` | 当前状态 |
 |---|---|---|---|---|---|
-| `sess_cheng` | 阿程 | `dsh` | `dispatch` | `ticket-system` | 场景 A：空闲；场景 B：正运行工单 `T-204(running, claimedAt!=null)` |
-| `sess_tmp` | 临时压测 | `dsh` | `observe` | `sandbox-test` | 空闲（不参与自动派活，允许用户显式直转） |
-| `sess_unmanaged` | 前端样式排查 | `dsh` | *(未纳管)* | `/home/dev/proj/web-ui` | 宿主已存在且未归档的标准 DSH 会话 |
-| `acp_opencode_1` | OpenCode-重构 | `acp` | `dispatch` | `ticket-system` | ACP 外部 Agent（`capabilities.rawForward = false`） |
-| `sess_ria_chat` / `sess_inspector` | 阿汐 Chat / Inspector | `dsh` | *(内部角色会话)* | `<riaRoot>` | Ria 自身内部专用会话，严禁作为转发目标 |
+| `sess_cheng` | 阿程 | `'dsh'` | `'dispatch'` | `/home/dev/proj/ticket-system` | 场景 A：空闲；场景 B：正运行工单 `T-204(running, isClaimed=true)` |
+| `sess_tmp` | 临时压测 | `'dsh'` | `'observe'` | `/home/dev/proj/sandbox-test` | 空闲（不参与自动派活，允许用户显式直转） |
+| `sess_unmanaged` | 前端样式排查 | `'dsh'` | *(未纳管)* | `/home/dev/proj/web-ui` | 宿主已存在且未归档的标准 DSH 会话 |
+| `acp:opencode:ses_1` | OpenCode-重构 | `'acp:opencode'` | `'dispatch'` | `/home/dev/proj/ticket-system` | ACP 外部 Agent（`capabilities.rawForward = false`） |
+| `sess_ria_chat` / `sess_inspector` | 阿汐 Chat / Inspector | `'dsh'` | *(内部角色会话)* | `<riaRoot>` | Ria 自身内部专用会话，严禁作为转发目标 |
 
 运行时配置假设：`settings.contextAssist = false`（默认关闭，用于验证防绕过红线）。
 
@@ -71,7 +71,7 @@ ria_chat_forward({
   │    · 硬规则层（0 LLM，瞬间短路）：
   │        1. 校验 content 非空；
   │        2. 解析 target='阿程' → 唯一命中 sess_cheng（非内部 Chat/Inspector 角色会话、未归档、
-  │           driver='dsh' 且 capabilities.rawForward=true）；
+  │           driverId='dsh' 且 capabilities.rawForward=true，带图片附件时需 capabilities.supportsImages=true）；
   │           （找不到/重名/未纳管/已归档/ACP 不支持 → 见 §4 与 §5 确定性处理）
   │        3. 校验目标会话当前状态（若 sess_cheng 正运行 Ria 活跃工单 T-204 → 见 §4.3 处理规则）；
   │    · Gate LLM 独立取证核验（对照 RecentUserBuffer.snapshot()，不轻信 Chat 复述）：
@@ -91,15 +91,10 @@ ria_chat_forward({
   │    · Chat 秒级回复用户：「已将你的原话直接转给阿程（ticket-system），收到回复后会第一时间转达给你。」
   │
   └─ [Step 4] 后续观察、自动建单协同与回复回传（零特判，复用统一事件流）
-       · 目标会话消费该条 user_message(rpcId='ria_fwd_<uuid>')：
-           - 因 ria_fwd_ 视为「用户本人发出」的消息（与用户在原生会话直发完全等价，forward 层零额外状态）：
-             · 若该会话无活跃 Ria 工单 → 自动走统一的 §5 用户直发路径（observedSlot）：
-                 - 属于实质可交付任务或命中已有 blocked(waitingOn='user') 老单 → 建 origin='observed' 新单或原地恢复老单进入
-                   running(claimedAt=now)，回合结算把执行者完整回复原文记入 Ticket.latestReply + resolution，
-                   走完全统一的标准工单通知，由 Chat 如实转告用户（与普通派单零区别）；
-                 - 未被任何工单收录（observedSlot 判 ignore 且事后归因 unrelated）→ 因本条消息由 Chat 自己转发
-                   （isRiaForward=true, isHumanDirect=false），Chat 已天然知情，**不回推 `session_user_message` 回声**；
-                   执行者 turn_end 回复仍按已纳管执行者统一规则，直接经 `session_reply` 交给 Chat 如实转告用户！
+       · 目标会话模型步骤领取落盘该条输入，驱动发出 input_committed(origin='ria_forward', messageId='ria_fwd_<uuid>')：
+           - 因 forward 本身零额外状态，若该会话此刻无活跃 Ria 工单 → 自动走统一的 §5 observedSlot 实时分类路径（分类期间不推进持久化 lastObservedSeq）：
+               · 属于实质可交付任务或命中已有 blocked(blockerOwner='user') 老单 → 建 origin='observed' 新单（new_task）或原地恢复老单（resume_existing，置 trigger='human_direct', claimedAt=now, claimedSeq=event.seq）进入 running；回合结算将执行者回复原文记入 Ticket.latestReply（≤64 KiB 上限）+ resolution，走完全统一的标准工单通知，由 Chat 如实转告用户（与普通派单零区别）；
+               · 未被任何工单收录（observedSlot 判 ignore 且事后归因 unrelated）→ 因本条消息由 Chat 自己转发（origin='ria_forward'，而非 origin='human'），Chat 已天然知情，**不回推 `session_user_message` 回声**；执行者 turn_end 回复仍按已纳管执行者统一规则，直接经 `session_reply` 交给 Chat 如实转告用户！
 ```
 
 ---
@@ -117,7 +112,7 @@ ria_chat_forward({
 - **Level 1 · 硬规则层（零 LLM）**：
   - 拒绝内部角色会话（Chat 自身、任何 Inspector 只读会话）；
   - 拒绝已归档会话与不支持 `rawForward` 的驱动（如当前 ACP v1）；
-  - 若 `RecentUserBuffer` 中**最新一轮用户原话**为空（例如这是由系统通知 / 后台事件触发的 Chat 回合，根本没有人类发话）→ **硬拒绝 `reject(code='invalid_intent', reason='forward 只能由用户本轮明确指令触发，禁止在系统事件回合自发调用')`**！这一条直接从机制上 100% 堵死「后台收到某工单通知后 Chat 擅自借 `forward` 给另一会话传话」的绕过路径。
+  - 若 `RecentUserBuffer.isHumanTurn !== true`（例如这是由系统通知 / 定时任务 / 后台事件触发的 Chat 回合，未真实领取人类发话）→ **硬拒绝 `reject(code='invalid_intent', reason='forward 只能由用户本轮明确指令触发，禁止在系统事件回合自发调用')`**！这一条直接从机制上 100% 堵死「后台收到某工单通知后 Chat 擅自借 `forward` 给另一会话传话」的绕过路径。
 - **Level 2 · Gate 无会话 LLM 核验**：
   - 对照 `RecentUserBuffer` 逐项确认：
     1. **显式直转指令**：用户确实表达了“直接转/原话发/帮我把这句转给 X”等语义（非普通派活、非让阿汐组织任务）；
@@ -145,7 +140,7 @@ ria_chat_forward({
 ### 4.4 转发后的回复回传（`forward` 零状态，复用已纳管执行者统一规则）
 
 - **`forward` 本身完全无状态**（不维护独立转发状态表）：转发目标必已处于 `dispatch / observe`（未纳管者已自动轻量登记 `observe`），与全系统动向完备不变量精确对齐：
-  - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`isRiaForward = true, isHumanDirect = false`），Chat 已天然知道发了什么，因此即便未建单也**绝不回推 `session_user_message`**（该事件仅用于用户绕过 Chat 在原生会话直接发消息但未建单的场景）；
+  - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`input_committed.origin === 'ria_forward'`），Chat 已天然知道发了什么，因此即便未建单也**绝不回推 `session_user_message`**（该事件仅用于用户绕过 Chat 在原生会话直接发消息或中途 `steer` `origin === 'human'` 但未建单的场景）；
   - **出口 A（被工单收录）**：若被 `observedSlot` 建为 `origin='observed'` 新单、原地续接 `blocked` 老单或事后归因命中老单，执行者完整回复原文与结论统一记入 **`Ticket.latestReply` + `resolution`**，走统一标准工单通知由 Chat 如实转告用户（不分 `forward` 还是普通派单）；
   - **出口 B（未被任何工单收录）**：对所有 `mode = 'dispatch' | 'observe'` 的已纳管执行者，凡 `turn_end` 未被任何工单收录且有非空回复或错误，统一经 **`session_reply`**（内联 `finalText`，超长提示经 `ria_host_query(transcript)` 补读）由 Chat 如实转告用户。
 - **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，不使用合并窗口定时器。
@@ -167,4 +162,4 @@ ria_chat_forward({
 | **9. 转发消息携带图片/文件附件** | 校验 `capabilities.supportsImages` 与路径安全后随原话一并投递；目标不支持图片时提前拒绝并提示 |
 | **10. 目标会话转发投递失败（如会话刚被关闭/失联）** | `driver.forward` 报错同步返回给 Chat，记录 `audit.jsonl(outcome='failed')`，绝不假报已送达 |
 | **11. 转发发出后目标会话触发工具审批或 `ask_user_question`** | 因目标会话已挂接统一 `DshSessionDriver` 监听，审批/问答无缝走统一 `LiveDecisionSlot` 多端竞速并通知 Chat |
-| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileOnBoot` 按 `lastObservedSeq` 统一回放对账；若为未建单短问答，因 `forward` 保持极简无状态，重启不伪造状态，用户可随时通过 `ria_host_query({ kind: 'transcript' })` 查看最新回复 |
+| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileDriver` 按已落库水位 `lastObservedSeq` 统一回放对账；若为未建单短问答，因 `forward` 保持极简无状态，重启不伪造状态（若期间有 `askTimed` 超时转 `continued`，`continued_questions` 允许 `ticketId = null` 经 `reconcileDriver` 双向对账承接），用户可随时通过 `ria_host_query({ kind: 'transcript' })` 查看最新回复 |

@@ -18,12 +18,12 @@
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；
   - **虚线预览**：排队中尚未开跑的 `open` 单（`followAppliedAt === null` 且带 `follows`）以虚线挂在预期上游下方，并附执行者排队位置胶囊（无未来期货单杂乱堆积）；
   - **`running` 阶段细化展示**：通过持久化字段（`!isClaimed(T)` 展示「已入队待领」、`backgroundWorkIds.length > 0` 展示「等待后台工作」）与 `Supervisor.runtime` 内存实时态（`activeVerdicts` 展示「结算中」、其余展示「执行中」）呈现，无需额外状态枚举或入库易失标志；
-  - **工单详情弹板原文与日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId`，同时展示建单期固化的不可变轻量快照 `planNotes`，可与 `state.json.plans[]` 中该计划当前实时内容对照；
+  - **工单详情弹板原文与日志时间线呈现**：直接展示落盘在 Ticket 中的执行者最终回复原文 `latestReply`（无则回退 `resolution.summary`），并展示 `ticket_events` 只追加变更时间线；若工单关联了 `planId`，同时展示建单期固化的不可变轻量快照 `planNotes`，可与 `state.sqlite` 轻量 `plans` 表中该计划当前实时内容对照；
   - **跨 Topic 承接芯片**：跨 Topic 的 `follows` 在子节点顶部显示可点击芯片 `↳ 承接自 [旧Topic / T-xxx]`；
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量与派生函数libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`posTags`（用户正向专长标签）、`negTags`（用户负向禁区标签，如「不接 review」）与 `tags`（自动打标），让分工与禁区一目了然、绝非黑盒隐藏规则。
-  - **统一「计划与待办（Plans）」面板**：直接读取 `<riaRoot>/state.json` 的 `plans[]`（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即移出不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
   - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）与 `status`（`pending_review / active / retired`）筛选，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
@@ -35,7 +35,7 @@
 - **已阅标记**：纯 UI 阅读态（写入 `reviewedAt / reviewedBy='user'`，0 LLM），无任务执行副作用。
 
 ### 1.4 设置页（Settings，直接映射 `<riaRoot>/state.json` 的 `settings` 段）
-Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改经 `state-config.ts` 原子写入 `<riaRoot>/state.json`（变更关键安全开关同步记 `audit.jsonl`）：
+Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改经 `state-config.ts` 严格同步 `updateStateConfig` 原子写入 `<riaRoot>/state.json`（变更关键安全开关同步记 `audit.jsonl`）：
 - **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、运维调试工具开关（`debugToolsEnabled`，默认关闭，开启二次确认）。
 - **定期反思与 `Inspector audit` 行为选择（`reflection`）**：
   - **调度排期**：启用开关（`enabled`）、周期（`cadence: 'daily' | 'weekly'`）、星期与时刻（`weekday / time`，对接 DSH 原生 `scheduler`）以及「立即运行一次」按钮；

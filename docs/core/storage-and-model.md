@@ -7,16 +7,16 @@
 
 ## 1. 持久化定位与模块划分
 
-全系统只维护**唯一一套持久化实现**，按“非事务 JSON / 事务权威库 / 按日分文件日志”清晰分层落盘于 `<riaRoot>/` 下：
-- **`<riaRoot>/state.json`（非事务配置、驱动绑定与统一轻量计划 `plans[]`，手工编辑友好）**：存放不涉及多表事务的简单配置、逻辑名连接绑定与全部轻量计划清单（`role / chatSessionId / settings / drivers / plans`），采用原子写（`writeAtomic`）与启动清理残留 `state.json.tmp-*` + `normalize` 容错归一化；其中 `plans`（`PlanItem[]`，统一承载 `status: 'pending' | 'active' | 'paused'`，`'pending'` 即 Todo 待办，`'done' / 'cancelled'` 完结后移出 `state.json` 并写入 `supervisor-events.jsonl` 防文件膨胀）随时可由 Chat 或手工增删改，**不写入 `state.sqlite`、不设 `plan_events` 日志、不存 `topicId` 冗余字段**；**严禁作为 SQLite 业务数据镜像**（不存 `tickets / topics / workspaces / executors / cognitions`），彻底杜绝双写漂移；
-- **`<riaRoot>/state.sqlite`（唯一事务权威库）**：承载全部需要严格同步事务与强不变量的领域状态与领域事件日志——**`ticket_events` + `tickets` 与 `cognition_events` + `cognitions` 明确保留在 SQLite 中以保证事务化处理**，同时托管 `topics / workspaces / executors` 与运行时控制表（`pending_dispatches / continued_questions / reflection_runs`）；
+全系统只维护**唯一一套持久化实现**，按“低频配置 JSON / 事务权威库 / 按日分文件日志”清晰分层落盘于 `<riaRoot>/` 下：
+- **`<riaRoot>/state.json`（纯低频非事务配置与驱动绑定，手工编辑友好）**：仅存放不涉及多表事务、低频变更的全局配置与逻辑名连接绑定（`role / chatSessionId / settings / drivers`），采用严格同步 `updateStateConfig(mutator)`（拒绝 `AsyncFunction`、消除设置页与工具并发写丢失更新）+ 原子写（`writeAtomic`）与启动清理残留 `state.json.tmp-*` + `normalize` 容错归一化；**严禁混入 `plans` 或作为 SQLite 业务数据镜像**（不存 `plans / tickets / topics / workspaces / executors / cognitions`），彻底杜绝双写漂移与手工配置被高频状态冲掉；
+- **`<riaRoot>/state.sqlite`（唯一事务权威库）**：承载全部需要严格同步事务与强不变量的领域状态与领域事件日志——**`ticket_events` + `tickets` 与 `cognition_events` + `cognitions` 保持只追加日志 + 同步物化还原**，同时托管 `topics`、**轻量 `plans` 表（不设 `plan_events`、合一承载 `pending` 待办与 `active / paused` 计划，与 `tickets / topics` 共享同步 ACID 事务）**、`workspaces / executors` 与运行时控制表（`pending_dispatches / continued_questions / reflection_runs`）；
 - **`<riaRoot>/logs/YYYY-MM-DD/*.jsonl(.zstd)`（按日期分文件纯日志，统一默认保留 90 天 + 跨天自动压缩）**：统一按 UTC 日期分目录（目录 `0o700`、文件 `0o600`）只追加存储过程事件流（`supervisor-events.jsonl`）、LLM 裁决脱敏上下文（`judge-context.jsonl`）与安全审计日志（`audit.jsonl`）；当日明文 `.jsonl` 追加写，跨天后通过 Node 内置 `node:zlib` 自动 zstd 压缩历史日文件为 `.jsonl.zstd`（零外部依赖，与 DSH 原生后缀统一）并按保留期（统一默认 **90 天**）清理过期文件与空日期目录（启动期 + 跨日写入惰性触发，严格零定时器）；
 - 全部自动化测试通过顶层 `riaRoot` 指向临时目录，直接验证真实 SQLite、`state.json` 与日切日志行为（无额外内存 Mock 存储实现）。
 
 ```text
 <riaRoot>/
-├─ state.json                 # 非事务简单配置、逻辑名连接绑定与轻量计划清单（role / chatSessionId / settings / drivers / plans[]；绝不镜像 SQLite 业务数据）
-├─ state.sqlite               # 唯一事务权威库（ticket_events / cognition_events + 物化投影与全部事务业务表）
+├─ state.json                 # 纯低频非事务配置与逻辑名连接绑定（role / chatSessionId / settings / drivers；绝不混入 plans 或镜像 SQLite）
+├─ state.sqlite               # 唯一事务权威库（ticket_events / cognition_events + 物化投影、轻量 plans 表与全部事务业务表）
 └─ logs/
    └─ YYYY-MM-DD/             # 统一按 UTC 日期分目录只追加 JSONL（统一默认保留 90 天；跨天自动压缩为 .jsonl.zstd，零定时器）
       ├─ supervisor-events.jsonl(.zstd)  # 控制面过程事件流（默认保留 90 天）
@@ -28,12 +28,13 @@ lib/storage/
 ├─ reducers.ts           # 纯确定性事件归约器 applyTicketEvent / replayTicket 与 applyCognitionEvent / replayCognition（零 Date.now / 零 IO）
 ├─ rules.ts              # 纯同步不变量与派生函数（6 状态机转移、blockerOwner / workspaceProfileStatus / driverKindOf / isLocalDriver / currentAttempt / autoRetryCount、follows 校验、PlanItem/PlanTrigger 合法性、Cognition 权限/合并/引用约束、needsReview、reopen 护栏，无 IO）
 ├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch / commitCognitionBatch / rebuildProjectionsFromLog / verifyLogProjections）与 ReadonlyRiaStorage（只读）
-├─ state-config.ts       # <riaRoot>/state.json 非事务配置与 plans[] 轻量计划读写（writeAtomic + 清理残留 tmp + schema normalize 容错；绝不镜像 SQLite）
+├─ state-config.ts       # <riaRoot>/state.json 纯低频配置读写（严格同步 updateStateConfig + writeAtomic + 清理残留 tmp + schema normalize 容错；绝不镜像 SQLite）
 ├─ daily-logs.ts         # <riaRoot>/logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd) 按日分目录读写（透明解压 .zstd）、脱敏截断哈希、跨天自动 zstd 压缩与统一 90 天保留清理（零外部依赖、零定时器）
 └─ sqlite/               # 唯一事务库实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
    ├─ db.ts              # 连接管理、洁净建表 schema（含 ticket_events / cognition_events 只追加防改删触发器）、严格同步 transaction()
    ├─ ticket-repo.ts     # 工单（append-only ticket_events + 同步物化投影 tickets、version 乐观校验、planId+planNotes、attempts[]、follows+followAppliedAt、执行期 Follow 事务）
    ├─ topic-repo.ts      # 统一极简 Topic { topicId, title, createdAt, updatedAt }（Ticket 与已产单 Plan 共享唯一标题系统）与 Thread 投影
+   ├─ plan-repo.ts       # 轻量 plans 表（无 plan_events，合一承载 pending / active / paused 一次性计划，与 tickets / topics 共享严格同步 ACID 事务，终态 done / cancelled 删行记日志）
    ├─ workspace-repo.ts  # workspaces（exact (driverId, cwd) 唯一键、kind('project'|'temp')、activeProfileTicketId、onboardedAt/Head、overview）
    ├─ executor-repo.ts   # executors（driverId/cwd、mode、sandboxMode、posTags/negTags/tags、lastObservedSeq）
    ├─ cognition-repo.ts  # 纯自然语言记忆（append-only cognition_events + 同步物化投影 cognitions；事件记录来源/溯源指针/缘由，投影不含 sourceRef）
@@ -52,7 +53,7 @@ lib/storage/
    - **完全可恢复不变量**：仅凭 `ticket_events`（按 `(ticket_id, version ASC)` 重放）即可 100% 逐字段还原整张 `tickets` 表（含 `attempts[]`、`backgroundWorkIds`、`pendingMessageIds`、`planNotes` 等全部领域字段）；仅凭 `cognition_events`（按 `(cognition_id, version ASC)` 重放）即可 100% 逐字段还原整张 `cognitions` 表。在开启 `PRAGMA foreign_keys = ON` 下存储层暴露单事务原子的 **`rebuildProjectionsFromLog()`**（按 `DELETE tickets → DELETE cognitions → replay ticket_events → replay cognition_events` 顺序重建，绝不关闭外键约束）与纯只读内存深等价校验 **`verifyLogProjections()`**，供自动化测试、启动诊断与定期反思校验「物化当前态 === 日志重放态」。
 3. **Resolve 零副作用 + 统一 Batch 落库**：
    - 整个提案解析阶段（确定性预解析 → Gate & Phase A → `resolveExecutor` 选人）严格只读、**对数据库 0 写入、对硬盘 0 副作用**（`syncWorkspaceProfile` 等维护同步均在事后事件监听器与 Runtime 入口执行，绝不出现在 Resolve 阶段）；
-   - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 与 **`storage.commitCognitionBatch({ cognitionEvents, executorTagUpdates? })`** 在单个同步事务中原子落盘（建单关联 `planId` 时零写 `state.json`，仅在 `ticket.created` 中一次性固化不可变的 `planNotes`）。
+   - 裁决通过后统一经单接口 **`storage.commitTicketBatch({ newTopics?, topicTitleUpdates?, tickets?, ticketActions? })`** 与 **`storage.commitCognitionBatch({ cognitionEvents, executorTagUpdates? })`** 在单个同步事务中原子落盘（建单关联 `planId` 时在同一次同步事务内直读 `plans.notes` 一次性固化不可变 `planNotes`，对 `plans` 表 0 写入）。
 4. **编译期读写隔离**：
    - `Supervisor.runtime` 持有完整 `RiaStorage`；
    - `Supervisor.judge`、`Chat`、`Board` 仅注入只读接口 `ReadonlyRiaStorage`；
@@ -65,11 +66,11 @@ lib/storage/
 ### 3.1 `Topic`（Ticket 与已产单 Plan 共享的唯一标题系统，零异步标题重算）
 
 - 结构：`Topic = { topicId, title, createdAt, updatedAt }`。
-- **全系统唯一标题源（Plan 不存 `title` 也不存 `topicId`，零回写）**：`PlanItem` 统一存放在 `<riaRoot>/state.json` 的 `plans[]` 中，**不设 `title` 也不存 `topicId` 外键，不单独维护计划与 Topic 的绑定关系**；某计划所关联的 `Topic` 完全由其最后一张（最新创建）工单实时派生（`SELECT topic_id FROM tickets WHERE plan_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`），尚未产单的计划（含 `pending` 待办或等待触发器点火的 `active` 计划）不创建空 `Topic`，对外展示标题统一由 `planDisplayTitle = derivedTopic?.title ?? firstLinePreview(notes)` 派生；产单后即自然与最新工单共享 `Topic.title`（若计划推进中按 `follows` 跨入新 `Topic`，后续工单与展示标题自动跟随最新工单的 `Topic`），彻底消除双轨标题与跨存储回写。
+- **全系统唯一标题源（Plan 不存 `title` 也不存 `topicId`，零回写）**：`PlanItem` 统一存放在 `state.sqlite` 的轻量 `plans` 表中，**不设 `title` 也不存 `topicId` 外键，不单独维护计划与 Topic 的绑定关系**；某计划所关联的 `Topic` 完全由其最后一张（最新创建）工单实时派生（`SELECT topic_id FROM tickets WHERE plan_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`），尚未产单的计划（含 `pending` 待办或等待触发器点火的 `active` 计划）不创建空 `Topic`，对外展示标题统一由 `planDisplayTitle = derivedTopic?.title ?? firstLinePreview(notes)` 派生；产单后即自然与最新工单共享 `Topic.title`（若计划推进中按 `follows` 跨入新 `Topic`，后续工单与展示标题自动跟随最新工单的 `Topic`），彻底消除双轨标题与跨存储回写。
 - 凡可能影响标题的入口——**Phase A（新建/Follow 建单）、`TurnVerdict`（回合结算）、Gate（用户显式改名或更新已产单 `Plan` 的标题）**——在既有 LLM 调用中顺带返回可选 `topicTitle?: string | null`（默认 `null` 不改），在同一同步事务内原子更新 `topics.title`（若该 Topic 关联了已绑定 DSH `scheduleId` 的计划，事后异步同步其宿主定时任务标题）。
 - **确定性 Topic 归属（杜绝自由乱合并）**：
-  - **新建 `PlanItem`**（写入 `state.json.plans[]`）：不创建也不绑定 `Topic`；
-  - **新建 `Ticket`**（在 `commitTicketBatch` 同步事务内落盘，**0 写 `state.json`**；令 `planTopicId = findLastTicketTopicId(planId)`，直接取该 `planId` 最后一张工单的 `topicId`，不单独维护）：
+  - **新建 `PlanItem`**（写入 `plans` 表）：不创建也不绑定 `Topic`；
+  - **新建 `Ticket`**（在 `commitTicketBatch` 同步事务内落盘，**0 写 `plans` 表**；令 `planTopicId = findLastTicketTopicId(planId)`，直接取该 `planId` 最后一张工单的 `topicId`，不单独维护）：
     1. `follows.length === 0 && (planId === null || planTopicId === null)` → 确定性新开 `Topic`；
     2. `follows.length === 0 && planId !== null && planTopicId !== null` → **确定性归属 `planTopicId`**（延续该计划最后一张工单所属 `Topic`，共享同一 `Topic.title`，可顺带微调 `topicTitle`）；
     3. `follows.length >= 1` → 仅在 **`{ 上游所属 Topic } ∪ (planTopicId ? { planTopicId } : ∅) ∪ { 新开 Topic }`** 中择一（允许跨 Topic 保留 `follows`）。
@@ -95,9 +96,9 @@ lib/storage/
   - `blockerCode: BlockerCode | null`：有限强类型枚举（`user_paused | need_clarification | choose_executor | executor_interrupted | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable`），供程序逻辑精确分支；**不落冗余 `waitingOn` 列**，统一由 `rules.ts` 纯函数 **`blockerOwner(blockerCode)`** 确定性派生（仅 `'environment_lost' → 'environment'`，其余 7 项均为 `'user'`，`null → null`）；
   - `blockerMessage: string | null`：面向人类展示的具体卡点说明或用户暂停理由。
 - **`planId: string | null` + `planNotes: string | null`（软关联计划 + 建单期不可变轻量快照）**：
-  - `planId` 为纯字符串软关联（SQLite `tickets.plan_id` 建索引但**不建外键**），指向 `<riaRoot>/state.json` 的 `plans[]`；每张 Ticket 只代表当下真正要执行的即时工作单（立即开跑，或在目标执行者忙时进其 FIFO 队列）；
-  - **建单期一次性固化不可变 `planNotes`**：在 `commitTicketBatch` 同步事务中创建带 `planId` 的 Ticket 时（**0 写 `state.json`**），自动读取当前 `state.json.plans` 中该计划的 `notes` 原文作为纯 `TEXT` 列写入 `ticket.created` 事件载荷与 `tickets.plan_notes`（建单后 `planId` 与 `planNotes` 均不可改绑、绝不随计划后续改稿回写，无多余 JSON 包装与 `planId` 双存）；即便后续计划修改 `notes` 或完结后从 `state.json.plans[]` 移除，历史工单仍永久保留「当年建单时的计划 `notes` 快照」供看板对照与反思复盘；
-  - 带 `planId` 的工单结算或卡住通知 Chat 时，Supervisor 从 `state.json.plans[]` 读取该计划的**最新实时态**（含派生展示标题 `Topic.title`、最新 `notes`、`status`、`trigger`）并附带同 `planId` 下全部关联工单的简表（SQLite `WHERE plan_id = ?` O(1) 查询）。
+  - `planId` 为纯字符串软关联（SQLite `tickets.plan_id` 建索引但**不建外键**），软指向轻量 `plans` 表；每张 Ticket 只代表当下真正要执行的即时工作单（立即开跑，或在目标执行者忙时进其 FIFO 队列）；
+  - **建单期同事务一次性固化不可变 `planNotes`**：在 `commitTicketBatch` 同步事务中创建带 `planId` 的 Ticket 时（**0 写 `plans` 表**），在同一 SQLite 事务内直读 `plans` 表该计划的 `notes` 原文作为纯 `TEXT` 列写入 `ticket.created` 事件载荷与 `tickets.plan_notes`（建单后 `planId` 与 `planNotes` 均不可改绑、绝不随计划后续改稿回写，无多余 JSON 包装与 `planId` 双存）；即便后续计划修改 `notes` 或完结后从 `plans` 表删行，历史工单仍永久保留「当年建单时的计划 `notes` 快照」供看板对照与反思复盘；
+  - 带 `planId` 的工单结算或卡住通知 Chat 时，Supervisor 从 `plans` 表读取该计划的**最新实时态**（含派生展示标题 `Topic.title`、最新 `notes`、`status`、`trigger`）并附带同 `planId` 下全部关联工单的简表（SQLite `WHERE plan_id = ?` O(1) 查询）。
 - **`follows: string[]` + `followAppliedAt: number | null`（唯一语义拓扑边）**：
   - 永远只指向**已存在的真实历史 `ticketId`**（天然无环），单字段统一支持线性、返工、分叉（1 对多）与汇合（多对 1），允许跨工作区/跨主机与跨 Topic；
   - `followAppliedAt === null` 为 `open` 期意向边（可修改，看板画虚线）；派发投递成功后同事务置 `followAppliedAt = now` 即冻结生效。
@@ -114,7 +115,7 @@ lib/storage/
   - `attempts: AttemptRecord[]`（活跃尝试指针 `dispatchMessageId / claimedAt / claimedSeq` 经 `currentAttempt(T)` 派生，当前派发轮次自动重试次数经 `rules.ts` 纯函数 **`autoRetryCount(T)`** 从 `attempts[]` 末尾连续 `trigger === 'auto_retry'` 条数派生；轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId?: string | null, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct', startedAt, claimedAt?, claimedSeq?, endSeq?, finishedAt?, outcome, error?, summary? }`，以 `(executorId, claimedSeq, endSeq)` 作为指向执行者原生会话日志的零拷贝精确区间指针供看板/Chat/反思按需回查中间消息与工具过程，绝不把流式碎片或长篇 `finalReply` 重复塞进 `attempts[]` / `ticket_events`；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
   - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明，供 `brief-builder` 注入下一轮 `TaskBrief`，在 `ticket.dispatched` 消费投递后归约清 `null`）
   - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
-  - `latestReply: string | null`：每次 `turn_end` 结算落库时，**同步将本轮执行者的完整最终回复原文落盘记入 `Ticket.latestReply`**（同时保留在 `ticket.settled` 事件载荷中供历史回查，不在 `attempts[]` 重复双存），供 Chat 如实转告用户与看板工单详情弹板直接展示。
+  - `latestReply: string | null`：每次 `turn_end` 结算落库时，**同步将本轮执行者的最终回复原文落盘记入 `Ticket.latestReply`**（同时保留在 `ticket.settled` 事件载荷中供历史回查，不在 `attempts[]` 重复双存；**落盘保护上限 64 KiB**，超限时截断并附 `(executorId, claimedSeq, endSeq)` 指针供 `readTranscript` 回查全量原文，防巨量输出撑爆 `state.sqlite` 与 `ticket_events`），供 Chat 如实转告用户与看板工单详情弹板直接展示。
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
   - `finishedAt: number | null`、`createdAt: number`、`updatedAt: number`（全部由归约器严格取自对应 `event.at`，零 `Date.now()`）
   - **事件联动边界**：Ticket 子系统保持 100% 通用纯粹，仅在结算同步事务提交**之后**向外发送只读通知事件 `onTicketSettled(ticket)`，供 `WorkspaceProfileSyncer`、`PlanTriggerEngine`、`ReflectionResultApplier` 等外围业务订阅者执行幂等同步或条件触发（绝不在 Ticket 事务内嵌入业务回调）。
@@ -122,22 +123,22 @@ lib/storage/
   - 表结构：`ticket_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(ticket_id, version))`，配 `BEFORE UPDATE / BEFORE DELETE` 触发器强制只追加；
   - 完整 12 类纯领域事件（彻底剔除易失运行态与 WAL 意图噪音，确保 `replayTicket(events)` 逐字段等价于物化表 `tickets`）：
     1. `ticket.created`（完整初始字段，含 `topicId / driverId / workspaceCwd / goal / acceptance / attachments / inspector / dispatchSpec`、软关联 `planId` 与建单期一次性固化的不可变 `planNotes`、`retryNote=null`；`origin='observed'` 直入 `running` 含首条带 `claimedAt / claimedSeq` 的 `attempt`）
-    2. `ticket.updated`（修改需求/验收/附件/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；禁止改绑 `planId / planNotes`）
+    2. `ticket.updated`（修改需求/验收/附件/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；当已排队 `open(executorId=E1)` 工单经 `update` 改派执行者或因 `patch` 与原排队执行者不再兼容时，同事件清空 `executorId = null` 解绑出队以重新进入派发判定；禁止改绑 `planId / planNotes`）
     3. `ticket.queued`（排入 `E` 的 FIFO 队列，`status='open', executorId=E`）
     4. `ticket.dispatched`（统一承接 `open → running`、`running` 0ms 原槽瞬态重试、以及 `blocked → running`（`observedSlot.resume_existing` 与 `continued_reply` 续跑，`trigger='human_direct'`）：置 `status='running'`、清 `retryNote / blockerCode / blockerMessage / reviewed*`、写 `executorId / pendingMessageIds`、追加新 `AttemptRecord`（含可选 `dispatchMessageId` 与即时领取时的 `claimedAt / claimedSeq`）；若为瞬态重试则同步收口/追加 `transient_error` 失败尝试；若携带未生效 `follows` 则置 `followAppliedAt=event.at`；同事务清除 `pending_dispatches` 意图行）
     5. `ticket.claimed`（单调匹配 `currentAttempt(T).dispatchMessageId`，从 `pendingMessageIds` 移除该 ID 并写入 `attempts.at(-1).claimedAt = event.at, claimedSeq = seq`）
     6. `ticket.steered`（向 `pendingMessageIds` 追加中途 `steer` 的 `messageId`）
     7. `ticket.message_settled`（按 `input_committed / input_discarded` 从 `pendingMessageIds` 单调移除已落地或已丢弃的 `messageId`）
     8. `ticket.background_updated`（更新 `backgroundWorkIds[]`：`TurnVerdict` 判定等待本尝试后台工作（job / 异步 subagent）时写入待跟踪 `id[]`，`background_settled` 完结时写入剩余 `id[]`，始终保持 `running` 占槽）
-    9. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / latestReply / finishedAt` 及 `attempt.endSeq`（零拷贝区间指针 `(executorId, claimedSeq, endSeq)`，绝不复制中间流式碎片）、显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
-    10. `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]`、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed*`；新轮次 `autoRetryCount(T)` 由纯函数自然归零）
+    9. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / finishedAt` 及 `attempt.endSeq`（零拷贝区间指针 `(executorId, claimedSeq, endSeq)`，绝不复制中间流式碎片）；**`latestReply` 采用可选补丁语义**：仅当 `payload.latestReply !== undefined`（如 `turn_end` 结算，上限 64 KiB）时更新，省略时保留 `prev.latestReply`，确保 `blocked → cancelled(superseded_by_follow)` 或人工取消绝不抹除原末轮回复；显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
+    10. `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]` 与上一轮 `latestReply`（直至下轮 `turn_end` 覆写）、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed*`；新轮次 `autoRetryCount(T)` 由纯函数自然归零）
     11. `ticket.reviewed`（写入 `reviewedAt=event.at, reviewedBy`）
     12. `ticket.auto_archived`（写入 `autoArchivedAt=event.at`）
 
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 **`UNIQUE(driver_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`、`cwd`、`kind ('project' | 'temp')`（建目录动作完成落库后即为 `'project'`，不把动作动词 `'create'` 混入持久化枚举）、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`profileStatus` 由 `rules.ts` 纯函数 **`workspaceProfileStatus(W)`** 派生：`activeProfileTicketId !== null ? 'profiling' : onboardedAt !== null ? 'ready' : 'unprofiled'`，彻底杜绝状态漂移；`cognitions` 按 `project:<workspaceId>` 索引，天然免疫跨驱动/跨机同名路径碰撞）。
-- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（`driverKind` 与本机判定由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 与 **`isLocalDriver(driverId)`** 派生）、`title`、`cwd`（按 `driverId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`（反映宿主会话真实文件沙箱档位，同步支撑 Phase B 只读不接 `write` 单与审批硬护栏）、`createdBy ('user' | 'ria')`、**`posTags`**（用户锁定正向专长标签，任何自动流程禁止覆盖）、**`negTags`**（与 `posTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、**`tags`**（由 `inspector_onboard` 自动打标，优先级严格低于 `posTags / negTags`）、`profiledAt`、`lastObservedSeq`、`model: ModelRef | null`（运行期经 `ExecutorEvent(type='meta_changed')` 实时同步 `title / cwd / sandboxMode / model / archived`，防配置漂移；`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
+- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（`driverKind` 与本机判定由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 与 **`isLocalDriver(driverId)`** 派生）、`title`、`cwd`（按 `driverId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`（反映宿主会话真实文件沙箱档位，同步支撑 Phase B 只读不接 `write` 单与审批硬护栏）、`createdBy ('user' | 'ria')`、**`posTags`**（用户锁定正向专长标签，任何自动流程禁止覆盖）、**`negTags`**（与 `posTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、**`tags`**（由 `inspector_onboard` 自动打标，优先级严格低于 `posTags / negTags`）、`profiledAt`、**`lastObservedSeq`**（**严格定义为已落库事务水位 committed cursor**：仅当事件对应状态已同步提交至 SQLite 时才推进；进入内存 `activeVerdicts / observedSlot` 异步 LLM 窗期间不落盘推进，且不带持久化 `seq` 的带外信号绝不推进，确保崩溃重启 `replaySince` 绝不漏收未决 `turn_end`）、`model: ModelRef | null`（运行期经 `ExecutorEvent(type='meta_changed')` 实时同步 `title / cwd / sandboxMode / model / archived`，防配置漂移；`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
 
 ### 3.4 `cognitions`（Append-Only Event Log + 同步物化投影，纯自然语言自持记忆）
 
@@ -163,15 +164,15 @@ lib/storage/
     4. **`cognition.approved`**（审查转正）：仅允许 `event.source === 'user'` 将 `status = 'pending_review'` 草稿转为 `'active'`（可附带微调后的 `title / body / scope / kind`，转正后归属升级为 `source = 'user'`，原始创建来源与溯源指针保留于 `cognition.created` 事件链中）；
     5. **`cognition.retired`**（软删除 / 废弃 / 替代）：将 `pending_review | active` 置为 `'retired'` 并可选记录 `replacedBy`（指向替代或合并的目标 `cognitionId`；单纯删除或驳回草稿时为 `null`；非 `'user'` 来源禁止废弃 `source === 'user'` 条目；日志物理不可删，完整保留审计链）。
 
-### 3.5 统一轻量 `Plan`（`state.json.plans[]`，与 Todo 合一，不入 SQLite、不设 `plan_events`）
+### 3.5 统一轻量 `Plan`（SQLite 轻量 `plans` 表，与 Todo 合一、无 `plan_events`）
 
-待办（`pending`）与实施/触发中的计划（`active / paused`）统一存放在 `<riaRoot>/state.json` 的 **`plans[]`** 数组中（由 `lib/storage/state-config.ts` 原子读写与 `normalize` 校验），**彻底不落 `state.sqlite`、不设 `plan_events`、不存 `title`、`topicId` 与工作区绑定字段**；计划推进过程中产出的每张 `Ticket` 在建单瞬间自持不可变轻量快照 **`planNotes`**，形成「实时计划在 `state.json.plans[]` 自由演化、历史快照永久沉淀在 `tickets / ticket_events`」的极简分工：
+待办（`pending`）与实施/触发中的计划（`active / paused`）统一存放在 `state.sqlite` 的轻量 **`plans`** 表中（`lib/storage/sqlite/plan-repo.ts`，与 `tickets / topics` 共享严格同步 ACID 事务，彻底消除跨文件竞态与丢失更新，同时让 `state.json` 保持纯低频配置），**不设 `plan_events`、不存 `title`、`topicId` 与工作区绑定字段**；计划推进过程中产出的每张 `Ticket` 在建单瞬间同事务自持不可变轻量快照 **`planNotes`**，形成「实时计划在轻量 `plans` 表自由演化、历史快照永久沉淀在 `tickets / ticket_events`」的极简分工：
 
-- **统一结构（`state.json.plans[]`）**：
+- **统一结构（`plans(plan_id PK, status, notes, status_reason, trigger_json, created_at, updated_at)`）**：
   ```ts
   interface PlanItem {
     planId: string
-    status: 'pending' | 'active' | 'paused' // pending 即待办 Todo（不挂 trigger）；done / cancelled 终结后从 state.json.plans[] 移出并写入 supervisor-events.jsonl，防文件膨胀
+    status: 'pending' | 'active' | 'paused' // pending 即待办 Todo（不挂 trigger）；done / cancelled 终结后从 plans 表删行并写入 supervisor-events.jsonl，防表膨胀
     notes: string                           // 纯自然语言 / Markdown 清单，随时可由 Chat 或手工编辑修改，零刚性 steps[] 子表、零人为步数或返工硬上限
     statusReason?: string | null            // paused 时的暂停缘由；pending / active 恒为 null
     trigger?: PlanTrigger | null            // pending 时恒为 null
@@ -181,14 +182,14 @@ lib/storage/
   ```
 - **核心契约与边界**：
   - **`pending`（Todo 待办）与 `active` 一体流转**：Todo 无需跨存储迁移；`pending` 严禁挂载 `trigger`，绝不向 DSH `ctx.schedule` 注册任务、绝不在系统回调或 `reconcileOnBoot` 中误触发；人类回合（`isHumanTurn === true`）发令开工或预约触发器时，直接原地将 `status` 切换为 `'active'`（并按需写入 `trigger`）；
-  - **无独立 `title` 与 `topicId`（不单独维护，零跨存储回写）**：对外展示标题与 DSH 定时任务名统一由 **`planDisplayTitle = derivedTopic?.title ?? firstLinePreview(plan.notes)`** 派生（`derivedTopic` 直接查 `tickets` 中该 `planId` 最后一张工单所属 `Topic`，不单独维护绑定）；建单 `commitTicketBatch` 只需只读该计划的 `notes` 写入 `Ticket.planNotes`，对 `state.json` **0 写入**；
+  - **无独立 `title` 与 `topicId`（不单独维护，零表间回写）**：对外展示标题与 DSH 定时任务名统一由 **`planDisplayTitle = derivedTopic?.title ?? firstLinePreview(plan.notes)`** 派生（`derivedTopic` 直接查 `tickets` 中该 `planId` 最后一张工单所属 `Topic`，不单独维护绑定）；建单 `commitTicketBatch` 在同一次 SQLite 同步事务内直读 `plans.notes` 写入 `Ticket.planNotes`，对 `plans` 表 **0 写入**；
   - **`status = 'active'` 即用户授权生效的一次性计划（不做周期 Plan）**：仅允许在人类回合（`isHumanTurn === true`）或 DSH 原生周期 `scheduler` 触发回合创建为 `'active'`（人类回合亦可由 `'pending' / 'paused'` 切入 `'active'`）：
     - 当 `trigger == null`：立即生效的动态多步计划（靠关联工单 `tickets.plan_id` 结算回调持续推进）；
     - 当 `trigger != null && trigger.firedAt === null`（armed）：已授权但**正在等待一次性触发条件达成**（尚未点火前**严禁**被无关系统回调提前建单）；
     - 当 `trigger != null && trigger.firedAt != null`（fired）：触发器已点火进入可执行态（严格单调不可逆，绝不重武装；`schedule` 点火后即清理已完结的 DSH 一次性 `scheduleId`）；
-    - **周期任务归属 DSH 原生 `ctx.schedule`**：系统不做周期复用的 `Plan`——凡「每天早上 9 点检查昨日报错日志」类周期需求，直接由 DSH 原生 `ctx.schedule` 建周期任务指向 `chatSessionId`（不占 `state.json.plans[]`），每次到点触发由 Chat 独立起一个全新的**一次性 `Plan`**（或单张 `Ticket`），各次执行天然隔离、互不卡死；
-  - **`status = 'paused'`**（人工暂停或 `ria_chat_stop(mode='pause')` 联动暂停）：急停时**先**原子写 `state.json` 将受影响执行中的 `active Plan` 置为 `'paused'`（Fail-safe：极端崩溃也不会漏停续推），**再**同步事务落盘工单 `blocked(user_paused)`，并异步将绑定 DSH `scheduleId` 置 `active: false`；
-  - **`done / cancelled`（终态移出 `state.json`）**：计划完结或取消时，同步删除绑定的 DSH `scheduleId`（绝不遗留孤儿定时任务），**从 `state.json.plans[]` 移除该条目**，并将终结记录（含 `planId / outcome / reason / finalNotes`）追加至 `supervisor-events.jsonl`；所有关联历史工单继续永久保留 `planId` 与 `planNotes`。
+    - **周期任务归属 DSH 原生 `ctx.schedule`**：系统不做周期复用的 `Plan`——凡「每天早上 9 点检查昨日报错日志」类周期需求，直接由 DSH 原生 `ctx.schedule` 建周期任务指向 `chatSessionId`（不占 `plans` 表），每次到点触发由 Chat 独立起一个全新的**一次性 `Plan`**（或单张 `Ticket`），各次执行天然隔离、互不卡死；
+  - **`status = 'paused'`**（人工暂停或 `ria_chat_stop(mode='pause')` 联动暂停）：急停时可在**单次同步 SQLite 事务内**一并将受影响执行中的 `active Plan` 置为 `'paused'` 并冻结目标 `open` 工单（Fail-safe 零崩溃撕裂窗；若该计划仍持有未清除的 `scheduleId`，按受影响 `planId` 逐个顺序持 `withPlanLock(P)` 异步置 `active: false`）；
+  - **`done / cancelled`（终态删行）**：计划完结或取消时，同步删除绑定的 DSH `scheduleId`（绝不遗留孤儿定时任务），**从 `plans` 表删除该行**，并将终结记录（含 `planId / outcome / reason / finalNotes`）追加至 `supervisor-events.jsonl`；所有关联历史工单继续永久保留 `planId` 与 `planNotes`。
 - **统一一次性触发器模型 `PlanTrigger`（严格单调 `firedAt: null → number`，零冗余状态与周期残留字段，零 Ria 内部定时器）**：
   ```ts
   // firedAt === null 等价于 armed（等待触发）；firedAt != null 等价于 fired（已点火，单调不可逆）
@@ -226,15 +227,15 @@ lib/storage/
 承载需要事务持久化与跨重启存活、但不属于领域演进历史的三张极简控制表（同在 `state.sqlite` 内，支持与 `tickets` 共享同步事务，但不进入 `ticket_events`）：
 1. **`pending_dispatches`**：`{ ticketId (PK), attemptNo, executorId, dispatchMessageId, trigger, dispatchedAt }`
    - 防「`driver.dispatch` 投递成功但事务提交前进程崩溃」双写窗口的轻量 WAL 意图；双锁内先同步写入，投递成功在提交 `ticket.dispatched` 的**同一次同步事务**内删除（投递失败即删）；`reconcileDriver` 启动或远端重连时优先按 `dispatchMessageId` 对账（驱动 `unreachable` 时原地保留绝不误清重发）。
-2. **`continued_questions`**：`{ callId (PK), ticketId, executorId, questionsJson, createdAt }`
-   - 索引跨重启存活的 DSH `askTimed` `ASK_TIMED_OUT` 后台续答项（`questionsJson` 与 `probe().continuedQuestions` 及 `ExecutorInteractionRequest(kind='question').questions` 多题数组严格同构，含前台等待期崩溃被 DSH `TOOL_OUTCOME_UNKNOWN` 自动转入 `continued`、由 `reconcileDriver` 从 DSH `userQuestions` 投影双向对账补齐的条目），供 `ria_chat_respond` 经 `driver.answerContinuedQuestion` 补答及原生 `input_committed(origin='continued_reply', callId)` 确定性衔接原工单；在答复完成或工单 `cancelled / done` 时同事务核销。
+2. **`continued_questions`**：`{ callId (PK), ticketId (TEXT NULL, 可空外键), executorId, questionsJson, createdAt }`
+   - 索引跨重启存活的 DSH `askTimed` `ASK_TIMED_OUT` 后台续答项（`ticketId` 允许为 `null` 以完整兼容未建单闲聊回合或 `observedSlot` 分类未返窗内的超时提问，若随后建单/续跑则顺带回填 `ticketId`；`questionsJson` 与 `probe().continuedQuestions` 及 `ExecutorInteractionRequest(kind='question').questions` 多题数组严格同构，含前台等待期崩溃被 DSH `TOOL_OUTCOME_UNKNOWN` 自动转入 `continued`、由 `reconcileDriver` 从 DSH `userQuestions` 投影双向对账补齐的条目），供 `ria_chat_respond` 经 `driver.answerContinuedQuestion` 补答及原生 `input_committed(origin='continued_reply', callId)` 确定性衔接原工单；在答复完成或关联工单 `cancelled / done` 时同事务核销。
 3. **`reflection_runs`**：`{ runId (PK), forDate, ticketId, status ('running' | 'completed' | 'failed'), startedAt, finishedAt, error }`
    - 记录定期反思运行状态与当前活跃 `audit` 工单 `ticketId`（供 `ReflectionResultApplier` 识别 `onTicketSettled`、防止并发双跑、以及设置页展示最近反思状态）。
 
 ### 3.7 非事务配置（`state.json`）与按日分文件日志（`logs/YYYY-MM-DD/*.jsonl(.zstd)`）
 
-- **`<riaRoot>/state.json`（`lib/storage/state-config.ts`，非事务、手工编辑友好）**：
-  - **定位与硬边界**：只存放不参与多表事务、用户或运维可能手工查看/修改的简单配置、逻辑名连接定义与轻量计划清单（`plans[]`，统一承载 `pending / active / paused`）；**严禁镜像任何 SQLite 业务实体**（`tickets / topics / workspaces / executors / cognitions` 仅存于 `state.sqlite`）。
+- **`<riaRoot>/state.json`（`lib/storage/state-config.ts`，纯低频非事务配置、手工编辑友好）**：
+  - **定位与硬边界**：只存放不参与多表事务、低频变更的全局配置与逻辑名连接定义；**严禁混入 `plans` 或镜像任何 SQLite 业务实体**（`plans / tickets / topics / workspaces / executors / cognitions` 统一由 `state.sqlite` 托管）。
   - **建议结构（`settings` 项均可在 Web GUI 设置页统一修改）**：
     - `role`: `'master' | 'relay'`（默认 `'master'`）
     - `chatSessionId`: `string | null`（阿汐主 Chat 会话 ID）
@@ -259,8 +260,7 @@ lib/storage/
       - `channels`: 外部通道推送暂停状态与摘要字数上限（`maxChars`）等轻量开关
       - `logRetentionDays`: `number`（统一覆盖三类日切日志的保留天数，默认 **`90`**）
     - `drivers`: 按稳定逻辑名 `<name>` 组织的连接配置（如 `acp: Record<name, ...>`、`remoteDsh: Record<name, ...>`），本地 stdio 重启换 PID 或远端改 IP/port 时直接修改 `state.json` 即可保持 `driverId / executorId` 连续不变。
-    - `plans`: `PlanItem[]`（统一承载 `pending` 待办与 `active / paused` 轻量计划；`done / cancelled` 终结后移出并记入 `supervisor-events.jsonl`，防文件膨胀）。
-  - **读写可靠性**：写盘采用临时文件 + 原子替换（`writeAtomic`，启动时清理遗留 `state.json.tmp-*`）；读取经过纯 `normalize` 校验，对缺失或手工误改的非法字段自动回退安全默认值，绝不将脏值带入控制面。
+  - **读写可靠性**：暴露与 `RiaStorage.transaction` 对称的严格同步 `updateStateConfig(mutator)`（拒绝 `AsyncFunction`、防止设置页与工具并发写丢失更新），写盘采用临时文件 + 原子替换（`writeAtomic`，启动时清理遗留 `state.json.tmp-*`）；读取经过纯 `normalize` 校验，对缺失或手工误改的非法字段自动回退安全默认值，绝不将脏值带入控制面。
 - **`<riaRoot>/logs/YYYY-MM-DD/*.jsonl(.zstd)`（`lib/storage/daily-logs.ts`，统一按日分目录只追加日志）**：
   - **目录布局与权限**：按 UTC 日期分区 `<riaRoot>/logs/YYYY-MM-DD/`（目录 `0o700`、文件 `0o600`），每行一个 JSON 对象（JSONL），三类日志**统一默认保留 90 天**（可在设置页经 `settings.logRetentionDays` 调整），与 SQLite 内的事务性领域日志 `ticket_events / cognition_events` 清晰分离：
     | 文件名 | 默认保留 | 用途与写盘约定 |
@@ -289,8 +289,8 @@ lib/storage/
    - `isTriggerFired(trigger)`: `trigger.firedAt != null`（`null` 即 `armed`，非 `null` 即 `fired`）。
 2. **`follows`、`planId ↔ planNotes` 与 `PlanItem / PlanTrigger` 校验**：
    - `follows` 仅允许指向已存在且不等于自身的真实 `ticketId`（天然无环）；
-   - `planId` 与 `planNotes` 严格成对且建单后不可变：`(T.planId === null) === (T.planNotes === null)`；`planId` 为软关联，建单时目标计划须存在于 `state.json.plans[]` 且处于 `status === 'active'`（后续计划完结移出 `state.json` 后历史工单的 `planId + planNotes` 依然完整有效）；
-   - `PlanItem`（存于 `state.json.plans[]`，仅含 `'pending' | 'active' | 'paused'` 三态；`done / cancelled` 终结即移出并记入 `supervisor-events.jsonl`）：`status === 'pending'` 时必满足 `trigger == null && statusReason == null`；`status === 'active'` 时必满足 `statusReason == null`；`trigger.kind === 'on_tickets'` 时 `ticketIds` 须非空且全部命中已存在真实 `ticketId`。
+   - `planId` 与 `planNotes` 严格成对且建单后不可变：`(T.planId === null) === (T.planNotes === null)`；`planId` 为软关联，建单时目标计划须存在于 `plans` 表且处于 `status === 'active'`（后续计划完结删行后历史工单的 `planId + planNotes` 依然完整有效）；
+   - `PlanItem`（存于 `plans` 表，仅含 `'pending' | 'active' | 'paused'` 三态；`done / cancelled` 终结即删行并记入 `supervisor-events.jsonl`）：`notes.trim().length > 0`；`status === 'pending'` 时必满足 `trigger == null && statusReason == null`；`status === 'active'` 时必满足 `statusReason == null`；`trigger.kind === 'on_tickets'` 时 `ticketIds` 须非空且全部命中已存在真实 `ticketId`。
 3. **日志可重放等价不变量（`reducers.ts`）**：`applyTicketEvent / applyCognitionEvent` 严格纯函数（零 `Date.now()` / 零外部状态），每次事务写后物化行必与从 `ticket_events / cognition_events` 从头归约结果深等价（由纯只读 `verifyLogProjections()` 在测试与定期反思中校验）；`rebuildProjectionsFromLog()` 在单事务内按 `DELETE tickets → DELETE cognitions → replay ticket_events → replay cognition_events` 严格保外键重建。
 4. **`cognitions` 权限、合并与引用不变量**：
    - `scope` 须严格属于 `'global' | 'user' | 'project:<id>'`；`cognition_events` 每条事件必须填写非空 `reason` 与合法操作 `source`（`source_ref` 仅留事件日志、绝不出现在 `cognitions` 投影中）；
@@ -313,6 +313,6 @@ lib/storage/
    - `status === 'blocked'` ⇒ 必满足 `executorId === null`、`blockerCode != null`；
    - `status ∈ {'done', 'failed', 'cancelled'}` ⇒ 必满足 `executorId === null`、`finishedAt != null`、`blockerCode === null`。
 8. **持久化分层职责严格分离**：
-   - `state.json` 仅存非事务简单配置、逻辑名连接定义与轻量计划清单（`plans[]`，统一承载 `pending / active / paused`，不入 SQLite、不记 `plan_events`，`done / cancelled` 终结即移出并记入 `supervisor-events.jsonl`），绝不镜像任何 SQLite 业务数据；
-   - `ticket_events / cognition_events` 保留在 `state.sqlite` 中与物化表同事务原子提交；`pending_dispatches / continued_questions / reflection_runs` 作为运行时控制表与领域日志分离；`activeVerdicts` 与 `LiveDecisionSlot` 挂起交互卡片保持纯内存易失态、绝不落库；
+   - `state.json` 仅存纯低频非事务配置与逻辑名连接定义（同步 `updateStateConfig` 原子写），绝不混入 `plans` 或镜像任何 SQLite 业务数据；
+   - `state.sqlite` 统一承载全部事务性业务表：`ticket_events / cognition_events` 与物化表同事务原子提交；轻量 `plans` 表不设 `plan_events` 但与 `tickets / topics` 共享同步 ACID 事务（终态 `done / cancelled` 删行记入 `supervisor-events.jsonl`）；`pending_dispatches / continued_questions / reflection_runs` 作为运行时控制表与领域日志分离；`activeVerdicts` 与 `LiveDecisionSlot` 挂起交互卡片保持纯内存易失态、绝不落库；
    - `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 通过 `lib/storage/daily-logs.ts` 按 UTC 日期分目录只追加写入，并于启动期及跨日写入时惰性执行基于 `node:zlib` 的跨天自动 zstd 压缩与统一 90 天保留清理（零外部依赖、严格零定时器），与事务库 `state.sqlite` 职责清晰分离。

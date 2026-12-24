@@ -22,7 +22,7 @@
 |---|---|---|
 | **Chat 会话** | `scope='user' AND kind='preference'` + 高相关 `global` 通用准则与活跃工作区规则 `title` 索引 | 响应快捷口令与沟通风格，防上下文膨胀 |
 | **Gate & Phase A** | `scope IN ('global', 'user') AND kind IN ('rule', 'experience')` + 候选项目 `overview` 与 `project:<id>` `kind IN ('rule','fact')`（含成员分工/禁区路由规则）+ **目标工作区 `dispatch` 执行者精简画像（`sandboxMode / posTags / negTags / tags`）** | 判定新建目录约定、项目相关性、验收命令与全局避坑约束，并**直接产出本单 `dispatchSpec`（`{ model? }`）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（`negTags` 严禁子串/正则硬匹配；点名撞禁区时拦截确认） |
-| **Phase B** | 同 `(driverId, cwd)` 候选执行者的 `sandboxMode`、`posTags / negTags / tags` 与目标工作区 `project:<id>` `active rule`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`reopen` 遇 `negTags` 或目标工作区 `project:<id>` 分工规则自动交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
+| **Phase B** | 同 `(driverId, cwd)` 候选执行者的 `sandboxMode`、驱动能力（`supportsImages`）、`posTags / negTags / tags` 与目标工作区 `project:<id>` `active rule`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱、图片能力不匹配与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`update / reopen` 先优先复用原存活执行者，回落重选遇 `negTags` 或目标工作区 `project:<id>` 分工规则自动交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
 | **`TaskBrief`（`brief-builder`）** | 目标 `project:<id>` 的 `overview` + 高相关 `fact` 与 `active` 的 `experience`，以及高相关 **`scope='global'` 的 `active` `experience / rule`**（如 Agent 常见错误避坑经验） | 让无侵入会话少踩通用坑与项目历史坑，不泄露无关项目记忆（投影不含 `sourceRef`，完整溯源与变更缘由按需查 `cognition_events`） |
 | **审批风险评估 LLM** | `global`、`user` 与目标 `project:<id>` 中审批/权限相关 `rule`（及 `settings` 全局开关） | 遵守审批松紧约定与特定禁令 |
 
@@ -60,7 +60,7 @@
 遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**（用户主动预约的定时 `Plan` 同理委托 DSH `ctx.schedule`，绝不用周期任务轮询修补状态漏洞）。
 
 1. **只读承载方式 + 运行时按设置页落地**：
-   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查、`verifyLogProjections()` 物化一致性核验、`state.json.plans[]` 与 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
+   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查与轻量 `plans` 表、`verifyLogProjections()` 物化一致性核验、以及 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
    - 工单 `done` 结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled` 并对照 `reflection_runs` 控制表识别反思单，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.audit.*` 行为选择，确定性将结构化 `T.resolution` 经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
 2. **可配置的 `audit` 行为与产出（均在设置页独立选择）**：
    - **① 经验提炼策略（`audit.experiences`，可在设置页选 `'review' | 'auto' | 'off'`，默认 `'review'`）**：

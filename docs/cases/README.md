@@ -8,13 +8,13 @@
 
 | 编号 | 场景 | 用户示例 | 状态 |
 |---|---|---|---|
-| [01](01-takeover-workspaces.md) | 接管工作区 + Inspector 只读摸底 | 「接管“ticket-system”、“memory-manager”工作区」 | 已定稿 |
-| [02](02-dispatch-single-task.md) | 派发单任务（新建/临时/已有工作区 + 选执行者） | 「做一个日志脱敏工具」/「让阿程做一下工单导出功能」 | 已定稿 |
-| [03](03-serial-deps-and-follow.md) | 动态计划推进与触发（`Plan`：定时/重启/条件）+ 日志快照 + 仅末端待阅 | 「3 个模块开发→review」/「10 点做」/「重启后执行」/「yyy 跑通后做 xxx」 | 已定稿 |
-| [04](04-follow-after-blocked-or-failed.md) | 阻塞/失败老单后的 Follow 新指令 | 卡住或失败后发新命令（执行期收口老单 + 上下文承接） | 已定稿 |
+| [01](01-takeover-workspaces.md) | 接管工作区 + 组建专用执行者 + Inspector 只读摸底 | 「接管“ticket-system”、“memory-manager”工作区」/「新建执行者阿审（review，只读）」 | 已定稿 |
+| [02](02-dispatch-single-task.md) | 派发单任务（新建/临时/已有工作区 + 选执行者 + 后台工作等待） | 「做一个日志脱敏工具」/「让阿程做一下工单导出功能」 | 已定稿 |
+| [03](03-serial-deps-and-follow.md) | 动态计划推进与一次性触发（SQLite 轻量 `plans` 表 + DSH 周期任务）+ `planNotes` 快照 + 仅末端待阅 | 「3 个模块开发→review」/「10 点做」/「重启后执行」/「yyy 跑通后做 xxx」/「远端上线后压测」 | 已定稿 |
+| [04](04-follow-after-blocked-or-failed.md) | 阻塞/失败老单后的 Follow 新指令 | 卡住或失败后发新命令（执行期收口老单 + 上下文承接 + `latestReply` 保留） | 已定稿 |
 | [05](05-raw-forward.md) | 原文直接转发（Gate 防绕过校验） | 「把这句话直接转给阿程：先别动数据库…」 | 已定稿 |
-| [06](06-observe-and-unfollow.md) | 仅关注 / 取关工作区与会话 | 「关注“阿测”会话」/「取关 sandbox-test 工作区」 | 已定稿 |
-| [07](07-memory-and-rules.md) | 长期记忆与分工/归档规则直写 | 「以后单发 s 报状态」/「code review 新建执行者用 v4 pro 做完归档」 | 已定稿 |
-| [08](08-approvals-and-questions.md) | 审批与带超时提问（多端竞速与临界情况） | 轻量 LLM 代批 / 微信远程批 / 原生 UI 抢先点 / 前台超时转 continued | 已定稿 |
-| [09](09-queueing-and-concurrent-writes.md) | 同 Executor 排队与同项目并发写协作 | 目标会话正忙（SQLite `open + executorId` 排队）/ 同仓多写 `concurrentPeers` 防撞 | 已定稿 |
-| [10](10-stop-and-pause.md) | 叫停与暂停体系（单单 / 批量急停 / 防跑偏） | 「让阿程先停一下」/「全停！」/「把 T-201 取消掉」 | 已定稿 |
+| [06](06-observe-and-unfollow.md) | 仅关注 / 取关工作区与会话 + 原生中途 `steer` 与延长监听 | 「关注“阿测”会话」/「取关 sandbox-test 工作区」/ 原生会话插话归属 | 已定稿 |
+| [07](07-memory-and-rules.md) | 长期记忆（`cognition_events + cognitions`，含 `global`）与可配置定期反思闭环 | 「以后单发 s 报状态」/「code review 新建执行者用 v4 pro 做完归档」 | 已定稿 |
+| [08](08-approvals-and-questions.md) | 审批与两类超时交互（`fail_closed + hold` / `continue_in_background` 迟到续答与防串台） | 轻量 LLM 代批 / 微信远程批 / 原生 UI 抢先点 / 前台超时转 `continued` 续跑 | 已定稿 |
+| [09](09-queueing-and-concurrent-writes.md) | 同 Executor 排队、运行期元信息漂移防护与同项目并发写协作 | 目标会话正忙（SQLite `open + executorId` 排队）/ `cwd·sandboxMode` 漂移护栏 / `concurrentPeers` 防撞 | 已定稿 |
+| [10](10-stop-and-pause.md) | 叫停与暂停体系（单单 / 批量急停同事务暂停 Plan / 无单会话中止 / 防跑偏） | 「让阿程先停一下」/「停」/「全停！」/「把 T-201 取消掉」 | 已定稿 |

@@ -1,9 +1,10 @@
-# 案例 01：接管与关注工作区/会话 + 自动 Lazy 增量摸底
+# 案例 01：接管与关注工作区/会话 + 组建专用执行者 + 自动 Lazy 增量摸底
 
 > **主案例原话**：「接管“ticket-system”、“memory-manager”工作区」
 > **复合命令扩展**：「接管 ticket-system 工作区和 sess_x 会话，关注 memory-manager 工作区和阿测会话，取关 sandbox-test」
+> **新建专用执行者扩展**：「在 ticket-system 工作区新建执行者阿审（负责 review，模型用 deepseek v4 pro，只读）」
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：Chat 正交复合工具（`ria_chat_query` vs `ria_chat_scope` + 自然语言 `chatContext`）、先扫描展开到具体 Session 再过 Gate 二元裁决（`approve(resolvedPlan) / reject`）、严格 `exact` cwd 匹配、Ticket 子系统保持纯通用与透明单向双锁事务、Workspace 业务侧通过幂等 `syncWorkspaceProfile`（完整覆盖 6 状态含 `blocked`）消除“工单已 `done` 但结论未写入工作区”的临界窗口、多工作区摸底并行 + 同工作区在跑直接 `steer` + 发简报即闭环。
+> **涉及要点**：Chat 正交复合工具（`ria_chat_query` vs `ria_chat_scope` + 自然语言 `chatContext`）、先扫描展开到具体 Session 再过 Gate 二元裁决（`approve(resolvedPlan) / reject`）、严格 `exact (driverId, cwd)` 匹配、`create_executor` 批量组建专用执行者（模型与 `sandboxMode` 预检 + 整批原子补偿防孤儿会话）、`workspaceProfileStatus(W)` 纯派生（无冗余列）、Ticket 子系统保持纯通用与透明单向双锁事务、Workspace 业务侧通过幂等 `syncWorkspaceProfile`（完整覆盖 6 状态含 `blocked`，经 `commitCognitionBatch` 写入 `cognition_events + cognitions`，绝不覆盖用户锁定 `posTags / negTags`）消除“工单已 `done` 但结论未写入工作区”的临界窗口、多工作区摸底并行 + 同工作区在跑直接 `steer` + 发简报即闭环。
 
 ---
 
@@ -11,11 +12,11 @@
 
 假设当前 DSH 宿主里有 3 个活跃工作区与若干未归档普通 DSH 会话：
 
-| 工作区名称 | 规范路径（`canonicalCwd`） | 当前已存在且未归档的标准会话 | Workspace 摸底状态 |
+| 工作区名称 | 规范路径（`WorkspaceLocator = (driverId, cwd)`） | 当前已存在且未归档的标准会话 | 派生摸底状态 `workspaceProfileStatus(W)` |
 |---|---|---|---|
-| `ticket-system` | `/home/dev/proj/ticket-system` | `sess_cheng`（「阿程」，近 3 天在改工单 API）<br>`sess_wen`（「阿文」，近 1 周在维护 API 文档）<br>`sess_ce`（「阿测」，原已在 Ria 里登记为 `mode='observe'` 关注，且有一轮未结束报错停着） | `profileStatus='unprofiled'`，`activeProfileTicketId=null` |
-| `memory-manager` | `/home/dev/proj/memory-manager` | `sess_mem1`（「向量索引优化」，空闲） | `profileStatus='unprofiled'`，`activeProfileTicketId=null` |
-| `sandbox-test` | `/home/dev/proj/sandbox-test` | `sess_tmp`（「临时压测」，空闲，本次未被点名） | `profileStatus='unprofiled'`，`activeProfileTicketId=null` |
+| `ticket-system` | `('dsh', '/home/dev/proj/ticket-system')` | `sess_cheng`（「阿程」，近 3 天在改工单 API）<br>`sess_wen`（「阿文」，近 1 周在维护 API 文档）<br>`sess_ce`（「阿测」，原已在 Ria 里登记为 `mode='observe'` 关注，且有一轮未结束报错停着） | `'unprofiled'`（`activeProfileTicketId=null, onboardedAt=null`） |
+| `memory-manager` | `('dsh', '/home/dev/proj/memory-manager')` | `sess_mem1`（「向量索引优化」，空闲） | `'unprofiled'`（`activeProfileTicketId=null, onboardedAt=null`） |
+| `sandbox-test` | `('dsh', '/home/dev/proj/sandbox-test')` | `sess_tmp`（「临时压测」，空闲，本次未被点名） | `'unprofiled'`（`activeProfileTicketId=null, onboardedAt=null`） |
 
 另外假设 `ticket-system` 目录下还有 1 个已归档会话 `sess_old_arch`，以及 1 个位于子目录 `/home/dev/proj/ticket-system/web` 的会话 `sess_sub`（用于验证严格 `exact` cwd 边界）。
 
@@ -25,8 +26,8 @@
 
 | 工具 | 定位 | 签名与防误用规则 |
 |---|---|---|
-| `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'cognition', filter?, limit? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
-| `ria_chat_scope` | **声明式批量纳管 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve' \| 'create_executor', targetType?: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean, ... }`（其中 `set_observe_auto_approve` 为单一全局开关 `settings.observeAutoApprove`，仅传 `enabled`，不按单会话配置）<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
+| `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'plans' \| 'cognitions', filter?, limit?, includeReply?, includeLog? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
+| `ria_chat_scope` | **声明式批量纳管与建员 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve' \| 'create_executor', targetType?: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean, workspaceHint?: string, driverHint?: string, title?: string, posTags?: string[], negTags?: string[], modelHint?: string, model?: ModelRef, sandboxMode?: 'read-only' \| 'workspace-write' \| 'danger-full-access', mode?: 'dispatch' \| 'observe' }`（其中 `set_observe_auto_approve` 为单一全局开关 `settings.observeAutoApprove`，仅传 `enabled`，不按单会话配置）<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
 
 ### 先展开到具体 Session 再过 Gate 二元裁决（`approve / reject`）
 - **先解析、扫描并算净变更（Approve 之前）**：
@@ -69,8 +70,8 @@
   │    · 不再重新扫描，直接照单为每个工作区独立登记其纳管会话（陌生会话 tags=[], profiledAt=null）
   │      并挂接 DshSessionDriver 事件/审批/问答监听（完全无侵入）
   │    · 对每个工作区调用 Lazy 摸底入口 ensureWorkspaceRecon()：
-  │        - ticket-system  → 新建 T_onb_1，置 profileStatus='profiling', activeProfileTicketId=T_onb_1
-  │        - memory-manager → 新建 T_onb_2，置 profileStatus='profiling', activeProfileTicketId=T_onb_2
+  │        - ticket-system  → 新建 T_onb_1，置 activeProfileTicketId=T_onb_1（派生状态自动为 'profiling'）
+  │        - memory-manager → 新建 T_onb_2，置 activeProfileTicketId=T_onb_2（派生状态自动为 'profiling'）
   │    · 两个工作区彼此独立，T_onb_1 与 T_onb_2 **并行派发**给各自的一次性只读 Inspector 会话
   │
   ├─ [Step 5] Chat 秒级回复用户（阶段一反馈，不阻塞马上派活）
@@ -79,10 +80,10 @@
   └─ [Step 6] 两个工作区并行摸底、Ticket 子系统自动归档、业务侧独立落盘并闭环（零定时器）
        · T_onb_1（ticket-system）结束 → Ticket 子系统做通用结算：把结果存进 T_onb_1.resolution、转 done，
          并按工单配置 autoArchive='on_terminal' 自动归档该临时只读 Inspector 会话
-       · Workspace 业务侧触发 syncWorkspaceProfile(ticket-system)（幂等，只读 T_onb_1.resolution）：
-         → 写入项目 overview / 初始认知 / 3 会话 tags & roleNote
-         → 置 profileStatus='ready'、清空 activeProfileTicketId
-         → 立刻发 1 条 ticket-system 摸底简报给用户（发完即闭环；后续有异议走新工单修正）
+        · Workspace 业务侧触发 syncWorkspaceProfile(ticket-system)（幂等，只读 T_onb_1.resolution）：
+          → 写入项目 overview、onboardedAt / onboardedHead、经 commitCognitionBatch 写初始 cognitions（cognition_events 记录 source='inspector_onboard'）及 3 会话自动 tags & profiledAt（绝不覆盖用户锁定 posTags / negTags）
+          → 清空 activeProfileTicketId（派生状态自动转为 'ready'）
+          → 立刻发 1 条 ticket-system 摸底简报给用户（发完即闭环；后续有异议走新工单修正）
        · T_onb_2（memory-manager）并行完成 → 同上独立落盘与发简报
 ```
 
@@ -96,35 +97,35 @@
   - 内置严格同步事务（带乐观 `version`）与单向毫秒双锁（`withTicketLock` → `withExecutorLock`，含 `AsyncLocalStorage` 锁序防死锁断言），对外部完全透明；外部不接触底层 `storage` 事务细节；
   - 保持**100% 通用纯粹**：不嵌入 Workspace 业务逻辑；仅在结算事务提交**之后**向外发送只读 `onTicketSettled(ticket)` 事件，统一负责工单 6 状态流转、`steer` 与 `turn_end` 竞态、`resolution` 落盘，以及通用的**一次性会话自动归档（`autoArchive: 'none' | 'on_done' | 'on_terminal'`，机制级硬护栏仅对 `createdBy === 'ria'` 生效）**与 **`inspector?: boolean` 专用只读模板**（Inspector 必定只读；其他普通会话不设 `readOnly` 硬开关，严守无侵入原则，需要只读时由 `TaskBrief` 提示词约定）。
 - **Workspace 业务侧（解决「工单已 `done` 但结论还没写到 workspace」的窗口）**：
-  - `T_onb` 变 `done` **不自动释放** Workspace 的 `profileStatus='profiling'` 与 `activeProfileTicketId`；只有业务侧把 `T_onb.resolution` 真正写完到 Workspace 与各会话后，才清空 `activeProfileTicketId` 并置 `profileStatus='ready'`；
-  - 业务侧提供极轻的**幂等同步函数 `syncWorkspaceProfile(cwd)`**（完全不碰 `ExecutorDriver`，只读 `T.resolution`）：
+  - `T_onb` 变 `done` **不自动释放** Workspace 的 `activeProfileTicketId`（派生 `workspaceProfileStatus(W)` 保持 `'profiling'`）；只有业务侧把 `T_onb.resolution` 真正写完到 Workspace 与各会话后，才更新 `onboardedAt` 并清空 `activeProfileTicketId`（派生状态自然转为 `'ready'`）；
+  - 业务侧提供极轻的**幂等同步函数 `syncWorkspaceProfile(locator)`**（完全不碰 `ExecutorDriver`，只读 `T.resolution`）：
     1. 检查 `workspace.activeProfileTicketId`：若为空直接返回；
     2. 读对应工单 `T` 的状态：
        - 若 `T` 仍为 `open / running` → 说明确实还在跑，直接返回；
        - 若 `T` 为 `blocked`：
          - 若 `T.blockerCode === 'user_paused'`（例如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不向 `blocked` 单调 `steer`**，由 `ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
-         - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`，`profileStatus` 回退为 `'ready'`（有旧 `overview`）或 `'unprofiled'`，允许后续正常重开摸底；
-       - 若 `T` 已为 **`done`** → **当场把 `T.resolution` 幂等写入** `workspaces`（`overview / onboardedAt / onboardedHead`）、`cognition_entries` 与各会话 `tags / roleNote / profiledAt`，再置 `profileStatus='ready'`、`activeProfileTicketId=null`，并触发发简报（因 `activeProfileTicketId` 已被清空，并发/重复调用天然 no-op，绝不重复写入或重发简报）；
-       - 若 `T` 已为 **`failed / cancelled`** → 清空 `activeProfileTicketId`，并将 `profileStatus` 回退为 `'ready'`（若有旧 `overview`）或 `'unprofiled'`。
+         - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`），允许后续正常重开摸底；
+       - 若 `T` 已为 **`done`** → **当场把 `T.resolution` 幂等写入** `workspaces`（`overview / onboardedAt / onboardedHead`）、`cognition_events + cognitions`（经 `commitCognitionBatch` 记录 `source='inspector_onboard'`、溯源工单号与缘由）及各会话自动 `tags / profiledAt`（跳过已取关会话、绝不覆盖 `source='user'` 认知与 `posTags / negTags`），再清空 `activeProfileTicketId`（派生状态转为 `'ready'`）并触发发简报（因 `activeProfileTicketId` 已被清空，并发/重复调用天然 no-op，绝不重复写入或重发简报）；
+       - 若 `T` 已为 **`failed / cancelled`** → 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`）。
   - **`WorkspaceProfileSyncer` 的四个执行入口（严守 Resolve 阶段零写库）**：
     1. 订阅通用 `onTicketSettled` 的事后监听器（正常主路径：`T_onb` 结算事务提交后即刻同步落盘并推送简报）；
     2. Runtime 增量摸底入口 `ensureWorkspaceRecon(locator)`（先补齐再算增量，绝不会因结论未写而误判重跑，也不会误对 `user_paused` 单调 `steer`）；
     3. Runtime 执行期读该 Workspace 画像前（Runtime 侧确保刚 `done` 画像立刻可见；**Resolve / `Supervisor.judge` 严格只读不调写库，极窄窗下仅内存只读 `T_onb.resolution` 视图**）；
     4. 启动对账 `reconcileOnBoot`（即使上次进程恰好在 `T_onb -> done` 后、写 Workspace 前崩溃，重启后直接从 `T_onb.resolution` 补写落盘，无需重跑摸底）。
 
-### 4.2 Workspace 级 `profileStatus` 与极简两态 Lazy 增量摸底
+### 4.2 Workspace 级派生状态与极简两态 Lazy 增量摸底
 
-Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`；会话仅记 `profiledAt: number | null`。
+Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 'temp')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`workspaceProfileStatus(W) = activeProfileTicketId !== null ? 'profiling' : onboardedAt !== null ? 'ready' : 'unprofiled'` 纯函数派生，不存冗余列）；会话仅记 `profiledAt: number | null`。
 
-`takeover`、`observe` 与显式“重新调研”统一调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ cwd, sessionIds, force? })`：
+`takeover`、`observe` 与显式“重新调研”统一调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ locator, sessionIds, force? })`：
 
 #### 第一步：先补齐再算增量（零 LLM、零定时器）
-先执行 `syncWorkspaceProfile(cwd)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求：
+先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（远程/ACP 工作区严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗，且按 `capabilities.supportsReadOnlyInspector` 分档：支持强只读则在目标驱动开只读临时会话，否则降级为无本机 FS 工具的轻量会话回查画像）：
 
 | 需求类型 | 判定条件 | 含义 |
 |---|---|---|
 | **`skip`** | `!force` **且** Workspace 已新鲜（`overview` 非空，非 Git 仓在新鲜窗口内 / Git `HEAD === onboardedHead`）**且** 传入会话均已 `profiledAt != null` | 沿用现有画像，不建工单 |
-| **`sessions_only`** | Workspace 本身新鲜，但存在 `profiledAt == null` 的新纳管会话（无论 `dispatch` 还是 `observe`） | 仅补齐缺失会话的 `tags / roleNote`，跳过重扫项目文档 |
+| **`sessions_only`** | Workspace 本身新鲜，但存在 `profiledAt == null` 的新纳管会话（无论 `dispatch` 还是 `observe`） | 仅补齐缺失会话的自动 `tags`，跳过重扫项目文档 |
 | **`full` / `refresh`** | `force === true`、或从未摸底、或上次摸底失败、或仓库 `HEAD` 已变化且超出新鲜窗口 | 全量/刷新项目 `overview` + 补齐未画像会话 |
 
 #### 第二步：同工作区只有两种状态（极简，零额外分支）
@@ -132,7 +133,7 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
    - 若对应工单处于 `open / running` 且新需求有未覆盖会话或 `force=true` → 直接调 Ticket 子系统 **`steer(activeProfileTicketId, delta)`**（或若尚未投递可更新需求）；
    - 若对应工单处于 `blocked(user_paused)` → 跳过 `steer`，提示用户先恢复暂停的摸底单或取消重开；
 2. **当前没有未终态摸底单**（`workspace.activeProfileTicketId == null`）：
-   - 按增量判定结果经 Ticket 子系统新建 1 张 `kind='onboard'` 只读工单，标记 `profileStatus='profiling'`、`activeProfileTicketId = T_onb.ticketId` 并立即派发。
+   - 按增量判定结果经 Ticket 子系统新建 1 张 `inspector: true, autoArchive: 'on_terminal'` 只读摸底工单，写入 `activeProfileTicketId = T_onb.ticketId`（派生状态即为 `'profiling'`）并立即派发。
 
 > `steer` 与 `turn_end`、`dispatch` 与 `settle` 等竞态均由 Ticket 子系统内部单向双锁与同步乐观事务透明解决；摸底业务层只面对极简两态。
 
@@ -142,13 +143,13 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 
 ### 4.3 摸底落盘规则与闭环语义
 
-- `syncWorkspaceProfile(cwd)` 写回结论时：
-  - 跳过摸底期间已被取关的会话，绝不覆盖用户已设定的 `pinnedTags` / 手动 `roleNote`；
+- `syncWorkspaceProfile(locator)` 写回结论时：
+  - 跳过摸底期间已被取关的会话，绝不覆盖用户已设定的 `posTags / negTags` 与 `source='user'` 认知条目；
   - 写入后即发该工作区的摸底简报，**到此彻底闭环**；用户看了简报如有异议，提出来后走正常新工单/新指令修正，绝不把 `T_onb` 挂在 `blocked` 等确认。
 
 ### 4.4 摸底完成前的会话 `tags` 与业务单派发策略（零特判）
 
-- **未完成前**：陌生会话 `tags = []`、`roleNote = ''`、`profiledAt = null`，保留原会话 `title`；已有画像或 `pinnedTags` 原样保留。
+- **未完成前**：陌生会话 `tags = []`、`profiledAt = null`，保留原会话 `title`；已有画像或用户锁定 `posTags / negTags` 原样保留。
 - **期间收到业务任务（完全复用常规 Phase B 逻辑，不做特殊排队）**：
   - Runtime 执行期先调一次 `syncWorkspaceProfile(locator)`（Resolve 阶段严格只读不写库），然后**简单按当前已知状态走正常 Phase B 决策**：
     - 依据充分（明确指定执行者 / 命中分工规则 / 0 或 1 个候选 / 会话标题强匹配）→ 立即正常派发；
@@ -171,7 +172,14 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
   > - **阿文**：`docs / openapi` — 负责接口文档与说明
   > - **阿测**：`testing / regression` — 负责回归测试与复现（线索：上一轮因 SQLite 锁报错停住，未擅动）
   >
-  > 如有不准随时告诉我调整。
+> 如有不准随时告诉我调整。
+
+### 4.6 批量组建专用执行者（`ria_chat_scope(create_executor)`）
+
+当用户说「在 `ticket-system` 工作区新建执行者阿审（负责 review，模型用 `deepseek v4 pro`，只读）」时，复用同一 `ria_chat_scope` 工具链：
+1. **Resolve 阶段（0 写库、0 建会话）**：解析目标工作区 `(driverId, cwd)`（优先已纳管工作区，其次唯一命中宿主 `workspaceRegistry` 可随批准一并登记，找不到/多义 → `reject(need_user_confirm)`）；按 `driverHint` 或工作区 `driverId`（默认 `'dsh'`）定驱动；对照 `driver.listModels()` 将 `modelHint` 消解为精确已授权 `ModelRef`（不匹配/多义列选项 `reject(need_user_confirm)`）；校验目标驱动支持目标 `sandboxMode`（如 `'read-only'`，不支持强只读模式的 ACP 驱动 Fail-closed 拒绝）并检查同名会话碰撞；
+2. **Gate 批准后整批原子落地**：Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（若批内任一项失败，立即尽力对本批已建会话执行 `driver.archive` 补偿清理，严守零孤儿会话）；随后在单次同步 SQLite 事务内登记 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode='read-only'`, `posTags=['review']`, `negTags=[]`, `tags=[]`, `profiledAt=now`），并经 `commitCognitionBatch` 将对应分工/禁区约定同步记入 `project:<workspaceId>` 的 `source='user'` 规则；
+3. **零冗余摸底**：目标工作区已 `ready` 时绝不对新建空白会话白跑摸底；未 `ready` 时仅按需摸底仓库 `overview` 且严禁覆盖新会话的 `posTags / negTags`。
 
 ---
 
@@ -188,7 +196,8 @@ Workspace 维护 `profileStatus ('unprofiled' | 'profiling' | 'ready')`、`activ
 | **7. 多工作区同时接管** | 不同工作区的 `onboard` 工单直接**并行执行**（各自一次性只读 Inspector 会话，做完归档） |
 | **8. 摸底未完时来了业务单** | 不做特殊挂单逻辑；Supervisor 简单按当前已知状态走正常 Phase B 决策：能定则直接派发，信息不足分不清派给谁就直接返回 ask（列出候选并提示“工作区仍在摸底，可直接指定或稍等摸底完再派”） |
 | **9. 摸底完成发简报后用户有异议** | 简报发出即闭环；用户提出异议后走正常新工单/记忆更新修正 |
-| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活（若工作区已无在管会话则静默落盘 `overview` 不再发简报）；用户 `pinnedTags / negTags` / 手动 `roleNote` 绝不覆盖 |
+| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活（若工作区已无在管会话则静默落盘 `overview` 不再发简报）；用户 `posTags / negTags` 与 `source='user'` 认知条目绝不覆盖 |
 | **11. 摸底期间 `dsh web` 重启** | 复用工单统一的 `reconcileOnBoot` 按 `seq` 回放对账 + 业务侧 `syncWorkspaceProfile` 补写已 `done` 未落盘的结论 |
 | **12. 子目录会话与未来新开会话** | 严格 `exact` cwd 不自动吞子目录（仅回复提示）；仅纳管当前已有会话，未来用户新开会话不自动收编 |
 | **13. 用户用口头别名/简称指代会话** | Chat 在 `chatContext`（自然语言，≤300 字）说明线索；Gate 结合 `RecentUserBuffer`、长期记忆与真实会话列表核实，合理则 `approve`，模糊/无据/多义则 `reject(code='need_user_confirm')` |
+| **14. `create_executor` 模型未授权 / 驱动不支持只读沙箱 / 批内部分创建失败** | 模型未授权或同名碰撞在 Resolve 期 `reject(need_user_confirm)`（0 建会话）；ACP 不支持强只读 `sandboxMode='read-only'` 时 Fail-closed 拒绝；若批内某项 `driver.create` 失败则立刻 `driver.archive` 补偿本批已建会话，严守整批原子、零孤儿会话 |

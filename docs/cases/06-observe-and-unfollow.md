@@ -121,7 +121,7 @@
   ├─ [Step 3] Runtime 无侵入退出（严守「不碰用户原生会话」铁律）
   │    · 同步事务 + 内存槽清理：
   │        1. 将 sess_tmp 标记为 mode='unfollowed'，**绝不归档/不修改/不中止原生 DSH 会话**；
-  │        2. 若该工作区存在正在运行的摸底工单 activeProfileTicketId → **无需中止**，让其自然跑完沉淀工作区 overview（写回前跳过已取关会话绝不复活；因工作区已无在管会话则静默落盘不发简报）并按 autoArchive='on_terminal' 自动归档一次性 Inspector 会话；
+  │        2. 若该工作区存在正在运行的摸底工单 activeProfileTicketId → **无需中止**，让其自然跑完沉淀工作区 overview（写回前跳过已取关会话绝不复活；因工作区已无在管会话则静默落盘不发简报）并由内部 inspector=true 终态回收机制自动归档一次性 Inspector 会话；
   │        3. 保留 sandbox-test 的历史工单、Topic、工作区 overview 与 cognitions 长期记忆（不删库、不丢审计）；
   │        4. 递增 `observedSlot.epoch`、调用 `abort()` 并清除该会话内存槽（防晚归分类建幽灵单）；
   │    · 若远程驱动已实现 syncManagedExecutors，同步下发最新受管白名单；若此刻恰有挂起审批/问答的 LiveDecisionSlot：
@@ -182,7 +182,7 @@
 | **4. 降级 `dispatch → observe` 时，该会话正在跑 `T-204(running)` 且后面排着 `T-205(open)`** | **均不受影响**：仅改 `mode='observe'` 停止后续自动派活，`T-204` 与已排队的 `T-205` 照常跑完结算（不解绑、不切 `blocked`） |
 | **5. `unfollow` 时目标会话正有在途工单（无论已派 `running / open` 单还是已建 `origin='observed'` 旁听单）** | **一律直接 `unfollow`，所有在途工单统一处理不分叉**：立刻置 `isEnrolled=false` 移出纳管池并清除尚未落单的内存 `observedSlot`，同时保持 `isBridgeActive=true` 延长监听直至全部在途工单自然跑完结算交付，完结后自动彻底摘除监听；**延长监听期间由 `isTicketOwningCurrentTurn(E)` 精确界定归属，与已有工单无关的消息（`session_user_message`）、无关回复（`session_reply`）及非归属回合审批均不再转发**，也不新建旁听单或做事后归因 |
 | **6. `unfollow` 时目标会话恰有挂起中的审批或 `ask_user_question`** | 撤销 Ria 侧 Chat/看板待批卡片，将 `LiveDecisionSlot` 静默交给原生 UI 分支继续等待，**绝不误向宿主返回 `reject`** |
-| **7. `unfollow` 工作区时，该工作区的 `T_onb` 只读摸底单仍在跑** | **不中止 `T_onb`（零例外）**：让其自然跑完，结算后由 `syncWorkspaceProfile` 幂等沉淀工作区 `overview`（跳过已取关会话绝不复活；因工作区已无在管会话静默落盘不发简报）并按 `autoArchive='on_terminal'` 自动归档一次性 Inspector 会话（若用户确实想立即停掉，可随时走 `ria_chat_stop`） |
+| **7. `unfollow` 工作区时，该工作区的 `T_onb` 只读摸底单仍在跑** | **不中止 `T_onb`（零例外）**：让其自然跑完，结算后由 `syncWorkspaceProfile` 幂等沉淀工作区 `overview`（跳过已取关会话绝不复活；因工作区已无在管会话静默落盘不发简报）并由内部 `inspector=true` 终态回收机制自动归档一次性 Inspector 会话（若用户确实想立即停掉，可随时走 `ria_chat_stop`） |
 | **8. `unfollow` 某会话后，用户在原生会话发新消息** | 因监听已彻底摘除，Ria 零响应、零建单、不拦截任何审批/问答 |
 | **9. `unfollow` 某会话几天后重新 `observe` / `takeover`** | 重新挂接监听时以当前最新 `seq` 初始化 `lastObservedSeq`，**绝不回放取关期间的旧对话**去批量补建陈年 `origin='observed'` 工单 |
 | **10. 取关后用户又对原绑定该会话的 `blocked` 老单点恢复或 `reopen` 软终态老单** | `update / reopen` 复用检查发现 `attempts.at(-1).executorId` 已不在纳管池（已取关）中 → 清除 `preferredExecutorId`（如有），回落 Phase B `resolveExecutor` P1..P6 选人（或 `ask`） |

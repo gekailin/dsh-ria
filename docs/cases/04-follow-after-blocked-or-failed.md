@@ -155,7 +155,7 @@ ria_chat_tickets({
 ## 4. 核心机制细节与不变量
 
 ### 4.1 为什么 `blocked` 老单收口一律转 `cancelled(superseded_by_follow)` 而非 `done`？
-1. **`done` 唯一纯度**：`done` 严格只代表「真正通过验收交付」，避免误导 `Plan` 推进判断与错误触发 `autoArchive='on_done'` 销毁可能还需参考现场的会话；
+1. **`done` 唯一纯度**：`done` 严格只代表「真正通过验收交付」，避免误导 `Plan` 推进判断与误触发 `Plan` 尾步收尾（如归档/压缩临时会话）销毁可能还需参考现场的会话；
 2. **产出不丢**：`T-201` 在卡住前已做完的代码/调研结论依然完整留在 `T-201.resolution` 与会话记录里，通过 `followsContext` 现采交给 `T-204`；
 3. **防止复活**：`T-201` 被 `T-204`（`followAppliedAt != null`）指向后，虽然 `cancelled` 属软终态，但 `reopen` 护栏会确定性拒绝复活已被 Follow 替代的 `T-201`，避免历史分叉。
 

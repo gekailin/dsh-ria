@@ -77,9 +77,9 @@
   ├─ [Step 5] Chat 秒级回复用户（阶段一反馈，不阻塞马上派活）
   │    · 告知已接管 2 个工作区及 4 个会话，后台已并行启动只读摸底（T_onb_1、T_onb_2），现在即可派活
   │
-  └─ [Step 6] 两个工作区并行摸底、Ticket 子系统自动归档、业务侧独立落盘并闭环（零定时器）
+  └─ [Step 6] 两个工作区并行摸底、内部 Inspector 确定性回收、业务侧独立落盘并闭环（零定时器）
        · T_onb_1（ticket-system）结束 → Ticket 子系统做通用结算：把结果存进 T_onb_1.resolution、转 done，
-         并按工单配置 autoArchive='on_terminal' 自动归档该临时只读 Inspector 会话
+         并由内部 inspector=true 终态回收机制自动归档该临时只读 Inspector 会话（写 inspectorCleanedAt）
         · Workspace 业务侧触发 syncWorkspaceProfile(ticket-system)（幂等，只读 T_onb_1.resolution）：
           → 写入项目 overview、onboardedAt / onboardedHead、经 commitCognitionBatch 写初始 cognitions（cognition_events 记录 source='inspector_onboard'）及 3 会话自动 tags & profiledAt（绝不覆盖用户锁定 posTags / negTags）
           → 清空 activeProfileTicketId（派生状态自动转为 'ready'）
@@ -95,7 +95,7 @@
 
 - **Ticket 子系统**：
   - 内置严格同步事务（带乐观 `version`）与单向毫秒双锁（`withTicketLock` → `withExecutorLock`，含 `AsyncLocalStorage` 锁序防死锁断言），对外部完全透明；外部不接触底层 `storage` 事务细节；
-  - 保持**100% 通用纯粹**：不嵌入 Workspace 业务逻辑；仅在结算事务提交**之后**向外发送只读 `onTicketSettled(ticket)` 事件，统一负责工单 6 状态流转、`steer` 与 `turn_end` 竞态、`resolution` 落盘，以及通用的**一次性会话自动归档（`autoArchive: 'none' | 'on_done' | 'on_terminal'`，机制级硬护栏仅对 `createdBy === 'ria'` 生效）**与 **`inspector?: boolean` 专用只读模板**（Inspector 必定只读；其他普通会话不设 `readOnly` 硬开关，严守无侵入原则，需要只读时由 `TaskBrief` 提示词约定）。
+  - 保持**100% 通用纯粹**：不嵌入 Workspace 业务逻辑；仅在结算事务提交**之后**向外发送只读 `onTicketSettled(ticket)` 事件，统一负责工单 6 状态流转、`steer` 与 `turn_end` 竞态、`resolution` 落盘，以及 **`inspector: boolean` 系统内部一次性只读模板与终态确定性回收**（仅用于 `onboard / audit`，终态后自动 `archive({ permanent: true })` 并写 `inspectorCleanedAt`；普通业务工单不设用户侧 `autoArchive`，业务侧事后归档/压缩/切配置统一归 `Plan` + `ria_chat_session`；普通会话不设 `readOnly` 硬开关，严守无侵入原则，需要只读时由 `TaskBrief` 提示词约定或经高风险会话运维按 `Plan` 显式调整）。
 - **Workspace 业务侧（解决「工单已 `done` 但结论还没写到 workspace」的窗口）**：
   - `T_onb` 变 `done` **不自动释放** Workspace 的 `activeProfileTicketId`（派生 `workspaceProfileStatus(W)` 保持 `'profiling'`）；只有业务侧把 `T_onb.resolution` 真正写完到 Workspace 与各会话后，才更新 `onboardedAt` 并清空 `activeProfileTicketId`（派生状态自然转为 `'ready'`）；
   - 业务侧提供极轻的**幂等同步函数 `syncWorkspaceProfile(locator)`**（完全不碰 `ExecutorDriver`，只读 `T.resolution`）：
@@ -133,13 +133,13 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
    - 若对应工单处于 `open / running` 且新需求有未覆盖会话或 `force=true` → 直接调 Ticket 子系统 **`steer(activeProfileTicketId, delta)`**（或若尚未投递可更新需求）；
    - 若对应工单处于 `blocked(user_paused)` → 跳过 `steer`，提示用户先恢复暂停的摸底单或取消重开；
 2. **当前没有未终态摸底单**（`workspace.activeProfileTicketId == null`）：
-   - 按增量判定结果经 Ticket 子系统新建 1 张 `inspector: true, autoArchive: 'on_terminal'` 只读摸底工单，写入 `activeProfileTicketId = T_onb.ticketId`（派生状态即为 `'profiling'`）并立即派发。
+   - 按增量判定结果经 Ticket 子系统新建 1 张 `inspector: true` 系统内部只读摸底工单，写入 `activeProfileTicketId = T_onb.ticketId`（派生状态即为 `'profiling'`）并立即派发。
 
 > `steer` 与 `turn_end`、`dispatch` 与 `settle` 等竞态均由 Ticket 子系统内部单向双锁与同步乐观事务透明解决；摸底业务层只面对极简两态。
 
 #### 第三步：跨工作区并行摸底
 - 不同工作区的摸底工单（如 `T_onb_1` 扫 `ticket-system`、`T_onb_2` 扫 `memory-manager`）**互不依赖、直接并行执行**；
-- 每张 `onboard` 工单声明 `inspector: true`、`autoArchive: 'on_terminal'`，由 Ticket 子系统拉起一次性只读 Inspector 会话（挂载 `read / glob / grep / ria_session_list / ria_session_events` + 只读认知查询，禁止 `bash / write / edit`），在工单进入终态且 `resolution` 落盘后由 Ticket 子系统自动归档（若刚落终态即重启，由 `reconcileOnBoot` 幂等补归档）。
+- 每张 `onboard` 工单声明 `inspector: true`，由 Ticket 子系统拉起一次性只读 Inspector 会话（挂载 `read / glob / grep / ria_session_list / ria_session_events` + 只读认知查询，禁止 `bash / write / edit`），在工单进入终态且 `resolution` 落盘后由内部 Inspector 回收机制自动 `archive({ permanent: true })` 并落盘 `ticket.inspector_cleaned`（若刚落终态即重启，由 `reconcileDriver` 按 `inspector = 1 AND inspector_cleaned_at IS NULL` 幂等补回收）。
 
 ### 4.3 摸底落盘规则与闭环语义
 

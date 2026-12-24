@@ -63,7 +63,7 @@ ria_chat_tickets({
     goal: string                // 忠实当前步骤的真实任务目标
     acceptance?: string         // 验收标准
     workspaceHint?: string      // 工作区名 / 路径 / 新建或临时意向
-    executorHint?: string       // 执行者名 / 新建 / 模型 / 归档意向
+    executorHint?: string       // 执行者名 / 新建 / 模型意向（事后归档、压缩与改权限统一通过 Plan + ria_chat_session 编排，详见案例 11）
     followsHint?: string[]      // 语义接棒线索（永远指向已存在的真实历史单）
     planId?: string             // 可选：软关联 Plan（建单期同事务固化不可变 planNotes，0 写 plans 表；通知自动附带实时 Plan 全文与关联单简表）
     attachments?: Array<{ path: string; mime: string; name?: string }>
@@ -227,7 +227,10 @@ ria_chat_tickets({
   - 须满足以下两路之一，否则 **0 LLM 直接拒绝**：① **既有计划推进**：同时满足 `plan.status === 'active'` + `plan.trigger == null || plan.trigger.firedAt != null`（未点火未来计划绝不提前抢跑）+ `planId ∈ activeTurnWakePlanIds`（仅在 `agent/pre-step` 按本回合实际领取消息派生，并在同 `turn` 多 Step 间单调并集累积）；② **DSH 原生周期 `scheduler` 触发回合**直接派发单步单或同回合新建一次性计划的首单；
   - 满足后照常走现有二元 Gate（结合该 `Plan` 全文 / 定时提示词、`trigger.condition` 与刚结算工单 `latestReply` 核验条件与计划范围，**不引入人为步数上限或返工次数硬上限**）。
 - **轻量 `plans` 表 + 建单期不可变 `planNotes` 快照**：`plans` 存于 `state.sqlite` 却不设 `plan_events`（不设冗余 `title / topicId`）；任何通过 `commitTicketBatch` 创建且关联 `planId` 的工单，存储层在同一次同步 SQLite 事务内直读 `plans.notes` 并一次性固化写入不可变 **`Ticket.planNotes`**（写进 `ticket.created` 日志事件与 `tickets.plan_notes`，对 `plans` 表 0 写入）；即使后续改稿或计划完结删行，历史工单仍永久保留建单期计划全文快照。
-- **与 `ria_chat_stop(mode='pause')` 的联动**：用户对某单、某工作区或全局喊停时，阶段 A 在单次同步 SQLite 事务内一并将受影响工单关联及当前执行中（`trigger == null || trigger.firedAt != null`）的 `active Plan` 置为 **`paused`**并冻结目标 `open` 工单（零崩溃撕裂窗，绑定 `scheduleId` 按 `planId` 顺序持 `withPlanLock(P)` 异步停用），彻底掐断后续回调自动续派；尚处 `firedAt === null` 且无在跑单的未来计划不被静默抹除。
+- **与在途关联工单的冲突门控及 `ria_chat_stop(mode='pause')` 分工**：
+  - `ria_chat_plan(set_status: 'done' | 'cancelled')` 在 Resolve 与同步落盘事务内双重拦截仍存在 `open / running` 关联单的计划（防删行造孤儿在跑单）：`done` 提示等待结算或先停单，`cancelled` 引导先经 `ria_chat_stop(mode='cancel')` 取消在途单后再删计划；
+  - `ria_chat_plan(set_status: 'paused')` **仅暂停计划后续推进与未点火 `scheduleId`**，不中止已在跑的 `running` 单或冻结已排队 `open` 单；
+  - 用户对某单、某工作区或全局喊停走 **`ria_chat_stop(mode='pause')`**：阶段 A 在单次同步 SQLite 事务内一并将受影响工单关联及当前执行中（`trigger == null || trigger.firedAt != null`）的 `active Plan` 置为 **`paused`** 并冻结目标 `open` 工单（零崩溃撕裂窗，绑定 `scheduleId` 按 `planId` 顺序持 `withPlanLock(P)` 异步停用），彻底掐断后续回调自动续派；尚处 `firedAt === null` 且无在跑单的未来计划不被静默抹除。
 
 ### 5.2 执行期原子 Follow（「先投递成功，再同事务提交 `running` + `followAppliedAt`」）
 1. 建单落库期：`followAppliedAt = null`，对所有上游工单 **0 副作用**（不标已阅、不收口 `blocked`）；
@@ -270,3 +273,4 @@ needsReview(T) =
 | **11. `on_tickets` 监听中的前置单因 Follow 被新单替代（`cancelled(superseded_by_follow)`）** | `PlanTriggerEngine` 维持 `firedAt === null` 并推送 `plan_watch_degraded`，Chat 通知用户并可调 `ria_chat_plan(set_trigger)` 将监听列表更新为 Follow 新单（或暂停/取消计划） |
 | **12. 事后需要审计「某工单当年是按哪一版计划建出来的」** | 直接读取工单与 `ticket.created` 事件载荷中建单期一次性固化的不可变 **`ticket.planNotes`**，不受后续 `plans` 改稿或终结删行影响（无需单独 `plan_events` 表） |
 | **13. 暂停后恢复（`paused → active`）遇到一次性定时已过期，或暂停期间被监听工单/驱动已就绪** | 一次性定时已过期时 Gate 返回 `reject(need_user_confirm)` 请用户选择「清触发器立即执行」或「改约新时间」（避免 `ctx.schedule` 抛 `not_future`）；`on_tickets / on_driver_ready` 恢复切入 `active(firedAt=null)` 后立即同期复核，条件已满足则当场点火，零永久搁浅 |
+| **14. 计划仍有关联 `open / running` 工单时误调 `ria_chat_plan(set_status='done' \| 'cancelled')`** | Resolve 与同步落盘事务双重拦截拒绝（防删掉 `plans` 行留下无主在跑单），明确列出在途工单，引导等待完结或先用 `ria_chat_stop(mode='cancel')` 停单后再结项/取消（若计划涉及切模型、压缩、归档或临时改权限等前后置会话动作，见 [案例 11](11-plan-session-ops-and-temp-permissions.md)） |

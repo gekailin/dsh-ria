@@ -16,5 +16,6 @@
 | [06](06-observe-and-unfollow.md) | 仅关注 / 取关工作区与会话 + 原生中途 `steer` 与延长监听 | 「关注“阿测”会话」/「取关 sandbox-test 工作区」/ 原生会话插话归属 | 已定稿 |
 | [07](07-memory-and-rules.md) | 长期记忆（`cognition_events + cognitions`，含 `global`）与可配置定期反思闭环 | 「以后单发 s 报状态」/「code review 新建执行者用 v4 pro 做完归档」 | 已定稿 |
 | [08](08-approvals-and-questions.md) | 审批与两类超时交互（`fail_closed + hold` / `continue_in_background` 迟到续答与防串台） | 轻量 LLM 代批 / 微信远程批 / 原生 UI 抢先点 / 前台超时转 `continued` 续跑 | 已定稿 |
-| [09](09-queueing-and-concurrent-writes.md) | 同 Executor 排队、运行期元信息漂移防护与同项目并发写协作 | 目标会话正忙（SQLite `open + executorId` 排队）/ `cwd·sandboxMode` 漂移护栏 / `concurrentPeers` 防撞 | 已定稿 |
+| [09](09-queueing-and-concurrent-writes.md) | 同 Executor 排队、改派解绑、运行期元信息漂移防护与同项目并发写协作 | 目标会话正忙（SQLite `open + executorId` 排队）/ `actions[update]` 改派解绑 / `cwd·sandboxMode` 漂移护栏 / `concurrentPeers` 防撞 | 已定稿 |
 | [10](10-stop-and-pause.md) | 叫停与暂停体系（单单 / 批量急停同事务暂停 Plan / 无单会话中止 / 防跑偏） | 「让阿程先停一下」/「停」/「全停！」/「把 T-201 取消掉」 | 已定稿 |
+| [11](11-plan-session-ops-and-temp-permissions.md) | 动态计划编排会话运维（切模型 / 临时改权限并恢复 / 压缩 / 归档）与两级风控 | 「先用 v4 pro 跑 review，换 v4 修复，commit 并压缩」/「临时提权跑初始化后立刻恢复」/「调研完归档」 | 已定稿 |

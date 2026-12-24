@@ -1,7 +1,7 @@
 # 核心设计 · Ticket × Executor 联动状态机规范
 
 > **隶属**：[总体架构](../architecture.md) · 核心设计
-> **依据**：遵循根目录 [DESIGN.md](../../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01–10](../cases/README.md) 全部对齐。
+> **依据**：遵循根目录 [DESIGN.md](../../DESIGN.md) 的 5 条核心原则与 [AGENTS.md](../../AGENTS.md) 的工程红线（全 TypeScript、零定时器、靠机制不靠看门狗）；已与 [案例 01–11](../cases/README.md) 全部对齐。
 > **关联文档**：[存储抽象层与领域模型](storage-and-model.md) · [Executor 抽象层](executor-driver.md) · [Supervisor 控制面](supervisor-control.md)
 
 ---

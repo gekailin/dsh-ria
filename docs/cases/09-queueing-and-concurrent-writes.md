@@ -56,10 +56,11 @@
 
 【时刻 t3】用户临时改主意：「时间范围筛选不等阿程了，改派给阿文做吧」
   · Chat 调 ria_chat_tickets({ actions: [{ action: 'update', ticketId: 'T-102', patch: { executorHint: '阿文' } }] })
-  · Resolve 确认阿文（sess_wen）同工作区且为 dispatch、与 T-101 写范围无明显冲突（见 §3）→ approve
-  · Runtime 同步更新 T-102.executorId = 'sess_wen'：
+  · Resolve 对阿文（sess_wen）执行 P2 与兼容性预检（同工作区、未归档、沙箱/图片/禁区兼容且与 T-101 写范围无明显冲突）→ approve
+  · Runtime 持 withTicketLock('T-102') 复核 status==='open' && version（若并发已被 wakeExecutorQueue 抢先派入 running 则按版本漂移拒绝提示改用 steer），
+    在 ticket.updated 同事务中**显式清空旧 executorId = null 解绑出阿程队列**（若 patch 仅改 goal / acceptance / follows / topicId 且原排队执行者仍兼容，则保留 executorId='sess_cheng' 不打乱 FIFO 队序）并重入派发判定：
       - **无需修复任何依赖链**，T-103 自动成为阿程队头（#1）；
-      - 检查阿文活跃槽空闲 → **T-102 立刻组装 TaskBrief（注入 T-101 作为 concurrentPeers）并派发到阿文开始并行执行！**
+      - 检查阿文活跃槽空闲 → **T-102 立刻组装 TaskBrief（注入 T-101 作为 concurrentPeers）并派发到阿文开始并行执行！**（若阿文也正忙，则提交 ticket.queued 置 executorId = 'sess_wen' 排入阿文 FIFO 队列）
 
 【时刻 t4】阿程的 T-101 正常跑完，TurnVerdict 判 done
   · turn_end 时 T-101 登记入内存 activeVerdicts（不写 DB、不推进持久化 lastObservedSeq、暂停消费 seq > snapshot.endSeq 新事件）释放 executorLock 但保持占槽保护（防 T-103 提前冲入）
@@ -130,3 +131,4 @@
 | **7. 外部 ACP 执行者（`driverId='acp:<name>'`）正忙时再派新单** | 与 DSH 100% 走完全相同的 SQLite `open + executorId` 排队与 `wakeExecutorQueue` 唤醒，无任何驱动层特判 |
 | **8. 用户显式说「不管撞不撞车，就让阿文和阿程同时改」** | 用户在 `need_user_confirm` 后明确确认并行（或原话显式要求强行并行）→ Gate 放行，仍完整注入 `concurrentPeers` 与 Git 安全礼仪提示 |
 | **9. 排队期间目标会话被用户切换工作目录或改为 `read-only` 沙箱（`meta_changed`）** | 收到 `meta_changed(cwd)` 变目录时立即解绑不匹配旧目录的 `open(executorId=E)` 排队单转 `blocked(environment_lost)`、清旧自动 `tags / profiledAt`（保留 `posTags / negTags`），新目录未纳管自动降级 `dispatch → observe`；`wakeExecutorQueue(E)` 派发前再做 0-LLM 统一核验（`!archived`、`cwd`、`sandboxMode`、`supportsImages`），不符则解绑转 `blocked` 绝不误派 |
+| **10. 阿程正因某 `active Plan` 临时提权为 `danger-full-access` 执行步骤时，新来一张无关常规业务单** | Phase B 自动派活（非用户显式点名）优先避开处于临时 `danger-full-access` 的会话（优先选其他合规同伴，仅剩唯一候选时 `ask` 确认），防止前单刚结 `wakeExecutorQueue` 在 Plan 回调恢复原权限前让无关单静默继承临时提权（详见 [案例 11](11-plan-session-ops-and-temp-permissions.md)） |

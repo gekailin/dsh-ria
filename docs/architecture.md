@@ -18,7 +18,7 @@
 | **外围设计**（`docs/peripheral/`） | [chat-and-tools.md](peripheral/chat-and-tools.md) | `lib/chat/` 装配、`RecentUserBuffer`、8+1 收敛核心工具面（含 `ria_chat_plan` 与独立 `ria_chat_stop`）、`ria_host_query` 宿主只读、Ticket 统一如实转告 + 未建单原生直发 `session_user_message` + 未收录回复 `session_reply` |
 | **外围设计**（`docs/peripheral/`） | [memory-and-inspector.md](peripheral/memory-and-inspector.md) | 纯自然语言 `cognition_events + cognitions`（含 `global` 作用域）按需注入矩阵、工作区 Lazy 摸底（含本机/远程 ACP 分档与 `syncWorkspaceProfile` 幂等闭环）、DSH `scheduler` 定期反思（经验审查开关与 `audit` 行为均可在设置页配置）、以及外围只读会话分析工具备忘 |
 | **外围设计**（`docs/peripheral/`） | [board-channels-acp.md](peripheral/board-channels-acp.md) | 看板 Thread / Plans / Cognitions UI（不做免 Gate 快通道）、设置页（含反思经验审查开关与 `audit` 行为选择）、微信/QQ 外围通道边界、阶段 4 ACP v1 与后续远程 DSH Relay 模式扩展蓝图 |
-| **场景案例库**（`docs/cases/`） | [案例 01–10 索引](cases/README.md) | 覆盖接管、派单、串行/Follow、异常接棒、原文直转、关注/取关、记忆反思、审批提问、排队并发写、叫停暂停全场景 |
+| **场景案例库**（`docs/cases/`） | [案例 01–11 索引](cases/README.md) | 覆盖接管、派单、串行/Follow、异常接棒、原文直转、关注/取关、记忆反思、审批提问、排队并发写、叫停暂停、以及动态计划编排会话运维（切模型/临时改权限恢复/压缩/归档）全场景 |
 
 ---
 

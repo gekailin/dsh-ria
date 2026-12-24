@@ -56,8 +56,8 @@ export interface Cognition {
 ```
 
 > **为什么全部采用纯自然语言 `title + body`（零模式匹配 DSL）？**
-> - 字符串模式匹配很难可靠覆盖“代码评审 / 审一下 PR / CR 一下”等自然表达；而建单期必跑的 **Gate & Phase A 单次 LLM 调用**本身已注入 `global / user` 与 `project:<id>` 的全部自然语言 `rule`，直接顺带输出本单的 `dispatchSpec`（如 `{ model }`）与顶层 `autoArchive = 'on_done'`，Phase B **P1** 仍可零 LLM 照单确定性执行——语义覆盖率更高且零额外调用；
-> - 开关型全局配置（如允许全部关注会话低风险代批的单一全局开关 `settings.observeAutoApprove`、反思策略 `settings.reflection.audit.*`）直接存于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置；
+> - 字符串模式匹配很难可靠覆盖“代码评审 / 审一下 PR / CR 一下”等自然表达；而建单期必跑的 **Gate & Phase A 单次 LLM 调用**本身已注入 `global / user` 与 `project:<id>` 的全部自然语言 `rule`，直接顺带输出本单的 `dispatchSpec`（如 `{ model }`），Phase B **P1** 仍可零 LLM 照单确定性执行；若规则同时约定做完后归档临时会话、压缩上下文或恢复模型/权限等收尾动作，则统一由 **`Plan` + `ria_chat_session`** 编排执行（若 Chat 漏建 `Plan` 直接调 `ria_chat_tickets(create)`，Gate 返回 `reject(invalid_intent)` 引导先建轻量 `Plan` 再派单，消除双轨）；
+> - 开关型全局配置（如允许全部关注会话低风险代批的单一全局开关 `settings.observeAutoApprove`、高风险会话运维授权 `settings.allowHighRiskSessionOps`、反思策略 `settings.reflection.audit.*`）直接存于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置；
 > - 涉及具体执行者分工或禁区时，规则归属其所在项目的 `scope = 'project:<workspaceId>'`，并在 `commitCognitionBatch` 同事务把提取的用户锁定标签同步投影到 `executors.pos_tags / neg_tags`（绝不被后续自动摸底或反思覆盖）。
 
 ### 2.2 Chat 侧正交工具契约：`ria_chat_memory`
@@ -169,17 +169,17 @@ ria_chat_memory({
   │    · 校验模型可用性（通过宿主模型路由列表检查 `deepseek v4 pro` + `max` 是否已授权可用）：
   │        - 命中具体路由 `{ provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'max' }`；
   │        - （若该模型在当前宿主未配置/不存在 → Gate 返回 reject(code='need_user_confirm') 列出可用模型候选，绝不写一条未来派单必炸的死规则！）
-  │    · Gate 审核同 scope 既有规则（无冲突），核验规则正文中明确包含模型路由、新建执行者与完成后归档意图（供后续 Gate & Phase A 结合原话直接产出 dispatchSpec）；
+  │    · Gate 审核同 scope 既有规则（无冲突），核验规则正文中明确包含模型路由、新建执行者与完成后归档意图（新建/模型供后续 Gate & Phase A 直接产出 dispatchSpec，完成后归档由 Plan + ria_chat_session 尾步执行）；
   │    · Gate 返回 approve(resolvedMemoryPlan)
   │
   ├─ [Step 3] Runtime 经 commitCognitionBatch 单事务落地
   │    · 追加 cognition.created + 同步物化写入 cognitions(mem_11, scope='project:memory-manager', kind='rule', body=...)
   │
   └─ [Step 4] Chat 清晰复述落地细节给用户确认
-       · 「已记下 `memory-manager` 的长期规则：后续该项目的 code review 任务将自动新建 DSH 执行者，模型固定为 `deepseek-v4-pro (max)`，工单验收完成后自动归档会话（失败或取消会先保留现场以便排查）。」
+       · 「已记下 `memory-manager` 的长期规则：后续该项目的 code review 任务将先建轻量计划，自动新建 DSH 执行者（模型固定为 `deepseek-v4-pro (max)`），工单验收完成后顺手归档该新建临时会话（失败或取消则保留现场以便排查与重跑）。」
 ```
 
-> **注意 `autoArchive` 口径与硬护栏**：工单全局默认 **`autoArchive = 'none'`**；仅当用户显式配置「新建一次性会话并自动归档」类规则时，规则推荐选 `'on_done'` 而非 `'on_terminal'`（成功验收 `done` 自动归档；若中途 `failed / cancelled` 默认保留会话现场以便 `reopen` 续跑）。且机制级强制 **`autoArchive` 仅对 `createdBy === 'ria'` 生效**——任何 `createdBy === 'user'` 的用户原生会话绝不自动归档。
+> **规则驱动收尾归档/压缩的统一口径与硬护栏**：普通业务工单不设 `autoArchive` 字段；所有由长期规则或用户当次要求触发的事后归档临时会话、压缩上下文、恢复模型或恢复权限均统一走 **`Plan` + `ria_chat_session`**（工单 `done` 唤醒 Chat 汇报结果的同一回调回合顺手执行，零额外唤醒；工单 `failed / blocked` 自然不归档、保留现场可 `reopen`）。其中归档 Ria 自建会话（`createdBy === 'ria'`）属常规档无需高风险开关；归档用户原生会话（`createdBy === 'user'`）与变更既有会话权限属高风险档，须开启 `settings.allowHighRiskSessionOps` 且经明确授权（详见 [案例 11](11-plan-session-ops-and-temp-permissions.md)）。
 
 ---
 
@@ -270,7 +270,7 @@ ria_chat_memory({
 
 1. **触发机制（零业务定时器）**：
    - 用户可在 Web GUI 设置页（`state.json.settings.reflection`）配置反思启用/频率（`daily / weekly`）及全部 **`reflection.audit.*` 行为策略**（亦可经 Chat 调整）；
-   - 到点后由 `scheduler` 触发 Supervisor 在专用只读 `Inspector` 模板上创建一张 `audit` 工单（`inspector: true, autoArchive: 'on_terminal'`），写入 `reflection_runs` 控制表，不占用任何业务 Executor。
+   - 到点后由 `scheduler` 触发 Supervisor 在专用只读 `Inspector` 模板上创建一张 `audit` 系统内部只读工单（`inspector: true`，终态由 Runtime 确定性回收临时只读会话并落 `ticket.inspector_cleaned`），写入 `reflection_runs` 控制表，不占用任何业务 Executor。
 2. **只读巡检输入**：
    - 上次反思至今的新增完结/失败/阻塞工单摘要、`state.sqlite` 中的 `ticket_events / cognition_events`、轻量 `plans` 表与 `verifyLogProjections()` 一致性核验结果、`logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 按日分文件（自动透明解压历史 `.jsonl.zstd`，统一默认保留 90 天）过程/LLM 裁决上下文/安全审计日志、当前 `cognitions` 活跃条目、以及 Chat 近期反馈；
    - 严守只读铁律（仅 `read / glob / grep / ria_session_list / ria_session_events` + 只读存储查询，绝不改业务代码）。

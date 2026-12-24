@@ -36,7 +36,7 @@
 
 ### 1.4 设置页（Settings，直接映射 `<riaRoot>/state.json` 的 `settings` 段）
 Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改经 `state-config.ts` 严格同步 `updateStateConfig` 原子写入 `<riaRoot>/state.json`（变更关键安全开关同步记 `audit.jsonl`）：
-- **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、运维调试工具开关（`debugToolsEnabled`，默认关闭，开启二次确认）。
+- **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、高风险会话运维授权开关（`allowHighRiskSessionOps`，默认关闭，开启二次确认；仅门控调整既有会话权限/沙箱档位与归档用户原生会话，不拦常规换模型/压缩/归档临时会话）。
 - **定期反思与 `Inspector audit` 行为选择（`reflection`）**：
   - **调度排期**：启用开关（`enabled`）、周期（`cadence: 'daily' | 'weekly'`）、星期与时刻（`weekday / time`，对接 DSH 原生 `scheduler`）以及「立即运行一次」按钮；
   - **`audit` 行为选择（`reflection.audit`）**：

@@ -11,7 +11,7 @@
 
 ### 1.1 写入与优先级规则
 - **Append-Only Event Log + 纯自然语言物化投影**：以 **`cognition_events`**（只追加不可变日志，记录增、改、合并、审查转正、软删除/废弃全操作及其来源 `source`、可选溯源指针 `source_ref` 与缘由 `reason`）+ **`cognitions`**（同步物化投影，不含 `sourceRef`）构成极简纯自然语言记忆库——`scope ∈ {'global', 'user', 'project:<id>'}`（其中 `'global'` 承载跨项目、跨用户的全局经验如 Agent 常犯的错误与通用避坑准则，成员分工与禁区路由约定归属对应项目的 `'project:<id>'` 并按需投影到 `executors.pos_tags / neg_tags`），`kind ∈ {'preference', 'rule', 'fact', 'experience'}`，`source ∈ {'user', 'inspector_onboard', 'inspector_audit'}`，`status ∈ {'pending_review', 'active', 'retired'}` + `replacedBy` + `title / body`。
-  - **纯自然语言规则（零模式匹配 DSL）**：全局开关型配置（如 `settings.observeAutoApprove`、`settings.reflection`）直接存于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置；涉及「新建执行者 / 模型 / 归档」等业务路由规则直接以清晰自然语言 `body` 存库，在建单必跑的 **Gate & Phase A 单次 LLM 调用**中结合项目规则直接产出本单的 `dispatchSpec`，由 Phase B P1 零 LLM 照单执行——零额外 LLM、语义覆盖率远高于字符串正则、免维护规则 DSL。
+  - **纯自然语言规则（零模式匹配 DSL）**：全局开关型配置（如 `settings.observeAutoApprove`、`settings.allowHighRiskSessionOps`、`settings.reflection`）直接存于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置；涉及「新建执行者 / 模型」的路由规则以清晰自然语言 `body` 存库，在建单必跑的 **Gate & Phase A 单次 LLM 调用**中直接产出本单的 `dispatchSpec`，由 Phase B P1 零 LLM 照单执行；若规则同时约定做完后归档临时会话、压缩上下文或恢复模型/权限等收尾动作，则统一通过 **`Plan` + `ria_chat_session`** 编排执行——零额外 LLM、语义覆盖率远高于字符串正则、免维护规则 DSL。
 - **同步直写（支持增 / 改 / 合并 / 审查 / 软废弃）**：用户表达持续意图（如快捷口令、全局或项目避坑经验、分工/禁区/模型/归档规则、默认落盘目录）→ `ria_chat_memory` 预检模型授权可用性 + 同 `scope` 全量 `active` 查重/冲突检测 → 二元 Gate 通过后经 `commitCognitionBatch` 在单同步事务内追加 `cognition_events`（写清 `source / source_ref / reason`）并同步更新 `cognitions` 物化投影，下一轮立刻生效；涉及执行者正向分工或类别禁区（如「review 类型的任务不要派给阿程」）时同事务投影至 `executors.pos_tags / neg_tags`（`retire` 解除时同事务移除，复杂条件禁区仅留纯自然语言规则不硬塞标签）。
 - **优先级铁律**：**`source='user'` 与 `posTags / negTags` 永远高于 `inspector_onboard / inspector_audit`**（自动摸底仅写 `tags`），任何自动摸底或反思均禁止自动写入、修改、合并或静默废弃用户规则与正/负标签。
 - **一次性临时要求不入长期库**：仅持续性偏好/约定/经验可入库，一次性口头要求（如「这次简短点」）由 Gate 拦截。
@@ -30,7 +30,7 @@
 
 ## 2. 工作区 Lazy 摸底与 `syncWorkspaceProfile` 幂等闭环
 
-`onboard` 统一由**纯通用 Ticket 子系统**以一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`）承载，无需独立摸底队列；不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态走正常 Phase B，能定直派、分不清直接 `ask`）。
+`onboard` 统一由**纯通用 Ticket 子系统**以系统内部一次性只读工单（`inspector: true`，终态由 Runtime 确定性清理该临时只读会话，无用户侧 `autoArchive`）承载，无需独立摸底队列；不同工作区直接**并行摸底**，摸底期收到业务单零特判（按当前已知状态走正常 Phase B，能定直派、分不清直接 `ask`）。
 
 1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (driverId, cwd)` 唯一索引，维护 `kind ('project' | 'temp')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（不落冗余 `profileStatus` 列，统一由 `workspaceProfileStatus(W)` 纯函数派生 `'unprofiled' | 'profiling' | 'ready'`）；会话仅记 `profiledAt`。
 2. **业务侧幂等 `syncWorkspaceProfile(locator)`（完整覆盖 6 状态，含 `blocked` 分支）**：
@@ -46,7 +46,7 @@
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
    - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
    - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（`driverId === 'dsh'` 走本机 Git `HEAD === onboardedHead` 或非 Git 时间窗；`driverId !== 'dsh'` 严禁调本机 `git`，优先调用驱动可选 `probeWorkspaceHead?(cwd)` 获取远端 HEAD，未实现则走时间窗）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
-   - `unfollow` 整个工作区时**不中止**正在运行的摸底单 `activeProfileTicketId`（零例外：自然跑完幂等沉淀 `overview`、跳过已取关会话绝不复活、按 `autoArchive='on_terminal'` 自动归档一次性 Inspector 会话，若该工作区已无在管会话则静默落盘不发简报）；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前归档，零特判）。
+   - `unfollow` 整个工作区时**不中止**正在运行的摸底单 `activeProfileTicketId`（零例外：自然跑完幂等沉淀 `overview`、跳过已取关会话绝不复活、由 `inspector: true` 内部终态回收机制自动归档一次性 Inspector 会话，若该工作区已无在管会话则静默落盘不发简报）；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前回收，零特判）。
 4. **多主机 / 异构驱动工作区摸底按 `driverId` 与 `capabilities.supportsReadOnlyInspector` 分档**：
    - **本机 DSH 工作区（`driverId === 'dsh'`）**：直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与会话画像；
    - **远程 DSH（`driverId = 'dsh:<name>'`）与 ACP（`driverId = 'acp:<name>'`，本地 stdio 与远程端口统一）**：**严禁启动带本机 FS 工具的本机 DSH Inspector**（防误读本机同名路径或耦合部署位置），统一按目标驱动能力分档：
@@ -60,7 +60,7 @@
 遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**（用户主动预约的定时 `Plan` 同理委托 DSH `ctx.schedule`，绝不用周期任务轮询修补状态漏洞）。
 
 1. **只读承载方式 + 运行时按设置页落地**：
-   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 一次性只读工单（`inspector: true, autoArchive: 'on_terminal'`），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查与轻量 `plans` 表、`verifyLogProjections()` 物化一致性核验、以及 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
+   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 系统内部一次性只读工单（`inspector: true`，终态由 Runtime 确定性回收该临时只读会话），挂载 `read / glob / grep / ria_session_list / ria_session_events` 与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查与轻量 `plans` 表、`verifyLogProjections()` 物化一致性核验、以及 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
    - 工单 `done` 结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled` 并对照 `reflection_runs` 控制表识别反思单，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.audit.*` 行为选择，确定性将结构化 `T.resolution` 经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
 2. **可配置的 `audit` 行为与产出（均在设置页独立选择）**：
    - **① 经验提炼策略（`audit.experiences`，可在设置页选 `'review' | 'auto' | 'off'`，默认 `'review'`）**：

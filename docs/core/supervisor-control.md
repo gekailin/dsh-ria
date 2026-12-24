@@ -30,6 +30,10 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
       - `on_boot`：绑定当前进程 `armedBootId = currentBootId`（确保不在当前进程误触，仅下次重启一次性触发）；
       - `on_tickets`：将声明式 `watchTicketHints` 预消解为精确已存在 `ticketIds[]`（找不到/多义或创建时已全满足则 `reject(need_user_confirm / invalid_intent)`，防武装死触发器或空等已完工单）；
       - `on_driver_ready`：校验 `driverId` 存在且当前确为离线（已在线则提示用户可直接派发）；
+    - **高风险会话步骤前置预检与临时权限安全闭环**：
+      - 若计划 `notes` 包含**变更既有会话 `sandboxMode / permission`**（含临时提权、先切只读再恢复读写）或**归档用户原生会话（`createdBy === 'user'`）**等高风险会话步骤，Resolve 期在创建/激活 `Plan` 前即预检 `settings.allowHighRiskSessionOps === true`——未开启时在第一步动手前直接 `reject(need_user_confirm)` 提示用户先在设置页开启高风险会话运维授权，绝不跑到半程才被拦将目标会话晾在临时权限上；
+      - 涉及临时改权限的计划须在 `Plan.notes` 中显式记明目标会话的**原始权限档位与事后恢复步骤**（持久化于 `state.sqlite`，免疫 Chat compaction 与进程重启，严守零定时器红线不设 TTL 自动回滚）；
+      - `set_status: 'done'` 经语义 Gate 核验 `Plan.notes` 中约定的恢复原权限 / 压缩 / 归档等收尾步骤确已完成（除非用户本轮明确豁免）；若计划因关联单 `failed / blocked` 或被 `pause / cancel` 中途停下且目标会话的实时 `executors.sandboxMode` 仍处于临时权限，Chat 须第一时间显著告警当前实际权限档位，由用户决定立即恢复还是保留现场重试；
     - **与在途关联工单的冲突门控及暂停分工（防删行造孤儿单）**：
       - **`set_status: 'done' | 'cancelled'` 严禁存在 `open / running` 关联工单**：Resolve 期查询 `tickets` 表中该 `planId` 是否仍存在 `status IN ('open', 'running')` 的在途工单；只要存在一律拦截拒绝（且在落盘同步 SQLite 事务内二次复核防 Gate 期间 TOCTOU 漂移）：
         - `set_status: 'done'`：系统回调回合返回 `reject(invalid_intent)`（仍有在跑/排队工单未结，须等待结算）；人类回合返回 `reject(need_user_confirm)` 列出在途工单，请用户选择等待完结或先用 `ria_chat_stop` 停止后再结项；
@@ -41,10 +45,15 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
     - **系统回调回合（`!isHumanTurn`）权限边界**：仅当该 `Plan` 已为 `active` 且命中本回合因果唤醒源 `activeTurnWakePlanIds` 时，允许更新其 `notes`、标 `done`（从 `plans` 表删行），或按 `Plan.notes` 既有授权设置下一阶段一次性 `trigger`（经语义 Gate 核验用户原计划确有此安排，如「先跑验证 → 再预约今晚 10 点发布」）；在 DSH 原生周期 `scheduler` 触发回合，允许新建忠实于该定时提示词的全新一次性 `active Plan`；
   - **`ria_chat_tickets`**：只建当下真正要执行的即时工单；先完成声明式 Hint 解析（`followsHint` 须命中已存在真实历史单、`planId` 须命中 `plans` 表中 `active` 计划）、`workspace` 判定、以及 `resolveExecutor` 纯函数预判（当 `actions[update]` 对已排队 `open(executorId=E1)` 工单修改 `executorHint / accessMode / attachments` 时，同样在 Resolve 期执行目标执行者 P2 与沙箱/图片/禁区兼容性预检，批准后由 `ticket.updated` 清空旧 `executorId=null` 解绑出队并重入派发判定）；
     - **系统回调回合（`!isHumanTurn`）动态推进三条件门控**：`create` 须满足以下两路之一，否则 0 LLM 直接拒绝：① **既有计划推进**：同时满足 `Plan.status === 'active'` + 可执行态（`trigger == null || trigger.firedAt != null`，彻底杜绝尚处 `firedAt === null`（armed）的未来计划被无关回调提前抢跑）+ 命中本回合因果唤醒源 **`activeTurnWakePlanIds`**（严禁在通知入队时写入，**仅在 Chat 会话 `agent/pre-step` 按本回合实际 `claimed` 到的 `UserMessage[]` 精确派生并在同一 `turn` 内跨多 Step 单调并集累积**——覆盖 `[RIA_PLAN_SCHEDULE]`、本回合新建的周期触发计划与 Supervisor 出站通知 `messageId → wakePlanIds[]` 有界映射表，仅在回合 `turn/end` 清空回收）；② **DSH 原生周期 `scheduler` 触发回合**：由用户创建的周期定时消息（`source.kind === 'schedule'` 且非 `[SCHEDULE CHANGE]`、非内部反思提醒）直接派发单步工单或为同回合新建的一次性 `active Plan` 派发首单。通过硬规则后照常走二元语义 Gate（结合 `Plan` 全文 / 定时提示词、`trigger.condition` 与最新工单 `latestReply` 核验条件是否真正满足、是否符合授权范围或需请示用户，**零人为步数/返工硬上限**）；
+    - **规则驱动收尾操作统一收拢至 `Plan`**：若 Gate & Phase A 命中的项目长期规则明确约定工单完成后执行归档临时会话、压缩上下文、切回模型或恢复权限等收尾动作，而本次 `create` 未绑定 `active Plan`，则 Gate 返回 `reject(invalid_intent)` 引导 Chat 先建立轻量 `Plan` 再派单，确保全部用户侧前后置会话操作统一走 `Plan` 管道（彻底消除 `Ticket` 与 `Plan` 双轨）；
     - **建单期同事务 0 写 `plans` + 自动固化 `planNotes`**：`commitTicketBatch` 在同步事务内落盘带 `planId` 的 Ticket 时，在同一 SQLite 事务内直读 `plans` 表目标计划的 `notes` 一次性固化写入 `ticket.created` 与 `tickets.plan_notes`（建单后不可改绑、不随计划后续改稿回写），并按该 `planId` 最后一张工单的 `topicId` 确定性复用或新开 `Topic`（不单独维护，对 `plans` 表 **0 写入**）；
     - **跨工作区 / 跨主机 `follows` 与 `Plan` 合法性**：允许 `follows` 与同一 `Plan` 下的多步工单跨越不同的 `(driverId, cwd)`（如本机 `'dsh'` 写代码 → 远程 GPU `'dsh:<name>' / 'acp:<name>'` 跑实验 → 本机汇总）；每张单自身的执行者选人与绑定仍严格遵守其自身 `exact (driverId, cwd)`；跨仓 `followsContext` 自动传递上游交付摘要；
   - **`ria_chat_stop`（显式目标多义或 `mode='cancel'`）**：展开精确的目标工单清单、`open` 排队单与无工单活跃会话清单 `abortSessions[]`；明确则立刻放行，模糊则 `reject(need_user_confirm)`；
   - **`ria_chat_forward`**：**完全无状态转发**——Level 1 硬规则拦截系统通知回合（`!isHumanTurn`）、内部角色会话、已归档会话与 `rawForward=false` 驱动（ACP v1）；Level 2 LLM 严格校验「用户确有显式直转意图 + 原文逐字忠实无夹带」；放行后若目标为未纳管普通会话则自动轻量登记为 `mode='observe'`，投递一律走 DSH **`steer` 模式尽快送达**（空闲立即开回合，在跑于最近 step 边界插入，不写入在跑工单 `pendingMessageIds`）并写 `audit.jsonl`，**不在 `forward` 层维护任何额外状态**（因消息由 Chat 自己转发、Chat 已天然知情，未建单时**不回推 `session_user_message` 回声**；后续回复统一复用已纳管执行者规则：被工单收录则走 Ticket 通知，未被工单收录则走 `session_reply` 转告用户）；
+  - **`ria_chat_session`（统一执行者会话配置与运维，两级风控 + `Plan` 回调授权 + 空闲独占护栏）**：经 `ExecutorDriver`（`updateSession / compact / archive`）按 `driverId` 路由，严守零定时器不设 TTL 自动回滚：
+    - **两级风控边界**：① **常规可控操作（无需高风险开关）**：切换模型与思考强度（`model`，经 `driver.listModels()` 预检已授权可用）、触发上下文压缩（`compact`，复用目标宿主原生 `/compact` 模型解析路径）、改会话标题（`title`）、归档 Ria 自建会话（`archive` 且 `E.createdBy === 'ria'`）；② **高风险操作（须开启持久化开关 `settings.allowHighRiskSessionOps === true`）**：变更既有会话 `sandboxMode / permission`（无论提权、降权或 `Plan` 中临时改权限与恢复）以及归档用户原生会话（`archive` 且 `E.createdBy === 'user'`）；
+    - **双路授权 + 强制写前审计**：仅在①人类回合（`isHumanTurn === true`）用户原话明示，或②系统回调回合（`!isHumanTurn`）命中 `active Plan`（可执行态）+ 属于本回合 `activeTurnWakePlanIds` 且语义 Gate 核验 `Plan.notes` 明确授权该阶段对目标会话执行本操作时放行；落执行前须强制写入 `audit.jsonl`（含 `oldValue / newValue / planId? / reason / actor / outcome`，审计写失败则拒绝执行）；
+    - **执行期空闲独占护栏（`withExecutorLock(E)`）**：`updateSession(model / sandboxMode) / compact / archive` 均须在 `withExecutorLock(E)` 内复核 **`!hasActiveOccupancy(E) && probe(E).status === 'idle'`**（`archive` 额外校验无 `open(executorId = E)` 排队单）；若目标会话正忙（如前序单未完或刚被 `wakeExecutorQueue` 唤醒另一张无关单 `T_other`），**严禁中途篡改模型/权限或撞车压缩**，确定性返回 `reject(code='executor_busy', runningTicketId)`——常规切模型/压缩可由 Chat 给 `Plan` 挂 `on_tickets([runningTicketId])` 等其结单自动续推，若属临时提权后的权限恢复遇阻则立即显著告警用户处理；
   - **`ria_chat_memory`**：预检模型/驱动授权可用性 + 同 `scope`（`global / user / project:<id>`）全量 `active` 条目防重、合并与冲突检测，经 `commitCognitionBatch` 追加 `cognition_events`（写清 `source / source_ref / reason`）并同步物化 `cognitions`；
   - **`ria_chat_respond`**：硬规则拦截系统通知回合，校验用户近期原话明确表态，多挂起项未指明目标时拒绝防误批；
   - **看板交互不做免 LLM Gate 快通道**：看板上的「说」与工单交互消息仅附带所在 Topic / Ticket 位置提示走 Chat 标准流程（防止用户点错入口误绑；仅挂起中的审批卡片「允许一次 / 拒绝」直接对接 Supervisor 的 `LiveDecisionSlot` 竞速槽）。
@@ -77,9 +86,10 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 │     · 产出：accessMode('read'|'write')、acceptance、         │
 │             preferredExecutorId?、ruleTargetExecutorId?、    │
 │             excludedExecutorIds?（语义评判 negTags 与禁区）、 │
-│             autoArchive(仅ria建生效)、dispatchSpec?({ model? })│
+│             dispatchSpec?({ model? })                        │
 │             （结合项目自然语言规则与原话直接产出，供 P1 零 LLM │
-│               照单执行，零模式匹配 DSL）、                   │
+│               照单执行，零模式匹配 DSL；事后归档/压缩/恢复   │
+│               配置类规则统一归 Plan + ria_chat_session）、   │
 │             planId?、follows[]、Topic 归属 + 可选 topicTitle、│
 │             同仓并发写明显撞车识别 concurrentWriteConflict    │
 │  3. 当场调纯函数 resolveExecutor() 选人                       │
@@ -104,7 +114,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 | 优先级 | 命中条件 | 决策 | 是否调 LLM |
 |---|---|---|---|
-| **P1** | 本单 `dispatchSpec` 非空（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出 `{ model? }`；归档统一由顶层 `Ticket.autoArchive` 控制；**若本单携带图片附件且 `ticket.driverId` 的 `capabilities.supportsImages === false` → `reject(need_user_confirm)`**；注：`update / reopen` 恢复优先复用原存活 `attempts.at(-1).executorId`，不满足时才进入 P1..P6） | `create(ticket.driverId, spec)`（经 `ExecutorRegistry` 路由至本单目标驱动） | **否（0 次）** |
+| **P1** | 本单 `dispatchSpec` 非空（由 Gate & Phase A 结合用户原话、`chatContext` 与自然语言 `rule` 产出 `{ model? }`；若规则含事后归档/压缩等收尾步骤由关联 `Plan` + `ria_chat_session` 统一承接；**若本单携带图片附件且 `ticket.driverId` 的 `capabilities.supportsImages === false` → `reject(need_user_confirm)`**；注：`update / reopen` 恢复优先复用原存活 `attempts.at(-1).executorId`，不满足时才进入 P1..P6） | `create(ticket.driverId, spec)`（经 `ExecutorRegistry` 路由至本单目标驱动） | **否（0 次）** |
 | **P2** | `preferredExecutorId` 非空（用户显式指定执行者，且 `exact (driverId, cwd)` 匹配、未归档；含 `dispatch / observe` 及唯一命中的宿主未纳管普通会话；**若点名命中该执行者负向禁区、`write` 点名只读会话、或带图片附件点名 `supportsImages === false` 驱动且用户未明示破例，Gate 先 `reject(need_user_confirm)` 确认破例或换人**） | `dispatch(E)`（即便 `E` 正忙也不变；未纳管普通会话在 `commitTicketBatch` 同事务轻量登记为 `observe`、不升 `dispatch`、不触发摸底；找不到/重名/跨仓/跨驱动→`need_user_confirm`） | **否（0 次）** |
 | **P3** | Phase A 结合目标工作区 `project:<id>` 长期分工规则与执行者画像产出 `ruleTargetExecutorId`（且未被排除、沙箱与图片能力兼容） | `dispatch(E)` | **否（0 次）** |
 | **P4** | **原始** `dispatch` 候选池为空（`rawPool.length === 0`，如 `create` / 新建 `temp` / 空工作区；**带图片附件且目标驱动 `supportsImages === false` 时 `reject(need_user_confirm)`**） | 直接 `create(ticket.driverId)`（若该 `driverId` 未注册则报错，严禁将远程/ACP 单误落本机 `'dsh'`） | **否（0 次）** |
@@ -113,7 +123,8 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 > **负向禁区（`negTags` + 规则）、只读沙箱（`sandboxMode`）与图片能力（`supportsImages`）三重护栏**：
 > - `negTags` 仅作高显著性语义信号交由 Phase A / Phase B LLM 判定并输出本单 `excludedExecutorIds`（**严禁做子串/正则硬匹配**，既不漏判“审一下这个 PR”等隐式 review，也不误伤“开发商品 review 评价接口”等业务词）；
-> - `sandboxMode === 'read-only'` 对 `accessMode === 'write'` 工单、以及 `driver.capabilities.supportsImages === false` 对带图片附件工单在 Phase B 与 `wakeExecutorQueue` 均走 **0 LLM 机械硬过滤**；若全仓原有执行者均被排除（`rawPool.length > 0 && filteredPool.length === 0`），直接返回 `ask(need_user_confirm)` 问用户「新建/换驱动」还是「本次破例」，绝不违背用户禁区硬派或静默丢弃图片。
+> - `sandboxMode === 'read-only'` 对 `accessMode === 'write'` 工单、以及 `driver.capabilities.supportsImages === false` 对带图片附件工单在 Phase B 与 `wakeExecutorQueue` 均走 **0 LLM 机械硬过滤**；若全仓原有执行者均被排除（`rawPool.length > 0 && filteredPool.length === 0`），直接返回 `ask(need_user_confirm)` 问用户「新建/换驱动」还是「本次破例」，绝不违背用户禁区硬派或静默丢弃图片；
+> - **临时提权隔离防串享**：当某执行者正因某 `active Plan` 处于临时 `sandboxMode === 'danger-full-access'` 时，Phase B 自动派活（非用户显式点名）应优先避开该会话、避免向其队列排入无关新单（仅剩该唯一候选时 `ask` 确认），防止前单刚结 `wakeExecutorQueue` 在 Plan 回调恢复原权限前让无关单静默继承临时提权。
 
 ---
 

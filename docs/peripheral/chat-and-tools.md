@@ -19,7 +19,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 ---
 
-## 2. 收敛后的 Chat 工具面（8 核心正交工具 + 1 调试工具 + 1 宿主只读工具）
+## 2. 收敛后的 Chat 工具面（8 核心正交工具 + 1 会话运维工具 + 1 宿主只读工具）
 
 所有核心写工具参数均为**声明式 Hint**（用户已直呼名称时 Chat 直接提审，**不无谓预调** `ria_chat_query`），并统一支持可选自然语言 **`chatContext?: string`**（≤300 字，传达近期对话约定、别名、目录/归档意向或显式主题命名，由 Gate 结合 `RecentUserBuffer` 独立核实）：
 
@@ -33,7 +33,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 | **`ria_chat_forward`** | 严守逐字忠实的原文直接转发 | 两级严格防绕过 Gate | `({ target, content, attachments?, chatContext? })` |
 | **`ria_chat_respond`** | 合并远程工具审批 + 提问/续答作答 | 硬规则拦截非人回合 + LLM Gate | `({ responses: [{ targetHint?, kind?, decision?: 'allow_once' \| 'reject', answers?, note? }], chatContext? })` |
 | **`ria_chat_memory`** | 纯自然语言长期记忆直写（增 / 改 / 合并 / 软废弃）+ 反思草稿审查 | 预检模型 + LLM Gate | `({ ops: [{ action: 'upsert' \| 'merge' \| 'approve_draft' \| 'retire', scope?: 'global' \| 'user' \| 'project:<id>', kind?, cognitionId?, mergedFromIds?, title?, body?, reason?, ... }], chatContext? })`（经 `commitCognitionBatch` 同事务追加 `cognition_events` 记录 `source / source_ref / reason` 并同步更新 `cognitions` 投影） |
-| **`ria_chat_debug`** | 会话运维调试与应急权限配置 | 持久化设置开关（`settings.debugToolsEnabled`，重启不重置）+ 用户显式要求 + `audit.jsonl` | 经 `ExecutorDriver`（`updateSession / archive / compact`）按 `driverId` 路由，支持本机及未来远程 DSH 会话的**改标题 / 调模型与思考强度 / 调权限 / 归档 / 触发上下文压缩**；**不设 TTL 自动回滚**；触发压缩严格复用目标宿主原生 `/compact` 的当前会话模型解析路径 |
+| **`ria_chat_session`** | 统一执行者会话配置与运维（常规前后置会话动作 + 高风险权限调整与原生会话归档） | **两级风控 + 双路授权 + 强制写前 `audit.jsonl` + 空闲独占**：<br>· **常规档**（无需开关）：`model` / `title` / `compact` / `archive(createdBy='ria')`<br>· **高风险档**（须开启设置页 `settings.allowHighRiskSessionOps`）：`sandboxMode / permission` 变更（含 `Plan` 中临时改权限与恢复）与 `archive(createdBy='user')`<br>· **授权**：人类回合原话明示 **或** 回调回合命中 `active Plan + activeTurnWakePlanIds` + 语义 Gate 核验 `Plan.notes` 授权 | `({ ops: Array<{ action: 'update' \| 'compact' \| 'archive', target, title?, modelHint?, model?, sandboxMode?: 'read-only' \| 'workspace-write' \| 'danger-full-access', permission?, planId?, reason? }>, chatContext? })`（经 `ExecutorDriver` 按 `driverId` 路由；**不设 TTL 自动回滚**，Plan 中临时改权限须在 `Plan.notes` 持久化原权限档位并在结束/异常时显式恢复或显著告警；`update(model/sandboxMode) / compact / archive` 在 `withExecutorLock(E)` 内要求会话空闲独占，正忙返回 `executor_busy(runningTicketId)`；`compact` 严格复用目标宿主原生 `/compact` 当前会话模型解析路径） |
 
 > **`ria_chat_stop` vs `ria_chat_tickets.actions[cancel]` 清晰分工**：
 > - 任何独立的暂停、取消、范围急停或中止无工单会话 → 一律走 **`ria_chat_stop`**（结构单一极简、模型零填错、`pause` 毫秒刹车）；
@@ -52,7 +52,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
    - `ria_host_query({ kind: 'models', driverId? })`：经 `ExecutorDriver.listModels()` 查询指定驱动主机（默认本机 `'dsh'`，也可按需汇总已注册驱动）当前已授权的可用模型目录，不绕过驱动层直连本机 `ctx`。
 2. **阶段 3 外围能力严格克制**（详见 [看板 / 通道 / ACP 扩展](board-channels-acp.md)）：
    - 仅保留微信 / QQ 本地图片与文件外发（强制 `.env / *.pem / *.key / .ssh/**` 敏感黑名单）+ 通道推送暂停开关 + 定期反思手动触发/调频入口；
-   - **明确不在核心 8 工具中散落杂项会话 CRUD**：按角色分工在目标工作区批量组建专用执行者（如指定名称、分工、模型、只读权限）统一归口于 **`ria_chat_scope(create_executor)`**，而日常偶发修改既有会话的改标题 / 换模型 / 调权限 / 归档 / 触发压缩统一收敛于受开关与审计保护的 **`ria_chat_debug`**（无 TTL）。
+   - **明确不在核心 8 工具中散落杂项会话 CRUD**：按角色分工在目标工作区批量组建专用执行者（如指定名称、分工、模型、只读权限）统一归口于 **`ria_chat_scope(create_executor)`**，而全部既有会话配置与收尾动作（改标题 / 换模型 / 调权限与沙箱 / 归档 / 触发压缩，含 `Plan` 内编排的前后置动作）统一收敛于受两级风控、空闲独占护栏与强制写前审计保护的 **`ria_chat_session`**（无 TTL 定时器）。
 
 ---
 

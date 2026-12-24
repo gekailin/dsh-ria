@@ -108,10 +108,9 @@ lib/storage/
   - `driverId`: 所属驱动命名空间（仅 `'dsh'` 本机 DSH、`'dsh:<name>'` 远程 DSH、`'acp:<name>'` 本地 stdio 与远程端口 ACP 三种形态，`<name>` 为稳定逻辑名）
   - `workspaceCwd`: 按 `driverId` 分流规范化后的严格绝对路径（仅 `driverId === 'dsh'` 调本机 `realpathSync`，与 `driverId` 共同构成 `WorkspaceLocator`）
   - `accessMode`: `'read' | 'write'`
-  - `autoArchive`: `'none' | 'on_done' | 'on_terminal'`（**机制级硬护栏**：仅对 `createdBy === 'ria'` 的会话生效；任何 `createdBy === 'user'` 用户原生会话 `autoArchive` 恒被强约束忽略、绝不自动归档，除非用户单独显式指令归档）
-  - `autoArchivedAt`: `number | null`（一次性会话归档完成后落盘时间戳，供 `reconcileOnBoot` 精准补齐重启漏跑的 `autoArchive`）
-  - `inspector: boolean`（默认 `false`，一次性只读 Inspector 模板标记）
-  - `dispatchSpec: { model?: ModelRef } | null`（非空即表示由 Gate & Phase A 结合自然语言 `rule` 产出「在本单 `driverId` 上新建执行者」规格并可选指定 `model`，供 Phase B P1 零 LLM 照单新建执行者；归档策略统一以顶层 `autoArchive` 为唯一事实源）
+  - `inspector: boolean`（默认 `false`，系统内部一次性只读 Inspector 模板标记，仅用于 `onboard / audit`；终态时由 Runtime 确定性清理该临时只读会话，业务工单不设用户侧 `autoArchive`——业务侧事后归档、压缩会话、切回模型与恢复临时权限均统一由 `Plan` + `ria_chat_session` 编排）
+  - `inspectorCleanedAt`: `number | null`（仅 `inspector === true` 生效：内部临时只读 Inspector 会话终态归档清理完成后的落盘时间戳，供 `reconcileDriver` 精准补齐重启/断网漏回收的临时 Inspector 会话）
+  - `dispatchSpec: { model?: ModelRef } | null`（非空即表示由 Gate & Phase A 结合自然语言 `rule` 产出「在本单 `driverId` 上新建执行者」规格并可选指定 `model`，供 Phase B P1 零 LLM 照单新建执行者；若规则同时约定做完后归档、压缩或恢复配置，则统一经 `Plan` 收尾步骤执行）
   - `attempts: AttemptRecord[]`（活跃尝试指针 `dispatchMessageId / claimedAt / claimedSeq` 经 `currentAttempt(T)` 派生，当前派发轮次自动重试次数经 `rules.ts` 纯函数 **`autoRetryCount(T)`** 从 `attempts[]` 末尾连续 `trigger === 'auto_retry'` 条数派生；轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId?: string | null, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct', startedAt, claimedAt?, claimedSeq?, endSeq?, finishedAt?, outcome, error?, summary? }`，以 `(executorId, claimedSeq, endSeq)` 作为指向执行者原生会话日志的零拷贝精确区间指针供看板/Chat/反思按需回查中间消息与工具过程，绝不把流式碎片或长篇 `finalReply` 重复塞进 `attempts[]` / `ticket_events`；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
   - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明，供 `brief-builder` 注入下一轮 `TaskBrief`，在 `ticket.dispatched` 消费投递后归约清 `null`）
   - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
@@ -133,7 +132,7 @@ lib/storage/
     9. `ticket.settled`（统一落盘 `done / failed / cancelled / blocked`、清空 `executorId / backgroundWorkIds / pendingMessageIds`、写入 `resolution / blockerCode / blockerMessage / finishedAt` 及 `attempt.endSeq`（零拷贝区间指针 `(executorId, claimedSeq, endSeq)`，绝不复制中间流式碎片）；**`latestReply` 采用可选补丁语义**：仅当 `payload.latestReply !== undefined`（如 `turn_end` 结算，上限 64 KiB）时更新，省略时保留 `prev.latestReply`，确保 `blocked → cancelled(superseded_by_follow)` 或人工取消绝不抹除原末轮回复；显式按 `attemptMode: 'finalize_current' | 'append_completed' | 'none'` 处理 `attempts[]`（正常 `running` 结算用 `finalize_current`；§5.3 事后归因直接结算与 `open → failed` 投递硬拒用 `append_completed`；`open / blocked` 取消或阻塞用 `none`）、按指定写入或复位 `reviewedAt / reviewedBy`）
     10. `ticket.reopened`（`failed / cancelled → open`，保留历史 `attempts[]` 与上一轮 `latestReply`（直至下轮 `turn_end` 覆写）、更新 `preferredExecutorId` 与 `retryNote`、清空 `resolution / finishedAt / reviewed*`；新轮次 `autoRetryCount(T)` 由纯函数自然归零）
     11. `ticket.reviewed`（写入 `reviewedAt=event.at, reviewedBy`）
-    12. `ticket.auto_archived`（写入 `autoArchivedAt=event.at`）
+    12. `ticket.inspector_cleaned`（仅 `inspector === true`：写入 `inspectorCleanedAt=event.at`）
 
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
@@ -243,7 +242,7 @@ lib/storage/
       - `observeAutoApprove`: `boolean`（单一全局关注代批开关，默认 `false`）
       - `approvalPolicy`: `'default' | 'strict'`（全局审批策略，默认 `'default'`）
       - `contextAssist`: `boolean`（跨会话主动补充背景开关，默认 `false`）
-      - `debugToolsEnabled`: `boolean`（`ria_chat_debug` 持久化开关，默认 `false`）
+      - `allowHighRiskSessionOps`: `boolean`（高风险会话运维持久化授权开关，默认 `false`、重启不重置；仅保护 `ria_chat_session` 中的高风险操作——变更既有会话 `sandboxMode / permission`（含 `Plan` 中的临时改权限）以及归档用户原生会话 `createdBy === 'user'`；常规改标题 / 切模型 / 压缩会话 / 归档 `createdBy === 'ria'` 临时会话在用户或关联 `active Plan` 明确授权下经语义 Gate + `audit.jsonl` 放行，不受本开关阻拦）
       - `style`: `{ enabled: boolean; preset: 'concise' | 'warm' | 'formal' | 'playful'; custom: string }`
       - `reflection`（定期反思与 `Inspector audit` 行为设置，全部支持在设置页修改）：
         - `enabled`: `boolean`（启停定期反思，默认 `false`）
@@ -267,7 +266,7 @@ lib/storage/
     |---|---|---|
     | `supervisor-events.jsonl(.zstd)` | **90 天** | 控制面过程事件流（派发、steer、触发器点火、计划完结/取消、叫停刹车、对账、通道状态等），每条含 `{ ts, event, ticketId, planId, executorId, actor, reason, payload }`；支持按时间/工单/事件通配符倒序只读查询（单次上限 500 条）；写入失败仅 warn 不抛错 |
     | `judge-context.jsonl(.zstd)` | **90 天** | Gate / Phase A / Phase B / TurnVerdict / ApprovalRisk / ObservedSlot 的 LLM 裁决上下文日志，专供定期反思复盘；写盘管道 **`build → truncate → redact（密钥/token/password/api_key/authorization 深度脱敏）→ sha256(16 hex) → append`**，单行上限 **32 KiB**（超限二次截断并标 `truncated: true`），写入失败绝不影响控制面 |
-    | `audit.jsonl(.zstd)` | **90 天** | 安全与运维审计日志：工具审批决策（自动代批 `allow_once` / 人类批复 / `hard_deny`）、`ria_chat_forward` 原文转发、`ria_chat_debug` 会话改动（含 `oldValue / newValue / reason / actor / outcome`，写前审计失败须拒绝执行）与关键安全开关变更 |
+    | `audit.jsonl(.zstd)` | **90 天** | 安全与运维审计日志：工具审批决策（自动代批 `allow_once` / 人类批复 / `hard_deny`）、`ria_chat_forward` 原文转发、`ria_chat_session` 全部会话配置与运维改动（改标题/切模型/改权限与沙箱/压缩/归档，含 `oldValue / newValue / planId? / reason / actor / outcome`，写前审计失败须拒绝执行）与关键安全开关变更 |
   - **零定时器跨天自动 zstd 压缩与保留清理（`maintainDailyLogs()`）**：
     - **触发时机**：启动期执行一次，并在跨 UTC 日写入检测到日期切换（`todayUtc !== lastObservedUtcDate`）时惰性触发一次（同进程带单飞防重入标记，**严禁使用 `setInterval` / `setTimeout`**）；
     - **跨天自动 zstd 压缩（零外部依赖）**：当日（`todayUtc`）始终保持明文 `.jsonl` 快速追加写；凡已完结的历史 UTC 日期目录（`date < todayUtc`）中尚未压缩的 `.jsonl` 文件自动使用 Node 原生 `node:zlib` 的 `createZstdCompress`（启用帧校验 `ZSTD_c_checksumFlag: 1`，与 DSH 统一且零第三方依赖）异步流式压缩为 **`*.jsonl.zstd`**（`0o600`），采用先写临时文件 `*.jsonl.zstd.tmp-*` → `fsync` → 原子 `rename` 后再删除原 `.jsonl` 的崩溃安全协议（启动期一并清理残留 `*.zstd.tmp-*`），绝不因压缩中途崩溃丢日志；

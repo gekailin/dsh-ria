@@ -71,6 +71,7 @@ ria_chat_tickets({
   actions?: Array<{
     action: 'update' | 'steer' | 'cancel' | 'reopen' | 'mark_reviewed'
     ticketId: string
+    kind?: 'user' | 'context_assist'
     message?: string
     reason?: string
     patch?: {
@@ -230,7 +231,7 @@ ria_chat_tickets({
 - **与在途关联工单的冲突门控及 `ria_chat_stop(mode='pause')` 分工**：
   - `ria_chat_plan(set_status: 'done' | 'cancelled')` 在 Resolve 与同步落盘事务内双重拦截仍存在 `open / running` 关联单的计划（防删行造孤儿在跑单）：`done` 提示等待结算或先停单，`cancelled` 引导先经 `ria_chat_stop(mode='cancel')` 取消在途单后再删计划；
   - `ria_chat_plan(set_status: 'paused')` **仅暂停计划后续推进与未点火 `scheduleId`**，不中止已在跑的 `running` 单或冻结已排队 `open` 单；
-  - 用户对某单、某工作区或全局喊停走 **`ria_chat_stop(mode='pause')`**：阶段 A 在单次同步 SQLite 事务内一并将受影响工单关联及当前执行中（`trigger == null || trigger.firedAt != null`）的 `active Plan` 置为 **`paused`** 并冻结目标 `open` 工单（零崩溃撕裂窗，绑定 `scheduleId` 按 `planId` 顺序持 `withPlanLock(P)` 异步停用），彻底掐断后续回调自动续派；尚处 `firedAt === null` 且无在跑单的未来计划不被静默抹除。
+  - 用户对某单、某工作区或全局喊停走 **`ria_chat_stop(mode='pause')`**：阶段 A 在单次同步 SQLite 事务内一并将受影响工单关联及当前执行中（`trigger == null || trigger.firedAt != null`）的 `active Plan` 置为 **`paused`** 并冻结目标 `open` 工单（零崩溃撕裂窗，绑定 `scheduleId` 按 `planId` 顺序持 `withPlanLock(P)` 先重读复核 `P.status === 'paused'` 且 `scheduleId` 未变更再异步调 `ctx.schedule.edit({ id: scheduleId, action: 'update', patch: { active: false } }, chatSessionId)`），彻底掐断后续回调自动续派；尚处 `firedAt === null` 且无在跑单的未来计划不被静默抹除。
 
 ### 5.2 执行期原子 Follow（「先投递成功，再同事务提交 `running` + `followAppliedAt`」）
 1. 建单落库期：`followAppliedAt = null`，对所有上游工单 **0 副作用**（不标已阅、不收口 `blocked`）；
@@ -252,7 +253,7 @@ needsReview(T) =
 ### 5.4 重启续推兜底（`reconcileOnBoot`，零定时器）
 - `reconcileOnBoot` 对全部已注册驱动完成 `reconcileDriver(driverId)`（含捞取唤醒 `open` 与 `open(executorId=null)` 搁浅单）后，扫描 SQLite 轻量 `plans` 表执行两步对账（`status = 'pending' | 'paused'` 绝不触发）：
   1. **触发器对账与补点火**：与 DSH `ctx.schedule` 对账并清理孤儿 `[RIA_PLAN_SCHEDULE]`（若一次性 `schedule` 仍未点火 `firedAt === null` 但宿主已呈 `status==='ended' && lastDelivery != null`，且 `lastDelivery.messageId` 既不在 Chat `inbox` 又未落入 Chat 持久日志，当场同步事务置 `firedAt = now, deliveryMessageId = lastDelivery.messageId` 闭合丢单窗并唤醒 Chat）；对其余 `status='active' && trigger.firedAt === null` 的计划按条件触发 `on_boot`（`armedBootId !== currentBootId`）、已满足条件的 `on_tickets`（遇退化单发 `plan_watch_degraded`）及已在线的 `on_driver_ready`（同步事务置 `firedAt = now` 并唤醒 Chat）；
-  2. **已可执行计划防丢失续推**：扫描尚未在本轮被唤醒的 `status='active'` 计划，仅当**无任何非终态关联单（即无 `open / running / blocked`）**且满足（a）`trigger == null && linkedTickets.length >= 1`（结算通知跨重启丢失）或（b）`trigger != null && trigger.firedAt != null`（刚点火来不及建单即崩溃）时，发送极简待续提醒给 Chat（附最新 `Plan` 全文与关联单简表）由 Chat 续推或收口（仍有 `blocked` 单等人回复者绝不误扰）。
+  2. **已可执行计划防丢失续推**：扫描尚未在本轮被唤醒的 `status='active'` 计划，仅当**无任何非终态关联单（即无 `open / running / blocked`）**且满足（a）`trigger == null && linkedTickets.length >= 1`（结算通知跨重启丢失）或（b）`trigger != null && trigger.firedAt != null`（刚点火来不及建单即崩溃）时，发送极简待续提醒给 Chat（与启动/重连点火通知一样登记 `messageId → wakePlanIds[]`，附最新 `Plan` 全文与关联单简表）由 Chat 续推或收口（仍有 `blocked` 单等人回复者绝不误扰）。
 
 ---
 

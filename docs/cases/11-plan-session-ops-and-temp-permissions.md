@@ -53,7 +53,7 @@ ria_chat_session({
 
 | 风险档位 | 涵盖操作 | 是否需开启 `settings.allowHighRiskSessionOps` | 授权路径（二选一） | 并发与审计护栏 |
 |---|---|---|---|---|
-| **Tier 1 · 常规可控档** | · 切换模型与思考强度（`model`）<br>· 触发上下文压缩（`compact`）<br>· 修改会话标题（`title`）<br>· 归档 Ria 自建会话（`archive` 且 `E.createdBy === 'ria'`） | **否**（默认即可用，不卡常规计划与临时会话收尾） | ① 人类回合（`isHumanTurn === true`）原话明示 + 语义 Gate；<br>② 系统回调回合（`!isHumanTurn`）命中可执行 `active Plan` + `activeTurnWakePlanIds` + 语义 Gate 核验 `Plan.notes` 明确授权该步骤 | · 写前强制落 `audit.jsonl`（含 `oldValue / newValue / planId? / reason / actor / outcome`，审计写失败拒绝执行）；<br>· `model / compact / archive` 在 `withExecutorLock(E)` 内强校验 `!hasActiveOccupancy(E) && probe(E).status === 'idle'`（`archive` 额外要求无 `open(executorId=E)` 排队单），正忙返回 `executor_busy(runningTicketId)` |
+| **Tier 1 · 常规可控档** | · 切换模型与思考强度（`model`）<br>· 触发上下文压缩（`compact`）<br>· 修改会话标题（`title`）<br>· 归档 Ria 自建会话（`archive` 且 `E.createdBy === 'ria'`） | **否**（默认即可用，不卡常规计划与临时会话收尾） | ① 人类回合（`isHumanTurn === true`）原话明示 + 语义 Gate；<br>② 系统回调回合（`!isHumanTurn`）命中可执行 `active Plan` + `activeTurnWakePlanIds` + 语义 Gate 核验 `Plan.notes` 明确授权该步骤 | · 写前强制落 `audit.jsonl`（含 `oldValue / newValue / planId? / reason / actor / outcome`，审计写失败拒绝执行）；<br>· `model / sandboxMode / permission / compact / archive` 均在 `withExecutorLock(E)` 内强校验 `!hasActiveOccupancy(E) && probe(E).status === 'idle'`（`archive` 额外要求无 `open(executorId=E)` 排队单），正忙返回 `executor_busy(runningTicketId)`；DSH 切模型直调 `agent.model.select + ctx.sessions.flush` 严禁调 `sessionController.selectModel()` 防篡改全局默认模型 |
 | **Tier 2 · 高风险档** | · 变更既有会话 `sandboxMode / permission`（**无论提权、降权或临时改完恢复**）<br>· 归档用户原生会话（`archive` 且 `E.createdBy === 'user'`） | **是**（持久化开关，默认 `false`，开启二次确认；含高风险步骤的 `Plan` 在 `ria_chat_plan` Resolve 期即前置预检） | 同上（另严禁设 TTL 自动回滚，严守零定时器红线；临时改权限须在 `Plan.notes` 持久化原权限与恢复步骤） | 同上（且临时 `danger-full-access` 期间 Phase B 自动派活优先避开该会话队列防串享；异常终止或叫停时第一时间显著告警当前 `sandboxMode`） |
 
 ---
@@ -82,7 +82,8 @@ ria_chat_session({
   │      })
   │    · Resolve：对照 driver.listModels() 消解为 { provider: 'deepseek', model: 'deepseek-v4-pro', reasoningEffort: 'max' }；
   │    · Runtime：写前记录 audit.jsonl（oldValue: deepseek-v4 → newValue: deepseek-v4-pro/max），
-  │      持 withExecutorLock('sess_cheng') 复核 !hasActiveOccupancy && probe==='idle' → 调 driver.updateSession('sess_cheng', { model })；
+  │      持 withExecutorLock('sess_cheng') 复核 !hasActiveOccupancy && probe==='idle' → 调 driver.updateSession('sess_cheng', { model })
+  │      （DSH 侧经 ctx.llm.resolveCallConfig 校验后直调 agent.model.select + flush，严禁覆写全局默认模型）；
   │      （驱动触发 meta_changed(model) 实时同步 executors.model）
   │
   ├─ [Step 3] Chat 立即派发步骤 1 的 review 工单
@@ -212,7 +213,7 @@ ria_chat_session({
 | 边界场景 | 预期行为 |
 |---|---|
 | **1. 系统回调回合（`!isHumanTurn`）未命中 `active Plan` 或 `Plan.notes` 未授权，Chat 擅自想帮执行者切模型 / 压缩 / 归档** | 硬规则与语义 Gate 双重拒绝（`reject(invalid_intent)`），零改动、零静默篡改用户会话配置 |
-| **2. `ria_chat_session` 执行 `model / sandboxMode / compact / archive` 时目标会话恰有在跑工单或人类回合正 `busy`** | `withExecutorLock(E)` 复核发现 `!idle` 或存在活跃占位 → 绝不中途打断或篡改，返回 `executor_busy(runningTicketId?)`；常规 Plan 步骤可挂 `on_tickets` 自动等待续推，临时提权后的权限恢复遇阻则立即显著告警用户 |
+| **2. `ria_chat_session` 执行 `model / sandboxMode / permission / compact / archive` 时目标会话恰有在跑工单或人类回合正 `busy`** | `withExecutorLock(E)` 复核发现 `!idle` 或存在活跃占位 → 绝不中途打断或篡改，返回 `executor_busy(runningTicketId?)`；常规 Plan 步骤可挂 `on_tickets` 自动等待续推，临时提权后的权限恢复遇阻则立即显著告警用户 |
 | **3. 临时改权限的 Plan 刚执行完提权步骤、准备恢复原权限前 `dsh web` 崩溃重启** | 因 `PL-12` 存于 `state.sqlite` 轻量 `plans` 表且 `notes` 持久化了原权限基线，重启时 `reconcileOnBoot` 发现 `PL-12` 为已可执行 `active` 且无非终态关联单 → 自动续推唤醒 Chat，Chat 读取实时 `executors.sandboxMode` 与 `PL-12.notes` 立即补跑恢复原权限步骤，绝不依赖内存状态或定时器 |
 | **4. 临时提权期间，无关工单绕过自动派活（如用户显式点名阿程）或早已排在阿程队列里** | 前单 `T-310` 结单瞬间若 `wakeExecutorQueue` 已把无关单 `T_other` 唤醒占槽，随后的恢复权限调用命中 `executor_busy(runningTicketId='T_other')` → 立即显著告警用户「阿程在恢复原权限前已开始跑 `T_other`（当前仍处 `danger-full-access`）」，由用户决定是否 `ria_chat_stop(pause)` 立即刹车恢复权限 |
 | **5. `ria_chat_session(update)` 指定的 `modelHint` 在目标驱动 `driver.listModels()` 中不存在或未授权** | Resolve 期预检直接 `reject(need_user_confirm)` 并列出该驱动当前已授权的可用模型清单，绝不把会话切到失效模型 |

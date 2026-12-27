@@ -109,7 +109,7 @@
 ### 3.2 第二层：`TaskBrief` 并发协作提示 + 共享仓库 Git 安全礼仪
 
 1. **常规共享工作区礼仪（零打扰，免中途 `steer`）**：
-   - 凡目标工作区存在 ≥2 个已纳管会话（或当前存在活跃同伴单），所有 `write` 工单的 `TaskBrief` 在派发时即附带 1 段简明共享工作区约束（**绝不对已在跑的 `T-101` 贸然发系统 `steer` 打扰其思路**）：
+   - 凡目标工作区存在 ≥2 个已纳管会话（或当前存在活跃同伴单），所有 `write` 工单的 `TaskBrief` 在派发时即附带 1 段简明共享工作区约束（结合 `overview + important=true` 内联与全量参考资料目录，**绝不对已在跑的 `T-101` 自动盲发系统 `steer` 打扰其思路**；仅当用户在已纳管监听会话直接新起/插话并开启 `settings.contextAssist === true` 时，才允许 Chat 经 Supervisor 双层门控发出非强制 `ifBusyOnly` 并发写预警）：
      - 尽量收敛改动范围，仅修改本工单明确需要触及的文件；
      - **严禁**对非本单引起的未暂存改动执行 `git checkout -- .`、`git reset --hard`、`git clean -fd` 或随意切换 Git 分支；
      - 切勿回退或覆写其他 Agent 的并行改动；如遇到直接文件编辑冲突、锁文件/测试相互干扰，立即停下并清晰汇报冲突点，由 Ria 协同处理。
@@ -130,5 +130,5 @@
 | **6. 并发写时，两张原本模块不重叠的工单中途意外改到了同一个公共文件（如 `package.json` / `index.ts`）** | 执行者遵循 `TaskBrief` 礼仪停下回报冲突 → `TurnVerdict` 判 `blocked(blockerCode='concurrent_write_conflict')`（派生 `blockerOwner='user'`）并附上冲突详情，绝不强行 `git reset --hard` 毁掉同伴产出 |
 | **7. 外部 ACP 执行者（`driverId='acp:<name>'`）正忙时再派新单** | 与 DSH 100% 走完全相同的 SQLite `open + executorId` 排队与 `wakeExecutorQueue` 唤醒，无任何驱动层特判 |
 | **8. 用户显式说「不管撞不撞车，就让阿文和阿程同时改」** | 用户在 `need_user_confirm` 后明确确认并行（或原话显式要求强行并行）→ Gate 放行，仍完整注入 `concurrentPeers` 与 Git 安全礼仪提示 |
-| **9. 排队期间目标会话被用户切换工作目录或改为 `read-only` 沙箱（`meta_changed`）** | 收到 `meta_changed(cwd)` 变目录时立即解绑不匹配旧目录的 `open(executorId=E)` 排队单转 `blocked(environment_lost)`、清旧自动 `tags / profiledAt`（保留 `posTags / negTags`），新目录未纳管自动降级 `dispatch → observe`；`wakeExecutorQueue(E)` 派发前再做 0-LLM 统一核验（`!archived`、`cwd`、`sandboxMode`、`supportsImages`），不符则解绑转 `blocked` 绝不误派 |
+| **9. 排队期间目标会话被用户切换工作目录或改为 `read-only` 沙箱（`meta_changed`）** | 收到 `meta_changed` 实时同步 `title / cwd / sandboxMode / permissionPreset / model`；变目录时立即解绑不匹配旧目录的 `open(executorId=E)` 排队单转 `blocked(environment_lost)`、清旧自动 `tags / profiledAt`（保留 `posTags / negTags`），新目录未纳管自动降级 `dispatch → observe`；`wakeExecutorQueue(E)` 派发前再做 0-LLM 统一核验（`!archived`、`cwd`、`sandboxMode`、`supportsImages`），不符即解绑转 `blocked`（`archived / cwd` 漂移落 `environment_lost`，`sandboxMode / supportsImages` 硬约束不兼容落 `choose_executor`）绝不误派 |
 | **10. 阿程正因某 `active Plan` 临时提权为 `danger-full-access` 执行步骤时，新来一张无关常规业务单** | Phase B 自动派活（非用户显式点名）优先避开处于临时 `danger-full-access` 的会话（优先选其他合规同伴，仅剩唯一候选时 `ask` 确认），防止前单刚结 `wakeExecutorQueue` 在 Plan 回调恢复原权限前让无关单静默继承临时提权（详见 [案例 11](11-plan-session-ops-and-temp-permissions.md)） |

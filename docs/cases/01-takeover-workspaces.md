@@ -81,7 +81,7 @@
        · T_onb_1（ticket-system）结束 → Ticket 子系统做通用结算：把结果存进 T_onb_1.resolution、转 done，
          并由内部 inspector=true 终态回收机制自动归档该临时只读 Inspector 会话（写 inspectorCleanedAt）
         · Workspace 业务侧触发 syncWorkspaceProfile(ticket-system)（幂等，只读 T_onb_1.resolution）：
-          → 写入项目 overview、onboardedAt / onboardedHead、经 commitCognitionBatch 写初始 cognitions（cognition_events 记录 source='inspector_onboard'）及 3 会话自动 tags & profiledAt（绝不覆盖用户锁定 posTags / negTags）
+          → 写入项目 overview、onboardedAt / onboardedHead、经 commitCognitionBatch 写初始 cognitions（cognition_events 记录 source='inspector_onboard'，严禁置 important=true 或改动用户重要标记）及 3 会话自动 tags & profiledAt（绝不覆盖用户锁定 posTags / negTags）
           → 清空 activeProfileTicketId（派生状态自动转为 'ready'）
           → 立刻发 1 条 ticket-system 摸底简报给用户（发完即闭环；后续有异议走新工单修正）
        · T_onb_2（memory-manager）并行完成 → 同上独立落盘与发简报
@@ -105,7 +105,7 @@
        - 若 `T` 为 `blocked`：
          - 若 `T.blockerCode === 'user_paused'`（例如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不向 `blocked` 单调 `steer`**，由 `ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
          - 若为其他异常卡点（如 `environment_lost / verdict_unavailable`）→ 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`），允许后续正常重开摸底；
-       - 若 `T` 已为 **`done`** → **当场把 `T.resolution` 幂等写入** `workspaces`（`overview / onboardedAt / onboardedHead`）、`cognition_events + cognitions`（经 `commitCognitionBatch` 记录 `source='inspector_onboard'`、溯源工单号与缘由）及各会话自动 `tags / profiledAt`（跳过已取关会话、绝不覆盖 `source='user'` 认知与 `posTags / negTags`），再清空 `activeProfileTicketId`（派生状态转为 `'ready'`）并触发发简报（因 `activeProfileTicketId` 已被清空，并发/重复调用天然 no-op，绝不重复写入或重发简报）；
+        - 若 `T` 已为 **`done`** → **当场把 `T.resolution` 幂等写入** `workspaces`（`overview / onboardedAt / onboardedHead`）、`cognition_events + cognitions`（经 `commitCognitionBatch` 记录 `source='inspector_onboard'`、溯源工单号与缘由，严禁置 `important=true`）及各会话自动 `tags / profiledAt`（跳过已取关会话、绝不覆盖 `source='user'` 认知、用户 `important` 标记与 `posTags / negTags`），再清空 `activeProfileTicketId`（派生状态转为 `'ready'`）并触发发简报（因 `activeProfileTicketId` 已被清空，并发/重复调用天然 no-op，绝不重复写入或重发简报）；
        - 若 `T` 已为 **`failed / cancelled`** → 清空 `activeProfileTicketId`（派生状态自动回退为 `'ready'` 或 `'unprofiled'`）。
   - **`WorkspaceProfileSyncer` 的四个执行入口（严守 Resolve 阶段零写库）**：
     1. 订阅通用 `onTicketSettled` 的事后监听器（正常主路径：`T_onb` 结算事务提交后即刻同步落盘并推送简报）；
@@ -120,7 +120,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 `takeover`、`observe` 与显式“重新调研”统一调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ locator, sessionIds, force? })`：
 
 #### 第一步：先补齐再算增量（零 LLM、零定时器）
-先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（远程/ACP 工作区严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗，且按 `capabilities.supportsReadOnlyInspector` 分档：支持强只读则在目标驱动开只读临时会话，否则降级为无本机 FS 工具的轻量会话回查画像）：
+先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（非本机 `'dsh'` 驱动——远程 DSH `'dsh:<name>'` 与统一连接命令的 ACP `'acp:<name>'`——严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗，且按 `capabilities.supportsReadOnlyInspector` 分档：支持强只读则在目标驱动开只读临时会话，否则降级为无本机 FS 工具的轻量会话回查画像）：
 
 | 需求类型 | 判定条件 | 含义 |
 |---|---|---|
@@ -144,7 +144,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 ### 4.3 摸底落盘规则与闭环语义
 
 - `syncWorkspaceProfile(locator)` 写回结论时：
-  - 跳过摸底期间已被取关的会话，绝不覆盖用户已设定的 `posTags / negTags` 与 `source='user'` 认知条目；
+  - 跳过摸底期间已被取关的会话，绝不覆盖用户已设定的 `posTags / negTags`、`source='user'` 认知条目及用户 `important` 重要标记（摸底新增条目恒为 `important=false`）；
   - 写入后即发该工作区的摸底简报，**到此彻底闭环**；用户看了简报如有异议，提出来后走正常新工单/新指令修正，绝不把 `T_onb` 挂在 `blocked` 等确认。
 
 ### 4.4 摸底完成前的会话 `tags` 与业务单派发策略（零特判）
@@ -178,7 +178,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 
 当用户说「在 `ticket-system` 工作区新建执行者阿审（负责 review，模型用 `deepseek v4 pro`，只读）」时，复用同一 `ria_chat_scope` 工具链：
 1. **Resolve 阶段（0 写库、0 建会话）**：解析目标工作区 `(driverId, cwd)`（优先已纳管工作区，其次唯一命中宿主 `workspaceRegistry` 可随批准一并登记，找不到/多义 → `reject(need_user_confirm)`）；按 `driverHint` 或工作区 `driverId`（默认 `'dsh'`）定驱动；对照 `driver.listModels()` 将 `modelHint` 消解为精确已授权 `ModelRef`（不匹配/多义列选项 `reject(need_user_confirm)`）；校验目标驱动支持目标 `sandboxMode`（如 `'read-only'`，不支持强只读模式的 ACP 驱动 Fail-closed 拒绝）并检查同名会话碰撞；
-2. **Gate 批准后整批原子落地**：Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（若批内任一项失败，立即尽力对本批已建会话执行 `driver.archive` 补偿清理，严守零孤儿会话）；随后在单次同步 SQLite 事务内登记 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode='read-only'`, `posTags=['review']`, `negTags=[]`, `tags=[]`, `profiledAt=now`），并经 `commitCognitionBatch` 将对应分工/禁区约定同步记入 `project:<workspaceId>` 的 `source='user'` 规则；
+2. **Gate 批准后整批原子落地**：Runtime 逐项调 `driver.create({ cwd, title, model, sandboxMode })`（DSH 侧经 `ctx.llm.resolveCallConfig` 校验后直调 `agent.model.select + ctx.sessions.flush`，**严禁调 `sessionController.selectModel()` 防篡改全局默认模型**；若批内任一项失败，立即尽力对本批已建会话执行 `driver.archive` 补偿清理，严守零孤儿会话）；随后在单次同步 SQLite 事务内登记 `executors`（`createdBy='ria'`, `mode='dispatch'`, `sandboxMode='read-only'`, `posTags=['review']`, `negTags=[]`, `tags=[]`, `profiledAt=now`），并经 `commitCognitionBatch` 将对应分工/禁区约定同步记入 `project:<workspaceId>` 的 `source='user'` 规则；
 3. **零冗余摸底**：目标工作区已 `ready` 时绝不对新建空白会话白跑摸底；未 `ready` 时仅按需摸底仓库 `overview` 且严禁覆盖新会话的 `posTags / negTags`。
 
 ---
@@ -196,7 +196,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 | **7. 多工作区同时接管** | 不同工作区的 `onboard` 工单直接**并行执行**（各自一次性只读 Inspector 会话，做完归档） |
 | **8. 摸底未完时来了业务单** | 不做特殊挂单逻辑；Supervisor 简单按当前已知状态走正常 Phase B 决策：能定则直接派发，信息不足分不清派给谁就直接返回 ask（列出候选并提示“工作区仍在摸底，可直接指定或稍等摸底完再派”） |
 | **9. 摸底完成发简报后用户有异议** | 简报发出即闭环；用户提出异议后走正常新工单/记忆更新修正 |
-| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活（若工作区已无在管会话则静默落盘 `overview` 不再发简报）；用户 `posTags / negTags` 与 `source='user'` 认知条目绝不覆盖 |
+| **10. 摸底期间用户取关或修改分工** | 写回前重检最新状态：已取关的不写入防复活（若工作区已无在管会话则静默落盘 `overview` 不再发简报）；用户 `posTags / negTags`、`source='user'` 认知条目与用户 `important` 重要标记绝不覆盖 |
 | **11. 摸底期间 `dsh web` 重启** | 复用工单统一的 `reconcileOnBoot` 按 `seq` 回放对账 + 业务侧 `syncWorkspaceProfile` 补写已 `done` 未落盘的结论 |
 | **12. 子目录会话与未来新开会话** | 严格 `exact` cwd 不自动吞子目录（仅回复提示）；仅纳管当前已有会话，未来用户新开会话不自动收编 |
 | **13. 用户用口头别名/简称指代会话** | Chat 在 `chatContext`（自然语言，≤300 字）说明线索；Gate 结合 `RecentUserBuffer`、长期记忆与真实会话列表核实，合理则 `approve`，模糊/无据/多义则 `reject(code='need_user_confirm')` |

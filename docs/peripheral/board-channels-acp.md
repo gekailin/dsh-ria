@@ -24,7 +24,7 @@
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量与派生函数libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`posTags`（用户正向专长标签）、`negTags`（用户负向禁区标签，如「不接 review」）与 `tags`（自动打标），让分工与禁区一目了然、绝非黑盒隐藏规则。
   - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
-  - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）与 `status`（`pending_review / active / retired`）筛选，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）。
+  - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）、`status`（`pending_review / active / retired`）与 **`important`（用户可控「重要」内联标记）**筛选展示，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）；与 Plans 面板及 §1.3 看板交互红线保持一致，写操作不绕过 Gate，提供一键「送入 Chat 调整 / 标记重要 / 审查草稿」（附 `[来自认知: C-xxx]` 锚点走 Chat → `ria_chat_memory` → Gate 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
 - **「说」与工单控制交互统一走 Chat 标准流程**：
@@ -36,7 +36,7 @@
 
 ### 1.4 设置页（Settings，直接映射 `<riaRoot>/state.json` 的 `settings` 段）
 Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改经 `state-config.ts` 严格同步 `updateStateConfig` 原子写入 `<riaRoot>/state.json`（变更关键安全开关同步记 `audit.jsonl`）：
-- **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、主动上下文补全（`contextAssist`，默认关闭）、高风险会话运维授权开关（`allowHighRiskSessionOps`，默认关闭，开启二次确认；仅门控调整既有会话权限/沙箱档位与归档用户原生会话，不拦常规换模型/压缩/归档临时会话）。
+- **调度与审批安全**：关注会话自动代批单一全局开关（`observeAutoApprove`，默认关闭）、全局审批策略（`approvalPolicy: 'default' | 'strict'`）、监听会话主动补充说明开关（`contextAssist`，默认关闭；开启后 Chat 可在已纳管监听会话收到用户直发任务/插话时经 Supervisor 双层门控发送非强制 `ifBusyOnly` 补充说明）、高风险会话运维授权开关（`allowHighRiskSessionOps`，默认关闭，开启二次确认；仅门控调整既有会话权限/沙箱档位与归档用户原生会话，不拦常规换模型/压缩/归档临时会话）。
 - **定期反思与 `Inspector audit` 行为选择（`reflection`）**：
   - **调度排期**：启用开关（`enabled`）、周期（`cadence: 'daily' | 'weekly'`）、星期与时刻（`weekday / time`，对接 DSH 原生 `scheduler`）以及「立即运行一次」按钮；
   - **`audit` 行为选择（`reflection.audit`）**：
@@ -45,7 +45,7 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
     - 机制与日志一致性检查开关（`checkSystemHealth`，默认开启，`verifyLogProjections()` + 异常暴露，绝不静默热修）；
     - 面向 `dsh-ria` 开发者改进建议开关（`includeDevSuggestions`，默认开启）；
     - 反思简报推送策略（`notifyChat`：`'always'` 每次推送 / `'on_findings'` 仅发现异常或待审项时推送 / `'never'` 静默）与 Markdown 报告归档开关（`archiveReport`，默认开启）。
-- **互动与外围偏好**：说话风格（`style` 预设与自定义）、外部通道推送暂停与摘要上限（`channels`）、以及日切日志保留天数（`logRetentionDays`，统一默认 90 天，跨天自动 zstd 压缩）。
+- **互动与外围偏好**：说话风格（`style` 预设与自定义）、外部通道推送暂停与摘要上限（`channels`）、以及日切日志保留天数（`logRetentionDays`，默认 90 天，设置页可调整期限，跨天自动 zstd 压缩）。
 
 ---
 
@@ -66,20 +66,20 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 
 ## 3. 外部 ACP Agent 驱动扩展（`lib/executor/acp/`，阶段 4）
 
-基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 及实测（`opencode v2.6.3 acp`），在阶段 4 实现多实例本地/远程 ACP v1 Client + `AcpDriver`，通过 `ExecutorRegistry` 注册 1..N 个驱动实例，严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
+基于 [acp-dsh-executor.md](../../reports/research/acp-dsh-executor.md) 及实测（`opencode v2.6.3 acp`），在阶段 4 实现多实例 ACP v1 Client + `AcpDriver`（**不分本地与远程，仅配置不同的连接命令**），通过 `ExecutorRegistry` 注册 1..N 个驱动实例，严格遵守极薄纯传输契约（[Executor 抽象层](../core/executor-driver.md)），实现与 DSH 100% 对称调度：
 
 - **多实例 + 1:N 多会话 + `(driverId, cwd)` 隔离**：
-  - 每个注册的 ACP 驱动（**无论本地 stdio 还是远程端口连接**）统一以用户配置的稳定逻辑名 `<name>` 命名，携带唯一 `driverId = 'acp:<name>'`（不绑定进程 PID 或 IP/port，重启换 PID、改端口或调整连接配置时工作区与历史会话主键保持稳定不断链）；
+  - 每个注册的 ACP 驱动（**不分本地与远程，统一由用户配置连接命令 `command / args / env` 通过 stdio 接入**，如本机 Agent CLI、`ssh` 隧道或容器命令）统一以稳定逻辑名 `<name>` 命名，携带唯一 `driverId = 'acp:<name>'`（不绑定进程 PID 或具体命令参数，重启换 PID 或调整连接命令时工作区与历史会话主键保持稳定不断链）；
   - 单个 `AcpDriver` 实例可同时管理 1..N 个不同 `cwd` 的并发会话（按 `sessionId` 多路复用 `session/update`，`executorId = ${driverId}:${rawSessionId}`），经 `session/list` 发现已有历史会话、经 `session/new` 新建会话；
 - **纯传输封装（0 业务规则、`TaskBrief` 由 Supervisor `brief-builder` 渲染后以 `DispatchPayload.text` 传入）**：
-  - 能力声明：按 `initialize` 返回动态协商对外 3 项门控能力（`rawForward = false`、`supportsImages = promptCapabilities.image`、`supportsReadOnlyInspector` 按是否具备强只读 `mode='plan'` 动态协商；`_meta.steering` / `elicitation` 等传输细节在驱动内部适配封装，无 `_meta.steering` 时以 `pendingSteers[]` 追跑兜底）；支持通过 `session/set_config_option` 映射 `model / effort / mode`，并将 `current_mode_update / config_option_update` 实时归一化为 `meta_changed`；
+  - 能力声明：按 `initialize` 返回动态协商对外 4 项门控能力（`rawForward = false`、`supportsMidTurnSteer` 按是否具备原生回合中插话能力动态协商且 v1 基线为 `false`、`supportsImages = promptCapabilities.image`、`supportsReadOnlyInspector` 按是否具备强只读 `mode='plan'` 动态协商）；支持通过 `session/set_config_option` 映射 `model / effort / mode`，并将 `current_mode_update / config_option_update` 实时归一化为 `meta_changed`；
   - `dispatch`：直接发起 ACP `session/prompt`（含 `stopReason: 'max_turn_requests' → 'limit'`），无需伪造待领阶段（`ticket.dispatched` 在 `currentAttempt` 中同步写入 `claimedAt=now, claimedSeq=baseSeq`）；
-  - `steer`：写入驱动内 `pendingSteers[]`，当前 `session/prompt` 返回时自动在驱动层内部追跑完所有 `pendingSteers[]` 后再向 Ticket 层发出最终 `turn_end`；
-  - `cancel`：非阻塞清空 `pendingSteers[]`、发送 ACP `session/cancel` 中止当前 prompt 即返回，绝不阻塞 `executorLock(E)`。
+  - `steer`：当 `supportsMidTurnSteer === false` 时，`ifBusyOnly: true`（如 `context_assist` 弱补充）确定性返回 `{ delivered: false }` 绝不硬打断；用户显式 `steer` 须经当轮人类确认后由 Supervisor 先结清 `E` 上挂起 `LiveDecisionSlot` 并传入 `interruptAndContinue: true`（若已有 `interruptSteer` 进行中返回 `{ delivered: false, reason: 'interrupt_in_progress' }`）——驱动层非阻塞置 `interruptSteer` 并发 `session/cancel` 即返回（屏蔽该次内部 `cancelled` 不发 `turn_end(aborted)`），锁外异步等待原 `session/prompt` 结算后重置本段输出缓冲并立即衔接续发追加 `session/prompt`（`readTranscript` 保留两段完整上下文，覆盖 `cancelled` 与恰巧 `end_turn` 竞态，让位于任何外部 `driver.cancel()`；若续发失败或原 prompt 非预期报错则清除 `interruptSteer` 并按序发射 `input_discarded(M_s) → turn_end(error)` 防死锁），随后发 `input_committed(origin='ria_steer')` 与最终 `turn_end`，**工单全程保持 `running` 不按取消处理**；
+  - `cancel`：非阻塞清除内部 `interruptSteer`（彻底取消任何待续发指令）、发送 ACP `session/cancel` 中止当前 prompt 即返回，绝不阻塞 `executorLock(E)`。
 - **权限、提问与生命周期安全**：
-  - `session/request_permission`（`kind: 'approval'`）与可选 `elicitation/create`（`kind: 'question', intent: 'question'`）均经 `setInteractionBridge` 上抛给 Supervisor 统一的 `assessApprovalRisk` + `LiveDecisionSlot`（无 `fallbackToNativeUi` 分支，由 Chat/微信/看板接单），权限批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；收到 Agent 发来的 **`$/cancel_request`** 时立即 abort 对应 `req.signal`，由 `LiveDecisionSlot` 同步撤卡收口；
-  - 本机 stdio 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；远程持久化 ACP 服务端网络闪断发 `anomaly('unreachable')`（绝不扇出 `closed`、不自动 `unfollow`），重连后经 `onDriverReady + reconcileDriver` 追平；
-  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响所有在途工单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待在途工单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`）；仅当 Ria 自拉起的本地 stdio ACP 子进程引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
+  - `session/request_permission`（`kind: 'approval'`）与可选 `elicitation/create`（`kind: 'question', intent: 'question'`）均经 `setInteractionBridge` 上抛给 Supervisor 统一的 `LiveDecisionSlot(state='assessing')`（对称涵盖 `assessApprovalRisk` 与 `assessQuestion` 含参考资料静默按需下发；无 `fallbackToNativeUi` 分支，需人审项由 Chat/微信/看板接单），权限批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；收到 Agent 发来的 **`$/cancel_request`** 时立即 abort 对应 `req.signal`，由 `LiveDecisionSlot` 同步撤卡收口；
+  - ACP 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；
+  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响所有在途工单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待在途工单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`，且 `AcpDriver.archive` 完成后发射 `meta_changed(archived=true)` 与 DSH 对称）；当该 ACP 驱动子进程活跃会话引用归零时，事件驱动立即关闭子进程（严禁引入 idle 定时器）。
 
 ---
 

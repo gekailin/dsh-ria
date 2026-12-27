@@ -35,8 +35,8 @@
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍保持 `observe`） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
-| **用户在原生会话直发任务 / 中途 `steer`** | ✅ 仅监听模型领取落盘 `input_committed(origin='human')`（零 QueueDock 撤回噪音）：`observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单（走 Ticket 通知）；**未建单的用户原生直发 / 分类窗 `messages.slice(1)` 追加 `steer` / `running` 期插话**即时经 **`session_user_message`** 通知 Chat（仅在 `isClaimed(T) && !activeVerdicts.has(T)` 时附 `runningTicketId`；`TurnVerdict` 按 `[claimedSeq, endSeq]` 最新 `steer` 意图结算）；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致**（建单走 Ticket 通知，未建单直发与中途 `steer` 走 `session_user_message`，回复走 Ticket 或 `session_reply`） | ❌ 零监听、零建单、零通知 |
-| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（轻量 LLM 风险评估自动代批 + 多端竞速） | ✅ **接管桥接（默认不代批，单一全局开关 `settings.observeAutoApprove` 控制）**：默认 `false`，跳过自动代批直入 `LiveDecisionSlot`（不做单会话独立开关）；若全局开关尚未开启，Chat 可在首次 `observe` 或首次审批时询问用户，**用户明确同意后开启全局 `settings.observeAutoApprove = true` 即对全部 `observe` 会话统一启用轻量 LLM 低风险代批** | ❌ **无在途工单时 `isBridgeActive`（即 `bridge.isManaged`）返回 `false`，waterfall 瞬间透传 `next()`，零干预（有在途工单时保持桥接直至完结；延长监听期由 `isTicketOwningCurrentTurn(E)` 判定，非当前工单拥有回合直接 `passthrough_to_native` 透传 `next()`）** |
+| **用户在原生会话直发任务 / 中途 `steer`** | ✅ 仅监听模型领取落盘 `input_committed(origin='human')`（零 QueueDock 撤回噪音）：`observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单（走 Ticket 通知）；**未建单的用户原生直发 / 分类窗 `messages.slice(1)` 追加 `steer` / `running` 期插话**即时经 **`session_user_message`** 通知 Chat（仅在 `isClaimed(T) && !activeVerdicts.has(T)` 时附 `runningTicketId`，均进入 `activeTurnWakeTicketIds` 供 `settings.contextAssist === true` 时经双层门控按需 `ifBusyOnly` 补充；`TurnVerdict` 按 `[claimedSeq, endSeq]` 最新修正意图结算）；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致**（建单/续跑走 Ticket 通知，未建单直发与中途 `steer` 走 `session_user_message`，同样覆盖 `settings.contextAssist` 双层门控，回复走 Ticket 或 `session_reply`） | ❌ 零监听、零建单、零通知 |
+| **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（统一 `LiveDecisionSlot(state='assessing')`：工具审批走 `assessApprovalRisk` 自动代批 + 提问 `intent='question'` 走 `assessQuestion` 纯参考资料静默答复 + 多端竞速） | ✅ **接管桥接（会话事件一视同仁）**：工具审批默认不代批，受单一全局开关 `settings.observeAutoApprove` 控制（默认 `false`，跳过自动代批直入 `ask_human`，不做单会话独立开关；开启后对全部 `observe` 会话统一启用低风险代批）；**但 `assessQuestion` 纯粹索取允许范围内只读参考资料目录条目的静默答复零副作用、不受 `settings.observeAutoApprove` 限制**（详见 [案例 08](08-approvals-and-questions.md)） | ❌ **无在途工单时 `isBridgeActive`（即 `bridge.isManaged`）返回 `false`，waterfall 瞬间透传 `next()`，零干预（有在途工单时保持桥接直至完结；延长监听期由 `isTicketOwningCurrentTurn(E)` 判定，非当前工单拥有回合直接 `passthrough_to_native` 透传 `next()`）** |
 | **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 
 ---
@@ -153,9 +153,9 @@
 
 ### 4.2 严守无侵入退出铁律（DSH vs ACP 差异）
 - **标准 DSH 会话（`driverKindOf(driverId) === 'dsh'`）**：无论 `createdBy='user'` 还是 `createdBy='ria'`，`unfollow` **一律不归档、不发消息、不篡改任何会话配置**——用户打开原生 Web UI 时它跟没被 Ria 碰过一样完整存在。
-- **外部 ACP 会话（`driverKindOf(driverId) === 'acp'`，会话级与传输级生命周期严格解耦）**：
+- **外部 ACP 会话（`driverKindOf(driverId) === 'acp'`，不分本地/远程仅连接命令不同，会话级与传输级生命周期严格解耦）**：
   - **`createdBy === 'user'` 的 ACP 历史会话**：与标准 DSH 会话同等保护——仅摘除 Ria 监听、**绝不调 `session/close` 或 `session/delete`**；
-  - **`createdBy === 'ria'` 的 ACP 会话**：`unfollow` 无在途工单时（若有则等最后一单跑完结算后），**仅对该单会话调 `session/close`**（绝不牵连同 ACP 实例的兄弟会话）；仅当 Ria 自拉起的本地 stdio ACP 子进程会话引用归零时才按策略回收空闲子进程，远程持久化 ACP 服务端永不由 `unfollow` 杀停。
+  - **`createdBy === 'ria'` 的 ACP 会话**：`unfollow` 无在途工单时（若有则等最后一单跑完结算后），**仅对该单会话调 `session/close`**（绝不牵连同 ACP 实例的兄弟会话）；当该 ACP 驱动子进程活跃会话引用归零时，**事件驱动立即关闭子进程（严禁引入 idle 定时器）**。
 - **审批/问答 `LiveDecisionSlot` 安全脱钩**：
   - 摘除监听时若该会话正有 `waiting_human` 的 `LiveDecisionSlot`，Ria **绝不向宿主返回 `reject`**，而是撤销 Chat/看板待批卡片，把控制权静默留给已打开的原生 UI `next()` 分支，直到用户在原生 UI 点击或宿主自然超时；
   - 对所有未纳管或已取关且无在途工单的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 调用 `bridge.isManaged()`（即 `isBridgeActive`）返回 `false` 即直接 `return next()`，零性能与交互开销；处于延长监听期的已取关会话若 `!isTicketOwningCurrentTurn(E)`，同样直接 `passthrough_to_native` 透传，绝不转发无关消息（远程 DSH Relay 断网时本地缓存自动 Fail-open 透传 `next()`）。

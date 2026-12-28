@@ -1,0 +1,520 @@
+import type { ExecutorCapabilities, TurnStopReason } from '../../executor/types.ts'
+import type { ExecutorRegistry } from '../../executor/registry.ts'
+import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
+import type { CursorAdvance, RiaStorage } from '../../storage/storage.ts'
+import type {
+  AttachmentRef,
+  AttemptOutcome,
+  AttemptRecord,
+  AttemptTrigger,
+  BlockerCode,
+  Executor,
+  PendingDispatch,
+  Ticket,
+  TicketDispatchedPayload,
+} from '../../storage/types.ts'
+import { resolveExecutor } from '../judge/resolve-executor.ts'
+import { buildDispatchBrief } from './brief-builder.ts'
+import type { LockManager, TaskTracker } from './locks.ts'
+import type { ChatOutboundPort, ClockPort, IdGeneratorPort, JudgePort } from './ports.ts'
+
+export interface DispatchOutcome {
+  kind: 'dispatched' | 'queued' | 'blocked' | 'failed' | 'skipped'
+  ticket: Ticket | null
+}
+
+export interface WalDispatchInput {
+  ticket: Ticket
+  executor: Executor
+  messageId: string
+  text: string
+  attachments?: AttachmentRef[]
+  payload: Omit<TicketDispatchedPayload, 'executorId' | 'dispatchMessageId'>
+  actor: string
+  at: number
+  commitSeq?: number | null
+}
+
+export type WalDispatchResult =
+  | { ok: true; ticket: Ticket; messageId: string }
+  | { ok: false; stage: 'dispatch' | 'commit'; error: string }
+
+export interface ContinueInSlotInput {
+  ticket: Ticket
+  executor: Executor
+  text: string
+  trigger: Extract<AttemptTrigger, 'auto_retry' | 'reference_delivery'>
+  prevOutcome: Extract<AttemptOutcome, 'transient_error' | 'reference_requested'>
+  prevEndSeq?: number | null
+  prevSummary?: string | null
+  prevError?: string | null
+  deliveredRefKeys?: string[]
+  actor: string
+  at: number
+  commitSeq?: number | null
+  attachments?: AttachmentRef[]
+}
+
+export interface TicketDispatcherDeps {
+  storage: RiaStorage
+  registry: ExecutorRegistry
+  locks: LockManager
+  tasks: TaskTracker
+  judge: JudgePort
+  clock: ClockPort
+  ids: IdGeneratorPort
+  chat: ChatOutboundPort
+  hasOccupancy: (executorId: string) => boolean
+  syncManagedForDriver: (driverId: string) => Promise<void>
+  onTicketSettled: (ticket: Ticket, reason?: string) => Promise<void>
+  notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
+}
+
+export function isTransientError(message: string | null | undefined): boolean {
+  if (!message) return false
+  return /(429|\b5\d\d\b|network|timeout|timed out|econn|etimedout|fetch failed|temporar|rate limit|service unavailable|max[_ -]?tokens?|token[_ -]?limit|output[_ -]?limit|context[_ -]?length)/i.test(message)
+}
+
+export function isRetryableTurnEnd(stopReason: TurnStopReason, error?: string | null, finalText?: string | null): boolean {
+  if (stopReason === 'limit') return true
+  if (stopReason === 'error') return isTransientError(error ?? finalText)
+  return false
+}
+
+export class TicketDispatcher {
+  private readonly deps: TicketDispatcherDeps
+
+  constructor(deps: TicketDispatcherDeps) {
+    this.deps = deps
+  }
+
+  private timeFor(ticket: Ticket): number {
+    return Math.max(this.deps.clock.now(), ticket.updatedAt)
+  }
+
+  /**
+   * Single WAL-protected dispatch primitive shared by initial dispatch, delivery retry,
+   * 0ms in-slot transient/limit retry, reference delivery, and idle_without_turn_end recovery.
+   *
+   * Caller must hold withTicketLock(ticket.ticketId) -> withExecutorLock(executor.executorId).
+   */
+  async dispatchWithWal(input: WalDispatchInput): Promise<WalDispatchResult> {
+    const { ticket, executor, messageId, text, attachments, actor, at } = input
+    const commitSeq = input.commitSeq ?? null
+    const basePayload: TicketDispatchedPayload = {
+      ...input.payload,
+      executorId: executor.executorId,
+      dispatchMessageId: messageId,
+      pendingMessageIds: input.payload.pendingMessageIds ?? [messageId],
+    }
+    const pending: PendingDispatch = {
+      ticketId: ticket.ticketId,
+      executorId: executor.executorId,
+      dispatchMessageId: messageId,
+      payloadJson: JSON.stringify(basePayload),
+      commitSeq,
+      dispatchedAt: at,
+    }
+    this.deps.storage.putPendingDispatch(pending)
+
+    let delivery: { messageId: string; baseSeq: number }
+    try {
+      delivery = await this.deps.registry.dispatch(executor.executorId, {
+        messageId,
+        text,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      })
+    } catch (error) {
+      this.deps.storage.deletePendingDispatch(ticket.ticketId)
+      return { ok: false, stage: 'dispatch', error: error instanceof Error ? error.message : String(error) }
+    }
+
+    const driver = this.deps.registry.getDriver(executor.driverId)
+    const acpImmediate = driver?.kind === 'acp'
+    const finalPayload: TicketDispatchedPayload = acpImmediate
+      ? { ...basePayload, pendingMessageIds: [], claimedAt: at, claimedSeq: delivery.baseSeq }
+      : basePayload
+
+    const targetSeq = acpImmediate
+      ? (commitSeq != null ? Math.max(commitSeq, delivery.baseSeq) : delivery.baseSeq)
+      : commitSeq
+    const advanceCursor: CursorAdvance | null = targetSeq != null
+      ? { executorId: executor.executorId, seq: targetSeq, at }
+      : null
+
+    try {
+      const updated = this.deps.storage.completeDispatch({
+        ticketId: ticket.ticketId,
+        expectedVersion: ticket.version,
+        payload: finalPayload,
+        actor,
+        at,
+        advanceCursor,
+      })
+      return { ok: true, ticket: updated, messageId }
+    } catch (error) {
+      this.deps.storage.deletePendingDispatch(ticket.ticketId)
+      try {
+        await this.deps.registry.cancel(executor.executorId, { removeMessageIds: [messageId], abortTurn: acpImmediate })
+      } catch { /* best-effort inbox compensation */ }
+      return { ok: false, stage: 'commit', error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
+   * Shared in-slot continuation primitive for 0ms auto_retry (limit / transient error / idle inbox)
+   * and TurnVerdict.request_references. Caller holds withTicketLock(T) -> withExecutorLock(E).
+   */
+  async continueInSlot(input: ContinueInSlotInput): Promise<WalDispatchResult> {
+    const messageId = this.deps.ids.next('D')
+    return this.dispatchWithWal({
+      ticket: input.ticket,
+      executor: input.executor,
+      messageId,
+      text: input.text,
+      attachments: input.attachments,
+      payload: {
+        trigger: input.trigger,
+        prevOutcome: input.prevOutcome,
+        prevEndSeq: input.prevEndSeq,
+        prevSummary: input.prevSummary,
+        prevError: input.prevError,
+        deliveredRefKeys: input.deliveredRefKeys,
+      },
+      actor: input.actor,
+      at: input.at,
+      commitSeq: input.commitSeq,
+    })
+  }
+
+  buildFullBrief(ticket: Ticket, executor: Executor, retryMode?: 'full' | 'in_slot_transient'): string {
+    const allTickets = this.deps.storage.listTickets()
+    const workspace = this.deps.storage.getWorkspaceByLocator(executor.driverId, executor.cwd)
+    const normalizedTicketCwd = normalizeCwd(ticket.driverId, ticket.workspaceCwd)
+    const peers = this.deps.storage.listRunningTicketsByLocator(ticket.driverId, ticket.workspaceCwd, ticket.ticketId)
+    const managedInWorkspace = this.deps.storage.listExecutorsByDriver(ticket.driverId).filter(candidate =>
+      candidate.mode !== 'unfollowed'
+      && !candidate.archived
+      && normalizeCwd(candidate.driverId, candidate.cwd) === normalizedTicketCwd
+    )
+    return buildDispatchBrief({
+      ticket,
+      workspace,
+      executorId: executor.executorId,
+      cognitions: this.deps.storage.listCognitions(),
+      followers: allTickets.filter(candidate => candidate.follows.includes(ticket.ticketId)),
+      allTickets,
+      concurrentPeers: peers,
+      sharedWorkspace: managedInWorkspace.length >= 2,
+      retryMode,
+    })
+  }
+
+  async tryAutoDispatch(ticketId: string): Promise<void> {
+    let ticket = this.deps.storage.getTicket(ticketId)
+    if (!ticket || ticket.status !== 'open') return
+    if (ticket.executorId !== null) {
+      await this.wakeExecutorQueue(ticket.executorId)
+      return
+    }
+    const executors = this.deps.storage.listExecutors()
+    const capabilitiesByDriver: Record<string, ExecutorCapabilities> = {}
+    for (const driverId of this.deps.registry.listDrivers()) {
+      const driver = this.deps.registry.getDriver(driverId)
+      if (driver) capabilitiesByDriver[driverId] = driver.capabilities
+    }
+    const probes: Record<string, 'idle' | 'busy' | 'unreachable' | 'archived'> = {}
+    for (const executor of executors) {
+      if (executor.driverId !== ticket.driverId) continue
+      try {
+        probes[executor.executorId] = (await this.deps.registry.probe(executor.executorId)).status
+      } catch {
+        probes[executor.executorId] = 'unreachable'
+      }
+    }
+    const lastAttempt = ticket.attempts[ticket.attempts.length - 1]
+    const mode = lastAttempt
+      ? (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled' ? 'reopen' : 'update')
+      : 'create'
+    const decision = await resolveExecutor(ticket, {
+      executors,
+      capabilitiesByDriver,
+      mode,
+      probes,
+    }, { selectP6: input => this.deps.judge.selectExecutorP6(input) })
+
+    if (decision.kind === 'dispatch') {
+      await this.dispatchOpenTicketToExecutor(ticketId, decision.executorId)
+      return
+    }
+    if (decision.kind === 'create') {
+      try {
+        const snapshot = await this.deps.registry.create(decision.driverId, {
+          cwd: ticket.workspaceCwd,
+          title: firstLinePreview(ticket.goal),
+          model: decision.spec?.model,
+        })
+        const now = this.deps.clock.now()
+        this.deps.storage.upsertExecutor({
+          executorId: snapshot.executorId,
+          driverId: snapshot.driverId,
+          title: snapshot.title,
+          cwd: snapshot.cwd,
+          mode: 'dispatch',
+          sandboxMode: snapshot.sandboxMode ?? null,
+          permissionPreset: snapshot.permissionPreset ?? null,
+          createdBy: 'ria',
+          posTags: [],
+          negTags: [],
+          tags: [],
+          profiledAt: now,
+          lastObservedSeq: 0,
+          model: snapshot.model ?? null,
+          archived: snapshot.archived,
+          createdAt: now,
+          updatedAt: now,
+        })
+        await this.deps.syncManagedForDriver(snapshot.driverId)
+        await this.dispatchOpenTicketToExecutor(ticketId, snapshot.executorId)
+      } catch (error) {
+        const message = `新建执行者失败：${error instanceof Error ? error.message : String(error)}`
+        await this.blockOpenUnassigned(ticketId, 'choose_executor', message)
+      }
+      return
+    }
+    await this.blockOpenUnassigned(ticketId, 'choose_executor', decision.reason)
+  }
+
+  private async blockOpenUnassigned(ticketId: string, blockerCode: BlockerCode, blockerMessage: string): Promise<void> {
+    const settled = await this.deps.locks.withTicketLock(ticketId, () => {
+      const current = this.deps.storage.getTicket(ticketId)
+      if (!current || current.status !== 'open') return null
+      const at = this.timeFor(current)
+      return this.deps.storage.settleTicket(
+        ticketId,
+        'blocked',
+        { blockerCode, blockerMessage, attemptMode: 'none', summary: blockerMessage },
+        'system:dispatch',
+        at,
+        current.version,
+      )
+    })
+    if (settled) {
+      await this.deps.onTicketSettled(settled, blockerMessage)
+    }
+  }
+
+  async dispatchOpenTicketToExecutor(ticketId: string, executorId: string): Promise<DispatchOutcome> {
+    let outcome: DispatchOutcome = { kind: 'skipped', ticket: null }
+    const effects: Array<() => Promise<void>> = []
+
+    await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, async () => {
+      const ticket = this.deps.storage.getTicket(ticketId)
+      if (!ticket || ticket.status !== 'open') {
+        outcome = { kind: 'skipped', ticket }
+        return
+      }
+      const at = this.timeFor(ticket)
+      const settleBlock = (code: BlockerCode, message: string): void => {
+        const blocked = this.deps.storage.settleTicket(
+          ticketId,
+          'blocked',
+          { blockerCode: code, blockerMessage: message, attemptMode: 'none', summary: message },
+          'system:dispatch',
+          at,
+          ticket.version,
+        )
+        outcome = { kind: 'blocked', ticket: blocked }
+        effects.push(() => this.deps.onTicketSettled(blocked, message))
+      }
+
+      const executor = this.deps.storage.getExecutor(executorId)
+      if (!executor) {
+        settleBlock('environment_lost', '目标执行者不存在')
+        return
+      }
+
+      const enqueue = (): void => {
+        if (ticket.executorId !== executorId) {
+          const queued = this.deps.storage.appendTicketEvent({
+            ticketId,
+            type: 'ticket.queued',
+            payload: { executorId },
+            actor: 'system:dispatch',
+            at,
+          }, ticket.version)
+          outcome = { kind: 'queued', ticket: queued }
+          effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+        } else {
+          outcome = { kind: 'queued', ticket }
+        }
+      }
+
+      if (this.deps.hasOccupancy(executorId)) {
+        enqueue()
+        return
+      }
+
+      let probe: Awaited<ReturnType<ExecutorRegistry['probe']>>
+      try { probe = await this.deps.registry.probe(executorId) } catch { probe = { status: 'unreachable' } }
+
+      if (probe.status === 'unreachable') {
+        if (ticket.executorId !== executorId) enqueue()
+        else outcome = { kind: 'skipped', ticket }
+        return
+      }
+      if (probe.status === 'archived' || executor.archived) {
+        this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
+        settleBlock('environment_lost', '目标执行者已归档')
+        return
+      }
+      if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) {
+        settleBlock('environment_lost', '执行者工作目录与工单不一致')
+        return
+      }
+      if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') {
+        settleBlock('choose_executor', '只读执行者不能承接写工单')
+        return
+      }
+      const driver = this.deps.registry.getDriver(executor.driverId)
+      if (ticket.attachments.some(item => item.mime.startsWith('image/')) && driver?.capabilities.supportsImages === false) {
+        settleBlock('choose_executor', '执行者驱动不支持图片附件')
+        return
+      }
+
+      const lastAttempt = ticket.attempts[ticket.attempts.length - 1]
+      const initialTrigger: AttemptTrigger = lastAttempt && (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled')
+        ? 'reopen'
+        : 'ria'
+      const text = this.buildFullBrief(ticket, executor)
+      const preAttempts: AttemptRecord[] = []
+      const canRetryOnce = autoRetryCount(ticket) < 1
+
+      for (let round = 0; round < 2; round += 1) {
+        const trigger: AttemptTrigger = round === 0 ? initialTrigger : 'auto_retry'
+        const messageId = this.deps.ids.next('D')
+        const wal = await this.dispatchWithWal({
+          ticket,
+          executor,
+          messageId,
+          text,
+          attachments: ticket.attachments,
+          payload: {
+            trigger,
+            ...(preAttempts.length > 0 ? { preAttempts } : {}),
+          },
+          actor: 'system:dispatch',
+          at,
+        })
+        if (wal.ok) {
+          outcome = { kind: 'dispatched', ticket: wal.ticket }
+          const reason = round === 0 ? trigger : 'delivery_retry'
+          effects.push(() => this.deps.notifyTicket('ticket.dispatched', wal.ticket, reason))
+          return
+        }
+        if (wal.stage === 'commit' && round === 0) {
+          // Commit failed after compensation: keep ticket open so caller/reconcile can inspect cleanly.
+          outcome = { kind: 'skipped', ticket }
+          return
+        }
+        if (wal.stage === 'dispatch' && round === 0 && canRetryOnce && isTransientError(wal.error)) {
+          preAttempts.push({
+            attemptNo: ticket.attempts.length + 1,
+            executorId,
+            dispatchMessageId: messageId,
+            trigger,
+            startedAt: at,
+            finishedAt: at,
+            outcome: 'transient_error',
+            error: wal.error,
+            summary: null,
+          })
+          continue
+        }
+        const failed = this.deps.storage.settleTicket(
+          ticketId,
+          'failed',
+          {
+            attemptMode: 'append_completed',
+            attemptOutcome: 'failed',
+            resolution: { outcome: 'failed', summary: null, reason: wal.error },
+            error: wal.error,
+            ...(preAttempts.length > 0 ? { preAttempts } : {}),
+            attempt: {
+              attemptNo: ticket.attempts.length + preAttempts.length + 1,
+              executorId,
+              dispatchMessageId: messageId,
+              trigger,
+              startedAt: at,
+              finishedAt: at,
+              outcome: 'failed',
+              error: wal.error,
+              summary: null,
+            },
+          },
+          'system:dispatch',
+          at,
+          ticket.version,
+        )
+        outcome = { kind: 'failed', ticket: failed }
+        effects.push(() => this.deps.onTicketSettled(failed, wal.error))
+        return
+      }
+    }))
+
+    for (const run of effects) this.deps.tasks.track(this.deps.locks.outside(run))
+    return outcome
+  }
+
+  async wakeExecutorQueue(executorId: string): Promise<void> {
+    for (let guard = 0; guard < 100; guard += 1) {
+      if (this.deps.hasOccupancy(executorId)) return
+      const head = this.deps.storage.listOpenTicketsForExecutor(executorId)[0]
+      if (!head) return
+      const result = await this.dispatchOpenTicketToExecutor(head.ticketId, executorId)
+      if (result.kind === 'dispatched' || result.kind === 'queued' || result.kind === 'skipped') return
+    }
+  }
+
+  /**
+   * Synchronously block all open queued tickets bound to executorId inside one SQLite tx,
+   * then emit post-settlement notifications outside any lock.
+   */
+  blockQueuedTicketsSync(
+    executorId: string,
+    blockerCode: BlockerCode,
+    blockerMessage: string,
+    at = this.deps.clock.now(),
+  ): Ticket[] {
+    return this.deps.storage.transaction(() => {
+      const open = this.deps.storage.listOpenTicketsForExecutor(executorId)
+      const blocked: Ticket[] = []
+      for (const ticket of open) {
+        try {
+          blocked.push(this.deps.storage.settleTicket(
+            ticket.ticketId,
+            'blocked',
+            { blockerCode, blockerMessage, attemptMode: 'none', summary: blockerMessage },
+            'system:ticket-engine',
+            Math.max(at, ticket.updatedAt),
+            ticket.version,
+          ))
+        } catch { /* keep processing remaining queued tickets */ }
+      }
+      return blocked
+    })
+  }
+
+  async blockQueuedTickets(
+    executorId: string,
+    blockerCode: BlockerCode,
+    blockerMessage: string,
+    at = this.deps.clock.now(),
+  ): Promise<Ticket[]> {
+    const blocked = this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at)
+    for (const ticket of blocked) {
+      await this.deps.onTicketSettled(ticket, blockerMessage)
+    }
+    return blocked
+  }
+}

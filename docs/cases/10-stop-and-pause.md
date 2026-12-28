@@ -82,7 +82,7 @@ ria_chat_stop({
   │             - 非阻塞立即发射中止信号（若恰命中已 turn_end 的 activeVerdicts 则 abortTurn: false 防误杀用户新回合，绝不 await 不可中断工具结束）；
   │             - 同步清除收件箱中本单残留的未领消息并终止本单追踪的后台工作（job 与异步 subagent，防下一轮幽灵续跑）；
   │        3. 单次同步事务提交：
-  │             - T-201: running → blocked(blockerCode='user_paused', blockerMessage='用户要求先暂停...')，清空 pendingMessageIds / backgroundWorkIds 与 executorId，释放活跃槽（若命中 activeVerdicts，同事务推进 lastObservedSeq 至 entry.commitSeq、移出并按 needsReplay 回补窗内暂停事件）；
+  │             - T-201: running → blocked(blockerCode='user_paused', blockerMessage='用户要求先暂停...')，清空 pendingMessageIds / backgroundWorkIds 与 executorId，释放活跃槽（若命中 activeVerdicts，经统一 exitActiveVerdict 同事务推进 lastObservedSeq 至 entry.commitSeq、移出并锁外排空 deferredEvents）；
   │             - T-205: open → blocked(blockerCode='executor_interrupted')，清空 executorId；
   │    · 随后底层异步晚到的 turn_end(aborted) 被单调匹配器识别为「已收口尝试」→ **幂等忽略，零覆写、零重复通知**。
   │

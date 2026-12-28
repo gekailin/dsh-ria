@@ -1,0 +1,465 @@
+import type { ExecutorDriver, ExecutorInteractionRequest, InteractionDecision, InteractionResolution, NativeInteractionOutcome } from '../../executor/types.ts'
+import type { RiaStorage } from '../../storage/storage.ts'
+import { deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
+import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
+import type { ChatOutboundPort, ClockPort, JudgePort } from './ports.ts'
+
+export type SlotState = 'assessing' | 'waiting_human' | 'settled'
+export type SlotWinner = 'assessing' | 'chat' | 'board' | 'native_ui' | 'signal' | 'stop' | 'unfollow' | 'timeout'
+
+export interface LiveDecisionSlotDeps {
+  storage: RiaStorage
+  judge: JudgePort
+  clock: ClockPort
+  chat: ChatOutboundPort
+  getSettings: () => RiaSettings
+  driverFor: (executorId: string) => ExecutorDriver | undefined
+  audit?: (entry: Record<string, unknown>) => void
+  isInspectorSession?: (executorId: string) => boolean
+  onRejectNote?: (executorId: string, note: string) => void | Promise<void>
+  isActiveVerdict?: (ticketId: string) => boolean
+}
+
+interface Slot {
+  request: ExecutorInteractionRequest
+  executor: Executor
+  ticket: Ticket | null
+  state: SlotState
+  createdAt: number
+  ticketId: string | null
+  winner: SlotWinner | null
+  decision: InteractionDecision | null
+  settledAt: number | null
+  resolve: (decision: InteractionDecision) => void
+  downstreamAbort: AbortController | null
+  abortListener: (() => void) | null
+  cardNotified: boolean
+}
+
+interface SettledRecord {
+  winner: SlotWinner
+  decision: InteractionDecision
+  settledAt: number
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function abortDecisionFor(reason: unknown): { decision: InteractionDecision; continuedCallId: string | null; askTimedOut: boolean } {
+  if (isRecord(reason) && reason.kind === 'ask_timed_out' && typeof reason.callId === 'string') {
+    return { decision: { kind: 'continued', callId: reason.callId }, continuedCallId: reason.callId, askTimedOut: true }
+  }
+  if (isRecord(reason) && reason.kind === 'timeout') {
+    return { decision: { kind: 'timed_out' }, continuedCallId: null, askTimedOut: false }
+  }
+  return { decision: { kind: 'cancelled' }, continuedCallId: null, askTimedOut: false }
+}
+
+export class LiveDecisionSlotManager {
+  private readonly deps: LiveDecisionSlotDeps
+  private readonly active = new Map<string, Slot>()
+  private readonly settled = new Map<string, SettledRecord>()
+  private readonly turnDeliveredRefKeys = new Map<string, Set<string>>()
+  private readonly settledLimit = 256
+
+  constructor(deps: LiveDecisionSlotDeps) {
+    this.deps = deps
+  }
+
+  isEnrolled(executorId: string): boolean {
+    const executor = this.deps.storage.getExecutor(executorId)
+    return executor !== null && executor.mode !== 'unfollowed'
+  }
+
+  hasActiveTickets(executorId: string): boolean {
+    return this.deps.storage.hasActiveTicketsForExecutor(executorId)
+  }
+
+  isBridgeActive(executorId: string): boolean {
+    const executor = this.deps.storage.getExecutor(executorId)
+    if (!executor) return false
+    return executor.mode !== 'unfollowed' || this.hasActiveTickets(executorId)
+  }
+
+  private owningTicket(executorId: string): Ticket | null {
+    const running = this.deps.storage.listRunningTicketsForExecutor(executorId)
+    for (const ticket of running) {
+      const phase = runningPhase(ticket, this.deps.isActiveVerdict?.(ticket.ticketId) ?? false)
+      if (phase === 'executing' || phase === 'steering' || phase === 'waiting_background') {
+        return ticket
+      }
+    }
+    return null
+  }
+
+  isTicketOwningCurrentTurn(executorId: string): boolean {
+    return this.owningTicket(executorId) !== null
+  }
+
+  activeSlots(executorId?: string): Array<{ requestId: string; executorId: string; state: SlotState; ticketId: string | null }> {
+    return [...this.active.values()]
+      .filter(slot => executorId === undefined || slot.request.executorId === executorId)
+      .map(slot => ({
+        requestId: slot.request.requestId,
+        executorId: slot.request.executorId,
+        state: slot.state,
+        ticketId: slot.ticketId,
+      }))
+  }
+
+  getTurnDeliveredRefKeys(executorId: string): Set<string> {
+    return new Set(this.turnDeliveredRefKeys.get(executorId) ?? [])
+  }
+
+  consumeTurnDeliveredRefKeys(executorId: string): string[] {
+    const keys = [...(this.turnDeliveredRefKeys.get(executorId) ?? [])].sort()
+    this.turnDeliveredRefKeys.delete(executorId)
+    return keys
+  }
+
+  clearTurnDeliveredRefKeys(executorId: string): void {
+    this.turnDeliveredRefKeys.delete(executorId)
+  }
+
+  managedExecutorIds(): string[] {
+    return this.deps.storage.listExecutors()
+      .filter(executor => this.isBridgeActive(executor.executorId))
+      .map(executor => executor.executorId)
+  }
+
+  syncManagedExecutors(): string[] {
+    return this.managedExecutorIds()
+  }
+
+  private audit(entry: Record<string, unknown>): void {
+    try { this.deps.audit?.(entry) } catch { /* audit failure must not break interaction handling */ }
+  }
+
+  private isSettled(slot: Slot): boolean {
+    return slot.state === 'settled'
+  }
+
+  async handleInteraction(req: ExecutorInteractionRequest): Promise<InteractionDecision> {
+    const executor = this.deps.storage.getExecutor(req.executorId)
+    if (!executor || !this.isBridgeActive(req.executorId)) {
+      return { kind: 'passthrough_to_native' }
+    }
+    const ticket = this.owningTicket(req.executorId)
+    if (!this.isEnrolled(req.executorId) && ticket === null) {
+      // Extended monitoring on an unfollowed session only intercepts turns owned by an active ticket.
+      return { kind: 'passthrough_to_native' }
+    }
+
+    let resolveSlot: (decision: InteractionDecision) => void = () => { /* replaced below */ }
+    const promise = new Promise<InteractionDecision>(resolve => { resolveSlot = resolve })
+    const slot: Slot = {
+      request: req,
+      executor,
+      ticket,
+      state: 'assessing',
+      createdAt: this.deps.clock.now(),
+      ticketId: ticket?.ticketId ?? null,
+      winner: null,
+      decision: null,
+      settledAt: null,
+      resolve: resolveSlot,
+      downstreamAbort: null,
+      abortListener: null,
+      cardNotified: false,
+    }
+    this.active.set(req.requestId, slot)
+    const abortListener = (): void => { this.onAbort(slot) }
+    slot.abortListener = abortListener
+    req.signal.addEventListener('abort', abortListener, { once: true })
+    if (req.signal.aborted) {
+      queueMicrotask(() => this.onAbort(slot))
+    } else {
+      void this.assess(slot)
+    }
+    return promise
+  }
+
+  private onAbort(slot: Slot): void {
+    if (this.isSettled(slot)) return
+    const req = slot.request
+    const { decision, continuedCallId, askTimedOut } = abortDecisionFor(req.signal.reason)
+    if (askTimedOut && continuedCallId) {
+      try {
+        const questions = req.kind === 'question' ? req.questions : []
+        this.deps.storage.putContinuedQuestion({
+          callId: continuedCallId,
+          ticketId: slot.ticketId,
+          executorId: req.executorId,
+          questionsJson: JSON.stringify(questions),
+          createdAt: this.deps.clock.now(),
+        })
+        if (slot.ticketId !== null) {
+          this.deps.storage.backfillContinuedTicketId(req.executorId, slot.ticketId)
+        }
+      } catch {
+        // Fall through to the cancelled resolution; a storage error must not keep the slot hanging.
+      }
+    }
+    this.settleSlot(slot, decision, 'signal')
+  }
+
+  private async assess(slot: Slot): Promise<void> {
+    const { request } = slot
+    if (this.isSettled(slot)) return
+    try {
+      const decision = request.kind === 'approval'
+        ? await this.assessApproval(slot, request)
+        : await this.assessQuestion(slot, request)
+      if (decision) {
+        this.settleSlot(slot, decision, 'chat')
+        return
+      }
+      await this.enterWaitingHuman(slot)
+    } catch {
+      if (this.isSettled(slot)) return
+      await this.enterWaitingHuman(slot)
+    }
+  }
+
+  private async assessApproval(
+    slot: Slot,
+    request: Extract<ExecutorInteractionRequest, { kind: 'approval' }>,
+  ): Promise<InteractionDecision | null> {
+    const { executor, ticket } = slot
+    const settings = this.deps.getSettings()
+    const isInspector = ticket?.inspector === true || this.deps.isInspectorSession?.(executor.executorId) === true
+    const readOnlyTicket = ticket?.accessMode === 'read'
+    const readOnlyExecutor = executor.sandboxMode === 'read-only'
+
+    if (isInspector) {
+      this.audit({ event: 'approval.hard_deny', reason: 'inspector escalation', requestId: request.requestId, executorId: executor.executorId })
+      return { kind: 'reject', note: 'inspector read-only session escalation denied' }
+    }
+    if (settings.approvalPolicy === 'strict') {
+      return null
+    }
+    if (executor.mode !== 'dispatch' && !settings.observeAutoApprove) {
+      return null
+    }
+    if (readOnlyTicket || readOnlyExecutor) {
+      return null
+    }
+    try {
+      const risk = await this.deps.judge.assessApprovalRisk({ request, ticket, executor, settings })
+      if (risk.decision === 'allow_once') {
+        this.audit({ event: 'approval.auto_allow', requestId: request.requestId, executorId: executor.executorId, toolName: request.toolName, reason: risk.reason ?? 'low risk' })
+        return { kind: 'allow_once' }
+      }
+      if (risk.decision === 'hard_deny') {
+        this.audit({ event: 'approval.hard_deny', requestId: request.requestId, executorId: executor.executorId, reason: risk.reason ?? 'risk' })
+        return { kind: 'reject', note: risk.reason ?? 'approval denied' }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  private allowedCognitionsFor(executor: Executor): { allowed: ReturnType<RiaStorage['listCognitions']>; scopes: Set<string> } {
+    const workspace = this.deps.storage.getWorkspaceByLocator(executor.driverId, executor.cwd)
+    const scopes = new Set<string>(['global'])
+    if (workspace) scopes.add(`project:${workspace.workspaceId}`)
+    const allowed = this.deps.storage.listCognitions().filter(cognition =>
+      cognition.status === 'active' && scopes.has(cognition.scope)
+    )
+    return { allowed, scopes }
+  }
+
+  private async assessQuestion(
+    slot: Slot,
+    request: Extract<ExecutorInteractionRequest, { kind: 'question' }>,
+  ): Promise<InteractionDecision | null> {
+    if (request.intent !== 'question') return null
+    const { executor, ticket } = slot
+    const settings = this.deps.getSettings()
+    const { allowed } = this.allowedCognitionsFor(executor)
+    const delivered = new Set<string>(ticket ? [...deliveredRefKeys(ticket)] : [])
+    for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) delivered.add(key)
+    let assessment
+    try {
+      assessment = await this.deps.judge.assessQuestion({
+        request,
+        ticket,
+        executor,
+        settings,
+        allowedCognitions: allowed,
+        deliveredRefKeys: [...delivered],
+      })
+    } catch {
+      return null
+    }
+    if (assessment.kind !== 'reference_request') return null
+    const allowedById = new Map(allowed.map(cognition => [cognition.cognitionId, cognition]))
+    if (assessment.cognitionIds.length === 0) return null
+    const chosen = []
+    for (const cognitionId of assessment.cognitionIds) {
+      const cognition = allowedById.get(cognitionId)
+      if (!cognition) {
+        const existing = this.deps.storage.getCognition(cognitionId)
+        if (existing?.status === 'retired' && existing.replacedBy) {
+          this.audit({
+            event: 'question.reference_retired',
+            requestId: request.requestId,
+            executorId: executor.executorId,
+            cognitionId,
+            replacedBy: existing.replacedBy,
+          })
+        }
+        return null
+      }
+      if (delivered.has(`${cognition.cognitionId}@${cognition.version}`)) return null
+      chosen.push(cognition)
+    }
+    const turnKeys = this.turnDeliveredRefKeys.get(executor.executorId) ?? new Set<string>()
+    for (const cognition of chosen) {
+      turnKeys.add(`${cognition.cognitionId}@${cognition.version}`)
+    }
+    this.turnDeliveredRefKeys.set(executor.executorId, turnKeys)
+    const text = chosen
+      .map(cognition => `[${cognition.cognitionId}] ${cognition.title}\n${cognition.body}`)
+      .join('\n\n')
+    this.audit({ event: 'question.reference_delivery', requestId: request.requestId, executorId: executor.executorId, cognitionIds: chosen.map(cognition => cognition.cognitionId) })
+    return { kind: 'answer', answers: text }
+  }
+
+  private async enterWaitingHuman(slot: Slot): Promise<void> {
+    if (this.isSettled(slot)) return
+    if (slot.state === 'assessing') {
+      slot.state = 'waiting_human'
+    } else {
+      return
+    }
+    if (!slot.cardNotified) {
+      slot.cardNotified = true
+      const request = slot.request
+      try {
+        await this.deps.chat.notifyInteractionCard({
+          requestId: request.requestId,
+          executorId: request.executorId,
+          kind: request.kind,
+          ticketId: slot.ticketId ?? undefined,
+          toolName: request.kind === 'approval' ? request.toolName : undefined,
+          questions: request.kind === 'question' ? request.questions : undefined,
+          timeoutMode: request.timeout?.mode,
+          remainingMs: request.timeout?.remainingMs,
+          callId: request.timeout?.callId,
+        })
+      } catch {
+        // A missing notification channel must not prevent the slot from accepting a later answer.
+      }
+    }
+    if (this.isSettled(slot)) return
+    if (!slot.request.fallbackToNativeUi) return
+    const downstreamAbort = new AbortController()
+    slot.downstreamAbort = downstreamAbort
+    const fallback = slot.request.fallbackToNativeUi
+    void fallback({ signal: downstreamAbort.signal })
+      .then((outcome: NativeInteractionOutcome) => {
+        if (outcome.kind === 'unavailable') return
+        this.settleSlot(slot, outcome, 'native_ui')
+      })
+      .catch(() => { /* aborted by a winning chat/board decision or by unfollow */ })
+  }
+
+  private settleSlot(slot: Slot, decision: InteractionDecision, winner: SlotWinner): void {
+    if (this.isSettled(slot)) return
+    slot.state = 'settled'
+    slot.winner = winner
+    slot.decision = decision
+    slot.settledAt = this.deps.clock.now()
+    if (slot.abortListener) slot.request.signal.removeEventListener('abort', slot.abortListener)
+    if (winner !== 'native_ui' && slot.downstreamAbort) {
+      try { slot.downstreamAbort.abort() } catch { /* ignore */ }
+    }
+    if (decision.kind === 'reject' && decision.note) {
+      this.audit({ event: 'approval.reject_note', requestId: slot.request.requestId, executorId: slot.request.executorId, note: decision.note })
+      try { void this.deps.onRejectNote?.(slot.request.executorId, decision.note) } catch { /* ignore */ }
+    }
+    this.active.delete(slot.request.requestId)
+    this.settled.set(slot.request.requestId, { winner, decision, settledAt: slot.settledAt })
+    while (this.settled.size > this.settledLimit) {
+      const first = this.settled.keys().next()
+      if (first.done) break
+      this.settled.delete(first.value)
+    }
+    slot.resolve(decision)
+  }
+
+  trySettle(
+    requestId: string,
+    decision: InteractionResolution,
+    winner: SlotWinner = 'chat',
+  ): { ok: boolean; code?: string; winner?: string; outcome?: InteractionDecision; reason?: string } {
+    const slot = this.active.get(requestId)
+    if (!slot) {
+      const settled = this.settled.get(requestId)
+      if (settled) return { ok: false, code: 'already_decided', winner: settled.winner, outcome: settled.decision }
+      return { ok: false, code: 'not_found', reason: 'interaction request not found' }
+    }
+    this.settleSlot(slot, decision, winner)
+    return { ok: true, winner, outcome: decision }
+  }
+
+  async respondInteraction(
+    requestId: string,
+    resolution: InteractionResolution,
+    winner: SlotWinner = 'chat',
+  ): Promise<{ ok: boolean; code?: string; winner?: string; outcome?: InteractionDecision; reason?: string }> {
+    const result = this.trySettle(requestId, resolution, winner)
+    return result
+  }
+
+  /** Board/UI calls this when the user opens a fail-closed card to start answering. */
+  async holdInteraction(requestId: string): Promise<boolean> {
+    const slot = this.active.get(requestId)
+    if (!slot || slot.state === 'settled') return false
+    const hold = slot.request.timeout?.hold
+    if (!hold) return false
+    try {
+      return await hold()
+    } catch {
+      return false
+    }
+  }
+
+  settleAllForStop(executorId: string, mode: 'reject' | 'cancelled' | 'timed_out' = 'reject'): number {
+    const decision: InteractionResolution = mode === 'reject'
+      ? { kind: 'reject' }
+      : mode === 'cancelled'
+        ? { kind: 'cancelled' }
+        : { kind: 'timed_out' }
+    let count = 0
+    for (const slot of [...this.active.values()]) {
+      if (slot.request.executorId !== executorId) continue
+      this.settleSlot(slot, decision, 'stop')
+      count += 1
+    }
+    return count
+  }
+
+  settleAllForInterruptSteer(executorId: string): number {
+    return this.settleAllForStop(executorId, 'cancelled')
+  }
+
+  settleAllForUnfollow(executorId: string): InteractionDecision {
+    for (const slot of [...this.active.values()]) {
+      if (slot.request.executorId !== executorId) continue
+      this.settleSlot(slot, { kind: 'passthrough_to_native' }, 'unfollow')
+    }
+    this.clearTurnDeliveredRefKeys(executorId)
+    return { kind: 'passthrough_to_native' }
+  }
+
+  /** Test / diagnostics helper; does not introduce a timer. */
+  async drain(): Promise<void> {
+    // Assessment work settles the returned promise, so callers waiting on handleInteraction are
+    // already synchronized. This hook exists for call sites that want a deterministic barrier.
+    await Promise.resolve()
+  }
+}

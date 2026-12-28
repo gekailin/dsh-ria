@@ -185,7 +185,7 @@ ria_chat_respond({
   └─ 路径 2 · 在普通文本回复中索取 [C-07] 并结束回合（turn_end）
        · TurnVerdict 判 outcome = 'request_references(['C-07'])'，同上校验范围白名单与 deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)；
        · 持单向双锁复核 activeVerdicts 结算窗无人类插话且会话非 busy：
-           - 正常：合并 turnDeliveredRefKeys(E) 写 pending_dispatches(metaJson) → 原槽派发最新完整 body → 单同步事务删意图、
+           - 正常：合并 turnDeliveredRefKeys(E) 经 continueInSlot 写 pending_dispatches(payloadJson, commitSeq) → 原槽派发最新完整 body → 单同步事务删意图、
              提交 ticket.dispatched(trigger='reference_delivery', deliveredRefKeys, prevOutcome='reference_requested')、推进 lastObservedSeq 并移出 activeVerdicts（不释放槽位）；
            - 结算窗内人类已插话：落 latestReply + blocked(need_clarification) 推进水位、移出 activeVerdicts 并 replaySince 让人类消息正常进 observedSlot；
            - 投递失败：删意图、落 blocked(environment_lost) 并遵循槽位释放不变量。

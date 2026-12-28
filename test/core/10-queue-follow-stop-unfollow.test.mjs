@@ -1,0 +1,394 @@
+import assert from 'node:assert/strict'
+import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+
+const harnesses = []
+function fresh(options = {}) {
+  const h = makeHarness(options)
+  harnesses.push(h)
+  const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-queue' })
+  return { h, executorId: seeded.executorId, workspaceId: seeded.workspaceId }
+}
+function deferred() {
+  let resolve
+  const promise = new Promise(r => { resolve = r })
+  return { promise, resolve }
+}
+async function waitUntil(check, message = 'condition not reached') {
+  for (let index = 0; index < 400; index += 1) {
+    if (check()) return
+    await Promise.resolve()
+  }
+  assert.fail(message)
+}
+async function createTicket(h, executorId, ticketId, overrides = {}) {
+  await h.runtime.createTicket({
+    ticketId,
+    goal: `goal ${ticketId}`,
+    driverId: h.driver.driverId,
+    workspaceCwd: '/tmp/ticket-queue',
+    preferredExecutorId: executorId,
+    accessMode: 'write',
+    ...overrides,
+  })
+  await h.runtime.drain()
+  return h.storage.getTicket(ticketId)
+}
+async function claimAndTurnEnd(h, executorId, finalText = 'done') {
+  h.driver.claimNext(executorId, h.clock.now())
+  await h.runtime.drain()
+  h.clock.advance(50)
+  h.driver.emitTurnEnd(executorId, { finalText, at: h.clock.now() })
+  await h.runtime.drain()
+}
+async function makeBlocked(h, executorId, ticketId) {
+  await createTicket(h, executorId, ticketId)
+  h.driver.claimNext(executorId, h.clock.now())
+  await h.runtime.drain()
+  h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'need details' })
+  h.clock.advance(50)
+  h.driver.emitTurnEnd(executorId, { finalText: 'blocked reply', at: h.clock.now() })
+  await h.runtime.drain()
+  return h.storage.getTicket(ticketId)
+}
+
+try {
+  // FIFO queue and a goal-only update preserve queue position.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-q1')
+    await createTicket(h, executorId, 'T-q2')
+    await createTicket(h, executorId, 'T-q3')
+    assert.equal(h.storage.getTicket('T-q1').status, 'running')
+    assert.equal(h.storage.getTicket('T-q2').status, 'open')
+    assert.equal(h.storage.getTicket('T-q2').executorId, executorId)
+    assert.equal(h.storage.getTicket('T-q3').status, 'open')
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'update', ticketId: 'T-q2', patch: { goal: 'changed queued goal' } }],
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-q2').goal, 'changed queued goal')
+    assert.equal(h.storage.getTicket('T-q2').executorId, executorId)
+    assert.equal(h.storage.getTicket('T-q2').status, 'open')
+    await assert.rejects(h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'update', ticketId: 'T-q2', patch: { goal: 'must rollback' } }],
+      expectedVersions: { 'T-q2': 0 },
+    }), /optimistic version conflict/)
+    assert.equal(h.storage.getTicket('T-q2').goal, 'changed queued goal')
+    await claimAndTurnEnd(h, executorId, 'q1 done')
+    assert.equal(h.storage.getTicket('T-q1').status, 'done')
+    assert.equal(h.storage.getTicket('T-q2').status, 'running')
+    assert.equal(h.storage.getTicket('T-q3').status, 'open')
+  }
+
+  // Changing preferredExecutorId detaches an open ticket from E1 and redispatches it to E2.
+  {
+    const { h, executorId } = fresh()
+    const second = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-queue', executorId: 'exec-two' })
+    await createTicket(h, executorId, 'T-redirect-1')
+    await createTicket(h, executorId, 'T-redirect-2')
+    assert.equal(h.storage.getTicket('T-redirect-2').executorId, executorId)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'update', ticketId: 'T-redirect-2', patch: { preferredExecutorId: second.executorId } }],
+    })
+    await h.runtime.drain()
+    const redirected = h.storage.getTicket('T-redirect-2')
+    assert.equal(redirected.status, 'running')
+    assert.equal(redirected.executorId, second.executorId)
+    assert.equal(redirected.preferredExecutorId, second.executorId)
+  }
+
+  // meta_changed(cwd) unbinds queued tickets, clears automatic tags and downgrades unmanaged sessions.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-meta-1')
+    await createTicket(h, executorId, 'T-meta-2')
+    h.clock.advance(100)
+    h.driver.emitMetaChanged(executorId, { cwd: '/tmp/other-directory' }, { at: h.clock.now() })
+    await h.runtime.drain()
+    const unbind = h.storage.getTicket('T-meta-2')
+    assert.equal(unbind.status, 'blocked')
+    assert.equal(unbind.blockerCode, 'environment_lost')
+    assert.equal(unbind.executorId, null)
+    assert.equal(h.storage.getTicket('T-meta-1').status, 'running')
+    const executor = h.storage.getExecutor(executorId)
+    assert.equal(executor.cwd, '/tmp/other-directory')
+    assert.equal(executor.mode, 'observe')
+  }
+
+  // A read-only drift is caught by the wake/pre-dispatch guard.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-sandbox-1')
+    await createTicket(h, executorId, 'T-sandbox-2')
+    h.clock.advance(100)
+    h.driver.emitMetaChanged(executorId, { sandboxMode: 'read-only' }, { at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-sandbox-2').status, 'open')
+    await claimAndTurnEnd(h, executorId, 'first finished')
+    const second = h.storage.getTicket('T-sandbox-2')
+    assert.equal(second.status, 'blocked')
+    assert.equal(second.blockerCode, 'choose_executor')
+  }
+
+  // Follow is applied atomically only after a successful dispatch.
+  {
+    const { h, executorId } = fresh()
+    const blocked = await makeBlocked(h, executorId, 'T-follow-upstream')
+    h.storage.putContinuedQuestion({
+      callId: 'follow-cq',
+      ticketId: blocked.ticketId,
+      executorId,
+      questionsJson: '[]',
+      createdAt: h.clock.now(),
+    })
+    await createTicket(h, executorId, 'T-follow-child', { follows: [blocked.ticketId] })
+    const upstream = h.storage.getTicket(blocked.ticketId)
+    assert.equal(upstream.status, 'cancelled')
+    assert.equal(upstream.resolution.reason, 'superseded_by_follow')
+    assert.equal(upstream.reviewedBy, 'auto_thread')
+    assert.equal(upstream.latestReply, 'blocked reply')
+    assert.equal(h.storage.getContinuedQuestion('follow-cq'), null)
+    const child = h.storage.getTicket('T-follow-child')
+    assert.equal(child.status, 'running')
+    assert.notEqual(child.followAppliedAt, null)
+    await claimAndTurnEnd(h, executorId, 'child done')
+    await createTicket(h, executorId, 'T-follow-grandchild', { follows: ['T-follow-child'] })
+    assert.equal(h.storage.getTicket('T-follow-child').reviewedBy, 'auto_thread')
+  }
+
+  // A follow queued behind a busy executor does not touch its upstream until dispatch succeeds.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-follow-busy-base')
+    await claimAndTurnEnd(h, executorId, 'base done')
+    assert.equal(h.storage.getTicket('T-follow-busy-base').status, 'done')
+    await createTicket(h, executorId, 'T-follow-busy-runner')
+    assert.equal(h.storage.getTicket('T-follow-busy-runner').status, 'running')
+    await createTicket(h, executorId, 'T-follow-busy-child', { follows: ['T-follow-busy-base'] })
+    const queuedChild = h.storage.getTicket('T-follow-busy-child')
+    assert.equal(queuedChild.status, 'open')
+    assert.equal(queuedChild.followAppliedAt, null)
+    assert.equal(h.storage.getTicket('T-follow-busy-base').reviewedBy, null)
+    await claimAndTurnEnd(h, executorId, 'runner done')
+    const dispatchedChild = h.storage.getTicket('T-follow-busy-child')
+    assert.equal(dispatchedChild.status, 'running')
+    assert.notEqual(dispatchedChild.followAppliedAt, null)
+    assert.equal(h.storage.getTicket('T-follow-busy-base').reviewedBy, 'auto_thread')
+  }
+
+  // stop(pause, scope=executor) freezes open queue, pauses an active plan, and disables its schedule.
+  {
+    const { h, executorId } = fresh()
+    h.schedule.setView({ id: 'sched-1', status: 'active', title: 'Plan schedule' })
+    h.storage.insertPlan({
+      planId: 'plan-stop',
+      status: 'active',
+      notes: 'stop-aware plan',
+      statusReason: null,
+      trigger: { kind: 'schedule', timing: { kind: 'at', at: 9_999_999 }, scheduleId: 'sched-1', triggerVersion: 1, firedAt: null, deliveryMessageId: null },
+      createdAt: h.clock.now(),
+      updatedAt: h.clock.now(),
+    })
+    await createTicket(h, executorId, 'T-stop-pause-plan', { planId: 'plan-stop' })
+    await createTicket(h, executorId, 'T-stop-pause-queued', { planId: 'plan-stop' })
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    const result = await h.runtime.stopTickets({ mode: 'pause', scope: 'executor', executorIds: [executorId] })
+    await h.runtime.drain()
+    assert.equal(result.pausedPlanIds.includes('plan-stop'), true)
+    assert.equal(h.storage.getPlan('plan-stop').status, 'paused')
+    assert.equal(h.storage.getTicket('T-stop-pause-plan').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-stop-pause-plan').blockerCode, 'user_paused')
+    assert.equal(h.storage.getTicket('T-stop-pause-queued').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-stop-pause-queued').blockerCode, 'user_paused')
+    assert.equal(h.storage.getTicket('T-stop-pause-queued').executorId, null)
+    assert.ok(h.schedule.edits.some(edit => edit.req.id === 'sched-1' && edit.req.patch.active === false))
+    assert.equal(h.driver.cancelCalls.at(-1).opts.abortTurn, true)
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { stopReason: 'aborted', finalText: 'late', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-stop-pause-plan').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-stop-pause-plan').blockerCode, 'user_paused')
+  }
+
+  // stop(cancel, scope=executor) cancels both the running and queued tickets with reviewedBy=user.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-stop-cancel-run')
+    await createTicket(h, executorId, 'T-stop-cancel-queued')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'executor', executorIds: [executorId] })
+    await h.runtime.drain()
+    for (const id of ['T-stop-cancel-run', 'T-stop-cancel-queued']) {
+      const ticket = h.storage.getTicket(id)
+      assert.equal(ticket.status, 'cancelled')
+      assert.equal(ticket.reviewedBy, 'user')
+    }
+    assert.equal(h.driver.cancelCalls.at(-1).opts.abortTurn, true)
+  }
+
+  // A paused inspector ticket blocked by pause is not archived early.
+  {
+    const { h } = fresh()
+    const inspector = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-queue', executorId: 'insp-pause', createdBy: 'ria', title: 'Inspector' })
+    await createTicket(h, inspector.executorId, 'T-inspector-pause', { inspector: true })
+    h.driver.claimNext(inspector.executorId, h.clock.now())
+    await h.runtime.drain()
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-inspector-pause'] })
+    await h.runtime.drain()
+    const paused = h.storage.getTicket('T-inspector-pause')
+    assert.equal(paused.status, 'blocked')
+    assert.equal(paused.blockerCode, 'user_paused')
+    assert.equal(paused.inspectorCleanedAt, null)
+    assert.equal(h.driver.archivedCalls.includes(inspector.executorId), false)
+  }
+
+  // Pause hitting the activeVerdict window passes abortTurn=false and ignores the late judge.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-pause-verdict')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    const gate = deferred()
+    const started = deferred()
+    h.judge.verdictHandler = async () => {
+      started.resolve()
+      await gate.promise
+      return { kind: 'done' }
+    }
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { finalText: 'in verdict', at: h.clock.now() })
+    await started.promise
+    assert.equal(h.runtime.engine.activeVerdictViews().length, 1)
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-pause-verdict'] })
+    assert.equal(h.driver.cancelCalls.at(-1).opts.abortTurn, false)
+    assert.equal(h.storage.getTicket('T-pause-verdict').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-pause-verdict').blockerCode, 'user_paused')
+    gate.resolve()
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-pause-verdict').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-pause-verdict').blockerCode, 'user_paused')
+    assert.equal(h.runtime.engine.activeVerdictViews().length, 0)
+  }
+
+  // unfollow extends monitoring only while active tickets exist, then stops observing.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-unfollow-run')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    assert.equal(await h.runtime.applyScopeUnfollow(executorId), true)
+    assert.equal(h.storage.getExecutor(executorId).mode, 'unfollowed')
+    assert.equal(h.runtime.liveDecision.isBridgeActive(executorId), true)
+    assert.equal(h.runtime.liveDecision.isTicketOwningCurrentTurn(executorId), true)
+    h.driver.enqueueHuman(executorId, 'human-during-unfollow', 'related follow-up', h.clock.now())
+    await h.runtime.drain()
+    assert.equal(h.chat.userMessages.at(-1).runningTicketId, 'T-unfollow-run')
+    await claimAndTurnEnd(h, executorId, 'finished after unfollow')
+    assert.equal(h.storage.getTicket('T-unfollow-run').status, 'done')
+    assert.equal(h.runtime.liveDecision.isBridgeActive(executorId), false)
+    h.driver.enqueueHuman(executorId, 'human-after-unfollow', 'should not be observed', h.clock.now())
+    await h.runtime.drain()
+    assert.equal(h.storage.listTickets().length, 1)
+    assert.equal(h.chat.ticketEvents.some(notice => notice.ticket.goal === 'should not be observed'), false)
+  }
+
+  // Unfollow with no active tickets silently hands a pending interaction back to native UI.
+  {
+    const { h, executorId } = fresh()
+    const req = {
+      requestId: 'unfollow-interaction',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    }
+    const pending = h.runtime.onInteraction(req)
+    await waitUntil(() => h.chat.cards.some(card => card.requestId === req.requestId), 'approval card was not created')
+    await h.runtime.applyScopeUnfollow(executorId)
+    const decision = await pending
+    assert.deepEqual(decision, { kind: 'passthrough_to_native' })
+    assert.equal(h.storage.getExecutor(executorId).mode, 'unfollowed')
+    assert.deepEqual(h.driver.syncCalls.at(-1), [], 'syncManagedExecutors must propagate empty list when last executor is unfollowed')
+  }
+
+  // Unfollow with only a blocked ticket immediately drops bridge; unfollow with unclaimed running ticket
+  // passes unrelated interactions through to native UI and suppresses unrelated session_user_message.
+  {
+    const { h, executorId } = fresh()
+    await makeBlocked(h, executorId, 'T-unf-blocked')
+    await h.runtime.applyScopeUnfollow(executorId)
+    assert.equal(h.runtime.liveDecision.isBridgeActive(executorId), false, 'blocked ticket must not keep bridge active after unfollow')
+    const blockedDecision = await h.runtime.onInteraction({
+      requestId: 'unf-blocked-req',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    })
+    assert.deepEqual(blockedDecision, { kind: 'passthrough_to_native' })
+
+    const second = fresh()
+    second.h.driver.setOpenTurn(second.executorId, true)
+    await createTicket(second.h, second.executorId, 'T-unf-unclaimed')
+    await createTicket(second.h, second.executorId, 'T-unf-queued')
+    await second.h.runtime.applyScopeUnfollow(second.executorId)
+    assert.equal(second.h.runtime.liveDecision.isBridgeActive(second.executorId), true)
+    assert.equal(second.h.runtime.liveDecision.isTicketOwningCurrentTurn(second.executorId), false)
+    assert.ok(
+      second.h.chat.alerts.some(alert => alert.message.includes('T-unf-unclaimed') && alert.message.includes('T-unf-queued')),
+      'unfollow must inform user about remaining running/queued tickets',
+    )
+    const unrelatedDecision = await second.h.runtime.onInteraction({
+      requestId: 'unf-unclaimed-req',
+      executorId: second.executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    })
+    assert.deepEqual(unrelatedDecision, { kind: 'passthrough_to_native' }, 'extended monitoring must passthrough when current turn is not owned by a claimed ticket')
+    const noticesBefore = second.h.chat.userMessages.length
+    second.h.driver.enqueueHuman(second.executorId, 'human-unrelated-unclaimed', 'chatting before ticket claim', second.h.clock.now())
+    await second.h.runtime.drain()
+    assert.equal(second.h.chat.userMessages.length, noticesBefore, 'unfollowed session must not forward unrelated session_user_message')
+    // Both running and queued tickets still finish naturally when user does not cancel/reassign.
+    await claimAndTurnEnd(second.h, second.executorId, 'first done')
+    await claimAndTurnEnd(second.h, second.executorId, 'second done')
+    assert.equal(second.h.storage.getTicket('T-unf-unclaimed').status, 'done')
+    assert.equal(second.h.storage.getTicket('T-unf-queued').status, 'done')
+    assert.equal(second.h.runtime.liveDecision.isBridgeActive(second.executorId), false)
+  }
+
+  // stop(pause, scope=all) pauses executing active plans even with no running tickets, while keeping armed future plans.
+  {
+    const { h } = fresh()
+    h.storage.insertPlan({
+      planId: 'plan-executing',
+      status: 'active',
+      notes: 'in progress plan',
+      statusReason: null,
+      trigger: null,
+      createdAt: 100,
+      updatedAt: 100,
+    })
+    h.storage.insertPlan({
+      planId: 'plan-armed',
+      status: 'active',
+      notes: 'future boot plan',
+      statusReason: null,
+      trigger: { kind: 'on_boot', armedBootId: 'boot-1', firedAt: null },
+      createdAt: 101,
+      updatedAt: 101,
+    })
+    const res = await h.runtime.stopTickets({ mode: 'pause', scope: 'all' })
+    assert.ok(res.pausedPlanIds.includes('plan-executing'))
+    assert.equal(res.pausedPlanIds.includes('plan-armed'), false)
+    assert.equal(h.storage.getPlan('plan-executing').status, 'paused')
+    assert.equal(h.storage.getPlan('plan-armed').status, 'active')
+  }
+
+  console.log('queue, follow, stop and unfollow tests passed')
+} finally {
+  for (const h of harnesses) h.cleanup()
+}

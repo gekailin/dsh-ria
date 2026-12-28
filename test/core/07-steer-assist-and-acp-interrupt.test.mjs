@@ -1,0 +1,376 @@
+import assert from 'node:assert/strict'
+import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+
+const harnesses = []
+function fresh(options = {}) {
+  const h = makeHarness(options)
+  harnesses.push(h)
+  const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-steer' })
+  return { h, executorId: seeded.executorId, driverId: h.driver.driverId }
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(r => { resolve = r })
+  return { promise, resolve }
+}
+
+async function waitUntil(check, message = 'condition not reached') {
+  for (let index = 0; index < 200; index += 1) {
+    if (check()) return
+    await Promise.resolve()
+  }
+  assert.fail(message)
+}
+
+async function dispatchAndClaim(h, executorId, ticketId, overrides = {}) {
+  await h.runtime.createTicket({
+    ticketId,
+    goal: `goal ${ticketId}`,
+    driverId: h.driver.driverId,
+    workspaceCwd: '/tmp/ticket-steer',
+    preferredExecutorId: executorId,
+    ...overrides,
+  })
+  await h.runtime.drain()
+  h.driver.claimNext(executorId, h.clock.now())
+  await h.runtime.drain()
+  return h.storage.getTicket(ticketId)
+}
+
+try {
+  // Failed steer never pollutes pendingMessageIds; a normal turn_end then settles cleanly.
+  {
+    const { h, executorId, driverId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-steer-fail')
+    h.driver.failNextSteer(executorId, 'false')
+    const failed = await h.runtime.steerTicket({ ticketId: 'T-steer-fail', message: 'do not deliver' })
+    assert.equal(failed.ok, false)
+    assert.equal(failed.code, 'delivery_failed')
+    assert.deepEqual(h.storage.getTicket('T-steer-fail').pendingMessageIds, [])
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { finalText: 'completed without steer', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-steer-fail').status, 'done')
+    void driverId
+  }
+
+  // Successful steer waits for the steer's own turn_end and enters the verdict snapshot.
+  {
+    const { h, executorId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-steer-ok')
+    const steered = await h.runtime.steerTicket({ ticketId: 'T-steer-ok', message: 'please also cover edge cases' })
+    assert.equal(steered.ok, true)
+    assert.deepEqual(h.storage.getTicket('T-steer-ok').pendingMessageIds, [steered.messageId])
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'partial before steer', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-steer-ok').status, 'running')
+    assert.equal(h.judge.verdictInputs.length, 0)
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    assert.deepEqual(h.storage.getTicket('T-steer-ok').pendingMessageIds, [])
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'covered all cases', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-steer-ok').status, 'done')
+    assert.equal(h.judge.verdictInputs.length, 1)
+    assert.equal(h.judge.verdictInputs[0].humanSteers.some(item => item.origin === 'ria_steer'), true)
+  }
+
+  // A human steer inside the verdict window is paused and replayed after the verdict commits.
+  {
+    const { h, executorId } = fresh()
+    const gate = deferred()
+    const started = deferred()
+    h.judge.verdictHandler = async () => {
+      started.resolve()
+      await gate.promise
+      return { kind: 'done', summary: 'verdict finished' }
+    }
+    await dispatchAndClaim(h, executorId, 'T-verdict')
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'answer', at: h.clock.now() })
+    await started.promise
+    assert.equal(h.storage.getTicket('T-verdict').status, 'running')
+    assert.equal(h.runtime.engine.activeVerdictViews().length, 1)
+    const steerResult = await h.runtime.steerTicket({ ticketId: 'T-verdict', message: 'late steer' })
+    assert.equal(steerResult.ok, false)
+    assert.equal(steerResult.code, 'ticket_busy')
+    assert.equal(h.runtime.engine.activeVerdictViews()[0].deferredCount, 0)
+    h.driver.enqueueHuman(executorId, 'human-window', 'human interjection during verdict', h.clock.now())
+    await waitUntil(() => h.runtime.engine.activeVerdictViews()[0]?.deferredCount === 1, 'human input was not paused into deferredEvents')
+    gate.resolve()
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-verdict').status, 'done')
+    assert.equal(h.storage.getTicket('T-verdict').attempts.length, 1)
+    assert.ok(h.judge.observedInputs.length >= 1)
+    const deferredNotice = h.chat.userMessages.find(message => message.text === 'human interjection during verdict')
+    assert.ok(deferredNotice)
+    assert.equal(deferredNotice.runningTicketId, undefined, 'post-turn_end human message must not be misattributed to settled ticket')
+  }
+
+  // Human input before turn_end is included as origin=human in the TurnVerdict snapshot.
+  {
+    const { h, executorId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-human-input')
+    h.driver.enqueueHuman(executorId, 'human-1', 'narrow the scope to the parser', h.clock.now())
+    await h.runtime.drain()
+    h.clock.advance(60)
+    h.driver.emitTurnEnd(executorId, { finalText: 'narrowed', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-human-input').status, 'done')
+    assert.equal(h.judge.verdictInputs.at(-1).humanSteers.some(item => item.origin === 'human'), true)
+    const userNotice = h.chat.userMessages.find(message => message.text === 'narrow the scope to the parser')
+    assert.equal(userNotice.runningTicketId, 'T-human-input')
+  }
+
+  // context_assist Level-1 gates and one-per-turn occupancy.
+  {
+    const base = fresh()
+    await base.h.runtime.createTicket({
+      ticketId: 'T-assist-disabled',
+      goal: 'assist disabled',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-steer',
+      preferredExecutorId: base.executorId,
+    })
+    await base.h.runtime.drain()
+    base.h.driver.claimNext(base.executorId, base.h.clock.now())
+    await base.h.runtime.drain()
+    let result = await base.h.runtime.steerTicket({
+      ticketId: 'T-assist-disabled',
+      message: 'assist',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-disabled']),
+    })
+    assert.equal(result.code, 'context_assist_disabled')
+
+    const { h, executorId } = fresh({ settings: { contextAssist: true } })
+    await h.runtime.createTicket({
+      ticketId: 'T-assist-unclaimed',
+      goal: 'assist unclaimed',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-steer',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-assist-unclaimed',
+      message: 'assist',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-unclaimed']),
+    })
+    assert.equal(result.code, 'not_claimed')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-assist-unclaimed',
+      message: 'assist',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(),
+    })
+    assert.equal(result.code, 'not_awake')
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-assist-unclaimed',
+      message: 'useful context',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-unclaimed']),
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(h.storage.getTicket('T-assist-unclaimed').pendingMessageIds, [])
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-assist-unclaimed',
+      message: 'a second assist',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-unclaimed']),
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'already_used')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { finalText: 'assist considered', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-assist-unclaimed').status, 'done')
+    assert.equal(h.judge.verdictInputs.at(-1).contextAssistSeen, true)
+    assert.equal(h.judge.verdictInputs.at(-1).humanSteers.some(item => item.origin === 'ria_steer'), false)
+  }
+
+  // Context assist on an ACP executor without native mid-turn steer is rejected without waking.
+  {
+    const { h, executorId } = fresh({
+      driverId: 'acp:sim',
+      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      settings: { contextAssist: true },
+    })
+    await dispatchAndClaim(h, executorId, 'T-assist-acp')
+    const result = await h.runtime.steerTicket({
+      ticketId: 'T-assist-acp',
+      message: 'no native steer here',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-acp']),
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'delivery_failed')
+    assert.equal(h.driver.getSession(executorId).inbox.length, 0)
+    assert.deepEqual(h.storage.getTicket('T-assist-acp').pendingMessageIds, [])
+  }
+
+  // Abnormal turn_end discards an injected context-assist residue without faking input_discarded.
+  {
+    const { h, executorId } = fresh({ settings: { contextAssist: true } })
+    await dispatchAndClaim(h, executorId, 'T-assist-abort')
+    const assisted = await h.runtime.steerTicket({
+      ticketId: 'T-assist-abort',
+      message: 'extra context',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-assist-abort']),
+    })
+    assert.equal(assisted.ok, true)
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { stopReason: 'aborted', finalText: 'aborted', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-assist-abort').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-assist-abort').blockerCode, 'turn_aborted')
+    assert.ok(h.driver.getSession(executorId).discardedOnTurnEnd.includes(assisted.messageId))
+    assert.equal(h.driver.getSession(executorId).inbox.some(message => message.messageId === assisted.messageId), false)
+    assert.equal(h.driver.getSession(executorId).events.some(event => event.type === 'input_discarded'), false)
+  }
+
+  // ACP interruptAndContinue: confirmation gate, slot settlement, concurrent steer rejection, success.
+  {
+    const { h, executorId, driverId } = fresh({
+      driverId: 'acp:sim',
+      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+    })
+    await dispatchAndClaim(h, executorId, 'T-acp')
+    const acpTicket = h.storage.getTicket('T-acp')
+    assert.notEqual(acpTicket.attempts[0].claimedSeq, null)
+    assert.deepEqual(acpTicket.pendingMessageIds, [])
+    let result = await h.runtime.steerTicket({ ticketId: 'T-acp', message: 'interrupt me' })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'need_user_confirm')
+    assert.equal(h.driver.getSession(executorId).interruptInProgress, false)
+
+    const interactionPromise = h.runtime.onInteraction({
+      requestId: 'acp-req-1',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    })
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-acp',
+      message: 'confirmed interrupt',
+      interruptAndContinue: true,
+    })
+    assert.equal(result.ok, true)
+    const decision = await interactionPromise
+    assert.equal(decision.kind, 'cancelled')
+    assert.ok(h.storage.getTicket('T-acp').pendingMessageIds.includes(result.messageId))
+    result = await h.runtime.steerTicket({
+      ticketId: 'T-acp',
+      message: 'second concurrent interrupt',
+      interruptAndContinue: true,
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'delivery_failed')
+    await h.driver.completeInterruptSteer(executorId, { finalText: 'continued after interrupt' })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-acp').status, 'done')
+    assert.equal(h.storage.getTicket('T-acp').attempts.length, 1)
+    assert.equal(driverId, 'acp:sim')
+  }
+
+  // ACP interrupt continuation failure emits input_discarded then turn_end(error) and never deadlocks.
+  {
+    const { h, executorId } = fresh({
+      driverId: 'acp:sim',
+      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+    })
+    await dispatchAndClaim(h, executorId, 'T-acp-fail')
+    const steered = await h.runtime.steerTicket({
+      ticketId: 'T-acp-fail',
+      message: 'continue after interrupt',
+      interruptAndContinue: true,
+    })
+    assert.equal(steered.ok, true)
+    h.judge.verdicts.push({ kind: 'failed', error: 'continuation failed' })
+    h.clock.advance(200)
+    await h.driver.completeInterruptSteer(executorId, { fail: true, finalText: 'failed', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-acp-fail').status, 'failed')
+    assert.deepEqual(h.storage.getTicket('T-acp-fail').pendingMessageIds, [])
+  }
+
+  // External cancel during an ACP interrupt clears interrupt state and later completion is a no-op.
+  {
+    const { h, executorId } = fresh({
+      driverId: 'acp:sim',
+      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+    })
+    await dispatchAndClaim(h, executorId, 'T-acp-cancel')
+    const steered = await h.runtime.steerTicket({
+      ticketId: 'T-acp-cancel',
+      message: 'interrupt then cancel',
+      interruptAndContinue: true,
+    })
+    assert.equal(steered.ok, true)
+    assert.equal(h.driver.getSession(executorId).interruptInProgress, true)
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-acp-cancel'] })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-acp-cancel').status, 'cancelled')
+    assert.equal(h.driver.getSession(executorId).interruptInProgress, false)
+    await h.driver.completeInterruptSteer(executorId, { finalText: 'late continuation' })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-acp-cancel').status, 'cancelled')
+  }
+
+  // clearTurnScopedSets resets Chat-turn context_assist guard without wiping executor turnDeliveredRefKeys.
+  {
+    const { h, executorId } = fresh({ settings: { contextAssist: true } })
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [{
+        cognitionId: 'C-01',
+        type: 'cognition.created',
+        source: 'user',
+        reason: 'seed',
+        at: 1,
+        payload: { scope: 'global', kind: 'fact', status: 'active', important: false, title: 'Ref', body: 'Ref body' },
+      }],
+    })
+    await dispatchAndClaim(h, executorId, 'T-scope-iso')
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: ['C-01'] })
+    const ans = await h.runtime.onInteraction({
+      requestId: 'q-iso',
+      executorId,
+      kind: 'question',
+      intent: 'question',
+      questions: [{ question: 'give me C-01' }],
+      signal: new AbortController().signal,
+    })
+    assert.equal(ans.kind, 'answer')
+    assert.equal(h.runtime.liveDecision.getTurnDeliveredRefKeys(executorId).has('C-01@1'), true)
+    const firstAssist = await h.runtime.steerTicket({
+      ticketId: 'T-scope-iso',
+      message: 'assist 1',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-scope-iso']),
+    })
+    assert.equal(firstAssist.ok, true)
+    h.runtime.clearTurnScopedSets()
+    assert.equal(h.runtime.liveDecision.getTurnDeliveredRefKeys(executorId).has('C-01@1'), true, 'Chat turn end must not wipe executor turnDeliveredRefKeys')
+    const secondAssist = await h.runtime.steerTicket({
+      ticketId: 'T-scope-iso',
+      message: 'assist 2',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-scope-iso']),
+    })
+    assert.equal(secondAssist.ok, true)
+  }
+
+  console.log('steer, context assist and ACP interrupt tests passed')
+} finally {
+  for (const h of harnesses) h.cleanup()
+}

@@ -21,5 +21,7 @@ rmSync(join(root, 'dist'), { recursive: true, force: true })
 execFileSync(process.execPath, [tsc, '-p', join(root, 'tsconfig.json')], { cwd: root, stdio: 'inherit' })
 
 mkdirSync(join(root, 'dist'), { recursive: true })
-copyFileSync(join(root, 'lib', 'client.js'), join(root, 'dist', 'client.js'))
+if (existsSync(join(root, 'lib', 'client.js'))) {
+  copyFileSync(join(root, 'lib', 'client.js'), join(root, 'dist', 'client.js'))
+}
 console.error('build: dist ready')

@@ -1,0 +1,487 @@
+import type { ExecutorEvent, ProbeResult } from '../../executor/types.ts'
+import type { ExecutorRegistry } from '../../executor/registry.ts'
+import { autoRetryCount, currentAttempt, driverKindOf, isClaimed, runningPhase } from '../../storage/rules.ts'
+import type { RiaStorage } from '../../storage/storage.ts'
+import type { Executor, Ticket, TicketDispatchedPayload } from '../../storage/types.ts'
+import type { InspectorLifecycle } from './inspector-lifecycle.ts'
+import type { LiveDecisionSlotManager } from './live-decision-slot.ts'
+import type { LockManager } from './locks.ts'
+import type { ClockPort } from './ports.ts'
+import type { TicketDispatcher } from './ticket-dispatcher.ts'
+
+export interface ReconcileReport {
+  driverId: string
+  recoveredPending: string[]
+  blockedTicketIds: string[]
+  inspectorCleaned: string[]
+  continuedAdded: string[]
+  continuedRemoved: string[]
+}
+
+export interface TicketReconcilerDeps {
+  storage: RiaStorage
+  registry: ExecutorRegistry
+  locks: LockManager
+  clock: ClockPort
+  liveDecision: LiveDecisionSlotManager
+  dispatcher: TicketDispatcher
+  inspectorLifecycle: InspectorLifecycle
+  hasActiveVerdict: (ticketId: string) => boolean
+  hasObservedSlot: (executorId: string) => boolean
+  clearActiveVerdict: (ticketId: string) => number | null
+  clearTurnDeliveredRefKeys: (executorId: string) => void
+  clearDeferredEvents: (executorId: string) => void
+  replayExecutorSince: (executorId: string, afterSeq: number) => Promise<void>
+  notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
+  postSettlement: (ticket: Ticket, opts: { claimed: boolean; executorId: string | null; release: 'wake' | 'block_queued' | 'block_environment' | 'none' }) => void
+}
+
+export class TicketReconciler {
+  private readonly deps: TicketReconcilerDeps
+
+  constructor(deps: TicketReconcilerDeps) {
+    this.deps = deps
+  }
+
+  private async probeFresh(executorId: string): Promise<ProbeResult> {
+    try {
+      return await this.deps.registry.probe(executorId)
+    } catch {
+      return { status: 'unreachable' }
+    }
+  }
+
+  private async settleBlockedLocked(
+    ticketId: string,
+    executorId: string,
+    message: string,
+    at: number,
+    release: 'wake' | 'block_queued' | 'block_environment' | 'none',
+  ): Promise<Ticket | null> {
+    let settled: Ticket | null = null
+    let wasClaimed = false
+    await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, () => {
+      const current = this.deps.storage.getTicket(ticketId)
+      if (!current || (current.status !== 'open' && current.status !== 'running')) return
+      wasClaimed = isClaimed(current)
+      const attemptMode = current.status === 'running' ? 'finalize_current' : 'none'
+      const commitSeq = this.deps.clearActiveVerdict(ticketId)
+      const effectiveAt = Math.max(at, current.updatedAt)
+      settled = this.deps.storage.settleTicket(
+        ticketId,
+        'blocked',
+        {
+          blockerCode: 'environment_lost',
+          blockerMessage: message,
+          attemptMode,
+          attemptOutcome: attemptMode === 'finalize_current' ? 'blocked' : undefined,
+          summary: message,
+        },
+        'system:reconcile',
+        effectiveAt,
+        current.version,
+        commitSeq != null ? { executorId, seq: commitSeq, at: effectiveAt } : null,
+      )
+      this.deps.clearTurnDeliveredRefKeys(executorId)
+    }))
+    if (settled) {
+      this.deps.postSettlement(settled, { claimed: wasClaimed, executorId, release })
+    }
+    return settled
+  }
+
+  private async failClosedExecutor(executorId: string, message: string, at: number): Promise<string[]> {
+    const blockedIds: string[] = []
+    this.deps.clearDeferredEvents(executorId)
+    const running = this.deps.storage.listRunningTicketsForExecutor(executorId)
+    for (const ticket of running) {
+      const blocked = await this.settleBlockedLocked(ticket.ticketId, executorId, message, at, 'block_environment')
+      if (blocked) blockedIds.push(blocked.ticketId)
+    }
+    const queued = await this.deps.dispatcher.blockQueuedTickets(executorId, 'environment_lost', message, at)
+    for (const ticket of queued) blockedIds.push(ticket.ticketId)
+    return blockedIds
+  }
+
+  private async hasCommittedMessageInLog(executor: Executor, messageId: string): Promise<boolean> {
+    const driver = this.deps.registry.getDriver(executor.driverId)
+    if (!driver) return false
+    let events: ExecutorEvent[]
+    try {
+      events = await driver.replaySince(executor.executorId, executor.lastObservedSeq)
+    } catch {
+      return false
+    }
+    return events.some(event => event.type === 'input_committed' && event.messageId === messageId)
+  }
+
+  private async reconcilePendingForExecutor(
+    executor: Executor,
+    probe: ProbeResult,
+  ): Promise<{ recovered: string[]; blocked: string[] }> {
+    const recovered: string[] = []
+    const blocked: string[] = []
+    const pendingList = this.deps.storage.listPendingDispatchesByExecutor(executor.executorId)
+    if (pendingList.length === 0) return { recovered, blocked }
+
+    const isAcp = driverKindOf(executor.driverId) === 'acp'
+    const isRemoteDsh = executor.driverId.startsWith('dsh:')
+    const at = this.deps.clock.now()
+
+    for (const pending of pendingList) {
+      if (isRemoteDsh && probe.status === 'unreachable') continue
+      if (isAcp) {
+        this.deps.storage.deletePendingDispatch(pending.ticketId)
+        const settled = await this.settleBlockedLocked(
+          pending.ticketId,
+          executor.executorId,
+          'ACP 驱动无法确认派发消息，按 Fail-closed 处理',
+          at,
+          'block_queued',
+        )
+        if (settled) blocked.push(settled.ticketId)
+        continue
+      }
+
+      const inInbox = probe.pendingInputIds?.includes(pending.dispatchMessageId) ?? false
+      const alreadyCommitted = inInbox ? false : await this.hasCommittedMessageInLog(executor, pending.dispatchMessageId)
+      if (!inInbox && !alreadyCommitted) {
+        this.deps.storage.deletePendingDispatch(pending.ticketId)
+        const ticket = this.deps.storage.getTicket(pending.ticketId)
+        if (!ticket || ticket.status === 'open') continue
+        if (ticket.status === 'running') {
+          const settled = await this.settleBlockedLocked(
+            pending.ticketId,
+            executor.executorId,
+            '派发意图在重启后无法在收件箱或会话日志中确认',
+            at,
+            isClaimed(ticket) ? 'block_queued' : 'wake',
+          )
+          if (settled) blocked.push(settled.ticketId)
+        }
+        continue
+      }
+
+      let payload: TicketDispatchedPayload | null = null
+      try {
+        payload = JSON.parse(pending.payloadJson) as TicketDispatchedPayload
+      } catch {
+        payload = null
+      }
+      if (!payload) {
+        this.deps.storage.deletePendingDispatch(pending.ticketId)
+        const settled = await this.settleBlockedLocked(
+          pending.ticketId,
+          executor.executorId,
+          '待确认派发记录损坏，按 Fail-closed 处理',
+          at,
+          'block_queued',
+        )
+        if (settled) blocked.push(settled.ticketId)
+        continue
+      }
+
+      let completed: Ticket | null = null
+      await this.deps.locks.withTicketLock(pending.ticketId, () => this.deps.locks.withExecutorLock(executor.executorId, () => {
+        const ticket = this.deps.storage.getTicket(pending.ticketId)
+        if (!ticket || (ticket.status !== 'open' && ticket.status !== 'running')) {
+          this.deps.storage.deletePendingDispatch(pending.ticketId)
+          return
+        }
+        const effectiveAt = Math.max(this.deps.clock.now(), ticket.updatedAt)
+        completed = this.deps.storage.completeDispatch({
+          ticketId: pending.ticketId,
+          expectedVersion: ticket.version,
+          payload,
+          actor: 'system:reconcile',
+          at: effectiveAt,
+          advanceCursor: pending.commitSeq != null ? { executorId: executor.executorId, seq: pending.commitSeq, at: effectiveAt } : null,
+        })
+        this.deps.clearActiveVerdict(pending.ticketId)
+      }))
+      if (completed) {
+        recovered.push(pending.ticketId)
+        await this.deps.notifyTicket('ticket.dispatched', completed, 'reconcile_pending_dispatch')
+      }
+    }
+    return { recovered, blocked }
+  }
+
+  private reconcileContinued(executorId: string, probe: ProbeResult): { added: string[]; removed: string[] } {
+    const added: string[] = []
+    const removed: string[] = []
+    if (!probe.continuedQuestions) return { added, removed }
+    const local = this.deps.storage.listContinuedQuestionsByExecutor(executorId)
+    const localById = new Map(local.map(row => [row.callId, row]))
+    const probeById = new Map(probe.continuedQuestions.map(item => [item.callId, item]))
+    for (const item of probe.continuedQuestions) {
+      if (localById.has(item.callId)) continue
+      this.deps.storage.putContinuedQuestion({
+        callId: item.callId,
+        ticketId: null,
+        executorId,
+        questionsJson: JSON.stringify(item.questions),
+        createdAt: this.deps.clock.now(),
+      })
+      added.push(item.callId)
+    }
+    for (const row of local) {
+      if (!probeById.has(row.callId)) {
+        this.deps.storage.deleteContinuedQuestion(row.callId)
+        removed.push(row.callId)
+      }
+    }
+    return { added, removed }
+  }
+
+  async reconcileDriver(driverId: string): Promise<ReconcileReport> {
+    const report: ReconcileReport = {
+      driverId,
+      recoveredPending: [],
+      blockedTicketIds: [],
+      inspectorCleaned: [],
+      continuedAdded: [],
+      continuedRemoved: [],
+    }
+    const driver = this.deps.registry.getDriver(driverId)
+    const executors = this.deps.storage.listExecutorsByDriver(driverId)
+    const at = this.deps.clock.now()
+
+    if (!driver) {
+      if (driverKindOf(driverId) === 'acp') {
+        for (const executor of executors) {
+          for (const item of this.deps.storage.listPendingDispatchesByExecutor(executor.executorId)) {
+            this.deps.storage.deletePendingDispatch(item.ticketId)
+          }
+          const blocked = await this.failClosedExecutor(executor.executorId, 'ACP 驱动未注册，重启后无法确认现场', at)
+          report.blockedTicketIds.push(...blocked)
+          this.deps.liveDecision.settleAllForStop(executor.executorId, 'cancelled')
+        }
+      }
+      return report
+    }
+
+    await this.deps.registry.syncManagedExecutors(this.deps.liveDecision.managedExecutorIds(), driverId)
+
+    for (const executor of executors) {
+      const initialProbe = await this.probeFresh(executor.executorId)
+      const isRemoteDsh = executor.driverId.startsWith('dsh:')
+      const isAcp = driverKindOf(executor.driverId) === 'acp'
+
+      if (initialProbe.status === 'archived') {
+        await this.deps.locks.withExecutorLock(executor.executorId, () => {
+          this.deps.storage.applyExecutorMetaPatch(executor.executorId, { archived: true }, at)
+        })
+        const blocked = await this.failClosedExecutor(executor.executorId, '重启对账发现执行者已归档', at)
+        report.blockedTicketIds.push(...blocked)
+        continue
+      }
+      if (initialProbe.status === 'unreachable' && isRemoteDsh) {
+        // Remote DSH offline: preserve running tickets and pending dispatches until reconnect.
+        continue
+      }
+      if (initialProbe.status === 'unreachable' && isAcp) {
+        for (const item of this.deps.storage.listPendingDispatchesByExecutor(executor.executorId)) {
+          this.deps.storage.deletePendingDispatch(item.ticketId)
+        }
+        const blocked = await this.failClosedExecutor(executor.executorId, 'ACP 驱动不可达', at)
+        report.blockedTicketIds.push(...blocked)
+        continue
+      }
+
+      // 1. Reconcile pending WAL intents before replaying or waking open queues.
+      const pendingResult = await this.reconcilePendingForExecutor(executor, initialProbe)
+      report.recoveredPending.push(...pendingResult.recovered)
+      report.blockedTicketIds.push(...pendingResult.blocked)
+
+      // 2. Replay missed events since committed cursor for running tickets.
+      const latestExecutor = this.deps.storage.getExecutor(executor.executorId) ?? executor
+      const runningBefore = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
+      if (runningBefore.length > 0 && runningBefore.every(ticket => !this.deps.hasActiveVerdict(ticket.ticketId))) {
+        await this.deps.replayExecutorSince(executor.executorId, latestExecutor.lastObservedSeq)
+      }
+
+      // 3. Re-probe fresh state after replay and inspect each remaining running ticket by runningPhase.
+      const freshProbe = await this.probeFresh(executor.executorId)
+      const runningAfter = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
+      for (const ticket of runningAfter) {
+        const phase = runningPhase(ticket, this.deps.hasActiveVerdict(ticket.ticketId))
+        if (phase === null || phase === 'verdict') continue
+        const attempt = currentAttempt(ticket)
+        if (phase === 'unclaimed') {
+          if (attempt?.dispatchMessageId && freshProbe.pendingInputIds && !freshProbe.pendingInputIds.includes(attempt.dispatchMessageId)) {
+            const blocked = await this.settleBlockedLocked(
+              ticket.ticketId,
+              executor.executorId,
+              '重启对账时派发消息已不在收件箱',
+              at,
+              'wake',
+            )
+            if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+          }
+          continue
+        }
+        if (phase === 'waiting_background') {
+          if (freshProbe.activeBackground) {
+            const active = new Set(freshProbe.activeBackground.map(item => item.id))
+            if (ticket.backgroundWorkIds.some(id => !active.has(id))) {
+              const blocked = await this.settleBlockedLocked(
+                ticket.ticketId,
+                executor.executorId,
+                '重启对账时后台工作已丢失',
+                at,
+                'block_queued',
+              )
+              if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+            }
+          }
+          continue
+        }
+        if (phase === 'steering') {
+          const allSteersGone = freshProbe.pendingInputIds !== undefined
+            && ticket.pendingMessageIds.every(id => !freshProbe.pendingInputIds!.includes(id))
+          if (freshProbe.status === 'idle' && allSteersGone) {
+            const blocked = await this.settleBlockedLocked(
+              ticket.ticketId,
+              executor.executorId,
+              '重启对账发现执行者已空闲且待领 steer 消息丢失',
+              at,
+              'block_queued',
+            )
+            if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+          }
+          continue
+        }
+        if (phase === 'executing' && freshProbe.status === 'idle') {
+          const blocked = await this.settleBlockedLocked(
+            ticket.ticketId,
+            executor.executorId,
+            '重启对账发现执行者已空闲但回合未正常收口',
+            at,
+            'block_queued',
+          )
+          if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+        }
+      }
+
+      // 4. Bidirectional continued_questions reconciliation.
+      const continued = this.reconcileContinued(executor.executorId, freshProbe)
+      report.continuedAdded.push(...continued.added)
+      report.continuedRemoved.push(...continued.removed)
+
+      // 5. Align committed cursor on idle enrolled sessions under executorLock.
+      if (freshProbe.status !== 'unreachable' && freshProbe.status !== 'archived' && freshProbe.lastSeq != null) {
+        await this.deps.locks.withExecutorLock(executor.executorId, () => {
+          const currentExec = this.deps.storage.getExecutor(executor.executorId)
+          if (!currentExec || currentExec.mode === 'unfollowed') return
+          if (this.deps.storage.listRunningTicketsForExecutor(executor.executorId).length > 0) return
+          if (this.deps.hasObservedSlot(executor.executorId)) return
+          if (this.deps.storage.listPendingDispatchesByExecutor(executor.executorId).length > 0) return
+          this.deps.storage.updateExecutorObservedSeq(executor.executorId, freshProbe.lastSeq!, at)
+        })
+      }
+
+      // 6. Wake FIFO queue heads on this executor.
+      await this.deps.dispatcher.wakeExecutorQueue(executor.executorId)
+    }
+
+    // 7. Reconcile uncleaned terminal inspector tickets for this driver.
+    report.inspectorCleaned.push(...await this.deps.inspectorLifecycle.cleanupForDriver(driverId))
+
+    // 8. Rescue open tickets without an executor belonging to this driver.
+    for (const ticket of this.deps.storage.listOpenTicketsWithoutExecutorByDriver(driverId)) {
+      if (ticket.status !== 'open') continue
+      await this.deps.dispatcher.tryAutoDispatch(ticket.ticketId)
+    }
+
+    return report
+  }
+
+  async reconcileOnBoot(): Promise<ReconcileReport[]> {
+    const reports: ReconcileReport[] = []
+    for (const driverId of this.deps.registry.listDrivers()) {
+      reports.push(await this.reconcileDriver(driverId))
+    }
+    const driversInStore = new Set(this.deps.storage.listExecutors().map(executor => executor.driverId))
+    for (const driverId of driversInStore) {
+      if (this.deps.registry.hasDriver(driverId)) continue
+      reports.push(await this.reconcileDriver(driverId))
+    }
+    for (const ticket of this.deps.storage.listOpenTicketsWithoutExecutor()) {
+      if (ticket.status !== 'open') continue
+      await this.deps.dispatcher.tryAutoDispatch(ticket.ticketId)
+    }
+    return reports
+  }
+
+  /**
+   * Handle anomaly('idle_without_turn_end') for an unclaimed running ticket whose dispatch
+   * message is stranded in the session inbox. Strictly locked withTicketLock -> withExecutorLock.
+   */
+  async handleIdleWithoutTurnEnd(executorId: string): Promise<void> {
+    const initial = this.deps.storage.listRunningTicketsForExecutor(executorId)[0] ?? null
+    if (!initial || isClaimed(initial)) return
+    let dispatchedNotice: Ticket | null = null
+    let blockedNotice: Ticket | null = null
+
+    await this.deps.locks.withTicketLock(initial.ticketId, () => this.deps.locks.withExecutorLock(executorId, async () => {
+      const ticket = this.deps.storage.getTicket(initial.ticketId)
+      if (!ticket || runningPhase(ticket, this.deps.hasActiveVerdict(ticket.ticketId)) !== 'unclaimed') return
+      const attempt = currentAttempt(ticket)
+      if (!attempt || !attempt.dispatchMessageId) return
+      const probe = await this.probeFresh(executorId)
+      if (!probe.pendingInputIds?.includes(attempt.dispatchMessageId)) return
+
+      const at = Math.max(this.deps.clock.now(), ticket.updatedAt)
+      if (autoRetryCount(ticket) >= 1) {
+        try {
+          await this.deps.registry.cancel(executorId, { removeMessageIds: [attempt.dispatchMessageId], abortTurn: false })
+        } catch { /* best effort */ }
+        blockedNotice = this.deps.storage.settleTicket(
+          ticket.ticketId,
+          'blocked',
+          {
+            blockerCode: 'environment_lost',
+            blockerMessage: '派发消息滞留在收件箱且自动重试已耗尽',
+            attemptMode: 'finalize_current',
+            attemptOutcome: 'blocked',
+            summary: '派发消息滞留在收件箱且自动重试已耗尽',
+          },
+          'system:reconcile',
+          at,
+          ticket.version,
+        )
+        return
+      }
+
+      try {
+        await this.deps.registry.cancel(executorId, { removeMessageIds: [attempt.dispatchMessageId], abortTurn: false })
+      } catch {
+        return
+      }
+      const executor = this.deps.storage.getExecutor(executorId)
+      if (!executor) return
+      const text = this.deps.dispatcher.buildFullBrief(ticket, executor)
+      const result = await this.deps.dispatcher.continueInSlot({
+        ticket,
+        executor,
+        text,
+        trigger: 'auto_retry',
+        prevOutcome: 'transient_error',
+        prevEndSeq: null,
+        prevError: 'idle_without_turn_end',
+        actor: 'system:reconcile',
+        at,
+        attachments: ticket.attachments,
+      })
+      if (result.ok) dispatchedNotice = result.ticket
+    }))
+
+    if (dispatchedNotice) {
+      await this.deps.notifyTicket('ticket.dispatched', dispatchedNotice, 'idle_without_turn_end_retry')
+    }
+    if (blockedNotice) {
+      this.deps.postSettlement(blockedNotice, { claimed: false, executorId, release: 'wake' })
+    }
+  }
+}

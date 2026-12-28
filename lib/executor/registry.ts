@@ -1,0 +1,224 @@
+import type {
+  ArchiveOptions,
+  CancelOptions,
+  DispatchPayload,
+  ExecutorDriver,
+  ExecutorEvent,
+  ExecutorInteractionRequest,
+  InteractionDecision,
+  ModelRef,
+  ProbeResult,
+  SessionSnapshot,
+  SteerOptions,
+} from './types.ts'
+
+export class ExecutorRegistryError extends Error {
+  override readonly name = 'ExecutorRegistryError'
+}
+
+type InteractionBridge = {
+  isManaged: (executorId: string) => boolean
+  onInteraction: (req: ExecutorInteractionRequest) => Promise<InteractionDecision>
+}
+
+export class ExecutorRegistry {
+  private readonly drivers = new Map<string, ExecutorDriver>()
+  private readonly eventListeners = new Set<(event: ExecutorEvent) => void>()
+  private readonly readyListeners = new Set<(driverId: string) => void>()
+  private readonly eventUnsubs = new Map<string, () => void>()
+  private readonly bridgeUnsubs = new Map<string, () => void>()
+  private bridge: InteractionBridge | null = null
+
+  registerDriver(driver: ExecutorDriver): void {
+    if (this.drivers.has(driver.driverId)) {
+      throw new ExecutorRegistryError(`executor driver already registered: ${driver.driverId}`)
+    }
+    this.drivers.set(driver.driverId, driver)
+    this.eventUnsubs.set(driver.driverId, driver.subscribe(event => {
+      for (const listener of this.eventListeners) listener(event)
+    }))
+    if (this.bridge) {
+      this.bridgeUnsubs.set(driver.driverId, driver.setInteractionBridge(this.bridge))
+    }
+  }
+
+  unregisterDriver(driverId: string): boolean {
+    const driver = this.drivers.get(driverId)
+    if (!driver) return false
+    this.eventUnsubs.get(driverId)?.()
+    this.eventUnsubs.delete(driverId)
+    this.bridgeUnsubs.get(driverId)?.()
+    this.bridgeUnsubs.delete(driverId)
+    this.drivers.delete(driverId)
+    return true
+  }
+
+  getDriver(driverId: string): ExecutorDriver | undefined {
+    return this.drivers.get(driverId)
+  }
+
+  listDrivers(): string[] {
+    return [...this.drivers.keys()]
+  }
+
+  hasDriver(driverId: string): boolean {
+    return this.drivers.has(driverId)
+  }
+
+  private resolveForExecutor(executorId: string): ExecutorDriver | undefined {
+    let best: { id: string; driver: ExecutorDriver } | null = null
+    for (const [driverId, driver] of this.drivers) {
+      if (driverId === 'dsh') continue
+      if (!executorId.startsWith(driverId + ':')) continue
+      if (best === null || driverId.length > best.id.length) best = { id: driverId, driver }
+    }
+    if (best) return best.driver
+    if (executorId.startsWith('dsh:') || executorId.startsWith('acp:')) return undefined
+    return this.drivers.get('dsh')
+  }
+
+  private requireExecutor(executorId: string): ExecutorDriver {
+    const driver = this.resolveForExecutor(executorId)
+    if (!driver) throw new ExecutorRegistryError(`no executor driver for ${executorId}`)
+    return driver
+  }
+
+  private requireDriver(driverId: string): ExecutorDriver {
+    const driver = this.drivers.get(driverId)
+    if (!driver) throw new ExecutorRegistryError(`executor driver not registered: ${driverId}`)
+    return driver
+  }
+
+  async listSessions(): Promise<SessionSnapshot[]> {
+    const results = await Promise.allSettled([...this.drivers.values()].map(driver => driver.listSessions()))
+    const sessions: SessionSnapshot[] = []
+    for (const result of results) {
+      if (result.status === 'fulfilled') sessions.push(...result.value)
+    }
+    return sessions
+  }
+
+  async probe(executorId: string): Promise<ProbeResult> {
+    const driver = this.resolveForExecutor(executorId)
+    if (!driver) return { status: 'unreachable' }
+    try {
+      return await driver.probe(executorId)
+    } catch {
+      return { status: 'unreachable' }
+    }
+  }
+
+  async create(driverId: string, spec: {
+    cwd: string
+    title?: string
+    preset?: string
+    inspector?: boolean
+    model?: ModelRef
+    sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'
+  }): Promise<SessionSnapshot> {
+    return this.requireDriver(driverId).create(spec)
+  }
+
+  async dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }> {
+    return this.requireExecutor(executorId).dispatch(executorId, payload)
+  }
+
+  async steer(executorId: string, message: string, meta: SteerOptions): Promise<{ delivered: boolean; reason?: string }> {
+    return this.requireExecutor(executorId).steer(executorId, message, meta)
+  }
+
+  async forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }> {
+    return this.requireExecutor(executorId).forward(executorId, rawContent, opts)
+  }
+
+  async cancel(executorId: string, opts?: CancelOptions): Promise<{ signalSent: boolean; removedMessageIds: string[] }> {
+    return this.requireExecutor(executorId).cancel(executorId, opts)
+  }
+
+  async archive(executorId: string, opts?: ArchiveOptions): Promise<void> {
+    return this.requireExecutor(executorId).archive(executorId, opts)
+  }
+
+  async answerContinuedQuestion(executorId: string, callId: string, answers: unknown): Promise<void> {
+    const driver = this.requireExecutor(executorId)
+    if (!driver.answerContinuedQuestion) throw new ExecutorRegistryError(`driver ${driver.driverId} does not support answerContinuedQuestion`)
+    await driver.answerContinuedQuestion(executorId, callId, answers)
+  }
+
+  async readTranscript(executorId: string, opts?: { fromSeq?: number; toSeq?: number; maxChars?: number }): Promise<{ text: string; at?: number } | null> {
+    return this.requireExecutor(executorId).readTranscript(executorId, opts)
+  }
+
+  async replaySince(executorId: string, afterSeq: number): Promise<ExecutorEvent[]> {
+    return this.requireExecutor(executorId).replaySince(executorId, afterSeq)
+  }
+
+  subscribe(listener: (event: ExecutorEvent) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => this.eventListeners.delete(listener)
+  }
+
+  setInteractionBridge(bridge: InteractionBridge): () => void {
+    for (const unsub of this.bridgeUnsubs.values()) unsub()
+    this.bridgeUnsubs.clear()
+    this.bridge = bridge
+    for (const [driverId, driver] of this.drivers) {
+      this.bridgeUnsubs.set(driverId, driver.setInteractionBridge(bridge))
+    }
+    return () => {
+      if (this.bridge !== bridge) return
+      for (const unsub of this.bridgeUnsubs.values()) unsub()
+      this.bridgeUnsubs.clear()
+      this.bridge = null
+    }
+  }
+
+  onDriverReady(listener: (driverId: string) => void): () => void {
+    this.readyListeners.add(listener)
+    return () => this.readyListeners.delete(listener)
+  }
+
+  notifyDriverReady(driverId: string): void {
+    if (!this.drivers.has(driverId)) return
+    for (const listener of this.readyListeners) listener(driverId)
+  }
+
+  async syncManagedExecutors(executorIds: readonly string[], targetDriverId?: string): Promise<void> {
+    const byDriver = new Map<ExecutorDriver, string[]>()
+    for (const [driverId, driver] of this.drivers) {
+      if (targetDriverId !== undefined && driverId !== targetDriverId) continue
+      if (driver.syncManagedExecutors) byDriver.set(driver, [])
+    }
+    for (const executorId of executorIds) {
+      const driver = this.resolveForExecutor(executorId)
+      if (!driver || !driver.syncManagedExecutors) continue
+      if (targetDriverId !== undefined && driver.driverId !== targetDriverId) continue
+      byDriver.get(driver)?.push(executorId)
+    }
+    await Promise.allSettled([...byDriver.entries()].map(([driver, ids]) => driver.syncManagedExecutors?.(ids)))
+  }
+
+  async listModels(driverId: string): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>> {
+    const driver = this.drivers.get(driverId)
+    if (!driver?.listModels) return []
+    return driver.listModels()
+  }
+
+  async updateSession(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void> {
+    const driver = this.requireExecutor(executorId)
+    if (!driver.updateSession) throw new ExecutorRegistryError(`driver ${driver.driverId} does not support updateSession`)
+    await driver.updateSession(executorId, patch)
+  }
+
+  async compact(executorId: string): Promise<void> {
+    const driver = this.requireExecutor(executorId)
+    if (!driver.compact) throw new ExecutorRegistryError(`driver ${driver.driverId} does not support compact`)
+    await driver.compact(executorId)
+  }
+
+  async probeWorkspaceHead(driverId: string, cwd: string): Promise<string | null> {
+    const driver = this.drivers.get(driverId)
+    if (!driver?.probeWorkspaceHead) return null
+    return driver.probeWorkspaceHead(cwd)
+  }
+}

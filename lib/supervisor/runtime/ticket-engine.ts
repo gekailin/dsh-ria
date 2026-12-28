@@ -1,4 +1,4 @@
-import type { ExecutorEvent, ExecutorInteractionRequest, InputOrigin, InteractionDecision, InteractionResolution } from '../../executor/types.ts'
+import type { ExecutorEvent, ExecutorInteractionRequest, InputOrigin, InteractionDecision, InteractionResolution, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import {
   autoRetryCount,
@@ -44,6 +44,7 @@ export interface TicketEngineDeps {
   getSettings: () => RiaSettings
   liveDecision: LiveDecisionSlotManager
   inspectorLifecycle: InspectorLifecycle
+  audit?: (entry: Record<string, unknown>) => void
   onTicketSettled?: (ticket: Ticket) => Promise<void> | void
   syncPausedPlanSchedule?: (planId: string) => Promise<void>
 }
@@ -94,13 +95,26 @@ export interface StopTicketsOptions {
   ticketIds?: string[]
   executorIds?: string[]
   workspaceCwds?: string[]
+  workspaceLocators?: Array<{ driverId: string; cwd: string }>
   includeQueued?: boolean
+  reason?: string
+  abortSessions?: string[]
 }
 
 export interface StopTicketsResult {
   ok: boolean
   stoppedTicketIds: string[]
   pausedPlanIds: string[]
+  idempotent?: boolean
+  abortedSessionIds?: string[]
+}
+
+export interface AnswerContinuedResult {
+  ok: boolean
+  code?: 'not_found' | 'crosstalk_blocked' | 'delivery_failed'
+  reason?: string
+  runningTicketId?: string
+  ticket?: Ticket | null
 }
 
 interface TurnInput {
@@ -141,9 +155,12 @@ export class TicketEngine {
   readonly reconciler: TicketReconciler
   private readonly activeVerdicts = new Map<string, ActiveVerdictEntry>()
   private readonly postHocBusy = new Set<string>()
+  private readonly continuedResumeBusy = new Set<string>()
   private readonly deferredEvents = new Map<string, ExecutorEvent[]>()
   private readonly overflowNeedsReplay = new Set<string>()
   private readonly drainingExecutors = new Set<string>()
+  private readonly deferredSteeringTurnEnd = new Map<string, Extract<ExecutorEvent, { type: 'turn_end' }>>()
+  private readonly expectStoppedAbort = new Set<string>()
   private readonly turnInputs = new Map<string, TurnInput[]>()
   private readonly usedContextAssistTicketIds = new Set<string>()
   private readonly contextAssistMessageIds = new Set<string>()
@@ -237,6 +254,7 @@ export class TicketEngine {
     return this.hasRunningTicket(executorId)
       || (this.observed?.hasSlot(executorId) ?? false)
       || this.postHocBusy.has(executorId)
+      || this.continuedResumeBusy.has(executorId)
   }
 
   private activeVerdictForExecutor(executorId: string): ActiveVerdictEntry | undefined {
@@ -249,6 +267,7 @@ export class TicketEngine {
   private isExecutorPaused(executorId: string): boolean {
     return (this.observed?.hasSlot(executorId) ?? false)
       || this.postHocBusy.has(executorId)
+      || this.continuedResumeBusy.has(executorId)
       || this.activeVerdictForExecutor(executorId) !== undefined
   }
 
@@ -288,6 +307,8 @@ export class TicketEngine {
     this.deferredEvents.delete(executorId)
     this.overflowNeedsReplay.delete(executorId)
     this.postHocBusy.delete(executorId)
+    this.continuedResumeBusy.delete(executorId)
+    this.deferredSteeringTurnEnd.delete(executorId)
   }
 
   async onObservedSlotReleased(executorId: string, opts: { landed: boolean }): Promise<void> {
@@ -302,24 +323,33 @@ export class TicketEngine {
     this.drainingExecutors.add(executorId)
     try {
       for (;;) {
-        if (this.isExecutorPaused(executorId)) return
-        if (this.overflowNeedsReplay.has(executorId)) {
-          this.overflowNeedsReplay.delete(executorId)
-          this.deferredEvents.delete(executorId)
-          const seq = this.deps.storage.getExecutor(executorId)?.lastObservedSeq ?? 0
-          await this.replayExecutorSince(executorId, seq)
+        const step = await this.deps.locks.withExecutorLock(executorId, () => {
+          if (this.isExecutorPaused(executorId)) {
+            this.drainingExecutors.delete(executorId)
+            return { kind: 'stop' as const }
+          }
+          if (this.overflowNeedsReplay.has(executorId)) {
+            this.overflowNeedsReplay.delete(executorId)
+            this.deferredEvents.delete(executorId)
+            const seq = this.deps.storage.getExecutor(executorId)?.lastObservedSeq ?? 0
+            this.drainingExecutors.delete(executorId)
+            return { kind: 'replay' as const, seq }
+          }
+          const queue = this.deferredEvents.get(executorId)
+          if (!queue || queue.length === 0) {
+            this.drainingExecutors.delete(executorId)
+            return { kind: 'stop' as const }
+          }
+          const head = queue.shift()!
+          if (queue.length === 0) this.deferredEvents.delete(executorId)
+          return { kind: 'event' as const, event: head }
+        })
+        if (step.kind === 'stop') return
+        if (step.kind === 'replay') {
+          await this.replayExecutorSince(executorId, step.seq)
           return
         }
-        const next = await this.deps.locks.withExecutorLock(executorId, () => {
-          if (this.isExecutorPaused(executorId)) return null
-          const queue = this.deferredEvents.get(executorId)
-          if (!queue || queue.length === 0) return null
-          const head = queue.shift() ?? null
-          if (queue.length === 0) this.deferredEvents.delete(executorId)
-          return head
-        })
-        if (!next) return
-        await this.processExecutorEvent(next, true)
+        await this.processExecutorEvent(step.event, true)
       }
     } finally {
       this.drainingExecutors.delete(executorId)
@@ -328,13 +358,25 @@ export class TicketEngine {
 
   // ---------- outbound helpers ----------
 
+  private audit(entry: Record<string, unknown>): void {
+    try { this.deps.audit?.(entry) } catch { /* audit failure must not break state machine */ }
+  }
+
   private async syncManagedForDriver(driverId?: string): Promise<void> {
     await this.deps.registry.syncManagedExecutors(this.deps.liveDecision.managedExecutorIds(), driverId)
   }
 
   private async notifyTicket(event: string, ticket: Ticket, reason?: string): Promise<void> {
     try {
-      await this.deps.chat.notifyTicketEvent({ event, ticket, at: this.deps.clock.now(), reason })
+      const plan = ticket.planId !== null ? this.deps.storage.getPlan(ticket.planId) : undefined
+      const relatedTickets = ticket.planId !== null ? this.deps.storage.listTicketsByPlan(ticket.planId) : undefined
+      await this.deps.chat.notifyTicketEvent({
+        event,
+        ticket,
+        at: this.deps.clock.now(),
+        reason,
+        ...(ticket.planId !== null ? { plan, relatedTickets } : {}),
+      })
     } catch { /* outbound notification must never break state machine */ }
   }
 
@@ -350,11 +392,18 @@ export class TicketEngine {
     } catch { /* ignore */ }
   }
 
-  private async replyToSession(executorId: string, text: string): Promise<void> {
+  private async replyToSession(executorId: string, text: string, stopReason?: TurnStopReason, error?: string): Promise<void> {
     const executor = this.deps.storage.getExecutor(executorId)
     if (!executor || executor.mode === 'unfollowed') return
+    if (text.trim().length === 0 && !error) return
     try {
-      await this.deps.chat.notifySessionReply({ executorId, executorTitle: executor.title, text })
+      await this.deps.chat.notifySessionReply({
+        executorId,
+        executorTitle: executor.title,
+        text,
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(error !== undefined ? { error } : {}),
+      })
     } catch { /* ignore */ }
   }
 
@@ -374,6 +423,10 @@ export class TicketEngine {
       if (opts.executorId) {
         await this.drainDeferred(opts.executorId)
         await this.applyRelease(opts.executorId, opts.release)
+        const exec = this.deps.storage.getExecutor(opts.executorId)
+        if (exec && exec.mode === 'unfollowed' && !this.deps.liveDecision.isBridgeActive(opts.executorId)) {
+          await this.syncManagedForDriver(exec.driverId)
+        }
       }
     }))
   }
@@ -427,8 +480,11 @@ export class TicketEngine {
         return
       }
 
-      // Pause all domain events while any async judgment window is open on this executor.
-      if (this.isExecutorPaused(event.executorId)) {
+      // Pause all domain events while any async judgment window is open OR while draining deferred events
+      // (so new live events never jump ahead of older buffered events).
+      const hasBacklog = (this.deferredEvents.get(event.executorId)?.length ?? 0) > 0
+        || this.overflowNeedsReplay.has(event.executorId)
+      if (this.isExecutorPaused(event.executorId) || (!fromDrain && (this.drainingExecutors.has(event.executorId) || hasBacklog))) {
         this.enqueueDeferred(event.executorId, event, fromDrain)
         return
       }
@@ -573,6 +629,7 @@ export class TicketEngine {
     executor: Executor,
     effects: Array<() => Promise<void>>,
   ): void {
+    this.expectStoppedAbort.delete(event.executorId)
     const enrolled = executor.mode !== 'unfollowed'
     if (event.origin === 'human' || event.origin === 'ria_forward') {
       const running = this.runningTicket(event.executorId)
@@ -640,6 +697,8 @@ export class TicketEngine {
         return
       }
       if (event.messageId && running.pendingMessageIds.includes(event.messageId)) {
+        // A steer was actually committed and opened its follow-up turn; drop any held prior turn_end.
+        this.deferredSteeringTurnEnd.delete(event.executorId)
         const updated = this.deps.storage.appendTicketEvent(
           {
             ticketId: running.ticketId,
@@ -670,7 +729,11 @@ export class TicketEngine {
         this.deps.storage.deleteContinuedQuestion(row.callId)
         if (row.ticketId !== null && event.callId) {
           const targetTicketId = row.ticketId
-          effects.push(() => this.resumeFromContinued(targetTicketId, event))
+          // Pause subsequent events (e.g. fast turn_end) until resumeFromContinued finishes under ticketLock -> executorLock.
+          this.continuedResumeBusy.add(event.executorId)
+          effects.push(async () => {
+            this.deps.tasks.track(this.deps.locks.outside(() => this.resumeFromContinued(targetTicketId, event)))
+          })
           return
         }
       }
@@ -693,6 +756,7 @@ export class TicketEngine {
     const cursor: CursorAdvance = { executorId: event.executorId, seq: event.seq, at: event.at }
     const attempt = currentAttempt(running)
     if (attempt && attempt.claimedSeq == null && attempt.dispatchMessageId === event.messageId) {
+      this.deferredSteeringTurnEnd.delete(event.executorId)
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -714,6 +778,8 @@ export class TicketEngine {
       return
     }
     if (running.pendingMessageIds.includes(event.messageId)) {
+      const heldTurnEnd = this.deferredSteeringTurnEnd.get(event.executorId)
+      const willEmptyPending = running.pendingMessageIds.length === 1
       const updated = this.deps.storage.appendTicketEvent(
         {
           ticketId: running.ticketId,
@@ -723,12 +789,47 @@ export class TicketEngine {
           at: Math.max(event.at, running.updatedAt),
         },
         running.version,
-        cursor,
+        willEmptyPending && heldTurnEnd ? null : cursor,
       )
       effects.push(() => this.notifyTicket('ticket.message_settled', updated))
+      if (willEmptyPending && heldTurnEnd && updated.pendingMessageIds.length === 0) {
+        // The turn already ended while waiting on this discarded steer; recover immediately into activeVerdicts.
+        this.deferredSteeringTurnEnd.delete(event.executorId)
+        const commitSeq = Math.max(heldTurnEnd.seq, event.seq)
+        this.enterTurnEndVerdictSync(heldTurnEnd, updated, commitSeq, effects)
+      }
       return
     }
     this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+  }
+
+  private enterTurnEndVerdictSync(
+    event: Extract<ExecutorEvent, { type: 'turn_end' }>,
+    running: Ticket,
+    commitSeq: number,
+    effects: Array<() => Promise<void>>,
+  ): void {
+    const attempt = currentAttempt(running)
+    if (!attempt || attempt.claimedSeq == null) return
+    const snapshot = snapshotFromTurnEnd(event, running.ticketId, attempt.attemptNo, attempt.claimedSeq)
+    const transientRetry = isRetryableTurnEnd(event.stopReason, event.error, event.finalText) && autoRetryCount(running) < 1
+    const entry: ActiveVerdictEntry = {
+      ticketId: running.ticketId,
+      executorId: event.executorId,
+      attemptNo: attempt.attemptNo,
+      claimedSeq: attempt.claimedSeq,
+      endSeq: event.seq,
+      commitSeq,
+      baseVersion: running.version,
+      snapshot,
+      transientRetry,
+      transientError: event.error ?? (event.stopReason === 'limit' ? 'turn_limit_reached' : null),
+      allowWaitingBackground: true,
+    }
+    this.activeVerdicts.set(running.ticketId, entry)
+    effects.push(async () => {
+      this.deps.tasks.track(this.deps.locks.outside(() => this.processVerdict(running.ticketId)))
+    })
   }
 
   private handleTurnEndSync(
@@ -743,18 +844,24 @@ export class TicketEngine {
       // Non-Ria turn finished (or prior human turn while a ticket sits unclaimed in inbox).
       this.observed?.clearIgnoringCurrentTurn(event.executorId)
       this.deps.liveDecision.clearTurnDeliveredRefKeys(event.executorId)
+      if (event.stopReason === 'aborted' && this.expectStoppedAbort.delete(event.executorId)) {
+        // Late turn_end(aborted) from an explicit stop/pause/cancel: idempotently consume cursor only.
+        this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+        return
+      }
       const snapshot = snapshotFromTurnEnd(event)
       if (executor.mode === 'unfollowed') {
         this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
         return
       }
-      const candidates = this.postHocCandidates(event.executorId)
+      const allowPostHoc = event.stopReason !== 'aborted' && event.stopReason !== 'interrupted'
+      const candidates = allowPostHoc ? this.postHocCandidates(event.executorId) : []
       if (candidates.length === 1) {
         // Hold committed cursor & pause subsequent events until async post-hoc attribution finishes.
         this.postHocBusy.add(event.executorId)
         const candidate = candidates[0]!
         effects.push(async () => {
-          this.deps.tasks.track(this.deps.locks.outside(() => this.runPostHocWindow(event.executorId, candidate, snapshot)))
+          this.deps.tasks.track(this.deps.locks.outside(() => this.runPostHocWindow(event.executorId, candidate, snapshot, event.error)))
         })
         return
       }
@@ -762,12 +869,13 @@ export class TicketEngine {
       if (candidates.length > 1) {
         effects.push(() => this.notifyAlert('多个候选工单需要用户确认，已保守跳过事后归因', 'other', event.executorId))
       }
-      effects.push(() => this.replyToSession(event.executorId, snapshot.finalText))
+      effects.push(() => this.replyToSession(event.executorId, snapshot.finalText, event.stopReason, event.error))
       return
     }
 
     const cursor: CursorAdvance = { executorId: event.executorId, seq: event.seq, at: event.at }
     if (event.stopReason === 'interrupted') {
+      this.deferredSteeringTurnEnd.delete(event.executorId)
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -790,6 +898,7 @@ export class TicketEngine {
       return
     }
     if (event.stopReason === 'aborted') {
+      this.deferredSteeringTurnEnd.delete(event.executorId)
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -811,32 +920,14 @@ export class TicketEngine {
       effects.push(async () => this.postSettlement(blocked, { claimed: true, executorId: event.executorId, release: 'block_queued' }))
       return
     }
-    if (phase === 'steering') {
-      // A steer is still queued behind this turn; hold settlement and committed cursor until it finishes.
+    if (phase === 'steering' || running.pendingMessageIds.length > 0) {
+      // A steer is still queued behind this turn; hold settlement and remember this turn_end in case the steer is later discarded.
+      this.deferredSteeringTurnEnd.set(event.executorId, event)
       return
     }
 
-    const attempt = currentAttempt(running)
-    if (!attempt || attempt.claimedSeq == null) return
-    const snapshot = snapshotFromTurnEnd(event, running.ticketId, attempt.attemptNo, attempt.claimedSeq)
-    const transientRetry = isRetryableTurnEnd(event.stopReason, event.error, event.finalText) && autoRetryCount(running) < 1
-    const entry: ActiveVerdictEntry = {
-      ticketId: running.ticketId,
-      executorId: event.executorId,
-      attemptNo: attempt.attemptNo,
-      claimedSeq: attempt.claimedSeq,
-      endSeq: event.seq,
-      commitSeq: event.seq,
-      baseVersion: running.version,
-      snapshot,
-      transientRetry,
-      transientError: event.error ?? (event.stopReason === 'limit' ? 'turn_limit_reached' : null),
-      allowWaitingBackground: true,
-    }
-    this.activeVerdicts.set(running.ticketId, entry)
-    effects.push(async () => {
-      this.deps.tasks.track(this.deps.locks.outside(() => this.processVerdict(running.ticketId)))
-    })
+    this.deferredSteeringTurnEnd.delete(event.executorId)
+    this.enterTurnEndVerdictSync(event, running, event.seq, effects)
   }
 
   private handleBackgroundSettledSync(
@@ -920,6 +1011,39 @@ export class TicketEngine {
     return { humanSteers, contextAssistSeen }
   }
 
+  private async evaluateVerdictOnce(
+    entry: ActiveVerdictEntry,
+    ticket: Ticket,
+    executor: Executor,
+    steers: { humanSteers: TurnVerdictInput['humanSteers']; contextAssistSeen: boolean },
+    allowWaitingBackground: boolean,
+  ): Promise<Exclude<TurnVerdict, { kind: 'unrelated' }>> {
+    let verdict: TurnVerdict
+    try {
+      verdict = await this.deps.judge.evaluateTurnVerdict({
+        ticket,
+        executor,
+        snapshot: entry.snapshot,
+        humanSteers: steers.humanSteers,
+        contextAssistSeen: steers.contextAssistSeen,
+        allowWaitingBackground,
+      })
+    } catch (error) {
+      verdict = {
+        kind: 'blocked',
+        blockerCode: 'verdict_unavailable',
+        blockerMessage: `回合裁决不可用：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (verdict.kind === 'unrelated') {
+      return { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: '回合裁决返回 unrelated，按 Fail-closed 处理' }
+    }
+    if (verdict.kind === 'waiting_background' && !allowWaitingBackground) {
+      return { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: '后台工作已全部结清但裁决仍返回 waiting_background，按 Fail-closed 处理' }
+    }
+    return verdict
+  }
+
   private async processVerdict(ticketId: string): Promise<void> {
     const entry = this.activeVerdicts.get(ticketId)
     if (!entry) return
@@ -936,28 +1060,26 @@ export class TicketEngine {
       return
     }
     const steers = this.turnSteersFor(entry)
-    let verdict: TurnVerdict
-    try {
-      verdict = await this.deps.judge.evaluateTurnVerdict({
-        ticket,
-        executor,
-        snapshot: entry.snapshot,
-        humanSteers: steers.humanSteers,
-        contextAssistSeen: steers.contextAssistSeen,
-        allowWaitingBackground: entry.allowWaitingBackground,
-      })
-    } catch (error) {
-      verdict = {
-        kind: 'blocked',
-        blockerCode: 'verdict_unavailable',
-        blockerMessage: `回合裁决不可用：${error instanceof Error ? error.message : String(error)}`,
+    let verdict = await this.evaluateVerdictOnce(entry, ticket, executor, steers, entry.allowWaitingBackground)
+
+    if (verdict.kind === 'waiting_background') {
+      let probe: Awaited<ReturnType<ExecutorRegistry['probe']>>
+      try { probe = await this.deps.registry.probe(entry.executorId) } catch { probe = { status: 'unreachable' } }
+      const requested = [...new Set(verdict.backgroundWorkIds)]
+      const liveSet = probe.activeBackground ? new Set(probe.activeBackground.map(item => item.id)) : null
+      const liveWaitIds = liveSet ? requested.filter(id => liveSet.has(id)) : requested
+      if (liveWaitIds.length > 0) {
+        verdict = { ...verdict, backgroundWorkIds: liveWaitIds }
+      } else if (this.hasDeferredTurnEnd(entry.executorId) || probe.status === 'busy' || probe.status === 'unreachable') {
+        // Background already settled into a new turn (or a newer turn_end is buffered): clear backgroundWorkIds and wait for it.
+        verdict = { ...verdict, backgroundWorkIds: [] }
+      } else {
+        // Background already finished and session is idle without waking a new turn: re-run TurnVerdict once with allowWaitingBackground=false.
+        if (this.activeVerdicts.get(ticketId) !== entry) return
+        verdict = await this.evaluateVerdictOnce(entry, ticket, executor, steers, false)
       }
     }
-    if (verdict.kind === 'unrelated') {
-      verdict = { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: '回合裁决返回 unrelated，按 Fail-closed 处理' }
-    } else if (verdict.kind === 'waiting_background' && !entry.allowWaitingBackground) {
-      verdict = { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: '后台工作已全部结清但裁决仍返回 waiting_background，按 Fail-closed 处理' }
-    }
+
     await this.applyVerdict(entry, verdict)
   }
 
@@ -968,15 +1090,25 @@ export class TicketEngine {
    */
   private async exitActiveVerdict(
     entry: ActiveVerdictEntry,
-    commit: (current: Ticket, cursor: CursorAdvance | null, now: number) => Promise<{ ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }>,
+    commit: (
+      current: Ticket,
+      cursor: CursorAdvance | null,
+      now: number,
+      releaseEntry: () => void,
+    ) => { ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string } | Promise<{ ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }>,
   ): Promise<void> {
     let outcome: { ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string } | null = null
+    const releaseEntry = (): void => {
+      if (this.activeVerdicts.get(entry.ticketId) === entry) {
+        this.activeVerdicts.delete(entry.ticketId)
+      }
+      this.deps.liveDecision.clearTurnDeliveredRefKeys(entry.executorId)
+    }
     await this.deps.locks.withTicketLock(entry.ticketId, () => this.deps.locks.withExecutorLock(entry.executorId, async () => {
       if (this.activeVerdicts.get(entry.ticketId) !== entry) return
       const current = this.deps.storage.getTicket(entry.ticketId)
       if (!current || current.status !== 'running' || current.version !== entry.baseVersion) {
-        this.activeVerdicts.delete(entry.ticketId)
-        this.deps.liveDecision.clearTurnDeliveredRefKeys(entry.executorId)
+        releaseEntry()
         return
       }
       const now = Math.max(this.deps.clock.now(), current.updatedAt, entry.snapshot.at)
@@ -984,12 +1116,10 @@ export class TicketEngine {
         ? { executorId: entry.executorId, seq: entry.commitSeq, at: now }
         : null
       try {
-        outcome = await commit(current, cursor, now)
+        const res = commit(current, cursor, now, releaseEntry)
+        outcome = res instanceof Promise ? await res : res
       } finally {
-        if (this.activeVerdicts.get(entry.ticketId) === entry) {
-          this.activeVerdicts.delete(entry.ticketId)
-        }
-        this.deps.liveDecision.clearTurnDeliveredRefKeys(entry.executorId)
+        releaseEntry()
       }
     }))
 
@@ -1007,13 +1137,26 @@ export class TicketEngine {
     }
     await this.drainDeferred(entry.executorId)
     await this.applyRelease(entry.executorId, resolved.release)
+    const exec = this.deps.storage.getExecutor(entry.executorId)
+    if (exec && exec.mode === 'unfollowed' && !this.deps.liveDecision.isBridgeActive(entry.executorId)) {
+      await this.syncManagedForDriver(exec.driverId)
+    }
+  }
+
+  private applyOptionalTopicTitleSync(topicId: string, topicTitle: string | null | undefined, now: number): void {
+    const clean = topicTitle?.trim()
+    if (!clean) return
+    const existing = this.deps.storage.getTopic(topicId)
+    if (existing && existing.title !== clean) {
+      this.deps.storage.updateTopicTitle(topicId, clean, Math.max(now, existing.updatedAt))
+    }
   }
 
   private async applyVerdict(
     entry: ActiveVerdictEntry,
     verdict: Exclude<TurnVerdict, { kind: 'unrelated' }>,
   ): Promise<void> {
-    await this.exitActiveVerdict(entry, async (current, cursor, now) => {
+    await this.exitActiveVerdict(entry, (current, cursor, now, releaseEntry) => {
       if (verdict.kind === 'waiting_background') {
         const updated = this.deps.storage.appendTicketEvent(
           {
@@ -1026,52 +1169,63 @@ export class TicketEngine {
           current.version,
           cursor,
         )
+        releaseEntry()
         return { ticket: updated, event: 'ticket.background_updated', release: 'none' }
       }
 
       if (verdict.kind === 'request_references') {
-        return this.commitRequestReferences(entry, current, verdict, cursor, now)
+        return this.commitRequestReferences(entry, current, verdict, cursor, now, releaseEntry)
       }
 
       if (verdict.kind === 'blocked') {
-        const settled = this.deps.storage.settleTicket(
-          entry.ticketId,
-          'blocked',
-          {
-            blockerCode: verdict.blockerCode,
-            blockerMessage: verdict.blockerMessage,
-            attemptMode: 'finalize_current',
-            attemptOutcome: 'blocked',
-            endSeq: entry.endSeq,
-            latestReply: entry.snapshot.finalText,
-            summary: verdict.blockerMessage,
-          },
-          'system:verdict',
-          now,
-          current.version,
-          cursor,
-        )
+        const settled = this.deps.storage.transaction(() => {
+          const next = this.deps.storage.settleTicket(
+            entry.ticketId,
+            'blocked',
+            {
+              blockerCode: verdict.blockerCode,
+              blockerMessage: verdict.blockerMessage,
+              attemptMode: 'finalize_current',
+              attemptOutcome: 'blocked',
+              endSeq: entry.endSeq,
+              latestReply: entry.snapshot.finalText,
+              summary: verdict.blockerMessage,
+            },
+            'system:verdict',
+            now,
+            current.version,
+            cursor,
+          )
+          this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+          return next
+        })
+        releaseEntry()
         return { ticket: settled, event: 'ticket.settled', release: 'block_queued', reason: verdict.blockerMessage }
       }
 
       if (verdict.kind === 'failed') {
-        const settled = this.deps.storage.settleTicket(
-          entry.ticketId,
-          'failed',
-          {
-            attemptMode: 'finalize_current',
-            attemptOutcome: 'failed',
-            resolution: { outcome: 'failed', summary: verdict.summary ?? null, reason: verdict.error },
-            summary: verdict.summary,
-            error: verdict.error,
-            latestReply: entry.snapshot.finalText,
-            endSeq: entry.endSeq,
-          },
-          'system:verdict',
-          now,
-          current.version,
-          cursor,
-        )
+        const settled = this.deps.storage.transaction(() => {
+          const next = this.deps.storage.settleTicket(
+            entry.ticketId,
+            'failed',
+            {
+              attemptMode: 'finalize_current',
+              attemptOutcome: 'failed',
+              resolution: { outcome: 'failed', summary: verdict.summary ?? null, reason: verdict.error },
+              summary: verdict.summary,
+              error: verdict.error,
+              latestReply: entry.snapshot.finalText,
+              endSeq: entry.endSeq,
+            },
+            'system:verdict',
+            now,
+            current.version,
+            cursor,
+          )
+          this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+          return next
+        })
+        releaseEntry()
         return { ticket: settled, event: 'ticket.settled', release: 'block_queued', reason: verdict.error }
       }
 
@@ -1080,22 +1234,27 @@ export class TicketEngine {
         summary: verdict.summary ?? null,
         deliverables: verdict.deliverables,
       }
-      const settled = this.deps.storage.settleTicket(
-        entry.ticketId,
-        'done',
-        {
-          attemptMode: 'finalize_current',
-          attemptOutcome: 'done',
-          resolution,
-          summary: verdict.summary,
-          latestReply: entry.snapshot.finalText,
-          endSeq: entry.endSeq,
-        },
-        'system:verdict',
-        now,
-        current.version,
-        cursor,
-      )
+      const settled = this.deps.storage.transaction(() => {
+        const next = this.deps.storage.settleTicket(
+          entry.ticketId,
+          'done',
+          {
+            attemptMode: 'finalize_current',
+            attemptOutcome: 'done',
+            resolution,
+            summary: verdict.summary,
+            latestReply: entry.snapshot.finalText,
+            endSeq: entry.endSeq,
+          },
+          'system:verdict',
+          now,
+          current.version,
+          cursor,
+        )
+        this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+        return next
+      })
+      releaseEntry()
       return { ticket: settled, event: 'ticket.settled', release: 'wake' }
     })
   }
@@ -1106,9 +1265,13 @@ export class TicketEngine {
     verdict: Extract<TurnVerdict, { kind: 'request_references' }>,
     cursor: CursorAdvance | null,
     now: number,
+    releaseEntry: () => void,
   ): Promise<{ ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }> {
     const executor = this.deps.storage.getExecutor(entry.executorId)
-    if (!executor) return { ticket: null, event: 'ticket.settled', release: 'none' }
+    if (!executor) {
+      releaseEntry()
+      return { ticket: null, event: 'ticket.settled', release: 'none' }
+    }
 
     const blockWith = (code: BlockerCode, message: string) => {
       const settled = this.deps.storage.settleTicket(
@@ -1128,6 +1291,7 @@ export class TicketEngine {
         current.version,
         cursor,
       )
+      releaseEntry()
       return { ticket: settled, event: 'ticket.settled', release: 'block_queued' as const, reason: message }
     }
 
@@ -1184,13 +1348,17 @@ export class TicketEngine {
       return blockWith('environment_lost', `参考资料投递失败：${wal.error}`)
     }
     this.deps.liveDecision.consumeTurnDeliveredRefKeys(entry.executorId)
+    releaseEntry()
     return { ticket: wal.ticket, event: 'ticket.dispatched', release: 'none', reason: 'reference_delivery' }
   }
 
   private async retryTransientInSlot(entry: ActiveVerdictEntry): Promise<void> {
-    await this.exitActiveVerdict(entry, async (current, cursor, now) => {
+    await this.exitActiveVerdict(entry, async (current, cursor, now, releaseEntry) => {
       const executor = this.deps.storage.getExecutor(entry.executorId)
-      if (!executor) return { ticket: null, event: 'ticket.settled', release: 'none' }
+      if (!executor) {
+        releaseEntry()
+        return { ticket: null, event: 'ticket.settled', release: 'none' }
+      }
       const text = this.dispatcher.buildFullBrief(current, executor, 'in_slot_transient')
       const prevError = entry.transientError ?? entry.snapshot.finalText
       const wal = await this.dispatcher.continueInSlot({
@@ -1222,8 +1390,10 @@ export class TicketEngine {
           current.version,
           cursor,
         )
+        releaseEntry()
         return { ticket: failed, event: 'ticket.settled', release: 'block_queued', reason: wal.error }
       }
+      releaseEntry()
       return { ticket: wal.ticket, event: 'ticket.dispatched', release: 'none', reason: 'in_slot_transient_retry' }
     })
   }
@@ -1305,6 +1475,12 @@ export class TicketEngine {
             result = { ok: false, code: 'delivery_failed', reason: delivery.reason ?? 'context assist was not delivered' }
             return
           }
+          this.audit({
+            event: 'steer.context_assist',
+            ticketId,
+            executorId,
+            messageId,
+          })
           result = { ok: true, messageId }
           return
         }
@@ -1347,6 +1523,14 @@ export class TicketEngine {
           result = { ok: false, code: 'delivery_failed', reason: error instanceof Error ? error.message : String(error) }
           return
         }
+        if (opts.interruptAndContinue === true) {
+          this.audit({
+            event: 'steer.interrupt_and_continue',
+            ticketId,
+            executorId,
+            messageId,
+          })
+        }
         result = { ok: true, messageId }
       })
     })
@@ -1355,10 +1539,43 @@ export class TicketEngine {
 
   // ---------- stop / pause ----------
 
+  private matchesWorkspaceFilter(
+    driverId: string,
+    cwd: string,
+    opts: StopTicketsOptions,
+  ): boolean {
+    const normalized = normalizeCwd(driverId, cwd)
+    if (opts.workspaceLocators && opts.workspaceLocators.length > 0) {
+      return opts.workspaceLocators.some(loc =>
+        loc.driverId === driverId && normalizeCwd(loc.driverId, loc.cwd) === normalized
+      )
+    }
+    const cwds = opts.workspaceCwds ?? []
+    return cwds.some(raw => normalizeCwd(driverId, raw) === normalized)
+  }
+
   async stopTickets(opts: StopTicketsOptions): Promise<StopTicketsResult> {
     const at = Math.max(this.deps.clock.now(), this.deps.storage.maxTicketUpdatedAt())
     const includeQueued = opts.includeQueued ?? opts.scope !== 'ticket'
-    const activeCandidates = this.deps.storage.listTicketsByStatuses(['open', 'running'])
+    const pauseReason = opts.reason?.trim() || '用户暂停'
+    const cancelReason = opts.reason?.trim() || 'user_cancelled'
+    const statuses: Ticket['status'][] = opts.mode === 'cancel'
+      ? ['open', 'running', 'blocked']
+      : ['open', 'running']
+    const activeCandidates = this.deps.storage.listTicketsByStatuses(statuses)
+
+    // Idempotent check for repeated single-ticket stop calls.
+    if (opts.scope === 'ticket' && opts.ticketIds && opts.ticketIds.length > 0) {
+      const requested = opts.ticketIds.map(id => this.deps.storage.getTicket(id)).filter((t): t is Ticket => t !== null)
+      if (requested.length === opts.ticketIds.length && requested.every(ticket =>
+        opts.mode === 'cancel'
+          ? ticket.status === 'cancelled'
+          : (ticket.status === 'blocked' && ticket.blockerCode === 'user_paused')
+      )) {
+        return { ok: true, stoppedTicketIds: [], pausedPlanIds: [], idempotent: true }
+      }
+    }
+
     const targetTickets = (() => {
       if (opts.ticketIds && opts.ticketIds.length > 0) {
         const ids = new Set(opts.ticketIds)
@@ -1367,11 +1584,13 @@ export class TicketEngine {
       if (opts.scope === 'all') return activeCandidates
       if (opts.scope === 'executor') {
         const ids = new Set(opts.executorIds ?? [])
-        return activeCandidates.filter(ticket => ticket.executorId !== null && ids.has(ticket.executorId))
+        return activeCandidates.filter(ticket => {
+          const execId = ticket.status === 'blocked' ? ticketExecutorId(ticket) : ticket.executorId
+          return execId !== null && ids.has(execId)
+        })
       }
       if (opts.scope === 'workspace') {
-        const cwds = new Set(opts.workspaceCwds ?? [])
-        return activeCandidates.filter(ticket => cwds.has(ticket.workspaceCwd))
+        return activeCandidates.filter(ticket => this.matchesWorkspaceFilter(ticket.driverId, ticket.workspaceCwd, opts))
       }
       return []
     })()
@@ -1379,35 +1598,38 @@ export class TicketEngine {
     const stopped: string[] = []
     const pausedPlanIds: string[] = []
     const phaseATickets: Ticket[] = []
+    const releasedOpenExecutors = new Set<string>()
 
-    // Phase A: atomically freeze open tickets and pause affected/executing active plans.
+    // Phase A: atomically freeze open (and blocked for cancel) tickets and pause affected/executing active plans.
     this.deps.storage.transaction(() => {
       const targetIds = targetTickets.map(ticket => ticket.ticketId)
       if (opts.mode === 'pause') {
         if (targetIds.length > 0) {
-          pausedPlanIds.push(...this.deps.storage.pauseActivePlansForTickets(targetIds, at, 'user_paused'))
+          pausedPlanIds.push(...this.deps.storage.pauseActivePlansForTickets(targetIds, at, pauseReason))
         }
         if (opts.scope === 'all') {
-          pausedPlanIds.push(...this.deps.storage.pauseExecutingActivePlans(at, 'user_paused'))
+          pausedPlanIds.push(...this.deps.storage.pauseExecutingActivePlans(at, pauseReason))
         }
       }
       for (const ticket of targetTickets) {
-        if (ticket.status !== 'open') continue
-        if (opts.scope !== 'ticket' && !includeQueued) continue
+        if (ticket.status === 'running') continue
+        if (ticket.status === 'open' && opts.scope !== 'ticket' && !includeQueued) continue
         if (opts.mode === 'pause') {
+          if (ticket.status !== 'open') continue
           phaseATickets.push(this.deps.storage.settleTicket(
             ticket.ticketId,
             'blocked',
-            { blockerCode: 'user_paused', blockerMessage: '用户暂停', attemptMode: 'none', summary: '用户暂停' },
+            { blockerCode: 'user_paused', blockerMessage: pauseReason, attemptMode: 'none', summary: pauseReason },
             'system:stop',
             at,
             ticket.version,
           ))
         } else {
+          if (ticket.status === 'open' && ticket.executorId !== null) releasedOpenExecutors.add(ticket.executorId)
           phaseATickets.push(this.deps.storage.settleTicket(
             ticket.ticketId,
             'cancelled',
-            { resolution: { outcome: 'cancelled', reason: 'user_cancelled' }, attemptMode: 'none', reviewedBy: 'user' },
+            { resolution: { outcome: 'cancelled', reason: cancelReason }, attemptMode: 'none', reviewedBy: 'user' },
             'system:stop',
             at,
             ticket.version,
@@ -1417,24 +1639,30 @@ export class TicketEngine {
     })
     for (const ticket of phaseATickets) {
       stopped.push(ticket.ticketId)
-      this.deps.tasks.track(this.emitSettled(ticket, opts.mode === 'pause' ? 'user_paused' : 'user_cancelled'))
+      this.deps.tasks.track(this.emitSettled(ticket, opts.mode === 'pause' ? pauseReason : cancelReason))
     }
 
     // Clear in-flight observed slots for range stops so late classifications cannot spawn ghost tickets.
+    const clearedObservedExecutors: string[] = []
     if (opts.scope !== 'ticket') {
       const executorsToClear = opts.scope === 'executor'
         ? (opts.executorIds ?? [])
         : opts.scope === 'workspace'
-          ? this.deps.storage.listExecutors().filter(exec => (opts.workspaceCwds ?? []).includes(exec.cwd)).map(exec => exec.executorId)
+          ? this.deps.storage.listExecutors()
+            .filter(exec => this.matchesWorkspaceFilter(exec.driverId, exec.cwd, opts))
+            .map(exec => exec.executorId)
           : this.deps.storage.listExecutors().map(exec => exec.executorId)
       for (const executorId of executorsToClear) {
+        let hadSlot = false
         await this.deps.locks.withExecutorLock(executorId, () => {
-          this.observed?.clearSlot(executorId)
+          hadSlot = this.observed?.clearSlot(executorId) ?? false
         })
+        if (hadSlot) clearedObservedExecutors.push(executorId)
       }
     }
 
     // Phase B: stop each running ticket (read executorId inside ticketLock; commit cursor atomically with settlement).
+    const stoppedRunningExecutors = new Set<string>()
     for (const target of targetTickets.filter(ticket => ticket.status === 'running')) {
       let settled: Ticket | null = null
       let stoppedExecutorId: string | null = null
@@ -1450,6 +1678,10 @@ export class TicketEngine {
           const entry = this.activeVerdicts.get(ticket.ticketId)
           wasClaimed = isClaimed(ticket)
           const abortTurn = !(opts.scope === 'ticket' && entry !== undefined)
+          if (abortTurn) {
+            this.expectStoppedAbort.add(executorId)
+          }
+          this.deferredSteeringTurnEnd.delete(executorId)
           try {
             await this.deps.registry.cancel(executorId, {
               removeMessageIds: [...ticket.pendingMessageIds],
@@ -1457,7 +1689,7 @@ export class TicketEngine {
               abortTurn,
             })
           } catch { /* executor may already be gone; settle fail-closed below */ }
-          this.deps.liveDecision.settleAllForStop(executorId, opts.mode === 'pause' ? 'reject' : 'cancelled')
+          this.deps.liveDecision.settleAllForStop(executorId, 'reject')
           const current = this.deps.storage.getTicket(ticket.ticketId)
           if (!current || current.status !== 'running') return
           const effectiveAt = Math.max(at, current.updatedAt)
@@ -1470,12 +1702,12 @@ export class TicketEngine {
               'blocked',
               {
                 blockerCode: 'user_paused',
-                blockerMessage: '用户暂停',
+                blockerMessage: pauseReason,
                 attemptMode: 'finalize_current',
                 attemptOutcome: 'blocked',
                 endSeq: entry?.endSeq,
                 latestReply: entry?.snapshot.finalText,
-                summary: '用户暂停',
+                summary: pauseReason,
               },
               'system:stop',
               effectiveAt,
@@ -1487,7 +1719,7 @@ export class TicketEngine {
               ticket.ticketId,
               'cancelled',
               {
-                resolution: { outcome: 'cancelled', reason: 'user_cancelled' },
+                resolution: { outcome: 'cancelled', reason: cancelReason },
                 attemptMode: 'finalize_current',
                 attemptOutcome: 'cancelled',
                 endSeq: entry?.endSeq,
@@ -1507,13 +1739,42 @@ export class TicketEngine {
       if (settled) {
         const doneTicket: Ticket = settled
         stopped.push(doneTicket.ticketId)
+        if (stoppedExecutorId) stoppedRunningExecutors.add(stoppedExecutorId)
         this.postSettlement(doneTicket, {
           claimed: wasClaimed,
           executorId: stoppedExecutorId,
           release: wasClaimed ? 'block_queued' : 'wake',
-          reason: opts.mode === 'pause' ? 'user_paused' : 'user_cancelled',
+          reason: opts.mode === 'pause' ? pauseReason : cancelReason,
         })
       }
+    }
+
+    // Abort any explicitly requested ticketless busy sessions.
+    const abortedSessionIds: string[] = []
+    for (const executorId of opts.abortSessions ?? []) {
+      if (stoppedRunningExecutors.has(executorId)) continue
+      await this.deps.locks.withExecutorLock(executorId, async () => {
+        if (this.hasRunningTicket(executorId)) return
+        this.expectStoppedAbort.add(executorId)
+        this.deps.liveDecision.settleAllForStop(executorId, 'reject')
+        try {
+          await this.deps.registry.cancel(executorId, { abortTurn: true })
+          abortedSessionIds.push(executorId)
+        } catch { /* best effort */ }
+      })
+    }
+
+    // Drain any executors whose observedSlot was cleared without a running ticket settlement.
+    for (const executorId of clearedObservedExecutors) {
+      if (stoppedRunningExecutors.has(executorId)) continue
+      await this.drainDeferred(executorId)
+      if (!this.hasOccupancy(executorId)) await this.dispatcher.wakeExecutorQueue(executorId)
+    }
+
+    // Wake queues for executors where an open ticket was cancelled (in case head shifted on an idle executor).
+    for (const executorId of releasedOpenExecutors) {
+      if (stoppedRunningExecutors.has(executorId)) continue
+      if (!this.hasOccupancy(executorId)) await this.dispatcher.wakeExecutorQueue(executorId)
     }
 
     const uniquePausedPlans = [...new Set(pausedPlanIds)]
@@ -1522,7 +1783,12 @@ export class TicketEngine {
         this.deps.tasks.track(Promise.resolve(this.deps.syncPausedPlanSchedule(planId)))
       }
     }
-    return { ok: true, stoppedTicketIds: [...new Set(stopped)], pausedPlanIds: uniquePausedPlans }
+    return {
+      ok: true,
+      stoppedTicketIds: [...new Set(stopped)],
+      pausedPlanIds: uniquePausedPlans,
+      ...(abortedSessionIds.length > 0 ? { abortedSessionIds } : {}),
+    }
   }
 
   // ---------- unfollow & continued_reply ----------
@@ -1530,23 +1796,30 @@ export class TicketEngine {
   async applyScopeUnfollow(executorId: string): Promise<boolean> {
     let driverId: string | null = null
     let remainingIds: string[] = []
+    let clearedObserved = false
     await this.deps.locks.withExecutorLock(executorId, () => {
       const executor = this.deps.storage.getExecutor(executorId)
       if (!executor) return
       driverId = executor.driverId
       this.deps.storage.setExecutorMode(executorId, 'unfollowed', this.deps.clock.now())
-      this.observed?.clearSlot(executorId)
+      clearedObserved = this.observed?.clearSlot(executorId) ?? false
       const running = this.deps.storage.listRunningTicketsForExecutor(executorId)
       const queued = this.deps.storage.listOpenTicketsForExecutor(executorId)
       remainingIds = [...running, ...queued].map(ticket => ticket.ticketId)
       if (remainingIds.length === 0) {
         this.clearDeferredState(executorId)
         this.deps.liveDecision.settleAllForUnfollow(executorId)
+      } else {
+        this.deps.liveDecision.settleUnownedForUnfollow(executorId)
       }
     })
     if (driverId === null) return false
     await this.syncManagedForDriver(driverId)
     if (remainingIds.length > 0) {
+      if (clearedObserved) {
+        await this.drainDeferred(executorId)
+        if (!this.hasOccupancy(executorId)) await this.dispatcher.wakeExecutorQueue(executorId)
+      }
       await this.notifyAlert(
         `已取关执行者 ${executorId}，其上仍有 ${remainingIds.length} 张在途/排队工单（${remainingIds.join('、')}）将继续跟完，如需取消或改派请明确告知`,
         'other',
@@ -1556,44 +1829,111 @@ export class TicketEngine {
     return true
   }
 
+  async answerContinuedQuestion(callId: string, answers: unknown): Promise<AnswerContinuedResult> {
+    const row = this.deps.storage.getContinuedQuestion(callId)
+    if (!row) {
+      return { ok: false, code: 'not_found', reason: `continued question ${callId} not found` }
+    }
+    const execute = async (): Promise<AnswerContinuedResult> => {
+      const currentRow = this.deps.storage.getContinuedQuestion(callId)
+      if (!currentRow) {
+        return { ok: false, code: 'not_found', reason: `continued question ${callId} not found` }
+      }
+      const running = this.runningTicket(currentRow.executorId)
+      if (running && running.ticketId !== currentRow.ticketId) {
+        return {
+          ok: false,
+          code: 'crosstalk_blocked',
+          runningTicketId: running.ticketId,
+          reason: `执行者 ${currentRow.executorId} 当前正在运行无关工单 ${running.ticketId}，请等待其结束后再补答`,
+        }
+      }
+      try {
+        await this.deps.registry.answerContinuedQuestion(currentRow.executorId, callId, answers)
+      } catch (error) {
+        return { ok: false, code: 'delivery_failed', reason: error instanceof Error ? error.message : String(error) }
+      }
+      this.deps.storage.deleteContinuedQuestion(callId)
+      let resumed: Ticket | null = null
+      if (currentRow.ticketId !== null && !running) {
+        const ticket = this.deps.storage.getTicket(currentRow.ticketId)
+        if (ticket && ticket.status === 'blocked' && blockerOwner(ticket.blockerCode) === 'user') {
+          const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
+          resumed = this.deps.storage.appendTicketEvent(
+            {
+              ticketId: ticket.ticketId,
+              type: 'ticket.dispatched',
+              payload: {
+                executorId: currentRow.executorId,
+                dispatchMessageId: `continued-${callId}`,
+                trigger: 'human_direct',
+                claimedAt: now,
+                claimedSeq: this.deps.storage.getExecutor(currentRow.executorId)?.lastObservedSeq ?? 0,
+                pendingMessageIds: [],
+              },
+              actor: 'system:respond',
+              at: now,
+            },
+            ticket.version,
+          )
+        }
+      }
+      return { ok: true, ticket: resumed }
+    }
+
+    const result = row.ticketId !== null
+      ? await this.deps.locks.withTicketLock(row.ticketId, () => this.deps.locks.withExecutorLock(row.executorId, execute))
+      : await this.deps.locks.withExecutorLock(row.executorId, execute)
+    if (result.ok && result.ticket) {
+      await this.notifyTicket('ticket.dispatched', result.ticket, 'continued_reply')
+    }
+    return result
+  }
+
   private async resumeFromContinued(
     ticketId: string,
     event: Extract<ExecutorEvent, { type: 'input_committed' }>,
   ): Promise<void> {
     let resumed: Ticket | null = null
     let crossTalkRunningId: string | null = null
-    await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(event.executorId, () => {
-      const running = this.runningTicket(event.executorId)
-      if (running && running.ticketId !== ticketId) {
-        crossTalkRunningId = running.ticketId
-        this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
-        return
-      }
-      const ticket = this.deps.storage.getTicket(ticketId)
-      if (!ticket || ticket.status !== 'blocked' || blockerOwner(ticket.blockerCode) !== 'user' || running) {
-        this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
-        return
-      }
-      const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
-      resumed = this.deps.storage.appendTicketEvent(
-        {
-          ticketId,
-          type: 'ticket.dispatched',
-          payload: {
-            executorId: event.executorId,
-            dispatchMessageId: event.messageId ?? null,
-            trigger: 'human_direct',
-            claimedAt: now,
-            claimedSeq: event.seq,
-            pendingMessageIds: [],
+    try {
+      await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(event.executorId, () => {
+        const running = this.runningTicket(event.executorId)
+        if (running && running.ticketId !== ticketId) {
+          crossTalkRunningId = running.ticketId
+          this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+          return
+        }
+        const ticket = this.deps.storage.getTicket(ticketId)
+        if (!ticket || ticket.status !== 'blocked' || blockerOwner(ticket.blockerCode) !== 'user' || running) {
+          this.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+          return
+        }
+        const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
+        resumed = this.deps.storage.appendTicketEvent(
+          {
+            ticketId,
+            type: 'ticket.dispatched',
+            payload: {
+              executorId: event.executorId,
+              dispatchMessageId: event.messageId ?? null,
+              trigger: 'human_direct',
+              claimedAt: now,
+              claimedSeq: event.seq,
+              pendingMessageIds: [],
+            },
+            actor: 'system:executor',
+            at: now,
           },
-          actor: 'system:executor',
-          at: now,
-        },
-        ticket.version,
-        { executorId: event.executorId, seq: event.seq, at: now },
-      )
-    }))
+          ticket.version,
+          { executorId: event.executorId, seq: event.seq, at: now },
+        )
+      }))
+    } finally {
+      await this.deps.locks.withExecutorLock(event.executorId, () => {
+        this.continuedResumeBusy.delete(event.executorId)
+      })
+    }
     if (crossTalkRunningId) {
       await this.notifyAlert(
         `续答属于工单 ${ticketId}，但执行者正在运行另一张工单 ${crossTalkRunningId}，拒绝串台`,
@@ -1601,11 +1941,10 @@ export class TicketEngine {
         event.executorId,
         ticketId,
       )
-      return
+    } else if (resumed) {
+      await this.notifyTicket('ticket.dispatched', resumed, 'continued_reply')
     }
-    if (resumed) {
-      await this.notifyTicket('ticket.resumed', resumed, 'continued_reply')
-    }
+    await this.drainDeferred(event.executorId)
   }
 
   // ---------- post-hoc attribution ----------
@@ -1614,7 +1953,6 @@ export class TicketEngine {
     const blockedAndFailed = this.deps.storage.listTicketsByStatuses(['blocked', 'failed'])
     const blocked = blockedAndFailed.filter(ticket =>
       ticket.status === 'blocked'
-      && ticket.blockerCode !== 'user_paused'
       && ticketExecutorId(ticket) === executorId
     )
     const allTickets = this.deps.storage.listTickets()
@@ -1628,27 +1966,39 @@ export class TicketEngine {
     return latestFailed ? [...blocked, latestFailed] : blocked
   }
 
-  private async runPostHocWindow(executorId: string, candidate: Ticket, snapshot: TurnEndSnapshot): Promise<void> {
-    let result: 'unrelated' | 'settled' | 'ambiguous' = 'ambiguous'
+  private async runPostHocWindow(
+    executorId: string,
+    candidate: Ticket,
+    snapshot: TurnEndSnapshot,
+    error?: string,
+  ): Promise<void> {
+    let outcome: { status: 'unrelated' | 'ambiguous' } | { status: 'settled'; ticket: Ticket } = { status: 'ambiguous' }
     try {
-      result = await this.attributePostHoc({ executorId, ticket: candidate, snapshot })
+      outcome = await this.attributePostHoc({ executorId, ticket: candidate, snapshot })
     } catch {
-      result = 'ambiguous'
+      outcome = { status: 'ambiguous' }
     } finally {
       await this.deps.locks.withExecutorLock(executorId, () => {
         this.deps.storage.updateExecutorObservedSeq(executorId, snapshot.endSeq, Math.max(this.deps.clock.now(), snapshot.at))
         this.postHocBusy.delete(executorId)
       })
     }
-    if (result !== 'settled') {
-      await this.replyToSession(executorId, snapshot.finalText)
+    if (outcome.status === 'settled') {
+      await this.emitSettled(outcome.ticket, 'post_hoc_attribution')
+    } else {
+      await this.replyToSession(executorId, snapshot.finalText, snapshot.stopReason, error)
     }
     await this.drainDeferred(executorId)
+    if (outcome.status === 'settled' && outcome.ticket.status === 'done' && !this.hasOccupancy(executorId)) {
+      await this.dispatcher.wakeExecutorQueue(executorId)
+    }
   }
 
-  async attributePostHoc(input: { executorId: string; ticket: Ticket; snapshot: TurnEndSnapshot }): Promise<'unrelated' | 'settled' | 'ambiguous'> {
+  async attributePostHoc(
+    input: { executorId: string; ticket: Ticket; snapshot: TurnEndSnapshot },
+  ): Promise<{ status: 'unrelated' | 'ambiguous' } | { status: 'settled'; ticket: Ticket }> {
     const executor = this.deps.storage.getExecutor(input.executorId)
-    if (!executor) return 'ambiguous'
+    if (!executor) return { status: 'ambiguous' }
     const adjustedSnapshot: TurnEndSnapshot = { ...input.snapshot, ticketId: input.ticket.ticketId, executorId: input.executorId }
     let verdict: TurnVerdict
     try {
@@ -1660,14 +2010,15 @@ export class TicketEngine {
         contextAssistSeen: false,
       })
     } catch {
-      return 'ambiguous'
+      return { status: 'ambiguous' }
     }
-    if (verdict.kind === 'unrelated') return 'unrelated'
-    if (verdict.kind === 'waiting_background' || verdict.kind === 'request_references') return 'ambiguous'
+    if (verdict.kind === 'unrelated') return { status: 'unrelated' }
+    if (verdict.kind === 'waiting_background' || verdict.kind === 'request_references') return { status: 'ambiguous' }
 
     let settled: Ticket | null = null
-    const now = Math.max(this.deps.clock.now(), input.ticket.updatedAt)
-    await this.deps.locks.withTicketLock(input.ticket.ticketId, () => {
+    const now = Math.max(this.deps.clock.now(), input.ticket.updatedAt, adjustedSnapshot.at)
+    const cursor: CursorAdvance = { executorId: input.executorId, seq: adjustedSnapshot.endSeq, at: now }
+    await this.deps.locks.withTicketLock(input.ticket.ticketId, () => this.deps.locks.withExecutorLock(input.executorId, () => {
       const current = this.deps.storage.getTicket(input.ticket.ticketId)
       if (!current || current.version !== input.ticket.version) return
       if (current.status !== 'blocked' && current.status !== 'failed') return
@@ -1686,67 +2037,77 @@ export class TicketEngine {
         error: verdict.kind === 'failed' ? verdict.error : null,
       }
       if (verdict.kind === 'done') {
-        settled = this.deps.storage.settleTicket(
-          current.ticketId,
-          'done',
-          {
-            attemptMode: 'append_completed',
-            attemptOutcome: 'done',
-            resolution: { outcome: 'done', summary: verdict.summary ?? null, deliverables: verdict.deliverables },
-            summary: verdict.summary,
-            latestReply: adjustedSnapshot.finalText,
-            endSeq: adjustedSnapshot.endSeq,
-            attempt: completedAttempt,
-          },
-          'system:post-hoc',
-          now,
-          current.version,
-        )
+        settled = this.deps.storage.transaction(() => {
+          const next = this.deps.storage.settleTicket(
+            current.ticketId,
+            'done',
+            {
+              attemptMode: 'append_completed',
+              attemptOutcome: 'done',
+              resolution: { outcome: 'done', summary: verdict.summary ?? null, deliverables: verdict.deliverables },
+              summary: verdict.summary,
+              latestReply: adjustedSnapshot.finalText,
+              endSeq: adjustedSnapshot.endSeq,
+              attempt: completedAttempt,
+            },
+            'system:post-hoc',
+            now,
+            current.version,
+            cursor,
+          )
+          this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+          return next
+        })
       } else if (verdict.kind === 'failed') {
-        settled = this.deps.storage.settleTicket(
-          current.ticketId,
-          'failed',
-          {
-            attemptMode: 'append_completed',
-            attemptOutcome: 'failed',
-            resolution: { outcome: 'failed', summary: verdict.summary ?? null, reason: verdict.error },
-            summary: verdict.summary,
-            error: verdict.error,
-            latestReply: adjustedSnapshot.finalText,
-            endSeq: adjustedSnapshot.endSeq,
-            attempt: completedAttempt,
-          },
-          'system:post-hoc',
-          now,
-          current.version,
-        )
+        settled = this.deps.storage.transaction(() => {
+          const next = this.deps.storage.settleTicket(
+            current.ticketId,
+            'failed',
+            {
+              attemptMode: 'append_completed',
+              attemptOutcome: 'failed',
+              resolution: { outcome: 'failed', summary: verdict.summary ?? null, reason: verdict.error },
+              summary: verdict.summary,
+              error: verdict.error,
+              latestReply: adjustedSnapshot.finalText,
+              endSeq: adjustedSnapshot.endSeq,
+              attempt: completedAttempt,
+            },
+            'system:post-hoc',
+            now,
+            current.version,
+            cursor,
+          )
+          this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+          return next
+        })
       } else if (verdict.kind === 'blocked') {
-        settled = this.deps.storage.settleTicket(
-          current.ticketId,
-          'blocked',
-          {
-            blockerCode: verdict.blockerCode,
-            blockerMessage: verdict.blockerMessage,
-            attemptMode: 'append_completed',
-            attemptOutcome: 'blocked',
-            endSeq: adjustedSnapshot.endSeq,
-            latestReply: adjustedSnapshot.finalText,
-            summary: verdict.blockerMessage,
-            attempt: completedAttempt,
-          },
-          'system:post-hoc',
-          now,
-          current.version,
-        )
+        settled = this.deps.storage.transaction(() => {
+          const next = this.deps.storage.settleTicket(
+            current.ticketId,
+            'blocked',
+            {
+              blockerCode: verdict.blockerCode,
+              blockerMessage: verdict.blockerMessage,
+              attemptMode: 'append_completed',
+              attemptOutcome: 'blocked',
+              endSeq: adjustedSnapshot.endSeq,
+              latestReply: adjustedSnapshot.finalText,
+              summary: verdict.blockerMessage,
+              attempt: completedAttempt,
+            },
+            'system:post-hoc',
+            now,
+            current.version,
+            cursor,
+          )
+          this.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
+          return next
+        })
       }
-    })
-    if (!settled) return 'ambiguous'
-    const resolvedTicket: Ticket = settled
-    await this.emitSettled(resolvedTicket, 'post_hoc_attribution')
-    if (resolvedTicket.status === 'done') {
-      await this.dispatcher.wakeExecutorQueue(input.executorId)
-    }
-    return 'settled'
+    }))
+    if (!settled) return { status: 'ambiguous' }
+    return { status: 'settled', ticket: settled }
   }
 
   // ---------- replay & reconcile facade ----------

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+import { SimExecutorDriver } from '../support/sim-driver.ts'
 
 const harnesses = []
 function fresh(options = {}) {
@@ -386,6 +387,180 @@ try {
     assert.equal(res.pausedPlanIds.includes('plan-armed'), false)
     assert.equal(h.storage.getPlan('plan-executing').status, 'paused')
     assert.equal(h.storage.getPlan('plan-armed').status, 'active')
+  }
+
+  // stopTickets: cancels blocked tickets, isolates (driverId, cwd) via workspaceLocators,
+  // supports idempotent repeated stop, custom reason, abortSessions, late aborted suppression, and rejects pending approval on cancel.
+  {
+    const { h, executorId } = fresh()
+    const remoteDriver = new SimExecutorDriver({ driverId: 'dsh:remote' })
+    h.registry.registerDriver(remoteDriver)
+    const remoteSeed = seedWorkspaceAndExecutor(h, {
+      driver: remoteDriver,
+      driverId: 'dsh:remote',
+      cwd: '/tmp/ticket-queue',
+      workspaceId: 'ws-remote-same-cwd',
+    })
+    await createTicket(h, executorId, 'T-local-ws')
+    await h.runtime.createTicket({
+      ticketId: 'T-remote-ws',
+      goal: 'remote same cwd',
+      driverId: 'dsh:remote',
+      workspaceCwd: '/tmp/ticket-queue',
+      preferredExecutorId: remoteSeed.executorId,
+      accessMode: 'write',
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, h.clock.now())
+    remoteDriver.claimNext(remoteSeed.executorId, h.clock.now())
+    await h.runtime.drain()
+
+    const stopLocal = await h.runtime.stopTickets({
+      mode: 'pause',
+      scope: 'workspace',
+      workspaceLocators: [{ driverId: 'dsh', cwd: '/tmp/ticket-queue/' }],
+      reason: '只停本机',
+    })
+    await h.runtime.drain()
+    assert.deepEqual(stopLocal.stoppedTicketIds, ['T-local-ws'])
+    assert.equal(h.storage.getTicket('T-local-ws').blockerMessage, '只停本机')
+    assert.equal(h.storage.getTicket('T-remote-ws').status, 'running', 'workspace stop must isolate by (driverId, cwd)')
+
+    // Repeated pause on already user_paused ticket is idempotent.
+    const repeat = await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-local-ws'] })
+    assert.equal(repeat.idempotent, true)
+    assert.deepEqual(repeat.stoppedTicketIds, [])
+
+    // Late turn_end(aborted) after stopTickets must NOT trigger post-hoc attribution or spurious session_reply.
+    const verdictsBefore = h.judge.verdictInputs.length
+    const repliesBefore = h.chat.replies.length
+    h.driver.emitTurnEnd(executorId, { stopReason: 'aborted', finalText: 'late aborted text', at: h.clock.now() + 10 })
+    await h.runtime.drain()
+    assert.equal(h.judge.verdictInputs.length, verdictsBefore)
+    assert.equal(h.chat.replies.length, repliesBefore)
+    assert.equal(h.storage.getTicket('T-local-ws').status, 'blocked')
+
+    // mode='cancel' cancels blocked tickets with custom reason.
+    const cancelBlocked = await h.runtime.stopTickets({
+      mode: 'cancel',
+      scope: 'ticket',
+      ticketIds: ['T-local-ws'],
+      reason: '用户放弃此单',
+    })
+    await h.runtime.drain()
+    assert.deepEqual(cancelBlocked.stoppedTicketIds, ['T-local-ws'])
+    assert.equal(h.storage.getTicket('T-local-ws').status, 'cancelled')
+    assert.equal(h.storage.getTicket('T-local-ws').resolution.reason, '用户放弃此单')
+
+    // mode='cancel' on running ticket rejects pending interaction (consistent with pause); abortSessions cancels ticketless busy session.
+    const req = {
+      requestId: 'cancel-live-req',
+      executorId: remoteSeed.executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    }
+    const pendingDecision = h.runtime.onInteraction(req)
+    await waitUntil(() => h.chat.cards.some(c => c.requestId === 'cancel-live-req'), 'card missing')
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-remote-ws'] })
+    assert.equal((await pendingDecision).kind, 'reject')
+
+    h.driver.setOpenTurn(executorId, true)
+    const abortRes = await h.runtime.stopTickets({ mode: 'pause', scope: 'executor', executorIds: [executorId], abortSessions: [executorId] })
+    assert.deepEqual(abortRes.abortedSessionIds, [executorId])
+  }
+
+  // submitTicketBatch cancel action routes through stopTickets (calls driver.cancel & emits settled);
+  // update adding image attachment on supportsImages=false driver detaches queued ticket from executor.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-batch-cancel-run')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    const cancelsBefore = h.driver.cancelCalls.length
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'cancel', ticketId: 'T-batch-cancel-run', reason: 'switch plan' }],
+      tickets: [{
+        ticketId: 'T-batch-follow',
+        goal: 'follow after batch cancel',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-queue',
+        preferredExecutorId: executorId,
+        follows: ['T-batch-cancel-run'],
+      }],
+    })
+    await h.runtime.drain()
+    assert.ok(h.driver.cancelCalls.length > cancelsBefore, 'submitTicketBatch cancel must invoke driver.cancel')
+    assert.equal(h.storage.getTicket('T-batch-cancel-run').status, 'cancelled')
+    assert.equal(h.storage.getTicket('T-batch-follow').status, 'running')
+
+    const noImg = makeHarness({ driverId: 'dsh:noimg', capabilities: { supportsImages: false } })
+    harnesses.push(noImg)
+    const seededNoImg = seedWorkspaceAndExecutor(noImg, { cwd: '/tmp/noimg-ws' })
+    await noImg.runtime.createTicket({
+      ticketId: 'T-ni-1', goal: 'occupy', driverId: 'dsh:noimg', workspaceCwd: '/tmp/noimg-ws', preferredExecutorId: seededNoImg.executorId,
+    })
+    await noImg.runtime.createTicket({
+      ticketId: 'T-ni-2', goal: 'queued', driverId: 'dsh:noimg', workspaceCwd: '/tmp/noimg-ws', preferredExecutorId: seededNoImg.executorId,
+    })
+    await noImg.runtime.drain()
+    assert.equal(noImg.storage.getTicket('T-ni-2').executorId, seededNoImg.executorId)
+    await noImg.runtime.submitTicketBatch({
+      ticketActions: [{
+        type: 'update',
+        ticketId: 'T-ni-2',
+        patch: { attachments: [{ path: '/tmp/a.png', mime: 'image/png' }] },
+      }],
+    })
+    await noImg.runtime.drain()
+    assert.equal(noImg.storage.getTicket('T-ni-2').executorId, null)
+    assert.equal(noImg.storage.getTicket('T-ni-2').status, 'blocked')
+    assert.equal(noImg.storage.getTicket('T-ni-2').blockerCode, 'choose_executor')
+  }
+
+  // Unfollow while observedSlot + queued open ticket exist: clears observedSlot, wakes queued ticket,
+  // passes unowned interaction through to native UI, and calls syncManagedExecutors([]) once last ticket finishes.
+  {
+    const { h, executorId } = fresh()
+    const gate = deferred()
+    const started = deferred()
+    h.judge.observedHandler = async () => {
+      started.resolve()
+      await gate.promise
+      return { kind: 'new_task', goal: 'ghost', accessMode: 'write' }
+    }
+    h.driver.enqueueHuman(executorId, 'h-obs-unf', 'start observing', 1100)
+    await started.promise
+    await h.runtime.createTicket({
+      ticketId: 'T-queued-under-obs',
+      goal: 'goal T-queued-under-obs',
+      driverId: h.driver.driverId,
+      workspaceCwd: '/tmp/ticket-queue',
+      preferredExecutorId: executorId,
+      accessMode: 'write',
+    })
+    assert.equal(h.storage.getTicket('T-queued-under-obs').status, 'open')
+    assert.equal(h.storage.getTicket('T-queued-under-obs').executorId, executorId)
+
+    const unownedReq = {
+      requestId: 'unowned-during-obs',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    }
+    const unownedDecision = h.runtime.onInteraction(unownedReq)
+    await waitUntil(() => h.chat.cards.some(c => c.requestId === 'unowned-during-obs'), 'unowned card missing')
+
+    await h.runtime.applyScopeUnfollow(executorId)
+    gate.resolve()
+    await h.runtime.drain()
+    assert.deepEqual(await unownedDecision, { kind: 'passthrough_to_native' })
+    assert.equal(h.storage.getTicket('T-queued-under-obs').status, 'running', 'queued ticket must wake when observedSlot is cleared by unfollow')
+
+    await claimAndTurnEnd(h, executorId, 'final unfollow queued done')
+    assert.equal(h.storage.getTicket('T-queued-under-obs').status, 'done')
+    assert.deepEqual(h.driver.syncCalls.at(-1), [], 'syncManagedExecutors must propagate empty list after last extended-monitoring ticket settles')
   }
 
   console.log('queue, follow, stop and unfollow tests passed')

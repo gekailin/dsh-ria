@@ -34,6 +34,7 @@ interface Slot {
   downstreamAbort: AbortController | null
   abortListener: (() => void) | null
   cardNotified: boolean
+  hint?: string
 }
 
 interface SettledRecord {
@@ -78,7 +79,7 @@ export class LiveDecisionSlotManager {
 
   isBridgeActive(executorId: string): boolean {
     const executor = this.deps.storage.getExecutor(executorId)
-    if (!executor) return false
+    if (!executor || executor.archived) return false
     return executor.mode !== 'unfollowed' || this.hasActiveTickets(executorId)
   }
 
@@ -200,8 +201,35 @@ export class LiveDecisionSlotManager {
       } catch {
         // Fall through to the cancelled resolution; a storage error must not keep the slot hanging.
       }
+      this.audit({
+        event: 'interaction.continued',
+        requestId: req.requestId,
+        executorId: req.executorId,
+        ticketId: slot.ticketId,
+        callId: continuedCallId,
+      })
+      void this.deps.chat.notifySystemAlert({
+        kind: 'other',
+        message: `执行者 ${req.executorId} 的提问前台已超时（${continuedCallId}），已转后台待答，后续仍可补答`,
+        executorId: req.executorId,
+        ticketId: slot.ticketId ?? undefined,
+      }).catch(() => {})
+    } else if (decision.kind === 'timed_out') {
+      this.audit({
+        event: 'interaction.timed_out',
+        requestId: req.requestId,
+        executorId: req.executorId,
+        ticketId: slot.ticketId,
+        kind: req.kind,
+      })
+      void this.deps.chat.notifySystemAlert({
+        kind: 'other',
+        message: `[已超时] 执行者 ${req.executorId} 的${req.kind === 'approval' ? '审批' : '提问'}请求 ${req.requestId} 已超时失效`,
+        executorId: req.executorId,
+        ticketId: slot.ticketId ?? undefined,
+      }).catch(() => {})
     }
-    this.settleSlot(slot, decision, 'signal')
+    this.settleSlot(slot, decision, decision.kind === 'timed_out' ? 'timeout' : 'signal')
   }
 
   private async assess(slot: Slot): Promise<void> {
@@ -212,7 +240,7 @@ export class LiveDecisionSlotManager {
         ? await this.assessApproval(slot, request)
         : await this.assessQuestion(slot, request)
       if (decision) {
-        this.settleSlot(slot, decision, 'chat')
+        this.settleSlot(slot, decision, 'assessing')
         return
       }
       await this.enterWaitingHuman(slot)
@@ -303,6 +331,7 @@ export class LiveDecisionSlotManager {
       if (!cognition) {
         const existing = this.deps.storage.getCognition(cognitionId)
         if (existing?.status === 'retired' && existing.replacedBy) {
+          slot.hint = `参考资料 ${cognitionId} 已废弃，已由 ${existing.replacedBy} 替代`
           this.audit({
             event: 'question.reference_retired',
             requestId: request.requestId,
@@ -349,6 +378,7 @@ export class LiveDecisionSlotManager {
           timeoutMode: request.timeout?.mode,
           remainingMs: request.timeout?.remainingMs,
           callId: request.timeout?.callId,
+          ...(slot.hint ? { hint: slot.hint } : {}),
         })
       } catch {
         // A missing notification channel must not prevent the slot from accepting a later answer.
@@ -445,6 +475,28 @@ export class LiveDecisionSlotManager {
 
   settleAllForInterruptSteer(executorId: string): number {
     return this.settleAllForStop(executorId, 'cancelled')
+  }
+
+  backfillActiveTicketId(executorId: string, ticketId: string): number {
+    const ticket = this.deps.storage.getTicket(ticketId)
+    let count = 0
+    for (const slot of this.active.values()) {
+      if (slot.request.executorId !== executorId || slot.ticketId !== null) continue
+      slot.ticketId = ticketId
+      slot.ticket = ticket
+      count += 1
+    }
+    return count
+  }
+
+  settleUnownedForUnfollow(executorId: string): number {
+    let count = 0
+    for (const slot of [...this.active.values()]) {
+      if (slot.request.executorId !== executorId || slot.ticketId !== null) continue
+      this.settleSlot(slot, { kind: 'passthrough_to_native' }, 'unfollow')
+      count += 1
+    }
+    return count
   }
 
   settleAllForUnfollow(executorId: string): InteractionDecision {

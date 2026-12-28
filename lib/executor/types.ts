@@ -35,6 +35,7 @@ export interface SessionSnapshot {
   title: string
   cwd: string
   archived: boolean
+  preset?: string | null
   model?: ModelRef
   sandboxMode?: SandboxMode
   permissionPreset?: string | null
@@ -242,6 +243,7 @@ export interface ExecutorDriver {
 
   syncManagedExecutors?(executorIds: readonly string[]): Promise<void>
   listModels?(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>>
+  listPresets?(): Promise<Array<{ id: string; name?: string; description?: string; isDefault?: boolean }>>
   updateSession?(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: SandboxMode; permission?: string }): Promise<void>
   compact?(executorId: string): Promise<void>
   probeWorkspaceHead?(cwd: string): Promise<string | null>

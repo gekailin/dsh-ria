@@ -392,6 +392,106 @@ try {
     assert.equal(h.runtime.liveDecision.getTurnDeliveredRefKeys(executorId).size, 0)
   }
 
+  // Post-hoc attribution settles the latest unfollowed FAILED ticket to done (previously crashed in applySettled).
+  {
+    const { h, executorId } = fresh()
+    await runningTicket(h, executorId, 'T-posthoc-failed')
+    h.judge.verdicts.push({ kind: 'failed', error: 'broken build' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'build failed', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-posthoc-failed').status, 'failed')
+
+    h.judge.observedResults.push({ kind: 'ignore' })
+    h.judge.verdicts.push({ kind: 'done', summary: 'user fixed it natively', topicTitle: 'Fixed Build Topic' })
+    h.driver.enqueueHuman(executorId, 'h-fix-failed', 'fix the build directly', 1500)
+    await h.runtime.drain()
+    h.driver.emitTurnEnd(executorId, { finalText: 'build is green now', at: 1550 })
+    await h.runtime.drain()
+    const fixed = h.storage.getTicket('T-posthoc-failed')
+    assert.equal(fixed.status, 'done')
+    assert.equal(fixed.latestReply, 'build is green now')
+    assert.equal(fixed.attempts.at(-1).trigger, 'human_direct')
+    assert.equal(h.storage.getTopic(fixed.topicId).title, 'Fixed Build Topic')
+  }
+
+  // Post-hoc attribution settles blocked(user_paused) to done and wakes a queued open ticket AFTER postHocBusy clears.
+  {
+    const { h, executorId } = fresh()
+    await runningTicket(h, executorId, 'T-posthoc-paused')
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-posthoc-paused'] })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-posthoc-paused').blockerCode, 'user_paused')
+
+    // Put a queued open ticket behind this executor while a human turn runs.
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-posthoc-queued',
+        goal: 'queued behind paused',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-observed',
+        preferredExecutorId: executorId,
+        executorId,
+        status: 'open',
+        at: 1600,
+      }],
+    })
+    h.judge.observedResults.push({ kind: 'ignore' })
+    h.judge.verdicts.push({ kind: 'done', summary: 'finished paused task natively' })
+    h.driver.enqueueHuman(executorId, 'h-finish-paused', 'go ahead and finish the paused work', 1650)
+    h.driver.emitTurnEnd(executorId, { finalText: 'paused work completed', at: 1700 })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-posthoc-paused').status, 'done')
+    assert.equal(h.storage.getTicket('T-posthoc-queued').status, 'running', 'queued ticket must wake after postHocBusy clears')
+  }
+
+  // origin='ria_forward' goes through observedSlot without echoing session_user_message on ignore;
+  // empty finalText without error does not emit session_reply; non-empty carries stopReason.
+  {
+    const { h, executorId } = fresh()
+    h.judge.observedResults.push({ kind: 'ignore' })
+    h.driver.emitInputCommitted(executorId, 'fwd-1', 'please check status', { origin: 'ria_forward', at: 1100 })
+    await h.runtime.drain()
+    assert.equal(h.chat.userMessages.some(m => m.text === 'please check status'), false)
+    h.driver.emitTurnEnd(executorId, { stopReason: 'completed', finalText: '   ', at: 1150 })
+    await h.runtime.drain()
+    assert.equal(h.chat.replies.length, 0)
+    h.driver.emitTurnEnd(executorId, { stopReason: 'completed', finalText: 'all clear', at: 1200 })
+    await h.runtime.drain()
+    assert.equal(h.chat.replies.length, 1)
+    assert.equal(h.chat.replies[0].stopReason, 'completed')
+  }
+
+  // resume_existing on a blocked ticket with unapplied follows atomically settles its blocked upstream.
+  {
+    const { h, executorId } = fresh()
+    const upstream = await makeBlocked(h, executorId, 'T-obs-up')
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-obs-child',
+        goal: 'follow child',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-observed',
+        follows: [upstream.ticketId],
+        preferredExecutorId: executorId,
+        at: 1300,
+      }],
+    })
+    h.storage.settleTicket('T-obs-child', 'blocked', {
+      blockerCode: 'need_clarification',
+      blockerMessage: 'clarify before start',
+      attemptMode: 'none',
+    }, 'test', 1310)
+    assert.equal(h.storage.getTicket(upstream.ticketId).status, 'blocked')
+    h.judge.observedResults.push({ kind: 'resume_existing', ticketId: 'T-obs-child' })
+    h.driver.enqueueHuman(executorId, 'h-res-follow', 'start T-obs-child now', 1320)
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-obs-child').status, 'running')
+    assert.notEqual(h.storage.getTicket('T-obs-child').followAppliedAt, null)
+    assert.equal(h.storage.getTicket(upstream.ticketId).status, 'cancelled')
+    assert.equal(h.storage.getTicket(upstream.ticketId).resolution.reason, 'superseded_by_follow')
+  }
+
   console.log('observedSlot, attribution, resume and epoch tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

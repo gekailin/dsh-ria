@@ -9,6 +9,7 @@ export interface InspectorLifecycleDeps {
   registry: ExecutorRegistry
   clock: ClockPort
   locks: LockManager
+  onExecutorArchived?: (driverId: string) => Promise<void>
 }
 
 export class InspectorLifecycle {
@@ -24,17 +25,23 @@ export class InspectorLifecycle {
     if (initial.status !== 'done' && initial.status !== 'failed' && initial.status !== 'cancelled') return false
     const executorId = initial.attempts[initial.attempts.length - 1]?.executorId ?? null
     if (!executorId) {
-      const now = Math.max(this.deps.clock.now(), initial.updatedAt)
-      this.deps.storage.appendTicketEvent({
-        ticketId,
-        type: 'ticket.inspector_cleaned',
-        payload: { cleanedAt: now },
-        actor: 'system:inspector',
-        at: now,
-      }, initial.version)
-      return true
+      return this.deps.locks.withTicketLock(ticketId, () => {
+        const ticket = this.deps.storage.getTicket(ticketId)
+        if (!ticket || !ticket.inspector || ticket.inspectorCleanedAt !== null) return false
+        if (ticket.status !== 'done' && ticket.status !== 'failed' && ticket.status !== 'cancelled') return false
+        const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
+        this.deps.storage.appendTicketEvent({
+          ticketId,
+          type: 'ticket.inspector_cleaned',
+          payload: { cleanedAt: now },
+          actor: 'system:inspector',
+          at: now,
+        }, ticket.version)
+        return true
+      })
     }
-    return this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, async () => {
+    let archivedDriverId: string | null = null
+    const cleaned = await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, async () => {
       const ticket = this.deps.storage.getTicket(ticketId)
       if (!ticket || !ticket.inspector || ticket.inspectorCleanedAt !== null) return false
       if (ticket.status !== 'done' && ticket.status !== 'failed' && ticket.status !== 'cancelled') return false
@@ -58,8 +65,13 @@ export class InspectorLifecycle {
           at: now,
         }, ticket.version)
       })
+      archivedDriverId = executor.driverId
       return true
     }))
+    if (cleaned && archivedDriverId && this.deps.onExecutorArchived) {
+      await this.deps.onExecutorArchived(archivedDriverId).catch(() => {})
+    }
+    return cleaned
   }
 
   async onTicketSettled(ticket: Ticket): Promise<boolean> {

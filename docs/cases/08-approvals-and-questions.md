@@ -90,7 +90,7 @@ ria_chat_respond({
   │    · （Fail-closed：LLM 报错、超时、JSON 非法、或 risk='high' 一律降级为 verdict='ask_human'）
   │
   └─ [Step 4] 原子结案（永远只给 allow_once）
-       · slot.trySettle(winner='auto_llm', outcome='allow_once') → 返回宿主 'allowed-once'
+       · slot.trySettle(winner='assessing', outcome='allow_once') → 返回宿主 'allowed-once'
        · 静默写入 audit.jsonl 审计日志（**不主动向 Chat / 微信刷消息**；仅 ask_human、hard_deny 或真卡住时通知用户），不在原生 Web UI 闪弹窗，T-101 顺滑继续执行。
 ```
 
@@ -121,7 +121,7 @@ ria_chat_respond({
        · fallbackToNativeUi() 先 resolve({ kind: 'allow_once' }) → slot.trySettle(winner='native_ui', outcome='allow_once') 同步 CAS 胜出！
        · 立即撤回看板与 Chat 待批状态、移出内存 LiveDecisionSlot 对应 requestId，记入有界 settledApprovals；
        · 2 秒后微信消息触发 Chat 调 ria_chat_respond → 命中 settledApprovals 返回可读结果：
-         `{ status: 'already_decided', winner: 'native_ui', outcome: 'allow_once' }`
+         `{ ok: false, code: 'already_decided', winner: 'native_ui', outcome: { kind: 'allow_once' } }`
        · Chat 自然告知：「这个审批你刚才已经在「阿程」原生界面允许过了，阿程正在继续执行。」
 ```
 
@@ -160,7 +160,7 @@ ria_chat_respond({
 1. **审批被拒（顺带透传拒绝理由 `note`），Agent 换方案跑通**：
    - 用户在微信说「拒绝那个 `git push`，让他先只做本地 commit」→ Chat 调 `ria_chat_respond({ responses: [{ targetHint: '阿程', decision: 'reject', note: '用户要求暂不 push，先仅做本地 commit' }] })`；
    - `LiveDecisionSlot` 写入 `audit.jsonl` 并返回 `'rejected'`：支持原生拒绝理由字段的驱动直接透传；在 DSH `approval/request`（原生 `ApprovalOutcome` 严格仅支持 `'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'`、无 `note` 字段）下，驱动返回 `'rejected'` 后**同回合经 `agent.inject()`（归类 `origin='ria_steer'`，异常 `turn/end` 同步 `inbox.remove()`）将 `[用户拒绝了上述工具审批并附说明：...]` 注入当前开放回合下一步**（绝不另起新 Turn 打架），确保阿程立即收到「先仅做本地 commit」的指示；
-   - `T-101` **保持 `running`**（仅记一条 `approval_denied` 事件与审计），继续观察本轮：
+   - `T-101` **保持 `running`**（仅记入 `audit.jsonl` 与 `supervisor-events.jsonl`，不写 `ticket_events`），继续观察本轮：
       - 若阿程顺势改为仅做本地 `git commit` 并正常 `turn_end(completed)` → `TurnVerdict` 结合验收标准直接判 `done`；
       - 若阿程因被拒确实无法继续、停下来向用户说明卡点后 `turn_end` → `TurnVerdict` 自然落为 `blocked(blockerCode='need_clarification')`（派生 `blockerOwner='user'`）汇报给用户。
 2. **`observe` 全局代批开关关闭时的审批**（衔接案例 06）：
@@ -178,16 +178,16 @@ ria_chat_respond({
   │    · Supervisor.judge.assessQuestion 读取允许范围（status='active', scope ∈ {'global', 'project:<workspaceId>'}；无工作区行降级仅 'global'）的目录清单，
   │      不依赖是否已挂工单，亦**不受 settings.observeAutoApprove=false 限制**（纯只读资料零副作用）；
   │    · 判定纯粹索取 [C-07] → 同步校验 'C-07@v' ∉ (deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)) 并原子占位写入 turnDeliveredRefKeys(E)；
-  │    · slot.trySettle(winner='auto_llm', outcome={ kind: 'answer', answers })（DSH 填 custom 自由文本返回最新完整 body），
+  │    · slot.trySettle(winner='assessing', outcome={ kind: 'answer', answers })（DSH 填 custom 自由文本返回最新完整 body），
   │      记 supervisor-events.jsonl / judge-context.jsonl，执行者同 Turn 无缝继续，零打扰用户！
   │    · 若夹带业务选型问题、索取越权/已废弃（卡片附 replacedBy 提示）/本轮重复同版本资料或评估不确定 → Fail-closed 切入 waiting_human 走多端竞速！
   │
   └─ 路径 2 · 在普通文本回复中索取 [C-07] 并结束回合（turn_end）
        · TurnVerdict 判 outcome = 'request_references(['C-07'])'，同上校验范围白名单与 deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)；
-       · 持单向双锁复核 activeVerdicts 结算窗无人类插话且会话非 busy：
+       · 持单向双锁复核 deferredEvents[E] 结算窗无人类插话且会话非 busy：
            - 正常：合并 turnDeliveredRefKeys(E) 经 continueInSlot 写 pending_dispatches(payloadJson, commitSeq) → 原槽派发最新完整 body → 单同步事务删意图、
-             提交 ticket.dispatched(trigger='reference_delivery', deliveredRefKeys, prevOutcome='reference_requested')、推进 lastObservedSeq 并移出 activeVerdicts（不释放槽位）；
-           - 结算窗内人类已插话：落 latestReply + blocked(need_clarification) 推进水位、移出 activeVerdicts 并 replaySince 让人类消息正常进 observedSlot；
+             提交 ticket.dispatched(trigger='reference_delivery', deliveredRefKeys, prevOutcome='reference_requested')、推进 lastObservedSeq 并移出 activeVerdicts（锁外排空 deferredEvents[E]，不释放槽位）；
+           - 结算窗内人类已插话：落 latestReply + blocked(need_clarification) 同事务推进水位、移出 activeVerdicts 并锁外排空 deferredEvents[E]（溢出退回 replaySince）让人类消息正常进 observedSlot；
            - 投递失败：删意图、落 blocked(environment_lost) 并遵循槽位释放不变量。
 ```
 
@@ -203,7 +203,7 @@ ria_chat_respond({
 | **4** | **两类超时机制精确分流**（`continue_in_background` vs `fail_closed`） | ① `askTimed` 双路超时（无浏览器 `req.signal` / 有浏览器 `attachWait` reject）映射到 `continued`；<br>② 阻塞提问 / 提权审批超时（`watchTimeout` 到期，未调 `hold()`）失效 | ① `timeout.mode === 'continue_in_background'` → 写入 `continued_questions`（允许 `ticketId=null`）、撤回即时卡并轻提示 Chat/微信，工单留 `running` 追踪（见流程 C 三路防串台）；<br>② `timeout.mode === 'fail_closed'`（或工具审批超时）→ **绝不转 `continued`**，同步 CAS 收口为 **`'timed_out'`**（Fail-closed）、立即撤卡、写 `audit.jsonl` 并发「[已超时]」同步提示，工单仍保持 `running` 观测后续；用户在看板点击进入卡片即调 `req.timeout.hold()` 对称取消本次倒计时；Turn 中止 / ACP `$/cancel_request` 收口 `'cancelled'` |
 | **5** | **`approval/asked` 与 `approval/request` 时序交错 / 迟到 `decided`** | 先写 `asked`，再走 waterfall，最后写 `decided` | 以 `LiveDecisionSlot` + `approval/decided` 闭合为准；已终结请求记入有界 `settledApprovals`（防内存泄漏），迟到事件幂等忽略 |
 | **6** | **审批被拒后 Agent 换方案继续跑完 Turn** | 工具报错但 Turn 继续直至 `turn_end(completed)` | 拒绝后保持 `running` 继续观测，不提前锁死 `blocked`，交由最终 `turn_end + TurnVerdict` 真实结算 |
-| **7** | **审批/提问挂起期间用户暂停/取消工单、确认 ACP `interruptAndContinue` 或 `unfollow` 会话** | Chat 提交 `ria_chat_stop(mode='pause'\|'cancel')`、`steer(interruptAndContinue)` 或 `ria_chat_scope(unfollow)` | **`pause / cancel` 工单**：Slot 主动 `trySettle(winner='system_cancel', outcome='reject')` + `downstreamAbort.abort()` 撤弹窗并中止 Turn；<br>**ACP `interruptAndContinue`**：双锁发 `session/cancel` 前先同步结清 `E` 上全部挂起 `LiveDecisionSlot`（含 `assessing`）为 `'cancelled'` 解除 RPC 阻塞并撤卡；<br>**`unfollow` 会话**（案例 06）：仅撤回 Chat/看板卡片、**绝不误拒**，返回 `'passthrough_to_native'` 静默放手交给已打开的原生 UI 继续处理 |
+| **7** | **审批/提问挂起期间用户暂停/取消工单、确认 ACP `interruptAndContinue` 或 `unfollow` 会话** | Chat 提交 `ria_chat_stop(mode='pause'\|'cancel')`、`steer(interruptAndContinue)` 或 `ria_chat_scope(unfollow)` | **`pause / cancel` 工单**：Slot 主动 `trySettle(winner='stop', outcome='reject')` + `downstreamAbort.abort()` 撤弹窗并中止 Turn；<br>**ACP `interruptAndContinue`**：双锁发 `session/cancel` 前先同步结清 `E` 上全部挂起 `LiveDecisionSlot`（含 `assessing`）为 `'cancelled'` 解除 RPC 阻塞并撤卡；<br>**`unfollow` 会话**（案例 06）：仅撤回 Chat/看板卡片、**绝不误拒**，返回 `'passthrough_to_native'` 静默放手交给已打开的原生 UI 继续处理 |
 | **8** | **审批或 `continued` 问答挂起期间 `dsh web` 重启** | 内存中 waterfall 与 `LiveDecisionSlot` 丢失（`askTimed` 若在等待期崩溃则被 DSH `TOOL_OUTCOME_UNKNOWN` 转入 `continued`） | `reconcileDriver` 按已落库水位 `lastObservedSeq` 回放：已落 `decided + turn_end` 则补正常结算；审批真随进程丢失则明确转 `blocked(blockerCode='environment_lost')` 并通知 Chat；同时将 `probe().continuedQuestions` 与本地 `continued_questions`（外键 `DEFERRABLE INITIALLY DEFERRED`）双向对账补齐（兼容无工单 `ticketId=null`），跨重启按单向锁序 `withTicketLock(row.ticketId) → withExecutorLock(E)` 承接补答（双端防 `T2` 串台） |
 | **9** | **外部 ACP Agent 发起 `session/request_permission` / `elicitation/create`** | 无 DSH 原生 UI，选项可能含 `allow_always` | 复用同一套 `LiveDecisionSlot(state='assessing')`（`approval` 走 4 条硬护栏 + `assessApprovalRisk`，`elicitation` 走 `assessQuestion` 含参考资料静默按需交付；无 `fallbackToNativeUi` 分支，需人审项由 Chat/微信/看板接单）；批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；ACP 进程退出或 `$/cancel_request`（`{ kind: 'peer_cancelled' }`）自动收口 `'cancelled'` |
 | **10** | **同一次 Turn 内出现多个工具审批，或同时存在多个会话待批** | DSH 串行或并行发起不同 `requestId` | 每个 `requestId` 独立持有各自的内存 `LiveDecisionSlot` 实例共存（不写入 `ticket_events`）；暂停/取消/重启/ACP `interruptAndContinue` 遍历结清该执行者全部挂起槽位；若多待批项同时挂起而用户未指明对象，Gate `reject(code='need_user_confirm')` 列出清单防止误批 |

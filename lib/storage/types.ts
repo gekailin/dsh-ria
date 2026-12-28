@@ -42,6 +42,7 @@ export interface AttachmentRef {
 
 export interface DispatchSpec {
   model?: ModelRef
+  preset?: string
 }
 
 export interface AttemptRecord {
@@ -171,7 +172,7 @@ export interface TicketDispatchedPayload {
 export interface TicketClaimedPayload {
   messageId?: string | null
   claimedAt?: number
-  claimedSeq?: number
+  claimedSeq: number
 }
 
 export interface TicketSteeredPayload {

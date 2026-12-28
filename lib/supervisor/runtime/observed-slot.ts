@@ -29,6 +29,7 @@ export interface ObservedSlotDeps {
   chat: ChatOutboundPort
   getSettings: () => RiaSettings
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
+  onTicketLanded?: (executorId: string, ticketId: string) => void
 }
 
 export interface AcceptObservedResult {
@@ -85,9 +86,11 @@ export class ObservedSlotManager {
   }
 
   private blockedUserTickets(executorId: string): Ticket[] {
-    return this.deps.storage.listTicketsByStatuses(['blocked']).filter(ticket =>
-      ticketExecutorId(ticket) === executorId && blockerOwner(ticket.blockerCode) === 'user'
-    )
+    return this.deps.storage.listTicketsByStatuses(['blocked']).filter(ticket => {
+      if (blockerOwner(ticket.blockerCode) !== 'user') return false
+      const owner = ticketExecutorId(ticket)
+      return owner === executorId || (owner === null && ticket.preferredExecutorId === executorId)
+    })
   }
 
   /**
@@ -203,10 +206,10 @@ export class ObservedSlotManager {
           if (resumed) {
             released = true
             await this.deps.chat.notifyTicketEvent({
-              event: 'ticket.resumed',
+              event: 'ticket.dispatched',
               ticket: resumed,
               at: this.deps.clock.now(),
-              reason: 'observed',
+              reason: 'observed_resume',
             }).catch(() => {})
             await this.deps.onSlotReleased(executorId, { landed: true })
             return
@@ -283,6 +286,7 @@ export class ObservedSlotManager {
       if (created) {
         slot.epoch += 1
         this.slots.delete(executorId)
+        this.deps.onTicketLanded?.(executorId, created.ticketId)
       }
       return created
     })
@@ -328,6 +332,7 @@ export class ObservedSlotManager {
       })
       slot.epoch += 1
       this.slots.delete(executorId)
+      this.deps.onTicketLanded?.(executorId, resumed.ticketId)
       return resumed
     }))
   }

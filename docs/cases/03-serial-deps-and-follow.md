@@ -5,7 +5,7 @@
 > **扩展原话**：
 > - **并行分支 + 动态汇合**：「先同时让阿程补限流中间件、让阿文更新 OpenAPI 文档，两边都改完后再让阿测跑全量回归」
 > - **待办备忘与后续开工**：「记个 todo：下周重构一下设置页样式」 → 几天后：「把重构设置页那个 todo 开始做吧」
-> - **定时/周期预约执行（委托 DSH `ctx.schedule`，零定时器）**：「今天上午 10 点开始让阿程重构导出接口」 / 「每天早上 10 点帮我巡检一次测试覆盖率」
+> - **定时/周期预约执行（委托 DSH `ctx.schedule`，零定时器）**：「今天下午 2 点开始让阿程重构导出接口」 / 「每天早上 10 点帮我巡检一次测试覆盖率」
 > - **DSH 重启后执行**：「等下次 DSH 重启后，在 `ticket-system` 里跑一遍全量回归」
 > - **前置工单验证跑通后执行**：「等 `T-301`（缓存命中率对比实验）验证跑通后，再让阿程合入新版缓存策略」
 > - **远端驱动就绪后执行**：「等远程 GPU 主机重连上线后，在上面跑一次模型压测」
@@ -79,6 +79,9 @@ ria_chat_tickets({
       acceptance?: string
       executorHint?: string
       followsHint?: string[]
+      accessMode?: 'read' | 'write'
+      attachments?: Array<{ path: string; mime: string; name?: string }>
+      topicId?: string
     }
   }>,
   chatContext?: string
@@ -191,8 +194,8 @@ ria_chat_tickets({
 
 ### 4.3 一次性定时预约 vs DSH 原生周期任务（「今天下午 2 点重构导出接口」/「每天早上 10 点巡检」，零定时器）
 1. **一次性定时 `Plan`（`07:48` 人类回合）**：「今天下午 2 点让阿程重构导出接口」：
-   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'active', notes: '下午 2 点重构导出接口\n到点后让阿程在 ticket-system 重构导出接口', trigger: { kind: 'schedule', timing: { kind: 'at', at: { date: '2026-12-20', time: '14:00', time_zone: 'Asia/Shanghai' } } } }] })`（若用户仅模糊说「2 点」且存在歧义，Gate 拦截 `need_user_confirm` 先确认时间）；
-   - Gate 校验 `isHumanTurn === true` 与宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）；Runtime 持 `withPlanLock('PL-04')` 预分配 `PL-04` → 调 `ctx.schedule.create({ title: '下午 2 点重构导出接口', prompt: '[RIA_PLAN_SCHEDULE planId=PL-04 triggerVersion=1] ...', timing, target: { kind: 'session', sessionId: chatSessionId } }, chatSessionId)` → 同步事务写入 `plans` 表（`status='active', trigger={ kind: 'schedule', scheduleId, triggerVersion: 1, firedAt: null, deliveryMessageId: null }`；写库失败立即补偿删刚建的 DSH 定时任务，尚未产单不提前建空 `Topic`）；
+   - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'active', notes: '下午 2 点重构导出接口\n到点后让阿程在 ticket-system 重构导出接口', trigger: { kind: 'schedule', timing: { kind: 'at', at: Date.parse('2026-12-20T14:00:00+08:00') } } }] })`（若用户仅模糊说「2 点」且存在歧义，Gate 拦截 `need_user_confirm` 先确认时间）；
+   - Gate 校验 `isHumanTurn === true` 与宿主 `ctx.schedule` 可用（不可用则 Fail-closed 拒绝，**严禁回退 `setTimeout`**）；Runtime 持 `withPlanLock('PL-04')` 预分配 `PL-04` → 调 `hostSchedule.create({ title: '下午 2 点重构导出接口', prompt: '[RIA_PLAN_SCHEDULE planId=PL-04 triggerVersion=1] ...', timing, target: { kind: 'session', sessionId: chatSessionId } }, chatSessionId)`（对接 DSH `ctx.schedule`）→ 同步事务写入 `plans` 表（`status='active', trigger={ kind: 'schedule', scheduleId, triggerVersion: 1, firedAt: null, deliveryMessageId: null }`；写库失败立即补偿删刚建的 DSH 定时任务，尚未产单不提前建空 `Topic`）；
    - **07:48–14:00 期间**：`trigger.firedAt === null`（armed），任何无关工单结算回调回合均被 0 LLM 硬规则拒绝动用 `PL-04`。
 2. **到点 `14:00`**：DSH `ctx.schedule` 向 `chatSessionId` 投递 `[SCHEDULE REMINDER]`（`source.kind === 'schedule'`，`isHumanTurn = false`）：
    - **`agent/pre-step` 下游优先拦截**：先 `await next()`（非 `'enter'` 直接原样返回、零写库），再解包 `[RIA_PLAN_SCHEDULE planId=PL-04 triggerVersion=1]`；校验 `triggerVersion` 与 `deliveryMessageId`（精准区分 `returnClaims()` 未提交重试 vs 真重复）后，在 `withPlanLock('PL-04')` 同步事务将 `PL-04.trigger` 置 **`firedAt = now, deliveryMessageId = msg.id`**（单调不可逆，不重武装，记入 `supervisor-events.jsonl`），把 `PL-04` 单调并集累积入本回合 `activeTurnWakePlanIds`，并用最新完整 `Plan` 上下文替换提示消息，同时事后异步删除已完结的一次性 DSH `scheduleId`；

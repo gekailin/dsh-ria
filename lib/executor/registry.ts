@@ -21,6 +21,23 @@ type InteractionBridge = {
   onInteraction: (req: ExecutorInteractionRequest) => Promise<InteractionDecision>
 }
 
+function validateDriverIdentity(driver: ExecutorDriver): void {
+  const { driverId, kind } = driver
+  if (driverId === 'dsh') {
+    if (kind !== 'dsh') throw new ExecutorRegistryError(`driver ${driverId} must have kind 'dsh'`)
+    return
+  }
+  if (/^dsh:[^:\s]+$/.test(driverId)) {
+    if (kind !== 'dsh') throw new ExecutorRegistryError(`driver ${driverId} must have kind 'dsh'`)
+    return
+  }
+  if (/^acp:[^:\s]+$/.test(driverId)) {
+    if (kind !== 'acp') throw new ExecutorRegistryError(`driver ${driverId} must have kind 'acp'`)
+    return
+  }
+  throw new ExecutorRegistryError(`invalid driverId format: ${driverId}`)
+}
+
 export class ExecutorRegistry {
   private readonly drivers = new Map<string, ExecutorDriver>()
   private readonly eventListeners = new Set<(event: ExecutorEvent) => void>()
@@ -30,16 +47,30 @@ export class ExecutorRegistry {
   private bridge: InteractionBridge | null = null
 
   registerDriver(driver: ExecutorDriver): void {
+    validateDriverIdentity(driver)
     if (this.drivers.has(driver.driverId)) {
       throw new ExecutorRegistryError(`executor driver already registered: ${driver.driverId}`)
     }
-    this.drivers.set(driver.driverId, driver)
-    this.eventUnsubs.set(driver.driverId, driver.subscribe(event => {
-      for (const listener of this.eventListeners) listener(event)
-    }))
-    if (this.bridge) {
-      this.bridgeUnsubs.set(driver.driverId, driver.setInteractionBridge(this.bridge))
+    let eventUnsub: (() => void) | null = null
+    let bridgeUnsub: (() => void) | null = null
+    try {
+      eventUnsub = driver.subscribe(event => {
+        for (const listener of [...this.eventListeners]) {
+          try { listener(event) } catch { /* isolate listener failure */ }
+        }
+      })
+      if (this.bridge) {
+        bridgeUnsub = driver.setInteractionBridge(this.bridge)
+      }
+    } catch (error) {
+      try { bridgeUnsub?.() } catch { /* ignore */ }
+      try { eventUnsub?.() } catch { /* ignore */ }
+      throw error
     }
+    this.drivers.set(driver.driverId, driver)
+    this.eventUnsubs.set(driver.driverId, eventUnsub)
+    if (bridgeUnsub) this.bridgeUnsubs.set(driver.driverId, bridgeUnsub)
+    this.notifyDriverReady(driver.driverId)
   }
 
   unregisterDriver(driverId: string): boolean {
@@ -66,6 +97,7 @@ export class ExecutorRegistry {
   }
 
   private resolveForExecutor(executorId: string): ExecutorDriver | undefined {
+    if (executorId.length === 0) return undefined
     let best: { id: string; driver: ExecutorDriver } | null = null
     for (const [driverId, driver] of this.drivers) {
       if (driverId === 'dsh') continue
@@ -90,7 +122,9 @@ export class ExecutorRegistry {
   }
 
   async listSessions(): Promise<SessionSnapshot[]> {
-    const results = await Promise.allSettled([...this.drivers.values()].map(driver => driver.listSessions()))
+    const results = await Promise.allSettled(
+      [...this.drivers.values()].map(driver => Promise.resolve().then(() => driver.listSessions())),
+    )
     const sessions: SessionSnapshot[] = []
     for (const result of results) {
       if (result.status === 'fulfilled') sessions.push(...result.value)
@@ -159,15 +193,30 @@ export class ExecutorRegistry {
   }
 
   setInteractionBridge(bridge: InteractionBridge): () => void {
-    for (const unsub of this.bridgeUnsubs.values()) unsub()
+    const installed = new Map<string, () => void>()
+    try {
+      for (const [driverId, driver] of this.drivers) {
+        installed.set(driverId, driver.setInteractionBridge(bridge))
+      }
+    } catch (error) {
+      for (const unsub of installed.values()) {
+        try { unsub() } catch { /* ignore */ }
+      }
+      throw error
+    }
+    for (const unsub of this.bridgeUnsubs.values()) {
+      try { unsub() } catch { /* ignore */ }
+    }
     this.bridgeUnsubs.clear()
     this.bridge = bridge
-    for (const [driverId, driver] of this.drivers) {
-      this.bridgeUnsubs.set(driverId, driver.setInteractionBridge(bridge))
+    for (const [driverId, unsub] of installed) {
+      this.bridgeUnsubs.set(driverId, unsub)
     }
     return () => {
       if (this.bridge !== bridge) return
-      for (const unsub of this.bridgeUnsubs.values()) unsub()
+      for (const unsub of this.bridgeUnsubs.values()) {
+        try { unsub() } catch { /* ignore */ }
+      }
       this.bridgeUnsubs.clear()
       this.bridge = null
     }
@@ -180,7 +229,9 @@ export class ExecutorRegistry {
 
   notifyDriverReady(driverId: string): void {
     if (!this.drivers.has(driverId)) return
-    for (const listener of this.readyListeners) listener(driverId)
+    for (const listener of [...this.readyListeners]) {
+      try { listener(driverId) } catch { /* isolate listener failure */ }
+    }
   }
 
   async syncManagedExecutors(executorIds: readonly string[], targetDriverId?: string): Promise<void> {
@@ -195,13 +246,23 @@ export class ExecutorRegistry {
       if (targetDriverId !== undefined && driver.driverId !== targetDriverId) continue
       byDriver.get(driver)?.push(executorId)
     }
-    await Promise.allSettled([...byDriver.entries()].map(([driver, ids]) => driver.syncManagedExecutors?.(ids)))
+    await Promise.allSettled(
+      [...byDriver.entries()].map(([driver, ids]) =>
+        Promise.resolve().then(() => driver.syncManagedExecutors?.(ids)),
+      ),
+    )
   }
 
   async listModels(driverId: string): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>> {
     const driver = this.drivers.get(driverId)
     if (!driver?.listModels) return []
     return driver.listModels()
+  }
+
+  async listPresets(driverId: string): Promise<Array<{ id: string; name?: string; description?: string; isDefault?: boolean }>> {
+    const driver = this.drivers.get(driverId)
+    if (!driver?.listPresets) return []
+    return driver.listPresets()
   }
 
   async updateSession(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void> {

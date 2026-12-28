@@ -26,7 +26,7 @@
 lib/storage/
 ├─ types.ts              # Ticket / TicketEvent / Topic / PlanItem / PlanTrigger / Workspace / Executor / Cognition / CognitionEvent / ModelRef / StateConfig 等领域类型
 ├─ reducers.ts           # 纯确定性事件归约器 applyTicketEvent / replayTicket 与 applyCognitionEvent / replayCognition（零 Date.now / 零 IO）
-├─ rules.ts              # 纯同步不变量与派生函数（6 状态机转移、blockerOwner / workspaceProfileStatus / driverKindOf / isLocalDriver / currentAttempt / autoRetryCount / deliveredRefKeys、follows 校验、PlanItem/PlanTrigger 合法性、Cognition 权限/important/合并/引用约束、needsReview、reopen 护栏，无 IO）
+├─ rules.ts              # 纯同步不变量与派生函数（6 状态机转移、blockerOwner / workspaceProfileStatus / driverKindOf / isLocalDriver / currentAttempt / runningPhase / autoRetryCount / deliveredRefKeys、follows 校验、PlanItem/PlanTrigger 合法性、Cognition 权限/important/合并/引用约束、needsReview、reopen 护栏；除本机 normalizeCwd('dsh', ...) 调 realpathSync 外零 IO）
 ├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch / commitCognitionBatch / rebuildProjectionsFromLog / verifyLogProjections）与 ReadonlyRiaStorage（只读）
 ├─ state-config.ts       # <riaRoot>/state.json 纯低频配置读写（严格同步 updateStateConfig + writeAtomic + 清理残留 tmp + schema normalize 容错；绝不镜像 SQLite）
 ├─ daily-logs.ts         # <riaRoot>/logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd) 按日分目录读写（透明解压 .zstd）、脱敏截断哈希、跨天自动 zstd 压缩与默认 90 天保留清理（设置页可调，零外部依赖、零定时器）
@@ -110,7 +110,7 @@ lib/storage/
   - `accessMode`: `'read' | 'write'`
   - `inspector: boolean`（默认 `false`，系统内部一次性只读 Inspector 模板标记，仅用于 `onboard / audit`；终态时由 Runtime 确定性清理该临时只读会话，业务工单不设用户侧 `autoArchive`——业务侧事后归档、压缩会话、切回模型与恢复临时权限均统一由 `Plan` + `ria_chat_session` 编排）
   - `inspectorCleanedAt`: `number | null`（仅 `inspector === true` 生效：内部临时只读 Inspector 会话终态归档清理完成后的落盘时间戳，供 `reconcileDriver` 精准补齐重启/断网漏回收的临时 Inspector 会话）
-  - `dispatchSpec: { model?: ModelRef } | null`（非空即表示由 Gate & Phase A 结合自然语言 `rule` 产出「在本单 `driverId` 上新建执行者」规格并可选指定 `model`，供 Phase B P1 零 LLM 照单新建执行者；若规则同时约定做完后归档、压缩或恢复配置，则统一经 `Plan` 收尾步骤执行）
+  - `dispatchSpec: { model?: ModelRef; preset?: string } | null`（非空即表示由 Gate & Phase A 结合自然语言 `rule` 产出「在本单 `driverId` 上新建执行者」规格并可选指定 `model` 与 Agent `preset`，供 Phase B P1 零 LLM 照单新建执行者；若规则同时约定做完后归档、压缩或恢复配置，则统一经 `Plan` 收尾步骤执行）
   - `attempts: AttemptRecord[]`（活跃尝试指针 `dispatchMessageId / claimedAt / claimedSeq` 经 `currentAttempt(T)` 派生，当前派发轮次自动重试次数经 `rules.ts` 纯函数 **`autoRetryCount(T)`** 派生，当前连续执行轮次已按需下发的参考资料版本集经 **`deliveredRefKeys(T)`** 派生；轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId?: string | null, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct' | 'reference_delivery', deliveredRefKeys?: string[], startedAt, claimedAt?, claimedSeq?, endSeq?, finishedAt?, outcome: AttemptOutcome, error?, summary? }`，其中 `AttemptOutcome = 'running' | 'done' | 'failed' | 'blocked' | 'cancelled' | 'transient_error' | 'reference_requested'`；以 `(executorId, claimedSeq, endSeq)` 作为指向执行者原生会话日志的零拷贝精确区间指针供看板/Chat/反思按需回查中间消息与工具过程，绝不把流式碎片或长篇 `finalReply` 重复塞进 `attempts[]` / `ticket_events`；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
   - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明，供 `brief-builder` 注入下一轮 `TaskBrief`，在 `ticket.dispatched` 消费投递后归约清 `null`）
   - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
@@ -137,7 +137,7 @@ lib/storage/
 ### 3.3 `Workspace` 与 `Executor`（业务元数据全在 Storage，不在 `lib/executor/`）
 
 - **`workspaces`**：按 **`UNIQUE(driver_id, cwd)`** 唯一索引，维护 `workspaceId`、`name`、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`、`cwd`、`kind ('project' | 'temp')`（建目录动作完成落库后即为 `'project'`，不把动作动词 `'create'` 混入持久化枚举）、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`profileStatus` 由 `rules.ts` 纯函数 **`workspaceProfileStatus(W)`** 派生：`activeProfileTicketId !== null ? 'profiling' : onboardedAt !== null ? 'ready' : 'unprofiled'`，彻底杜绝状态漂移；`cognitions` 按 `project:<workspaceId>` 索引，天然免疫跨驱动/跨机同名路径碰撞）。
-- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（`driverKind` 与本机判定由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 与 **`isLocalDriver(driverId)`** 派生）、`title`、`cwd`（按 `driverId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`、`permissionPreset (string | null)`（反映宿主会话真实文件沙箱档位与权限预设，同步支撑 Phase B 只读不接 `write` 单、审批硬护栏与 `ria_chat_session` 审计 `oldValue / newValue`）、`createdBy ('user' | 'ria')`、**`posTags`**（用户锁定正向专长标签，任何自动流程禁止覆盖）、**`negTags`**（与 `posTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、**`tags`**（由 `inspector_onboard` 自动打标，优先级严格低于 `posTags / negTags`）、`profiledAt`、**`lastObservedSeq`**（**严格定义为已落库事务水位 committed cursor**：仅当事件对应状态已同步提交至 SQLite 时才推进；进入内存 `activeVerdicts / observedSlot` 异步 LLM 窗期间不落盘推进，且不带持久化 `seq` 的带外信号绝不推进，确保崩溃重启 `replaySince` 绝不漏收未决 `turn_end`）、`model: ModelRef | null`（运行期经 `ExecutorEvent(type='meta_changed')` 实时同步 `title / cwd / sandboxMode / permissionPreset / model / archived`，防配置漂移；`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
+- **`executors`**：维护 `executorId`（本机 `'dsh'` 为原生 `sessionId`，所有非本机驱动含远程 `'dsh:<name>'` 与 `'acp:<name>'` 统一为 `${driverId}:${rawSessionId}`）、`driverId ('dsh' | 'dsh:<name>' | 'acp:<name>')`（`driverKind` 与本机判定由 `rules.ts` 纯函数 **`driverKindOf(driverId)`** 与 **`isLocalDriver(driverId)`** 派生）、`title`、`cwd`（按 `driverId` 规范化）、`mode ('dispatch' | 'observe' | 'unfollowed')`、`sandboxMode ('read-only' | 'workspace-write' | 'danger-full-access' | null)`、`permissionPreset (string | null)`（反映宿主会话真实文件沙箱档位与权限预设，同步支撑 Phase B 只读不接 `write` 单、审批硬护栏与 `ria_chat_session` 审计 `oldValue / newValue`）、`createdBy ('user' | 'ria')`、**`posTags`**（用户锁定正向专长标签，任何自动流程禁止覆盖）、**`negTags`**（与 `posTags` 对称的用户锁定负向禁区标签，如 `['review']`，仅由用户显式指令增删并同事务对齐 `cognitions`，任何 Inspector 自动流程严禁写入或覆盖；绝不做子串/正则硬匹配，仅供 Phase A / Phase B LLM 语义裁决与 P5 安全阀使用）、**`tags`**（由 `inspector_onboard` 自动打标，优先级严格低于 `posTags / negTags`）、`profiledAt`、**`lastObservedSeq`**（**严格定义为已落库事务水位 committed cursor**：仅当事件对应状态已同步提交至 SQLite 时才推进；进入内存 `activeVerdicts / observedSlot` 异步 LLM 窗期间不落盘推进，且不带持久化 `seq` 的带外信号绝不推进，确保崩溃重启 `replaySince` 绝不漏收未决 `turn_end`）、`model: ModelRef | null`、`archived: boolean`（运行期经 `ExecutorEvent(type='meta_changed')` 实时同步 `title / cwd / sandboxMode / permissionPreset / model / archived`，防配置漂移；`mode='unfollowed'` 时移出纳管池、不再建新 `observed` 单，但所有已有在途工单统一延长监听直至跑完结算后自动彻底摘除监听，延长监听期与已有工单无关的消息/回复不再转发；不设单会话代批开关，`observe` 会话代批统一由 `settings.observeAutoApprove` 单一全局开关控制）。
 
 ### 3.4 `cognitions`（Append-Only Event Log + 同步物化投影，纯自然语言自持记忆）
 
@@ -192,11 +192,15 @@ lib/storage/
   - **`done / cancelled`（终态删行）**：计划完结或取消时，同步删除绑定的 DSH `scheduleId`（绝不遗留孤儿定时任务），**从 `plans` 表删除该行**，并将终结记录（含 `planId / outcome / reason / finalNotes`）追加至 `supervisor-events.jsonl`；所有关联历史工单继续永久保留 `planId` 与 `planNotes`。
 - **统一一次性触发器模型 `PlanTrigger`（严格单调 `firedAt: null → number`，零冗余状态与周期残留字段，零 Ria 内部定时器）**：
   ```ts
+  type ScheduleTiming =
+    | { kind: 'at'; at: number }          // 一次性绝对时间戳（ms）
+    | { kind: 'after'; afterSeconds: number }
+
   // firedAt === null 等价于 armed（等待触发）；firedAt != null 等价于 fired（已点火，单调不可逆）
   type PlanTrigger =
     | {
         kind: 'schedule'                  // 一次性定时：「下午2点重构导出接口」「2小时后压测」——100% 委托 DSH 原生 ctx.schedule，零 setTimeout（周期任务直接由 DSH scheduler 每次触发新建独立 Plan）
-        timing: ScheduleTiming            // 一次性时间规则（at / after 等；复用 DSH ctx.schedule）
+        timing: ScheduleTiming            // 一次性时间规则（at / after；复用 DSH ctx.schedule）
         scheduleId: string | null         // 绑定的 DSH 原生一次性 ScheduleId（paused 保持 ID 且 active:false；点火或终态即删除清 null）
         triggerVersion: number            // 每次重设/改时递增，防同 scheduleId 改时后旧时刻消息误触
         firedAt: number | null
@@ -266,7 +270,7 @@ lib/storage/
     | 文件名 | 默认保留 | 用途与写盘约定 |
     |---|---|---|
     | `supervisor-events.jsonl(.zstd)` | **90 天** | 控制面过程事件流（派发、steer、触发器点火、计划完结/取消、叫停刹车、对账、通道状态等），每条含 `{ ts, event, ticketId, planId, executorId, actor, reason, payload }`；支持按时间/工单/事件通配符倒序只读查询（单次上限 500 条）；写入失败仅 warn 不抛错 |
-    | `judge-context.jsonl(.zstd)` | **90 天** | Gate / Phase A / Phase B / TurnVerdict / ApprovalRisk / ObservedSlot 的 LLM 裁决上下文日志，专供定期反思复盘；写盘管道 **`build → truncate → redact（密钥/token/password/api_key/authorization 深度脱敏）→ sha256(16 hex) → append`**，单行上限 **32 KiB**（超限二次截断并标 `truncated: true`），写入失败绝不影响控制面 |
+    | `judge-context.jsonl(.zstd)` | **90 天** | Gate / Phase A / Phase B / TurnVerdict / ApprovalRisk / ObservedSlot 的 LLM 裁决上下文日志，专供定期反思复盘；写盘管道 **`redact（密钥/password/api_key/authorization 深度脱敏，豁免 promptTokens/totalTokens 等非密钥计数）→ sha256(16 hex) → truncate(32 KiB 保留顶层检索字段) → append`**，单行上限 **32 KiB**（超限截断并标 `truncated: true`），写入失败绝不影响控制面 |
     | `audit.jsonl(.zstd)` | **90 天** | 安全与运维审计日志：工具审批决策（自动代批 `allow_once` / 人类批复 / `hard_deny`）、`ria_chat_forward` 原文转发、`context_assist` 主动补充说明、`interruptAndContinue` 用户确认中断续跑 `steer`、`ria_chat_session` 全部会话配置与运维改动（改标题/切模型/改权限与沙箱/压缩/归档，含 `oldValue / newValue / planId? / reason / actor / outcome`，写前审计失败须拒绝执行）与关键安全开关变更 |
   - **零定时器跨天自动 zstd 压缩与保留清理（`maintainDailyLogs()`）**：
     - **触发时机**：启动期执行一次，并在跨 UTC 日写入检测到日期切换（`todayUtc !== lastObservedUtcDate`）时惰性触发一次（同进程带单飞防重入标记，**严禁使用 `setInterval` / `setTimeout`**）；
@@ -278,15 +282,15 @@ lib/storage/
 
 ## 4. 纯规则不变量与派生函数（`lib/storage/rules.ts`）
 
-以下不变量与派生函数均为纯同步函数（无 IO、可直接高覆盖率单测）：
+以下不变量与派生函数均为纯同步函数（除本机 `normalizeCwd('dsh', ...)` 调用 `realpathSync` 外其余零 IO，可直接高覆盖率单测）：
 
 1. **零冗余纯派生函数（不在 DB 存冗余列）**：
    - `blockerOwner(blockerCode)`: `'environment_lost' → 'environment'`，其余 7 个 `BlockerCode → 'user'`，`null → null`；
    - `workspaceProfileStatus(W)`: `W.activeProfileTicketId !== null ? 'profiling' : W.onboardedAt !== null ? 'ready' : 'unprofiled'`；
    - `driverKindOf(driverId)` / `isLocalDriver(driverId)`: `driverId === 'dsh' || driverId.startsWith('dsh:') ? 'dsh' : 'acp'`；`isLocalDriver(driverId) = (driverId === 'dsh')`；
    - `currentAttempt(T)` / `isClaimed(T)`: `T.status === 'running' ? T.attempts.at(-1) ?? null : null`；`isClaimed(T) = currentAttempt(T)?.claimedSeq != null`（活跃尝试的 `dispatchMessageId / claimedAt / claimedSeq` 均由此派生）；
-   - `runningPhase(T, isVerdictActive)`: 对 `T.status === 'running'` 纯派生内部互斥子阶段 `'unclaimed' | 'verdict' | 'waiting_background' | 'steering' | 'executing'`（非 `running` 返回 `null`），供状态机与启动对账做穷尽分支判定（对外与数据库仍严格保持 6 状态）；
-   - `autoRetryCount(T)`: 统计 `T.attempts` 末尾连续 `trigger === 'auto_retry'` 的条数（`reopen` 派发以 `trigger === 'reopen'` 开启新尝试时自然归零）；
+   - `runningPhase(T, isVerdictActive)`: 对 `T.status === 'running'` 按严格优先级 `'unclaimed' > 'verdict' > 'steering' > 'waiting_background' > 'executing'` 纯派生内部互斥子阶段（非 `running` 返回 `null`；`pendingMessageIds` 非空优先于 `backgroundWorkIds` 确保后台等待期追加 `steer` 必暂缓 `turn_end` 结算），供状态机与启动对账做穷尽分支判定（对外与数据库仍严格保持 6 状态）；
+   - `autoRetryCount(T)`: 从 `T.attempts` 末尾向前统计本轮内 `trigger === 'auto_retry'` 的条数（穿透 `'reference_delivery'`，遇轮次边界 `'ria' | 'reopen' | 'human_direct'` 终止；`reopen` 开启新尝试时自然归零）；
    - `deliveredRefKeys(T)`: 从 `T.attempts` 末尾向前汇总直至遇到轮次边界 `trigger ∈ {'ria', 'reopen', 'human_direct'}`（穿过 `'reference_delivery'` 与 `'auto_retry'`，避免瞬态重试意外清零）已交付的 `${cognitionId}@${version}` 集合，并在运行期与 `Supervisor.runtime` 进程内内存集 `turnDeliveredRefKeys(E)`（严格限定为单 Executor 回合生命周期：仅由 `LiveDecisionSlot` 写入、`TicketEngine` 在该执行者回合退出/`closed`/`unfollow` 时清零，`ObservedSlot` 与 Chat 回合结束均不介入）取并集实现零新表、无硬步数上限的确定性同版本防循环保护（资料更新致 `version` 递增或工单开启新轮次时自动允许重取最新版）；
    - `isTriggerFired(trigger)`: `trigger.firedAt != null`（`null` 即 `armed`，非 `null` 即 `fired`）。
 2. **`follows`、`planId ↔ planNotes` 与 `PlanItem / PlanTrigger` 校验**：

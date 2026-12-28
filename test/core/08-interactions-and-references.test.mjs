@@ -458,7 +458,11 @@ try {
     const decision = await pending
     await h.runtime.drain()
     assert.equal(decision.kind, 'reject')
-    assert.ok(h.driver.getSession(executorId).inbox.some(msg => msg.origin === 'ria_steer' && msg.ifBusyOnly === true && msg.text === 'do not run rm -rf'))
+    assert.ok(h.driver.getSession(executorId).inbox.some(msg =>
+      msg.origin === 'ria_steer'
+      && msg.ifBusyOnly === true
+      && msg.text === '[用户拒绝了上述工具审批并附说明：do not run rm -rf]'
+    ))
   }
 
   // Reference delivery failure settles Fail-closed.
@@ -475,6 +479,101 @@ try {
     assert.equal(failed.status, 'blocked')
     assert.equal(failed.blockerCode, 'environment_lost')
     assert.match(failed.blockerMessage, /参考资料投递失败/)
+  }
+
+  // Auto-assessment settles with winner='assessing'; retired reference card includes replacedBy hint;
+  // timed_out and continued emit audit + system alert.
+  {
+    const { h, executorId } = fresh()
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [
+        cognitionCreated('C-new'),
+        cognitionCreated('C-old'),
+        { cognitionId: 'C-old', type: 'cognition.retired', source: 'user', reason: 'superseded', at: 2, payload: { replacedBy: 'C-new' } },
+      ],
+    })
+    await runningTicket(h, executorId, 'T-assess-meta')
+    h.judge.approvals.push({ decision: 'allow_once', reason: 'safe' })
+    const autoReq = approval(executorId, { requestId: 'req-auto-winner' })
+    assert.equal((await h.runtime.onInteraction(autoReq)).kind, 'allow_once')
+    const lateAuto = await h.runtime.respondInteraction('req-auto-winner', { kind: 'reject' })
+    assert.equal(lateAuto.code, 'already_decided')
+    assert.equal(lateAuto.winner, 'assessing')
+
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: ['C-old'] })
+    const retReq = question(executorId, { requestId: 'req-retired-hint' })
+    const retPending = h.runtime.onInteraction(retReq)
+    await waitUntil(() => h.chat.cards.some(c => c.requestId === 'req-retired-hint'), 'retired card missing')
+    const retCard = h.chat.cards.find(c => c.requestId === 'req-retired-hint')
+    assert.match(retCard.hint ?? '', /C-new/)
+    await h.runtime.respondInteraction('req-retired-hint', { kind: 'cancelled' })
+    await retPending
+
+    const tCtrl = new AbortController()
+    tCtrl.abort({ kind: 'timeout' })
+    await h.runtime.onInteraction(approval(executorId, { requestId: 'req-timeout-audit', signal: tCtrl.signal }))
+    const auditLogs = await readDailyLogs(h.root, 'audit', utcDate(h.clock.now()))
+    assert.ok(auditLogs.some(e => e.event === 'interaction.timed_out' && e.requestId === 'req-timeout-audit'))
+    assert.ok(h.chat.alerts.some(a => /已超时/.test(a.message)))
+  }
+
+  // Chat-side answerContinuedQuestion: direct on running, resumes blocked on idle, blocks crosstalk when T2 runs.
+  {
+    const { h, executorId } = fresh()
+    await runningTicket(h, executorId, 'T-chat-cont-1')
+    h.storage.putContinuedQuestion({ callId: 'cc-run', ticketId: 'T-chat-cont-1', executorId, questionsJson: '[]', createdAt: 1000 })
+    const onRun = await h.runtime.answerContinuedQuestion('cc-run', { a: 'yes' })
+    assert.equal(onRun.ok, true)
+    assert.equal(h.storage.getContinuedQuestion('cc-run'), null)
+
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-chat-cont-1'] })
+    await h.runtime.drain()
+    h.storage.putContinuedQuestion({ callId: 'cc-blocked', ticketId: 'T-chat-cont-1', executorId, questionsJson: '[]', createdAt: 1001 })
+    const onBlocked = await h.runtime.answerContinuedQuestion('cc-blocked', { a: 'resume now' })
+    assert.equal(onBlocked.ok, true)
+    assert.equal(h.storage.getTicket('T-chat-cont-1').status, 'running')
+    assert.equal(h.storage.getContinuedQuestion('cc-blocked'), null)
+
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-chat-cont-1'] })
+    await h.runtime.drain()
+    await runningTicket(h, executorId, 'T-chat-cont-2')
+    h.storage.putContinuedQuestion({ callId: 'cc-cross', ticketId: 'T-chat-cont-1', executorId, questionsJson: '[]', createdAt: 1002 })
+    const crosstalk = await h.runtime.answerContinuedQuestion('cc-cross', { a: 'nope' })
+    assert.equal(crosstalk.ok, false)
+    assert.equal(crosstalk.code, 'crosstalk_blocked')
+    assert.equal(crosstalk.runningTicketId, 'T-chat-cont-2')
+    assert.notEqual(h.storage.getContinuedQuestion('cc-cross'), null)
+  }
+
+  // Native continued_reply immediately followed by turn_end must not race past resumeFromContinued.
+  {
+    const { h, executorId } = fresh()
+    await runningTicket(h, executorId, 'T-cont-fast-end')
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-cont-fast-end'] })
+    await h.runtime.drain()
+    h.storage.putContinuedQuestion({ callId: 'cc-fast', ticketId: 'T-cont-fast-end', executorId, questionsJson: '[]', createdAt: 1000 })
+    h.driver.emitInputCommitted(executorId, 'cont-fast-m', 'answered', { origin: 'continued_reply', callId: 'cc-fast', at: 1100 })
+    h.driver.emitTurnEnd(executorId, { finalText: 'completed right after continued reply', at: 1101 })
+    await h.runtime.drain()
+    const finalTicket = h.storage.getTicket('T-cont-fast-end')
+    assert.equal(finalTicket.status, 'done')
+    assert.equal(finalTicket.latestReply, 'completed right after continued reply')
+  }
+
+  // observedSlot landing backfills ticketId onto an already-active LiveDecisionSlot on the same executor.
+  {
+    const { h, executorId } = fresh()
+    const req = approval(executorId, { requestId: 'req-backfill-slot' })
+    const pending = h.runtime.onInteraction(req)
+    await waitUntil(() => h.runtime.liveDecision.activeSlots(executorId).length === 1, 'slot not active')
+    assert.equal(h.runtime.liveDecision.activeSlots(executorId)[0].ticketId, null)
+    h.judge.observedResults.push({ kind: 'new_task', goal: 'backfill active slot', accessMode: 'write' })
+    h.driver.enqueueHuman(executorId, 'human-bf', 'do this observed task', 1100)
+    await h.runtime.drain()
+    const created = h.storage.listTickets()[0]
+    assert.equal(h.runtime.liveDecision.activeSlots(executorId)[0].ticketId, created.ticketId)
+    await h.runtime.respondInteraction('req-backfill-slot', { kind: 'allow_once' })
+    await pending
   }
 
   console.log('interaction, racing, abort, continued and reference tests passed')

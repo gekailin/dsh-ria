@@ -121,7 +121,7 @@ export class CognitionRepo {
   allEvents(): CognitionEvent[] {
     const rows = this.db.prepare(`
       SELECT seq, cognition_id, version, type, payload, source, source_ref, reason, at
-      FROM cognition_events ORDER BY cognition_id ASC, version ASC
+      FROM cognition_events ORDER BY seq ASC
     `).all() as unknown as CognitionEventRow[]
     return rows.map(decodeEvent)
   }

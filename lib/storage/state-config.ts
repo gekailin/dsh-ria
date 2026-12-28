@@ -153,21 +153,27 @@ function normalizeSettings(raw: unknown): RiaSettings {
   }
 }
 
+function isValidDriverLogicalName(name: string): boolean {
+  return name.trim().length > 0 && !name.includes(':')
+}
+
 function normalizeDrivers(raw: unknown): DriversConfig {
   const record = isRecord(raw) ? raw : {}
   const drivers: DriversConfig = { acp: {}, remoteDsh: {} }
   const acpRaw = isRecord(record.acp) ? record.acp : {}
   for (const [name, value] of Object.entries(acpRaw)) {
+    if (!isValidDriverLogicalName(name)) continue
     if (!isRecord(value) || typeof value.command !== 'string' || value.command.trim().length === 0) continue
     const args = stringArray(value.args)
     const env = value.env === undefined ? undefined : stringRecord(value.env)
     const entry: AcpDriverConfig = { command: value.command }
     if (args !== null) entry.args = args
-    if (env !== null) entry.env = env
+    if (env != null) entry.env = env
     drivers.acp = { ...(drivers.acp ?? {}), [name]: entry }
   }
   const remoteRaw = isRecord(record.remoteDsh) ? record.remoteDsh : {}
   for (const [name, value] of Object.entries(remoteRaw)) {
+    if (!isValidDriverLogicalName(name)) continue
     if (!isRecord(value)) continue
     const copy: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value)) copy[key] = item
@@ -255,12 +261,28 @@ export function readStateConfig(riaRoot: string): StateConfig {
   }
 }
 
+function readStrictStateConfig(riaRoot: string): StateConfig {
+  const path = join(riaRoot, 'state.json')
+  if (!existsSync(path)) return createDefaultStateConfig()
+  const rawText = readFileSync(path, 'utf8')
+  try {
+    const raw = JSON.parse(rawText) as unknown
+    return normalizeStateConfig(raw)
+  } catch (error) {
+    const backup = `${path}.corrupt-${Date.now()}`
+    try { writeFileSync(backup, rawText, { mode: 0o600 }) } catch { /* best effort backup */ }
+    throw new RiaInvariantError(
+      `state.json is corrupt (backed up to ${backup}): ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
 export function mutateStateConfig(
   riaRoot: string,
   mutator: (current: StateConfig) => StateConfig | void,
 ): StateConfig {
   assertSyncMutator(mutator)
-  const current = structuredClone(readStateConfig(riaRoot))
+  const current = structuredClone(readStrictStateConfig(riaRoot))
   const result = mutator(current)
   if (isThenable(result)) throw new RiaInvariantError('updateStateConfig() rejects asynchronous return values')
   const next = normalizeStateConfig(result === undefined ? current : result)

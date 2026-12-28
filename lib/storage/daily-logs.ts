@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import {
   closeSync,
   chmodSync,
+  createReadStream,
+  createWriteStream,
   existsSync,
   fsyncSync,
   mkdirSync,
@@ -15,8 +17,10 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { truncateUtf8 } from './rules.ts'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { constants as zlibConstants, createZstdCompress, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { RiaInvariantError, truncateUtf8 } from './rules.ts'
 
 export type DailyLogChannel = 'supervisor-events' | 'judge-context' | 'audit'
 export type LogEntry = Record<string, unknown>
@@ -24,7 +28,10 @@ export type LogEntry = Record<string, unknown>
 export const JUDGE_CONTEXT_MAX_BYTES = 32 * 1024
 const DAY_MS = 24 * 60 * 60 * 1000
 const CHANNELS: DailyLogChannel[] = ['supervisor-events', 'judge-context', 'audit']
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
 const lastObservedDate = new Map<string, string>()
+const maintainingRoots = new Set<string>()
+let logTempSeq = 0
 
 export function utcDate(at: number): string {
   return new Date(at).toISOString().slice(0, 10)
@@ -34,43 +41,69 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+const NON_SECRET_TOKEN_KEY = /^(prompt|completion|total|max|input|output|cached|reasoning)_?tokens?$|^token_?(count|usage|budget|limit)$/i
 const SENSITIVE_KEY = /(token|password|passwd|secret|api[_-]?key|authorization|cookie|credential)/i
+
+function isSensitiveKey(key: string): boolean {
+  if (NON_SECRET_TOKEN_KEY.test(key)) return false
+  return SENSITIVE_KEY.test(key)
+}
 
 export function redactSecrets<T>(value: T, seen = new WeakSet<object>()): T {
   if (typeof value === 'string') {
     return value
       .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-      .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, '[REDACTED]') as T
+      .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, '[REDACTED]')
+      .replace(/\b(api[_-]?key|password|passwd|secret|authorization)\s*([=:])\s*[^\s,;'"&]+/gi, '$1$2[REDACTED]') as T
   }
   if (value === null || typeof value !== 'object') return value
+  if (value instanceof Date) return value.toISOString() as T
+  if (value instanceof Error) {
+    return { name: value.name, message: redactSecrets(value.message, seen) } as T
+  }
   if (seen.has(value)) return '[Circular]' as T
   seen.add(value)
-  if (Array.isArray(value)) return value.map(item => redactSecrets(item, seen)) as T
-  const out: Record<string, unknown> = {}
-  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = SENSITIVE_KEY.test(key) ? '[REDACTED]' : redactSecrets(item, seen)
+  try {
+    if (Array.isArray(value)) return value.map(item => redactSecrets(item, seen)) as T
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = isSensitiveKey(key) ? '[REDACTED]' : redactSecrets(item, seen)
+    }
+    return out as T
+  } finally {
+    seen.delete(value)
   }
-  return out as T
 }
 
 function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex').slice(0, 16)
 }
 
+function pickSummaryFields(entry: Record<string, unknown>): Record<string, unknown> {
+  const meta: Record<string, unknown> = {}
+  for (const key of ['event', 'stage', 'ticketId', 'executorId', 'requestId', 'planId']) {
+    const val = entry[key]
+    if (typeof val === 'string' && val.length <= 128) meta[key] = val
+  }
+  return meta
+}
+
 export function buildLogLine(channel: DailyLogChannel, entry: LogEntry, at: number): string {
   const redacted = redactSecrets(entry)
   if (channel !== 'judge-context') {
-    return JSON.stringify({ ts: at, ...redacted })
+    return JSON.stringify({ ...redacted, ts: at })
   }
   const payload = { ...redacted }
   const digest = sha256Hex(JSON.stringify(payload))
-  const full = JSON.stringify({ ts: at, ...payload, sha256: digest })
+  const full = JSON.stringify({ ...payload, ts: at, sha256: digest })
   if (Buffer.byteLength(full, 'utf8') <= JUDGE_CONTEXT_MAX_BYTES) return full
+  const meta = pickSummaryFields(redacted)
   const hint = JSON.stringify(redacted)
-  let budget = Math.max(0, JUDGE_CONTEXT_MAX_BYTES - 160)
+  let budget = Math.max(0, JUDGE_CONTEXT_MAX_BYTES - 256)
   for (;;) {
     const preview = truncateUtf8(hint, budget)
     const compact = JSON.stringify({
+      ...meta,
       ts: at,
       truncated: true,
       preview,
@@ -83,11 +116,25 @@ export function buildLogLine(channel: DailyLogChannel, entry: LogEntry, at: numb
   }
 }
 
+function assertValidDate(date: string): void {
+  if (!DATE_RE.test(date)) {
+    throw new RiaInvariantError(`invalid daily log date: ${date}`)
+  }
+}
+
+function assertValidChannel(channel: string): asserts channel is DailyLogChannel {
+  if (!isDailyLogChannel(channel)) {
+    throw new RiaInvariantError(`invalid daily log channel: ${channel}`)
+  }
+}
+
 function logDir(riaRoot: string, date: string): string {
+  assertValidDate(date)
   return join(riaRoot, 'logs', date)
 }
 
 function logPath(riaRoot: string, date: string, channel: DailyLogChannel, compressed: boolean): string {
+  assertValidChannel(channel)
   return join(logDir(riaRoot, date), `${channel}.jsonl${compressed ? '.zstd' : ''}`)
 }
 
@@ -108,6 +155,7 @@ export function appendDailyLog(
   at = Date.now(),
   retentionDays = 90,
 ): void {
+  assertValidChannel(channel)
   const date = utcDate(at)
   const dir = logDir(riaRoot, date)
   ensureDir(dir)
@@ -121,9 +169,11 @@ export function appendDailyLog(
   }
   try { chmodSync(file, 0o600) } catch { /* best effort */ }
   const previous = lastObservedDate.get(riaRoot)
-  lastObservedDate.set(riaRoot, date)
-  if (previous && previous !== date) {
-    void maintainDailyLogs(riaRoot, at, retentionDays).catch(() => { /* logging must not break control flow */ })
+  if (!previous || date > previous) {
+    lastObservedDate.set(riaRoot, date)
+    if (previous && date > previous) {
+      void maintainDailyLogs(riaRoot, at, retentionDays).catch(() => { /* logging must not break control flow */ })
+    }
   }
 }
 
@@ -131,17 +181,27 @@ function readFileIfExists(path: string): string | null {
   try { return readFileSync(path, 'utf8') } catch { return null }
 }
 
+function readZstdIfExists(path: string): string | null {
+  if (!existsSync(path)) return null
+  try {
+    return zstdDecompressSync(readFileSync(path)).toString('utf8')
+  } catch {
+    return null
+  }
+}
+
 export function readDailyLogsSync(
   riaRoot: string,
   channel: DailyLogChannel,
   date: string,
 ): LogEntry[] {
+  assertValidChannel(channel)
+  assertValidDate(date)
   const zstdPath = logPath(riaRoot, date, channel, true)
   const plainPath = logPath(riaRoot, date, channel, false)
   const chunks: string[] = []
-  if (existsSync(zstdPath)) {
-    chunks.push(zstdDecompressSync(readFileSync(zstdPath)).toString('utf8'))
-  }
+  const zstd = readZstdIfExists(zstdPath)
+  if (zstd !== null) chunks.push(zstd)
   const plain = readFileIfExists(plainPath)
   if (plain !== null) chunks.push(plain)
   if (chunks.length === 0) return []
@@ -172,7 +232,7 @@ export function listLogDates(riaRoot: string): string[] {
   const root = join(riaRoot, 'logs')
   try {
     return readdirSync(root, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(entry.name))
+      .filter(entry => entry.isDirectory() && DATE_RE.test(entry.name))
       .map(entry => entry.name)
       .sort()
   } catch {
@@ -189,18 +249,53 @@ function removeIfExists(path: string, removed: string[]): void {
   }
 }
 
-function compressHistoryFile(riaRoot: string, date: string, file: string): string | null {
-  const source = join(logDir(riaRoot, date), file)
-  const target = source + '.zstd'
-  if (existsSync(target)) {
-    removeIfExists(source, [])
-    return target
-  }
+function mergePayloadBytes(source: string, target: string): Buffer {
   const raw = readFileSync(source)
-  const compressed = zstdCompressSync(raw, { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } })
-  const temp = `${target}.tmp-${process.pid}`
+  if (!existsSync(target)) return raw
+  try {
+    const existing = zstdDecompressSync(readFileSync(target))
+    if (existing.length === 0) return raw
+    if (raw.length === 0) return existing
+    const needsNewline = existing[existing.length - 1] !== 0x0a
+    return needsNewline ? Buffer.concat([existing, Buffer.from('\n'), raw]) : Buffer.concat([existing, raw])
+  } catch {
+    return raw
+  }
+}
+
+function compressHistoryFileSync(riaRoot: string, date: string, file: string): string | null {
+  const source = join(logDir(riaRoot, date), file)
+  if (!existsSync(source)) return null
+  const target = source + '.zstd'
+  const merged = mergePayloadBytes(source, target)
+  const compressed = zstdCompressSync(merged, { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } })
+  const temp = `${target}.tmp-${process.pid}-${++logTempSeq}`
   try {
     writeFileSync(temp, compressed, { mode: 0o600 })
+    fsyncFile(temp)
+    renameSync(temp, target)
+    removeIfExists(source, [])
+    return target
+  } catch (error) {
+    try { unlinkSync(temp) } catch { /* ignore */ }
+    throw error
+  }
+}
+
+async function compressHistoryFileAsync(riaRoot: string, date: string, file: string): Promise<string | null> {
+  const source = join(logDir(riaRoot, date), file)
+  if (!existsSync(source)) return null
+  const target = source + '.zstd'
+  const temp = `${target}.tmp-${process.pid}-${++logTempSeq}`
+  try {
+    const compressor = createZstdCompress({ params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } })
+    const output = createWriteStream(temp, { mode: 0o600 })
+    if (existsSync(target)) {
+      const merged = mergePayloadBytes(source, target)
+      await pipeline(Readable.from([merged]), compressor, output)
+    } else {
+      await pipeline(createReadStream(source), compressor, output)
+    }
     fsyncFile(temp)
     renameSync(temp, target)
     removeIfExists(source, [])
@@ -221,7 +316,42 @@ export async function maintainDailyLogs(
   now = Date.now(),
   retentionDays = 90,
 ): Promise<MaintainDailyLogsResult> {
-  return maintainDailyLogsSync(riaRoot, now, retentionDays)
+  if (maintainingRoots.has(riaRoot)) return { compressed: [], removed: [] }
+  maintainingRoots.add(riaRoot)
+  try {
+    const today = utcDate(now)
+    const keepDays = Number.isFinite(retentionDays) && retentionDays >= 1 ? Math.floor(retentionDays) : 90
+    const cutoff = utcDate(now - (keepDays - 1) * DAY_MS)
+    const compressed: string[] = []
+    const removed: string[] = []
+    for (const date of listLogDates(riaRoot)) {
+      const dir = logDir(riaRoot, date)
+      let files: string[] = []
+      try { files = readdirSync(dir) } catch { continue }
+      if (date < cutoff) {
+        for (const file of files) removeIfExists(join(dir, file), removed)
+        try { rmdirSync(dir) } catch { /* directory not empty or already gone */ }
+        continue
+      }
+      if (date < today) {
+        for (const file of files) {
+          if (file.includes('.tmp-')) {
+            removeIfExists(join(dir, file), removed)
+            continue
+          }
+          if (file.endsWith('.jsonl')) {
+            try {
+              const target = await compressHistoryFileAsync(riaRoot, date, file)
+              if (target) compressed.push(target)
+            } catch { /* isolate per-file compression failure */ }
+          }
+        }
+      }
+    }
+    return { compressed, removed }
+  } finally {
+    maintainingRoots.delete(riaRoot)
+  }
 }
 
 /** Exposed for startup wiring and diagnostics. */
@@ -244,34 +374,42 @@ export function maintainDailyLogsSync(
   now = Date.now(),
   retentionDays = 90,
 ): MaintainDailyLogsResult {
-  const today = utcDate(now)
-  const keepDays = Number.isFinite(retentionDays) && retentionDays >= 1 ? Math.floor(retentionDays) : 90
-  const cutoff = utcDate(now - (keepDays - 1) * DAY_MS)
-  const compressed: string[] = []
-  const removed: string[] = []
-  for (const date of listLogDates(riaRoot)) {
-    const dir = logDir(riaRoot, date)
-    let files: string[] = []
-    try { files = readdirSync(dir) } catch { continue }
-    if (date < cutoff) {
-      for (const file of files) removeIfExists(join(dir, file), removed)
-      try { rmdirSync(dir) } catch { /* directory not empty or already gone */ }
-      continue
-    }
-    if (date < today) {
-      for (const file of files) {
-        if (file.includes('.tmp-')) {
-          removeIfExists(join(dir, file), removed)
-          continue
-        }
-        if (file.endsWith('.jsonl')) {
-          const target = compressHistoryFile(riaRoot, date, file)
-          if (target) compressed.push(target)
+  if (maintainingRoots.has(riaRoot)) return { compressed: [], removed: [] }
+  maintainingRoots.add(riaRoot)
+  try {
+    const today = utcDate(now)
+    const keepDays = Number.isFinite(retentionDays) && retentionDays >= 1 ? Math.floor(retentionDays) : 90
+    const cutoff = utcDate(now - (keepDays - 1) * DAY_MS)
+    const compressed: string[] = []
+    const removed: string[] = []
+    for (const date of listLogDates(riaRoot)) {
+      const dir = logDir(riaRoot, date)
+      let files: string[] = []
+      try { files = readdirSync(dir) } catch { continue }
+      if (date < cutoff) {
+        for (const file of files) removeIfExists(join(dir, file), removed)
+        try { rmdirSync(dir) } catch { /* directory not empty or already gone */ }
+        continue
+      }
+      if (date < today) {
+        for (const file of files) {
+          if (file.includes('.tmp-')) {
+            removeIfExists(join(dir, file), removed)
+            continue
+          }
+          if (file.endsWith('.jsonl')) {
+            try {
+              const target = compressHistoryFileSync(riaRoot, date, file)
+              if (target) compressed.push(target)
+            } catch { /* isolate per-file compression failure */ }
+          }
         }
       }
     }
+    return { compressed, removed }
+  } finally {
+    maintainingRoots.delete(riaRoot)
   }
-  return { compressed, removed }
 }
 
 export function isDailyLogChannel(value: string): value is DailyLogChannel {

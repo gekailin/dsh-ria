@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { isClaimed, runningPhase, validateTicketInvariants } from '../../dist/index.js'
 
-export function assertSystemInvariants(runtime, storage) {
+export function assertSystemInvariants(runtime, storage, options = {}) {
+  const { quiescent = false } = options
   assert.equal(storage.verifyLogProjections(), true, 'ticket/cognition log projections must match replay')
   const tickets = storage.listTickets()
   const ticketsById = new Map(tickets.map(ticket => [ticket.ticketId, ticket]))
@@ -33,12 +34,30 @@ export function assertSystemInvariants(runtime, storage) {
         `executor ${executor.executorId} cannot hold both a running ticket and an active observedSlot`,
       )
     }
-    const openQueue = tickets
-      .filter(ticket => ticket.status === 'open' && ticket.executorId === executor.executorId)
-      .sort((left, right) => left.createdAt - right.createdAt)
+    // Check actual SQLite FIFO order directly without pre-sorting.
+    const openQueue = storage.listOpenTicketsForExecutor(executor.executorId)
     for (let index = 1; index < openQueue.length; index += 1) {
-      assert.ok(openQueue[index - 1].createdAt <= openQueue[index].createdAt, 'open queue must be ordered by createdAt')
+      assert.ok(openQueue[index - 1].createdAt <= openQueue[index].createdAt, 'SQLite open queue must be ordered by createdAt ASC')
     }
+    if (quiescent) {
+      assert.equal(
+        runtime.engine.deferredEventCount(executor.executorId),
+        0,
+        `quiescent executor ${executor.executorId} must not retain undrained deferredEvents`,
+      )
+      if (!executor.archived && running.length === 0 && !runtime.observed.hasSlot(executor.executorId)) {
+        assert.equal(
+          openQueue.length,
+          0,
+          `quiescent idle executor ${executor.executorId} must not leave queued open tickets stranded: ${openQueue.map(t => t.ticketId).join(',')}`,
+        )
+      }
+    }
+  }
+
+  if (quiescent) {
+    assert.equal(runtime.engine.activeVerdictViews().length, 0, 'quiescent runtime must not retain activeVerdicts')
+    assert.equal(storage.listPendingDispatches().length, 0, 'quiescent runtime must not retain pending_dispatches')
   }
 
   for (const view of runtime.engine.activeVerdictViews()) {

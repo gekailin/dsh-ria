@@ -114,6 +114,36 @@ export class ExecutorRepo {
     )
   }
 
+  /** Non-destructive registration for commitTicketBatch.observeExecutors. */
+  observe(executor: Executor): void {
+    const existing = this.get(executor.executorId)
+    if (!existing) {
+      this.upsert(executor)
+      return
+    }
+    const mode = existing.mode === 'dispatch' && executor.mode === 'observe'
+      ? 'dispatch'
+      : executor.mode
+    this.upsert({
+      ...existing,
+      driverId: executor.driverId,
+      title: executor.title,
+      cwd: executor.cwd,
+      mode,
+      sandboxMode: executor.sandboxMode ?? existing.sandboxMode,
+      permissionPreset: executor.permissionPreset ?? existing.permissionPreset,
+      createdBy: existing.createdBy,
+      posTags: existing.posTags.length > 0 ? existing.posTags : [...executor.posTags],
+      negTags: existing.negTags.length > 0 ? existing.negTags : [...executor.negTags],
+      tags: existing.tags.length > 0 ? existing.tags : [...executor.tags],
+      profiledAt: existing.profiledAt ?? executor.profiledAt,
+      lastObservedSeq: Math.max(existing.lastObservedSeq, executor.lastObservedSeq),
+      model: executor.model ?? existing.model,
+      archived: executor.archived,
+      updatedAt: Math.max(existing.updatedAt, executor.updatedAt),
+    })
+  }
+
   updateObservedSeq(executorId: string, seq: number, at: number): number {
     const executor = this.require(executorId)
     const next = Math.max(executor.lastObservedSeq, seq)

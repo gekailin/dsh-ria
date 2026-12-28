@@ -236,11 +236,17 @@ export class TicketDispatcher {
     const mode = lastAttempt
       ? (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled' ? 'reopen' : 'update')
       : 'create'
+    const workspace = this.deps.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
+    const projectScope = workspace ? `project:${workspace.workspaceId}` : null
+    const hasProjectDispatchRules = projectScope !== null && this.deps.storage.listCognitions().some(cognition =>
+      cognition.status === 'active' && cognition.kind === 'rule' && cognition.scope === projectScope
+    )
     const decision = await resolveExecutor(ticket, {
       executors,
       capabilitiesByDriver,
       mode,
       probes,
+      hasProjectDispatchRules,
     }, { selectP6: input => this.deps.judge.selectExecutorP6(input) })
 
     if (decision.kind === 'dispatch') {
@@ -252,16 +258,18 @@ export class TicketDispatcher {
         const snapshot = await this.deps.registry.create(decision.driverId, {
           cwd: ticket.workspaceCwd,
           title: firstLinePreview(ticket.goal),
+          ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
           model: decision.spec?.model,
+          ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
         })
         const now = this.deps.clock.now()
         this.deps.storage.upsertExecutor({
           executorId: snapshot.executorId,
           driverId: snapshot.driverId,
           title: snapshot.title,
-          cwd: snapshot.cwd,
+          cwd: normalizeCwd(snapshot.driverId, snapshot.cwd),
           mode: 'dispatch',
-          sandboxMode: snapshot.sandboxMode ?? null,
+          sandboxMode: snapshot.sandboxMode ?? (ticket.inspector ? 'read-only' : null),
           permissionPreset: snapshot.permissionPreset ?? null,
           createdBy: 'ria',
           posTags: [],

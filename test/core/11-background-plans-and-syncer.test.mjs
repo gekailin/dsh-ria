@@ -400,6 +400,145 @@ try {
     assert.notEqual(h.storage.getPlan('plan-any').trigger.firedAt, null, 'mode=any must fire once T-any-2 succeeds')
   }
 
+  // waiting_background intersects with probe(E).activeBackground:
+  // when already finished & idle, re-runs TurnVerdict once with allowWaitingBackground=false.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-bg-stale')
+    await claimNext(h, executorId)
+    h.judge.verdicts.push(
+      { kind: 'waiting_background', backgroundWorkIds: ['bg-already-gone'] },
+      { kind: 'done', summary: 're-evaluated after bg already finished' },
+    )
+    h.driver.emitTurnEnd(executorId, { finalText: 'bg already done', activeBackground: [], at: 1100 })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-bg-stale').status, 'done')
+    assert.equal(h.judge.verdictInputs.length, 2)
+    assert.equal(h.judge.verdictInputs[1].allowWaitingBackground, false)
+  }
+
+  // PlanTriggerEngine.reconcilePlansOnBoot resumes executable active plans with no open/running/blocked tickets,
+  // and ticket notifications carry plan + relatedTickets when ticket.planId is set.
+  {
+    const { h, executorId } = fresh()
+    h.storage.insertPlan({
+      planId: 'plan-resume-exec',
+      status: 'active',
+      notes: '1. done\n2. restore permissions',
+      statusReason: null,
+      trigger: null,
+      createdAt: 100,
+      updatedAt: 100,
+    })
+    await createTicket(h, executorId, 'T-plan-ctx', { planId: 'plan-resume-exec' })
+    await claimNext(h, executorId)
+    await completeRunning(h, executorId, 'step 1 finished')
+    const settledNotice = h.chat.ticketEvents.find(n => n.event === 'ticket.settled' && n.ticket.ticketId === 'T-plan-ctx')
+    assert.ok(settledNotice)
+    assert.equal(settledNotice.plan?.planId, 'plan-resume-exec')
+    assert.equal(settledNotice.relatedTickets?.length, 1)
+
+    const bootRes = await h.runtime.planTrigger.reconcilePlansOnBoot('boot-2')
+    assert.ok(bootRes.resumedPlanIds.includes('plan-resume-exec'))
+    assert.ok(h.chat.planTriggers.some(n => n.plan.planId === 'plan-resume-exec' && n.reason === 'boot_resume_executable'))
+  }
+
+  // WorkspaceProfileSyncer: non-user_paused blocked releases activeProfileTicketId;
+  // audit (inspector=true) finishing on a ready workspace must NOT overwrite workspace.overview;
+  // done falls back to resolution.summary when latestReply is null.
+  {
+    const { h, executorId, workspaceId } = fresh()
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-prof-env-lost',
+        goal: 'onboard',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-background',
+        inspector: true,
+        at: 100,
+      }],
+    })
+    h.runtime.workspaceSyncer.syncWorkspaceProfile(h.storage.getTicket('T-prof-env-lost'))
+    assert.equal(h.storage.getWorkspace(workspaceId).activeProfileTicketId, 'T-prof-env-lost')
+    const envBlocked = h.storage.settleTicket('T-prof-env-lost', 'blocked', {
+      blockerCode: 'environment_lost',
+      blockerMessage: 'lost',
+      attemptMode: 'none',
+    }, 'test', 105)
+    h.runtime.workspaceSyncer.onTicketSettled(envBlocked)
+    assert.equal(h.storage.getWorkspace(workspaceId).activeProfileTicketId, null, 'non-user_paused blocker must release activeProfileTicketId')
+
+    // Onboard completes using resolution.summary fallback when latestReply is empty.
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-prof-summary',
+        goal: 'onboard 2',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-background',
+        inspector: true,
+        at: 110,
+      }],
+    })
+    h.runtime.workspaceSyncer.syncWorkspaceProfile(h.storage.getTicket('T-prof-summary'))
+    const profDone = h.storage.settleTicket('T-prof-summary', 'done', {
+      attemptMode: 'none',
+      resolution: { outcome: 'done', summary: 'REAL-WORKSPACE-OVERVIEW' },
+    }, 'test', 115)
+    h.runtime.workspaceSyncer.onTicketSettled(profDone)
+    assert.equal(h.storage.getWorkspace(workspaceId).overview, 'REAL-WORKSPACE-OVERVIEW')
+    assert.equal(h.storage.getWorkspace(workspaceId).activeProfileTicketId, null)
+
+    // A later audit inspector ticket completing must NOT overwrite workspace.overview.
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-audit-later',
+        goal: 'daily reflection audit',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-background',
+        inspector: true,
+        at: 120,
+      }],
+    })
+    const auditDone = h.storage.settleTicket('T-audit-later', 'done', {
+      attemptMode: 'none',
+      resolution: { outcome: 'done', summary: 'AUDIT REPORT' },
+      latestReply: 'SHOULD-NOT-OVERWRITE-OVERVIEW',
+    }, 'test', 125)
+    h.runtime.workspaceSyncer.onTicketSettled(auditDone)
+    assert.equal(h.storage.getWorkspace(workspaceId).overview, 'REAL-WORKSPACE-OVERVIEW')
+    void executorId
+  }
+
+  // InspectorLifecycle: handles executorId=null cancelled inspector ticket and syncs managed executors after archive.
+  {
+    const { h } = fresh()
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-insp-no-exec',
+        goal: 'never dispatched inspector',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/ticket-background',
+        inspector: true,
+        at: 200,
+      }],
+    })
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-insp-no-exec'] })
+    await h.runtime.drain()
+    assert.notEqual(h.storage.getTicket('T-insp-no-exec').inspectorCleanedAt, null)
+
+    const inspExec = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-background',
+      executorId: 'insp-sync-check',
+      createdBy: 'ria',
+      title: 'Insp sync',
+    })
+    await createTicket(h, inspExec.executorId, 'T-insp-sync', { inspector: true })
+    await claimNext(h, inspExec.executorId)
+    await completeRunning(h, inspExec.executorId, 'done')
+    assert.equal(h.runtime.liveDecision.managedExecutorIds().includes(inspExec.executorId), false)
+    assert.equal(h.driver.syncCalls.at(-1).includes(inspExec.executorId), false)
+  }
+
   console.log('background work, plan triggers, workspace sync and inspector tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

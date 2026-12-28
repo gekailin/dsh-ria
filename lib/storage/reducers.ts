@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import {
   assertInvariant,
   truncateUtf8,
@@ -20,8 +21,28 @@ import type {
 
 export const MAX_LATEST_REPLY_BYTES = 64 * 1024
 
-export function truncateLatestReply(text: string, maxBytes = MAX_LATEST_REPLY_BYTES): string {
-  return truncateUtf8(text, maxBytes)
+export interface LatestReplyPointer {
+  executorId?: string | null
+  claimedSeq?: number | null
+  endSeq?: number | null
+}
+
+export function truncateLatestReply(
+  text: string,
+  maxBytes = MAX_LATEST_REPLY_BYTES,
+  pointer?: LatestReplyPointer | null,
+): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const parts: string[] = []
+  if (pointer?.executorId) parts.push(`executorId=${pointer.executorId}`)
+  if (pointer?.claimedSeq != null) parts.push(`claimedSeq=${pointer.claimedSeq}`)
+  if (pointer?.endSeq != null) parts.push(`endSeq=${pointer.endSeq}`)
+  const suffix = parts.length > 0
+    ? `\n...[truncated; readTranscript(${parts.join(', ')})]`
+    : '\n...[truncated]'
+  const suffixBytes = Buffer.byteLength(suffix, 'utf8')
+  if (suffixBytes >= maxBytes) return truncateUtf8(text, maxBytes)
+  return truncateUtf8(text, maxBytes - suffixBytes) + suffix
 }
 
 function copyAttempt(attempt: AttemptRecord): AttemptRecord {
@@ -33,7 +54,10 @@ function copyAttempt(attempt: AttemptRecord): AttemptRecord {
 
 function cloneDispatchSpec(spec: Ticket['dispatchSpec']): Ticket['dispatchSpec'] {
   if (spec === null) return null
-  return spec.model ? { model: { ...spec.model } } : {}
+  return {
+    ...(spec.model ? { model: { ...spec.model } } : {}),
+    ...(spec.preset !== undefined ? { preset: spec.preset } : {}),
+  }
 }
 
 function cloneTicket(ticket: Ticket): Ticket {
@@ -147,10 +171,33 @@ function applyUpdated(ticket: Ticket, payload: Extract<TicketEvent, { type: 'tic
 }
 
 function applyDispatched(ticket: Ticket, payload: TicketDispatchedPayload, event: TicketEvent): Ticket {
+  const wasRunning = ticket.status === 'running'
   assertInvariant(
-    ticket.status === 'open' || ticket.status === 'running' || ticket.status === 'blocked',
+    ticket.status === 'open' || wasRunning || ticket.status === 'blocked',
     `ticket ${ticket.ticketId}: dispatch requires open/running/blocked`
   )
+  if (wasRunning) {
+    assertInvariant(
+      payload.prevOutcome !== undefined && payload.prevOutcome !== 'running',
+      `ticket ${ticket.ticketId}: in-slot dispatch while running requires a non-running prevOutcome`
+    )
+  }
+  if (payload.prevOutcome) {
+    assertInvariant(payload.prevOutcome !== 'running', `ticket ${ticket.ticketId}: prevOutcome must not be running`)
+    const previous = ticket.attempts[ticket.attempts.length - 1]
+    assertInvariant(previous !== undefined, `ticket ${ticket.ticketId}: prevOutcome requires a previous attempt`)
+    previous.outcome = payload.prevOutcome
+    previous.endSeq = payload.prevEndSeq ?? previous.endSeq ?? null
+    previous.finishedAt = event.at
+    if (payload.prevSummary !== undefined) previous.summary = payload.prevSummary
+    if (payload.prevError !== undefined) previous.error = payload.prevError
+  }
+  if (payload.preAttempts) {
+    for (const attempt of payload.preAttempts) {
+      assertInvariant(attempt.outcome !== 'running', `ticket ${ticket.ticketId}: preAttempts must be completed`)
+    }
+    normalizeAddedAttempts(ticket, payload.preAttempts)
+  }
   ticket.status = 'running'
   ticket.executorId = payload.executorId
   ticket.retryNote = null
@@ -161,16 +208,6 @@ function applyDispatched(ticket: Ticket, payload: TicketDispatchedPayload, event
   ticket.resolution = null
   ticket.finishedAt = null
   ticket.backgroundWorkIds = []
-  if (payload.preAttempts) normalizeAddedAttempts(ticket, payload.preAttempts)
-  if (payload.prevOutcome) {
-    const previous = ticket.attempts[ticket.attempts.length - 1]
-    assertInvariant(previous !== undefined, `ticket ${ticket.ticketId}: prevOutcome requires a previous attempt`)
-    previous.outcome = payload.prevOutcome
-    previous.endSeq = payload.prevEndSeq ?? previous.endSeq ?? null
-    previous.finishedAt = event.at
-    if (payload.prevSummary !== undefined) previous.summary = payload.prevSummary
-    if (payload.prevError !== undefined) previous.error = payload.prevError
-  }
   const trigger: AttemptTrigger = payload.trigger ?? 'ria'
   const newAttempt: AttemptRecord = {
     attemptNo: ticket.attempts.length + 1,
@@ -190,10 +227,19 @@ function applyDispatched(ticket: Ticket, payload: TicketDispatchedPayload, event
   ticket.attempts.push(newAttempt)
   ticket.pendingMessageIds = payload.pendingMessageIds
     ? [...payload.pendingMessageIds]
-    : payload.dispatchMessageId
-      ? [payload.dispatchMessageId]
-      : []
-  if (payload.latestReply !== undefined && payload.latestReply !== null) ticket.latestReply = truncateLatestReply(payload.latestReply)
+    : payload.claimedSeq != null
+      ? []
+      : payload.dispatchMessageId
+        ? [payload.dispatchMessageId]
+        : []
+  if (payload.latestReply !== undefined && payload.latestReply !== null) {
+    const prev = ticket.attempts[ticket.attempts.length - 2]
+    ticket.latestReply = truncateLatestReply(payload.latestReply, MAX_LATEST_REPLY_BYTES, prev ? {
+      executorId: prev.executorId,
+      claimedSeq: prev.claimedSeq ?? null,
+      endSeq: prev.endSeq ?? null,
+    } : null)
+  }
   if (ticket.followAppliedAt === null && ticket.follows.length > 0) ticket.followAppliedAt = event.at
   return ticket
 }
@@ -205,12 +251,17 @@ function applySettled(ticket: Ticket, payload: TicketSettledPayload, event: Tick
     `ticket ${ticket.ticketId}: invalid settlement status`
   )
   assertInvariant(ticket.status !== 'done', `ticket ${ticket.ticketId}: done is immutable`)
+  const postHocFromFailed = ticket.status === 'failed'
+    && payload.attemptMode === 'append_completed'
+    && (target === 'done' || target === 'failed' || target === 'blocked')
   assertInvariant(
-    ticket.status === 'open' || ticket.status === 'running' || ticket.status === 'blocked',
+    ticket.status === 'open' || ticket.status === 'running' || ticket.status === 'blocked' || postHocFromFailed,
     `ticket ${ticket.ticketId}: cannot settle a ${ticket.status} ticket`
   )
 
-  if (payload.preAttempts) normalizeAddedAttempts(ticket, payload.preAttempts)
+  if (ticket.status === 'running') {
+    assertInvariant(payload.attemptMode === 'finalize_current', `ticket ${ticket.ticketId}: settling a running ticket requires attemptMode=finalize_current`)
+  }
 
   if (payload.attemptMode === 'finalize_current') {
     assertInvariant(ticket.status === 'running', `ticket ${ticket.ticketId}: finalize_current requires a running ticket`)
@@ -221,7 +272,16 @@ function applySettled(ticket: Ticket, payload: TicketSettledPayload, event: Tick
     current.finishedAt = event.at
     if (payload.summary !== undefined) current.summary = payload.summary
     if (payload.error !== undefined) current.error = payload.error
-  } else if (payload.attemptMode === 'append_completed') {
+  }
+
+  if (payload.preAttempts) {
+    for (const attempt of payload.preAttempts) {
+      assertInvariant(attempt.outcome !== 'running', `ticket ${ticket.ticketId}: preAttempts must be completed`)
+    }
+    normalizeAddedAttempts(ticket, payload.preAttempts)
+  }
+
+  if (payload.attemptMode === 'append_completed') {
     const defaultTrigger: AttemptTrigger = ticket.status === 'open' ? 'ria' : 'human_direct'
     const attempt: AttemptRecord = payload.attempt
       ? copyAttempt(payload.attempt)
@@ -247,7 +307,7 @@ function applySettled(ticket: Ticket, payload: TicketSettledPayload, event: Tick
     if (payload.summary !== undefined) attempt.summary = payload.summary
     if (payload.error !== undefined) attempt.error = payload.error
     ticket.attempts.push(attempt)
-  } else {
+  } else if (payload.attemptMode !== 'finalize_current') {
     assertInvariant(payload.attemptMode === 'none', `ticket ${ticket.ticketId}: invalid attemptMode`)
   }
 
@@ -255,10 +315,17 @@ function applySettled(ticket: Ticket, payload: TicketSettledPayload, event: Tick
   ticket.executorId = null
   ticket.pendingMessageIds = []
   ticket.backgroundWorkIds = []
-  if (payload.latestReply !== undefined) ticket.latestReply = truncateLatestReply(payload.latestReply)
-  if (payload.reviewedAt !== undefined || payload.reviewedBy !== undefined) {
-    ticket.reviewedAt = payload.reviewedAt ?? (payload.reviewedBy ? event.at : null)
-    ticket.reviewedBy = payload.reviewedBy ?? null
+  if (payload.latestReply !== undefined) {
+    const latest = ticket.attempts[ticket.attempts.length - 1]
+    ticket.latestReply = truncateLatestReply(payload.latestReply, MAX_LATEST_REPLY_BYTES, latest ? {
+      executorId: latest.executorId,
+      claimedSeq: latest.claimedSeq ?? null,
+      endSeq: payload.endSeq ?? latest.endSeq ?? null,
+    } : null)
+  }
+  if (payload.reviewedBy !== undefined && payload.reviewedBy !== null) {
+    ticket.reviewedBy = payload.reviewedBy
+    ticket.reviewedAt = payload.reviewedAt ?? event.at
   } else {
     ticket.reviewedAt = null
     ticket.reviewedBy = null
@@ -275,14 +342,18 @@ function applySettled(ticket: Ticket, payload: TicketSettledPayload, event: Tick
     ticket.blockerMessage = null
     ticket.finishedAt = payload.finishedAt ?? event.at
     if (payload.resolution) {
+      assertInvariant(
+        payload.resolution.outcome === target,
+        `ticket ${ticket.ticketId}: resolution.outcome (${payload.resolution.outcome}) must match status (${target})`
+      )
       ticket.resolution = { ...payload.resolution }
       if (payload.resolution.deliverables) ticket.resolution.deliverables = [...payload.resolution.deliverables]
     } else {
       ticket.resolution = {
-          outcome: target,
-          summary: payload.summary ?? null,
-          reason: payload.error ?? null,
-        }
+        outcome: target,
+        summary: payload.summary ?? null,
+        reason: payload.error ?? null,
+      }
     }
   }
   return ticket
@@ -327,8 +398,12 @@ export function applyTicketEvent(prev: Ticket | null, event: TicketEvent): Ticke
       } else if (current.dispatchMessageId) {
         ticket.pendingMessageIds = ticket.pendingMessageIds.filter(id => id !== current.dispatchMessageId)
       }
+      assertInvariant(
+        typeof event.payload.claimedSeq === 'number' && Number.isFinite(event.payload.claimedSeq),
+        `ticket ${ticket.ticketId}: ticket.claimed requires a numeric claimedSeq`,
+      )
       current.claimedAt = event.payload.claimedAt ?? event.at
-      current.claimedSeq = event.payload.claimedSeq ?? event.seq
+      current.claimedSeq = event.payload.claimedSeq
       next = ticket
       break
     }
@@ -364,6 +439,7 @@ export function applyTicketEvent(prev: Ticket | null, event: TicketEvent): Ticke
       ticket.reviewedBy = null
       ticket.blockerCode = null
       ticket.blockerMessage = null
+      ticket.inspectorCleanedAt = null
       if (event.payload.preferredExecutorId !== undefined) ticket.preferredExecutorId = event.payload.preferredExecutorId
       if (event.payload.retryNote !== undefined) ticket.retryNote = event.payload.retryNote
       next = ticket
@@ -409,6 +485,10 @@ function applyCognitionEventInternal(
   if (event.type === 'cognition.created') {
     assertInvariant(prev === null, `cognition ${event.cognitionId}: cognition already exists`)
     assertInvariant(event.version === 1, `cognition ${event.cognitionId}: created event must be version 1`)
+    assertInvariant(
+      event.payload.status === 'pending_review' || event.payload.status === 'active',
+      `cognition ${event.cognitionId}: initial status must be pending_review or active`,
+    )
     assertInvariant(event.source === 'user' || event.payload.important !== true, `cognition ${event.cognitionId}: only user can set important`)
     const created: Cognition = {
       cognitionId: event.cognitionId,

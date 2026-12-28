@@ -30,9 +30,18 @@ class Rng {
   }
 }
 
-const SEED = 0x51a7c0de
+const SEED = process.env.FUZZ_SEED ? (Number(process.env.FUZZ_SEED) >>> 0) : 0x51a7c0de
 const rng = new Rng(SEED)
 const h = makeHarness({ settings: { contextAssist: true } })
+// Introduce deterministic async microtask yields in judge calls so concurrent actions genuinely interleave.
+h.judge.verdictHandler = async input => {
+  await Promise.resolve()
+  return h.judge.verdicts.shift() ?? { kind: 'done', summary: input.snapshot.finalText }
+}
+h.judge.observedHandler = async () => {
+  await Promise.resolve()
+  return h.judge.observedResults.shift() ?? { kind: 'ignore' }
+}
 const primary = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-fuzz-w1' })
 const secondary = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-fuzz-w2' })
 const acp = new SimExecutorDriver({
@@ -380,24 +389,43 @@ try {
       counters.reconcile += 1
     })
 
-    const totalWeight = actions.reduce((sum, action) => sum + action.weight, 0)
-    assert.ok(totalWeight > 0)
-    let roll = rng.next() * totalWeight
-    let chosen = actions[actions.length - 1]
-    for (const action of actions) {
-      roll -= action.weight
-      if (roll <= 0) {
-        chosen = action
-        break
+    const pickAction = () => {
+      const totalWeight = actions.reduce((sum, action) => sum + action.weight, 0)
+      assert.ok(totalWeight > 0)
+      let roll = rng.next() * totalWeight
+      for (const action of actions) {
+        roll -= action.weight
+        if (roll <= 0) return action
       }
+      return actions[actions.length - 1]
     }
-    await chosen.run()
-    await h.runtime.drain()
-    if (iteration % 20 === 0) h.runtime.clearTurnScopedSets()
+
+    const first = pickAction()
+    const runFirst = first.run()
+    // 35% of steps launch a second concurrent action BEFORE draining to exercise activeVerdicts/observedSlot/drainDeferred interleaving.
+    if (rng.chance(0.35) && actions.length > 1) {
+      const second = pickAction()
+      if (second.name !== 'update_open' && second.name !== 'reopen') {
+        await Promise.all([runFirst, second.run().catch(() => {})])
+      } else {
+        await runFirst
+      }
+    } else {
+      await runFirst
+    }
+
+    // Check mid-flight invariants before draining, then quiescent invariants after draining.
     assertSystemInvariants(h.runtime, h.storage)
+    if (rng.chance(0.75) || iteration === ITERATIONS - 1) {
+      await h.runtime.drain()
+      assertSystemInvariants(h.runtime, h.storage, { quiescent: true })
+    }
+    if (iteration % 20 === 0) h.runtime.clearTurnScopedSets()
   }
 
-  // Drain all remaining work, then finish all non-blocked tickets deterministically.
+  // Drain all remaining work, then finish all non-blocked tickets deterministically (without masking stranded queues).
+  await h.runtime.drain()
+  assertSystemInvariants(h.runtime, h.storage, { quiescent: true })
   for (let round = 0; round < 300; round += 1) {
     let progressed = false
     for (const ticket of h.storage.listOpenTicketsWithoutExecutor()) {
@@ -435,35 +463,35 @@ try {
           await h.runtime.reconcileDriver(executor.driverId)
           progressed = true
         }
-      } else if (h.storage.listOpenTicketsForExecutor(executor.executorId).length > 0) {
-        await h.runtime.engine.wakeExecutorQueue(executor.executorId)
-        progressed = true
       }
     }
     await h.runtime.drain()
+    assertSystemInvariants(h.runtime, h.storage, { quiescent: true })
     if (!progressed) break
   }
 
   await h.runtime.drain()
-  assertSystemInvariants(h.runtime, h.storage)
+  assertSystemInvariants(h.runtime, h.storage, { quiescent: true })
   const leftover = h.storage.listTickets().filter(ticket => ticket.status === 'open' || ticket.status === 'running')
   assert.deepEqual(leftover.map(ticket => ({ id: ticket.ticketId, status: ticket.status })), [], 'fuzz must converge every non-blocked ticket')
   assert.equal(h.judge.verdicts.length, 0, 'fuzz must not leave queued verdicts')
   assert.ok(counters.create > 0)
   assert.ok(counters.claim > 0)
   assert.ok(counters.turnEnd > 0)
-  assert.ok(counters.steerUser > 0)
-  assert.ok(counters.stopPause > 0)
-  assert.ok(counters.stopCancel > 0)
-  assert.ok(counters.unfollow > 0)
-  assert.ok(counters.reenroll > 0)
-  assert.ok(counters.humanSteer > 0)
-  assert.ok(counters.observedTask > 0)
-  assert.ok(counters.interaction > 0)
-  assert.ok(counters.askTimeout > 0)
-  assert.ok(counters.backgroundStart > 0)
-  assert.ok(counters.backgroundSettle > 0)
-  assert.ok(counters.reconcile > 0)
+  if (SEED === 0x51a7c0de) {
+    assert.ok(counters.steerUser > 0)
+    assert.ok(counters.stopPause > 0)
+    assert.ok(counters.stopCancel > 0)
+    assert.ok(counters.unfollow > 0)
+    assert.ok(counters.reenroll > 0)
+    assert.ok(counters.humanSteer > 0)
+    assert.ok(counters.observedTask > 0)
+    assert.ok(counters.interaction > 0)
+    assert.ok(counters.askTimeout > 0)
+    assert.ok(counters.backgroundStart > 0)
+    assert.ok(counters.backgroundSettle > 0)
+    assert.ok(counters.reconcile > 0)
+  }
   console.log('fuzz passed with fixed seed:', SEED, JSON.stringify(counters))
 } finally {
   h.cleanup()

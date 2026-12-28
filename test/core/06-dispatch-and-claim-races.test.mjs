@@ -269,6 +269,119 @@ try {
     assert.equal(h.driver.getSession(executorId).inbox.length, 0)
   }
 
+  // Overflow (>256 deferred events during activeVerdicts) falls back to replaySince without dropping events.
+  {
+    const { h, executorId } = fresh()
+    let releaseVerdict
+    const gate = new Promise(resolve => { releaseVerdict = resolve })
+    let startedResolve
+    const started = new Promise(resolve => { startedResolve = resolve })
+    h.judge.verdictHandler = async () => {
+      startedResolve()
+      await gate
+      return { kind: 'done', summary: 'overflow verdict done' }
+    }
+    h.judge.observedHandler = async () => ({ kind: 'ignore' })
+    await h.runtime.createTicket({
+      ticketId: 'T-overflow',
+      goal: 'trigger deferred overflow',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-races',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+    h.driver.emitTurnEnd(executorId, { finalText: 'done before burst', at: 1200 })
+    await started
+    // Emit 260 events while activeVerdicts is held (> MAX_DEFERRED_EVENTS=256).
+    for (let i = 1; i <= 260; i += 1) {
+      h.driver.enqueueHuman(executorId, `burst-${i}`, `burst message ${i}`, 1200 + i)
+    }
+    h.driver.emitTurnEnd(executorId, { finalText: 'post-burst reply', at: 2000 })
+    releaseVerdict()
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-overflow').status, 'done')
+    assert.equal(h.storage.getExecutor(executorId).lastObservedSeq, h.driver.getSession(executorId).seq)
+    assert.ok(h.chat.replies.some(r => r.text === 'post-burst reply'))
+  }
+
+  // Live event arriving mid-drainDeferred must not jump ahead of older buffered events (strict FIFO).
+  {
+    const { h, executorId } = fresh()
+    let releaseVerdict
+    const gate = new Promise(resolve => { releaseVerdict = resolve })
+    let startedResolve
+    const started = new Promise(resolve => { startedResolve = resolve })
+    h.judge.verdictHandler = async () => {
+      startedResolve()
+      await gate
+      return { kind: 'done', summary: 'first done' }
+    }
+    const observedOrder = []
+    h.judge.observedHandler = async input => {
+      observedOrder.push(input.messages[0].text)
+      return { kind: 'ignore' }
+    }
+    await h.runtime.createTicket({
+      ticketId: 'T-fifo-drain',
+      goal: 'fifo drain guard',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-races',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+    h.driver.emitTurnEnd(executorId, { finalText: 'done', at: 1200 })
+    await started
+    // Buffer turn A (msg + turn_end) while paused.
+    h.driver.enqueueHuman(executorId, 'fifo-1', 'first buffered turn', 1201)
+    h.driver.emitTurnEnd(executorId, { finalText: 'reply 1', at: 1202 })
+    // Release verdict and immediately emit turn B concurrently while drainDeferred is running.
+    releaseVerdict()
+    h.driver.enqueueHuman(executorId, 'fifo-2', 'second live turn', 1203)
+    h.driver.emitTurnEnd(executorId, { finalText: 'reply 2', at: 1204 })
+    await h.runtime.drain()
+    assert.deepEqual(observedOrder, ['first buffered turn', 'second live turn'])
+    assert.equal(h.storage.getExecutor(executorId).lastObservedSeq, h.driver.getSession(executorId).seq)
+  }
+
+  // closed tears down both running and queued tickets to blocked(environment_lost);
+  // anomaly('unreachable') alerts without killing running; anomaly('error') replays missed turn_end.
+  {
+    const { h, executorId } = fresh()
+    await h.runtime.createTicket({
+      ticketId: 'T-close-1',
+      goal: 'running before close',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-races',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.createTicket({
+      ticketId: 'T-close-2',
+      goal: 'queued before close',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-races',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+
+    h.driver.emitAnomaly(executorId, 'unreachable', 1150)
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-close-1').status, 'running')
+    assert.ok(h.chat.alerts.some(a => a.kind === 'executor_unreachable'))
+
+    h.driver.emitClosed(executorId, 'process crashed', 1200)
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-close-1').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-close-1').blockerCode, 'environment_lost')
+    assert.equal(h.storage.getTicket('T-close-2').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-close-2').blockerCode, 'environment_lost')
+  }
+
   console.log('dispatch, claim, anomaly and stop races passed')
 } finally {
   for (const h of harnesses) h.cleanup()

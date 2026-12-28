@@ -6,17 +6,22 @@ import {
   LockManager,
   LockOrderError,
   RiaInvariantError,
+  TaskTracker,
+  applyTicketEvent,
   autoRetryCount,
   blockerOwner,
   canReopen,
   currentAttempt,
   deliveredRefKeys,
   driverKindOf,
+  executorIsEligibleForDispatch,
   isClaimed,
   isLocalDriver,
+  isThenable,
   needsReview,
   normalizeCwd,
   runningPhase,
+  truncateUtf8,
   validateCognitionInvariants,
   validatePlanItem,
   validateTicketInvariants,
@@ -276,6 +281,90 @@ const claimedRunning = makeTicket({
 assert.equal(runningPhase(claimedRunning, false), 'executing')
 assert.equal(runningPhase({ ...claimedRunning, pendingMessageIds: ['S-1'] }, false), 'steering')
 assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'] }, false), 'waiting_background')
+// Steering takes precedence over waiting_background so pending steer is never skipped at turn_end.
+assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'], pendingMessageIds: ['S-1'] }, false), 'steering')
 assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'] }, true), 'verdict')
+
+// autoRetryCount penetrates reference_delivery so mid-turn reference delivery does not reset retry budget.
+const retryAcrossRef = makeTicket({
+  status: 'running',
+  executorId: 'exec-1',
+  attempts: [
+    makeAttempt(1, 'ria', { outcome: 'transient_error' }),
+    makeAttempt(2, 'auto_retry', { outcome: 'reference_requested' }),
+    makeAttempt(3, 'reference_delivery', { outcome: 'running' }),
+  ],
+})
+assert.equal(autoRetryCount(retryAcrossRef), 1)
+
+// Edge helpers: truncateUtf8(NaN), isThenable, executorIsEligibleForDispatch.
+assert.equal(truncateUtf8('hello', Number.NaN), '')
+assert.equal(isThenable({ then: 123 }), false)
+assert.equal(isThenable({ then: () => {} }), true)
+assert.equal(executorIsEligibleForDispatch({
+  executorId: 'e1', driverId: 'dsh', title: 'e1', cwd: '/tmp', mode: 'observe', sandboxMode: 'workspace-write',
+  permissionPreset: null, createdBy: 'user', posTags: [], negTags: [], tags: [], profiledAt: null,
+  lastObservedSeq: 0, model: null, archived: false, createdAt: 1, updatedAt: 1,
+}), false)
+
+// TaskTracker must not emit UnhandledPromiseRejection when a tracked task rejects.
+{
+  const tracker = new TaskTracker()
+  let unhandled = false
+  const listener = () => { unhandled = true }
+  process.once('unhandledRejection', listener)
+  try {
+    const p = Promise.reject(new Error('expected background rejection'))
+    tracker.track(p)
+    p.catch(() => {})
+    await tracker.drain()
+    await Promise.resolve()
+    assert.equal(unhandled, false)
+    assert.equal(tracker.size, 0)
+  } finally {
+    process.removeListener('unhandledRejection', listener)
+  }
+}
+
+// Reducer guards: immediate claim omits pendingMessageIds, ticket.claimed requires numeric claimedSeq,
+// ticket.reopened clears inspectorCleanedAt, validateTicketInvariants catches stale running attempt & bad blockerCode.
+{
+  const baseOpen = makeTicket({ status: 'open', version: 1 })
+  const immediate = applyTicketEvent(baseOpen, {
+    seq: 2, ticketId: 'T-1', version: 2, type: 'ticket.dispatched', actor: 'test', at: 10,
+    payload: { executorId: 'exec-1', dispatchMessageId: 'M-imm', claimedAt: 10, claimedSeq: 7 },
+  })
+  assert.deepEqual(immediate.pendingMessageIds, [], 'claimedSeq != null with omitted pendingMessageIds must default to []')
+
+  const unclaimedRun = applyTicketEvent(baseOpen, {
+    seq: 2, ticketId: 'T-1', version: 2, type: 'ticket.dispatched', actor: 'test', at: 10,
+    payload: { executorId: 'exec-1', dispatchMessageId: 'M-u' },
+  })
+  assert.throws(() => applyTicketEvent(unclaimedRun, {
+    seq: 3, ticketId: 'T-1', version: 3, type: 'ticket.claimed', actor: 'test', at: 11,
+    payload: { messageId: 'M-u' },
+  }), /numeric claimedSeq/)
+
+  const cleanedInsp = makeTicket({
+    status: 'failed', inspector: true, inspectorCleanedAt: 50,
+    resolution: { outcome: 'failed', reason: 'err' }, finishedAt: 40, version: 3,
+    attempts: [makeAttempt(1, 'ria', { outcome: 'failed', finishedAt: 40 })],
+  })
+  const reopenedInsp = applyTicketEvent(cleanedInsp, {
+    seq: 4, ticketId: 'T-1', version: 4, type: 'ticket.reopened', actor: 'test', at: 60, payload: {},
+  })
+  assert.equal(reopenedInsp.inspectorCleanedAt, null)
+
+  assert.throws(() => validateTicketInvariants(makeTicket({
+    status: 'blocked', blockerCode: 'bogus_code', blockerMessage: 'x',
+  })), RiaInvariantError)
+  assert.throws(() => validateTicketInvariants(makeTicket({
+    status: 'done', resolution: { outcome: 'failed' }, finishedAt: 10,
+  })), RiaInvariantError)
+  assert.throws(() => validateTicketInvariants(makeTicket({
+    status: 'done', resolution: { outcome: 'done' }, finishedAt: 10,
+    attempts: [makeAttempt(1, 'ria', { outcome: 'running' })],
+  })), RiaInvariantError)
+}
 
 console.log('lock, rule and invariant tests passed')

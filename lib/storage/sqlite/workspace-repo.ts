@@ -1,4 +1,4 @@
-import { RiaInvariantError } from '../rules.ts'
+import { RiaInvariantError, normalizeCwd } from '../rules.ts'
 import type { Workspace } from '../types.ts'
 import type { SqliteDatabase } from './db.ts'
 
@@ -45,8 +45,14 @@ export class WorkspaceRepo {
   }
 
   getByLocator(driverId: string, cwd: string): Workspace | null {
-    const row = this.db.prepare(`SELECT * FROM workspaces WHERE driver_id = ? AND cwd = ?`).get(driverId, cwd) as unknown as WorkspaceRow | undefined
-    return row ? decode(row) : null
+    const exact = this.db.prepare(`SELECT * FROM workspaces WHERE driver_id = ? AND cwd = ?`).get(driverId, cwd) as unknown as WorkspaceRow | undefined
+    if (exact) return decode(exact)
+    const target = normalizeCwd(driverId, cwd)
+    const rows = this.db.prepare(`SELECT * FROM workspaces WHERE driver_id = ?`).all(driverId) as unknown as WorkspaceRow[]
+    for (const row of rows) {
+      if (normalizeCwd(driverId, row.cwd) === target) return decode(row)
+    }
+    return null
   }
 
   require(workspaceId: string): Workspace {

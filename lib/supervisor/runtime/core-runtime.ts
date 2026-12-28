@@ -11,7 +11,7 @@ import { LiveDecisionSlotManager } from './live-decision-slot.ts'
 import type { SlotWinner } from './live-decision-slot.ts'
 import { ObservedSlotManager } from './observed-slot.ts'
 import { TicketEngine } from './ticket-engine.ts'
-import type { ReconcileReport, SteerTicketOptions, SteerTicketResult, StopTicketsOptions, StopTicketsResult } from './ticket-engine.ts'
+import type { AnswerContinuedResult, ReconcileReport, SteerTicketOptions, SteerTicketResult, StopTicketsOptions, StopTicketsResult } from './ticket-engine.ts'
 import { PlanTriggerEngine } from './plan-trigger-engine.ts'
 import type { PlanTriggerReconcileResult } from './plan-trigger-engine.ts'
 import { WorkspaceProfileSyncer } from './workspace-syncer.ts'
@@ -89,11 +89,16 @@ export class CoreRuntime {
     this.getSettings = options.getSettings
       ?? (options.settings ? () => options.settings! : () => this.stateConfig.read().settings)
 
+    const writeAudit = (entry: Record<string, unknown>): void => {
+      appendDailyLog(this.storage.riaRoot, 'audit', entry, this.clock.now(), this.getSettings().logRetentionDays)
+    }
+
     this.inspectorLifecycle = new InspectorLifecycle({
       storage: this.storage,
       registry: this.registry,
       clock: this.clock,
       locks: this.locks,
+      onExecutorArchived: driverId => this.registry.syncManagedExecutors(this.liveDecision.managedExecutorIds(), driverId),
     })
 
     this.workspaceSyncer = new WorkspaceProfileSyncer(this.storage)
@@ -119,15 +124,24 @@ export class CoreRuntime {
         const executor = this.storage.getExecutor(executorId)
         return executor ? this.registry.getDriver(executor.driverId) : undefined
       },
-      audit: entry => {
-        appendDailyLog(this.storage.riaRoot, 'audit', entry, this.clock.now(), this.getSettings().logRetentionDays)
+      audit: writeAudit,
+      isInspectorSession: executorId => {
+        const executor = this.storage.getExecutor(executorId)
+        if (!executor || executor.createdBy !== 'ria') return false
+        return this.storage.listTickets().some(ticket =>
+          ticket.inspector && (
+            ticket.executorId === executorId
+            || ticket.attempts.some(attempt => attempt.executorId === executorId)
+          )
+        )
       },
       onRejectNote: (executorId, note) => {
         const executor = this.storage.getExecutor(executorId)
         const driver = executor ? this.registry.getDriver(executor.driverId) : undefined
         if (!driver || driver.kind !== 'dsh') return
+        const wrapped = `[用户拒绝了上述工具审批并附说明：${note}]`
         this.tasks.track(
-          this.registry.steer(executorId, note, { messageId: this.ids.next('R'), ifBusyOnly: true }).catch(() => undefined),
+          this.registry.steer(executorId, wrapped, { messageId: this.ids.next('R'), ifBusyOnly: true }).catch(() => undefined),
         )
       },
       isActiveVerdict: ticketId => this.engine?.hasActiveVerdict(ticketId) ?? false,
@@ -145,6 +159,7 @@ export class CoreRuntime {
       getSettings: this.getSettings,
       liveDecision: this.liveDecision,
       inspectorLifecycle: this.inspectorLifecycle,
+      audit: writeAudit,
       onTicketSettled: async ticket => {
         await this.planTrigger.onTicketSettled(ticket)
         this.workspaceSyncer.onTicketSettled(ticket)
@@ -163,6 +178,9 @@ export class CoreRuntime {
       chat: options.chat,
       getSettings: this.getSettings,
       onSlotReleased: (executorId, opts) => this.engine.onObservedSlotReleased(executorId, opts),
+      onTicketLanded: (executorId, ticketId) => {
+        this.liveDecision.backfillActiveTicketId(executorId, ticketId)
+      },
     })
     this.engine.attachObserved(this.observed)
 
@@ -196,19 +214,82 @@ export class CoreRuntime {
 
   async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
     const at = this.clock.now()
-    const normalized: CommitTicketBatchInput = {
-      ...input,
-      tickets: input.tickets?.map(ticket => ({ ...ticket, at: ticket.at ?? at })),
-      ticketActions: input.ticketActions?.map(action => ({ ...action, at: action.at ?? at })),
-      topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
+    const cancelActions = (input.ticketActions ?? []).filter(action => action.type === 'cancel')
+    const remainingActions = (input.ticketActions ?? []).filter(action => action.type !== 'cancel')
+
+    // Pre-check optimistic versions for cancel actions before stopping live turns.
+    const cancelledIds = new Set<string>()
+    for (const action of cancelActions) {
+      const expected = action.expectedVersion ?? input.expectedVersions?.[action.ticketId]
+      const current = this.storage.getTicket(action.ticketId)
+      if (expected !== undefined) {
+        if (!current) throw new Error(`ticket ${action.ticketId}: expectedVersions references a missing ticket`)
+        if (current.version !== expected) {
+          throw new Error(`ticket ${action.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
+        }
+      }
+      cancelledIds.add(action.ticketId)
     }
-    const result = this.storage.commitTicketBatch(normalized)
-    for (const ticket of result.tickets) {
-      if (ticket.status === 'open') await this.engine.tryAutoDispatch(ticket.ticketId)
+
+    const cancelledTickets: Ticket[] = []
+    for (const action of cancelActions) {
+      await this.engine.stopTickets({
+        mode: 'cancel',
+        scope: 'ticket',
+        ticketIds: [action.ticketId],
+        reason: action.reason,
+      })
+      const latest = this.storage.getTicket(action.ticketId)
+      if (latest) cancelledTickets.push(latest)
     }
+
+    // Detach queued open tickets if an update adds image attachments on an executor whose driver lacks supportsImages.
+    const adjustedActions = remainingActions.map(action => {
+      if (action.type !== 'update' || action.patch.executorId !== undefined) return { ...action, at: action.at ?? at }
+      const current = this.storage.getTicket(action.ticketId)
+      if (current && current.status === 'open' && current.executorId !== null && action.patch.attachments !== undefined) {
+        const hasImage = action.patch.attachments.some(item => item.mime.startsWith('image/'))
+        const executor = this.storage.getExecutor(current.executorId)
+        const driver = executor ? this.registry.getDriver(executor.driverId) : undefined
+        if (hasImage && driver?.capabilities.supportsImages === false) {
+          return { ...action, patch: { ...action.patch, executorId: null }, at: action.at ?? at }
+        }
+      }
+      return { ...action, at: action.at ?? at }
+    })
+
+    const filteredExpected: Record<string, number> | undefined = input.expectedVersions
+      ? Object.fromEntries(Object.entries(input.expectedVersions).filter(([id]) => !cancelledIds.has(id)))
+      : undefined
+
+    const hasRemainingWork = (input.newTopics?.length ?? 0) > 0
+      || (input.topicTitleUpdates?.length ?? 0) > 0
+      || (input.newWorkspaces?.length ?? 0) > 0
+      || (input.observeExecutors?.length ?? 0) > 0
+      || (input.tickets?.length ?? 0) > 0
+      || adjustedActions.length > 0
+
+    let result: CommitTicketBatchResult = { tickets: [], topics: [] }
+    if (hasRemainingWork) {
+      const normalized: CommitTicketBatchInput = {
+        ...input,
+        tickets: input.tickets?.map(ticket => ({ ...ticket, at: ticket.at ?? at })),
+        ticketActions: adjustedActions,
+        topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
+        expectedVersions: filteredExpected,
+      }
+      result = this.storage.commitTicketBatch(normalized)
+      for (const ticket of result.tickets) {
+        if (ticket.status === 'open') await this.engine.tryAutoDispatch(ticket.ticketId)
+      }
+    }
+
+    const mergedById = new Map<string, Ticket>()
+    for (const ticket of cancelledTickets) mergedById.set(ticket.ticketId, this.storage.getTicket(ticket.ticketId) ?? ticket)
+    for (const ticket of result.tickets) mergedById.set(ticket.ticketId, this.storage.getTicket(ticket.ticketId) ?? ticket)
     return {
       ...result,
-      tickets: result.tickets.map(ticket => this.storage.getTicket(ticket.ticketId) ?? ticket),
+      tickets: [...mergedById.values()],
     }
   }
 
@@ -231,6 +312,10 @@ export class CoreRuntime {
     winner?: SlotWinner,
   ): Promise<{ ok: boolean; code?: string; winner?: string; outcome?: unknown; reason?: string }> {
     return this.engine.respondInteraction(requestId, resolution, winner)
+  }
+
+  async answerContinuedQuestion(callId: string, answers: unknown): Promise<AnswerContinuedResult> {
+    return this.engine.answerContinuedQuestion(callId, answers)
   }
 
   async applyScopeUnfollow(executorId: string): Promise<boolean> {

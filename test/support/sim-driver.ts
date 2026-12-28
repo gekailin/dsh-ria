@@ -430,6 +430,13 @@ export class SimExecutorDriver implements ExecutorDriver {
     return [{ provider: 'sim', model: 'sim-model', label: 'Sim Model' }]
   }
 
+  async listPresets(): Promise<Array<{ id: string; name?: string; description?: string; isDefault?: boolean }>> {
+    return [
+      { id: 'default', name: 'Default', isDefault: true },
+      { id: 'reviewer', name: 'Code Reviewer' },
+    ]
+  }
+
   async updateSession(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void> {
     const session = this.require(executorId)
     if (patch.title !== undefined) session.title = patch.title

@@ -214,11 +214,12 @@ export class TicketReconciler {
     const local = this.deps.storage.listContinuedQuestionsByExecutor(executorId)
     const localById = new Map(local.map(row => [row.callId, row]))
     const probeById = new Map(probe.continuedQuestions.map(item => [item.callId, item]))
+    const activeRunning = this.deps.storage.listRunningTicketsForExecutor(executorId).find(ticket => isClaimed(ticket)) ?? null
     for (const item of probe.continuedQuestions) {
       if (localById.has(item.callId)) continue
       this.deps.storage.putContinuedQuestion({
         callId: item.callId,
-        ticketId: null,
+        ticketId: activeRunning?.ticketId ?? null,
         executorId,
         questionsJson: JSON.stringify(item.questions),
         createdAt: this.deps.clock.now(),

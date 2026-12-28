@@ -457,6 +457,17 @@ try {
     assert.equal((await h.schedule.view({ id: 'sched-paused-boot' })).status, 'paused')
   }
 
+  // reconcileContinued associates a newly discovered continued question with the executor's claimed running ticket.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-cont-reconcile')
+    await claimNext(h, executorId)
+    h.driver.addContinuedQuestion(executorId, 'remote-running-q', [{ question: 'still running?' }])
+    const report = await h.runtime.reconcileDriver('dsh')
+    assert.ok(report.continuedAdded.includes('remote-running-q'))
+    assert.equal(h.storage.getContinuedQuestion('remote-running-q').ticketId, 'T-cont-reconcile')
+  }
+
   console.log('crash recovery and reconcile tests passed')
 } finally {
   for (const cleanup of extraCleanups) cleanup()

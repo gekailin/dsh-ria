@@ -18,6 +18,7 @@ export interface PlanTriggerEngineDeps {
 export interface PlanTriggerReconcileResult {
   firedPlanIds: string[]
   degradedPlanIds: string[]
+  resumedPlanIds: string[]
 }
 
 function terminalStatus(ticket: Ticket): boolean {
@@ -120,7 +121,7 @@ export class PlanTriggerEngine {
   }
 
   async reconcilePlansOnBoot(currentBootId: string): Promise<PlanTriggerReconcileResult> {
-    const result: PlanTriggerReconcileResult = { firedPlanIds: [], degradedPlanIds: [] }
+    const result: PlanTriggerReconcileResult = { firedPlanIds: [], degradedPlanIds: [], resumedPlanIds: [] }
     for (const plan of this.deps.storage.listPlans()) {
       if (plan.status === 'paused' && plan.trigger?.kind === 'schedule' && plan.trigger.scheduleId) {
         await this.syncPausedPlanSchedule(plan.planId)
@@ -129,7 +130,24 @@ export class PlanTriggerEngine {
     const plans = this.deps.storage.listActivePlans()
     for (const plan of plans) {
       const trigger = plan.trigger
-      if (!trigger || trigger.firedAt !== null) continue
+      if (!trigger || trigger.firedAt !== null) {
+        // Executable active plan (no trigger or already fired): resume Chat if no open/running/blocked tickets remain.
+        const linked = this.deps.storage.listTicketsByPlan(plan.planId)
+        const hasNonTerminal = linked.some(ticket =>
+          ticket.status === 'open' || ticket.status === 'running' || ticket.status === 'blocked'
+        )
+        if (!hasNonTerminal) {
+          result.resumedPlanIds.push(plan.planId)
+          try {
+            await this.deps.chat.notifyPlanTrigger({
+              plan,
+              trigger: trigger ?? null,
+              reason: 'boot_resume_executable',
+            })
+          } catch { /* ignore */ }
+        }
+        continue
+      }
       if (trigger.kind === 'on_boot') {
         if (trigger.armedBootId !== currentBootId) {
           const fired = await this.firePlan(plan.planId, 'on_boot')

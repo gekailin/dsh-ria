@@ -27,8 +27,23 @@ export function assertInvariant(condition: unknown, message: string): asserts co
   if (!condition) fail(message)
 }
 
+const BLOCKER_CODES = new Set<string>([
+  'user_paused',
+  'need_clarification',
+  'choose_executor',
+  'executor_interrupted',
+  'concurrent_write_conflict',
+  'turn_aborted',
+  'environment_lost',
+  'verdict_unavailable',
+])
+
 export function isTicketStatus(value: unknown): value is TicketStatus {
   return value === 'open' || value === 'running' || value === 'blocked' || value === 'done' || value === 'failed' || value === 'cancelled'
+}
+
+export function isBlockerCode(value: unknown): value is BlockerCode {
+  return typeof value === 'string' && BLOCKER_CODES.has(value)
 }
 
 export function blockerOwner(code: BlockerCode | null): BlockerOwner | null {
@@ -100,8 +115,8 @@ export function runningPhase(ticket: Ticket, isVerdictActive = false): RunningPh
   if (ticket.status !== 'running') return null
   if (!isClaimed(ticket)) return 'unclaimed'
   if (isVerdictActive) return 'verdict'
-  if (ticket.backgroundWorkIds.length > 0) return 'waiting_background'
   if (ticket.pendingMessageIds.length > 0) return 'steering'
+  if (ticket.backgroundWorkIds.length > 0) return 'waiting_background'
   return 'executing'
 }
 
@@ -115,8 +130,12 @@ export function autoRetryCount(ticket: Ticket): number {
   for (let index = ticket.attempts.length - 1; index >= 0; index -= 1) {
     const attempt = ticket.attempts[index]
     if (!attempt) break
-    if (attempt.trigger !== 'auto_retry') break
-    count += 1
+    if (attempt.trigger === 'auto_retry') {
+      count += 1
+      continue
+    }
+    if (attempt.trigger === 'reference_delivery') continue
+    break
   }
   return count
 }
@@ -167,11 +186,18 @@ export function validateTicketInvariants(ticket: Ticket): void {
     assertInvariant(ticket.blockerMessage === null, `ticket ${ticket.ticketId}: ${ticket.status} must not have blockerMessage`)
     assertInvariant(ticket.resolution === null, `ticket ${ticket.ticketId}: ${ticket.status} must not have resolution`)
     assertInvariant(ticket.finishedAt === null, `ticket ${ticket.ticketId}: ${ticket.status} must not have finishedAt`)
+    assertInvariant(ticket.reviewedAt === null && ticket.reviewedBy === null, `ticket ${ticket.ticketId}: ${ticket.status} must not be reviewed`)
   }
+
+  assertInvariant((ticket.reviewedAt === null) === (ticket.reviewedBy === null), `ticket ${ticket.ticketId}: reviewedAt and reviewedBy must be paired`)
 
   if (ticket.status !== 'running') {
     assertInvariant(ticket.backgroundWorkIds.length === 0, `ticket ${ticket.ticketId}: non-running ticket must not have backgroundWorkIds`)
     assertInvariant(ticket.pendingMessageIds.length === 0, `ticket ${ticket.ticketId}: non-running ticket must not have pendingMessageIds`)
+    assertInvariant(
+      ticket.attempts.every(attempt => attempt.outcome !== 'running'),
+      `ticket ${ticket.ticketId}: non-running ticket must not have a running attempt`,
+    )
   }
 
   if (ticket.status === 'running') {
@@ -179,11 +205,16 @@ export function validateTicketInvariants(ticket: Ticket): void {
     assertInvariant(ticket.executorId !== null, `ticket ${ticket.ticketId}: running ticket requires executorId`)
     const active = currentAttempt(ticket)
     assertInvariant(active !== null && active.outcome === 'running', `ticket ${ticket.ticketId}: current attempt must be running`)
+    assertInvariant(active.executorId === ticket.executorId, `ticket ${ticket.ticketId}: current attempt executorId must match ticket.executorId`)
+    assertInvariant(
+      ticket.attempts.slice(0, -1).every(attempt => attempt.outcome !== 'running'),
+      `ticket ${ticket.ticketId}: only the latest attempt may be running`,
+    )
   }
 
   if (ticket.status === 'blocked') {
     assertInvariant(ticket.executorId === null, `ticket ${ticket.ticketId}: blocked ticket must not have executorId`)
-    assertInvariant(ticket.blockerCode !== null, `ticket ${ticket.ticketId}: blocked ticket requires blockerCode`)
+    assertInvariant(isBlockerCode(ticket.blockerCode), `ticket ${ticket.ticketId}: blocked ticket requires a valid blockerCode`)
     assertInvariant(ticket.resolution === null, `ticket ${ticket.ticketId}: blocked ticket must not have resolution`)
     assertInvariant(ticket.finishedAt === null, `ticket ${ticket.ticketId}: blocked ticket must not have finishedAt`)
   }
@@ -193,6 +224,7 @@ export function validateTicketInvariants(ticket: Ticket): void {
     assertInvariant(ticket.finishedAt != null, `ticket ${ticket.ticketId}: terminal ticket requires finishedAt`)
     assertInvariant(ticket.blockerCode === null, `ticket ${ticket.ticketId}: terminal ticket must not have blockerCode`)
     assertInvariant(ticket.resolution !== null, `ticket ${ticket.ticketId}: terminal ticket requires resolution`)
+    assertInvariant(ticket.resolution.outcome === ticket.status, `ticket ${ticket.ticketId}: resolution.outcome must match terminal status`)
   }
 
   assertInvariant(ticket.createdAt <= ticket.updatedAt, `ticket ${ticket.ticketId}: createdAt must not be after updatedAt`)
@@ -212,11 +244,20 @@ export function validatePlanItem(plan: PlanItem, existingTicketIds?: ReadonlySet
   }
   if (plan.trigger?.kind === 'on_tickets') {
     assertInvariant(plan.trigger.ticketIds.length > 0, `plan ${plan.planId}: on_tickets requires ticketIds`)
+    assertInvariant(new Set(plan.trigger.ticketIds).size === plan.trigger.ticketIds.length, `plan ${plan.planId}: on_tickets ticketIds must not contain duplicates`)
+    assertInvariant(plan.trigger.mode === 'all' || plan.trigger.mode === 'any', `plan ${plan.planId}: invalid on_tickets mode`)
+    assertInvariant(plan.trigger.match === 'done' || plan.trigger.match === 'terminal', `plan ${plan.planId}: invalid on_tickets match`)
     if (existingTicketIds) {
       for (const ticketId of plan.trigger.ticketIds) {
         assertInvariant(existingTicketIds.has(ticketId), `plan ${plan.planId}: on_tickets references unknown ticket ${ticketId}`)
       }
     }
+  } else if (plan.trigger?.kind === 'on_boot') {
+    assertInvariant(plan.trigger.armedBootId.trim().length > 0, `plan ${plan.planId}: on_boot requires armedBootId`)
+  } else if (plan.trigger?.kind === 'on_driver_ready') {
+    assertInvariant(plan.trigger.driverId.trim().length > 0, `plan ${plan.planId}: on_driver_ready requires driverId`)
+  } else if (plan.trigger?.kind === 'schedule') {
+    assertInvariant(Number.isInteger(plan.trigger.triggerVersion) && plan.trigger.triggerVersion >= 1, `plan ${plan.planId}: schedule requires positive triggerVersion`)
   }
 }
 
@@ -240,6 +281,7 @@ export function validateCognitionInvariants(
   assertInvariant(cognition.version > 0, `cognition ${cognition.cognitionId}: version must be positive`)
   assertInvariant(cognition.title.trim().length > 0, `cognition ${cognition.cognitionId}: title must not be empty`)
   assertInvariant(cognition.body.trim().length > 0, `cognition ${cognition.cognitionId}: body must not be empty`)
+  assertInvariant(cognition.createdAt <= cognition.updatedAt, `cognition ${cognition.cognitionId}: createdAt must not be after updatedAt`)
   if (cognition.replacedBy !== null) {
     assertInvariant(cognition.status === 'retired', `cognition ${cognition.cognitionId}: replacedBy requires retired`)
     assertInvariant(cognition.replacedBy !== cognition.cognitionId, `cognition ${cognition.cognitionId}: replacedBy must not reference itself`)
@@ -266,6 +308,10 @@ export function hasActiveTickets(tickets: readonly Ticket[], executorId: string)
 }
 
 export function executorIsEligibleForDispatch(executor: Executor): boolean {
+  return executor.mode === 'dispatch' && !executor.archived
+}
+
+export function executorIsEnrolledAndActive(executor: Executor): boolean {
   return executor.mode !== 'unfollowed' && !executor.archived
 }
 
@@ -275,7 +321,7 @@ export function firstLinePreview(text: string, maxLength = 80): string {
 }
 
 export function truncateUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return ''
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return ''
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
   let result = ''
   let used = 0
@@ -289,7 +335,7 @@ export function truncateUtf8(text: string, maxBytes: number): string {
 }
 
 export function isThenable(value: unknown): value is PromiseLike<unknown> {
-  return value !== null && (typeof value === 'object' || typeof value === 'function') && 'then' in value
+  return value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as { then?: unknown }).then === 'function'
 }
 
 export function isAsyncFunction(fn: unknown): boolean {

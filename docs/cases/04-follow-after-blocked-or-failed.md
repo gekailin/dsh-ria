@@ -78,7 +78,7 @@
   │
   ├─ [Step 4] 锁外现采 followsContext + 双锁「先写意图并投递成功 → 同事务提交 running + 原子收口老单」
   │    · 锁外现采 T-201 上下文：
-  │        - 读取 T-201 的 goal / status='blocked' / blockerCode / blockerMessage / resolution.summary
+  │        - 读取 T-201 的 goal / status='blocked' / blockerCode / blockerMessage / latestReply（blocked 态 resolution 恒为 null，结论取自 latestReply 与 attempts.at(-1).summary）
   │        - 若 T-204 换了新执行者（非阿程）：额外调用 driver.readTranscript('sess_cheng')（或读取 T-201.latestReply）裁剪末轮回复
   │          + 附同 Topic 沿已生效 follows 最多 3 跳祖先摘要 + 提示检查工作区可能残留的 T-201 未提交改动
   │        - 若仍由阿程承接：精简注入 followsContext（阿程原会话已有完整上下文）
@@ -91,8 +91,8 @@
   │            · 若投递失败 → 删 pending_dispatches，瞬态重试 ≤1 或 T-204: open→failed，**T-201 零污染**
   │            · 若投递成功 → 同一次同步 RiaStorage.transaction() 原子提交：
   │                1. 删 pending_dispatches，提交 ticket.dispatched：T-204: open → running（currentAttempt 记 claimedAt=null, claimedSeq=null）, followAppliedAt = now, pendingMessageIds = [M_d]
-  │                2. 提交 ticket.settled：T-201: blocked → cancelled（resolution = { outcome: 'superseded_by_follow',
-  │                          supersededBy: 'T-204', reason: '用户改用无状态 JWT 方案，由 T-204 接棒' }，
+  │                2. 提交 ticket.settled：T-201: blocked → cancelled（resolution = { outcome: 'cancelled',
+  │                          reason: 'superseded_by_follow' }，
   │                          省略 latestReply 以保留原末轮回复，attemptMode='none'）并置 reviewedAt = now, reviewedBy = 'auto_thread'
   │                          （若 T-201 残留 continued_questions 后台待答项一并核销）
   │
@@ -156,7 +156,7 @@ ria_chat_tickets({
 
 ### 4.1 为什么 `blocked` 老单收口一律转 `cancelled(superseded_by_follow)` 而非 `done`？
 1. **`done` 唯一纯度**：`done` 严格只代表「真正通过验收交付」，避免误导 `Plan` 推进判断与误触发 `Plan` 尾步收尾（如归档/压缩临时会话）销毁可能还需参考现场的会话；
-2. **产出不丢**：`T-201` 在卡住前已做完的代码/调研结论依然完整留在 `T-201.resolution` 与会话记录里，通过 `followsContext` 现采交给 `T-204`；
+2. **产出不丢**：`T-201` 在卡住前已做完的代码/调研结论依然完整留在 `T-201.latestReply`、`attempts.at(-1).summary` 与会话记录里（`blocked` 态 `resolution` 恒为 `null`），通过 `followsContext` 现采交给 `T-204`；
 3. **防止复活**：`T-201` 被 `T-204`（`followAppliedAt != null`）指向后，虽然 `cancelled` 属软终态，但 `reopen` 护栏会确定性拒绝复活已被 Follow 替代的 `T-201`，避免历史分叉。
 
 ### 4.2 建单期 / 排队期 / 投递失败期的「零提前副作用」
@@ -177,7 +177,7 @@ ria_chat_tickets({
 - `blocked` 与 `failed` 老单均**绝不占用任何活跃 Turn**，因此跨执行者 Follow 不存在双会话同时跑同一张旧单的竞争；
 - 锁外现采 `followsContext` 时：
   - **同执行者接棒**：仅注入精简 `ticketId / status / goal / blockerCode / blockerMessage / summary`（会话已有原始上下文）；
-  - **跨执行者接棒**：注入完整 `goal / status / blockerCode / blockerMessage / resolution.summary` + `driver.readTranscript(oldExecutorId)` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 3 跳祖先摘要；若老单为 `write` 任务且新老执行者不同，在 `TaskBrief` 显式附加提示：「前置工单 `T-xxx` 在其他会话中因卡点/失败中止，动手前请先用 `git status / git diff` 检查工作区可能残留的未提交改动，按需复用或清理」。
+  - **跨执行者接棒**：注入完整 `goal / status / blockerCode / blockerMessage / latestReply`（终态附 `resolution.summary`）+ `driver.readTranscript(oldExecutorId)` 裁剪末轮回复 + 同 Topic 沿已生效 `follows` 最多 3 跳祖先摘要；若老单为 `write` 任务且新老执行者不同，在 `TaskBrief` 显式附加提示：「前置工单 `T-xxx` 在其他会话中因卡点/失败中止，动手前请先用 `git status / git diff` 检查工作区可能残留的未提交改动，按需复用或清理」。
 
 ---
 

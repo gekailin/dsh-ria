@@ -104,7 +104,7 @@ ria_chat_forward({
 ### 4.1 两级 Gate 防绕过铁律（核心安全边界）
 
 `ria_chat_forward` 是最容易被模型误用或绕过的通道，常见 3 类风险场景如下：
-1. `contextAssist = false` 时，Chat 觉得“我顺手提醒一下阿程”，调 `steer(assist)` 被拒后转头调 `forward` 绕过开关；
+1. `contextAssist = false` 时，Chat 觉得“我顺手提醒一下阿程”，调 `steer(kind='context_assist')` 被拒后转头调 `forward` 绕过开关；
 2. 用户说“让阿程改一下接口”或“催一下阿程”，Chat 偷懒不建单/不走 `steer`，直接 `forward`；
 3. 用户说“把这段转给阿程”，Chat 顺手把原话改写润色了一通，甚至加了自己的揣测。
 

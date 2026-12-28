@@ -31,12 +31,12 @@ CREATE TABLE IF NOT EXISTS tickets (
   acceptance TEXT,
   attachments_json TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('open', 'running', 'blocked', 'done', 'failed', 'cancelled')),
-  version INTEGER NOT NULL,
+  version INTEGER NOT NULL CHECK (version > 0),
   origin TEXT NOT NULL CHECK (origin IN ('ria', 'observed')),
   driver_id TEXT NOT NULL,
   workspace_cwd TEXT NOT NULL,
   access_mode TEXT NOT NULL CHECK (access_mode IN ('read', 'write')),
-  inspector INTEGER NOT NULL,
+  inspector INTEGER NOT NULL CHECK (inspector IN (0, 1)),
   inspector_cleaned_at INTEGER,
   dispatch_spec_json TEXT,
   plan_id TEXT,
@@ -50,10 +50,13 @@ CREATE TABLE IF NOT EXISTS tickets (
   retry_note TEXT,
   latest_reply TEXT,
   resolution_json TEXT,
-  blocker_code TEXT,
+  blocker_code TEXT CHECK (blocker_code IS NULL OR blocker_code IN (
+    'user_paused', 'need_clarification', 'choose_executor', 'executor_interrupted',
+    'concurrent_write_conflict', 'turn_aborted', 'environment_lost', 'verdict_unavailable'
+  )),
   blocker_message TEXT,
   reviewed_at INTEGER,
-  reviewed_by TEXT,
+  reviewed_by TEXT CHECK (reviewed_by IS NULL OR reviewed_by IN ('user', 'auto_thread')),
   finished_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
@@ -62,6 +65,8 @@ CREATE TABLE IF NOT EXISTS tickets (
 
 CREATE INDEX IF NOT EXISTS idx_tickets_status_executor_created
   ON tickets(status, executor_id, created_at ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_one_running_per_executor
+  ON tickets(executor_id) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_tickets_executor ON tickets(executor_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_plan ON tickets(plan_id);
 CREATE INDEX IF NOT EXISTS idx_tickets_topic ON tickets(topic_id);
@@ -96,12 +101,12 @@ END;
 
 CREATE TABLE IF NOT EXISTS cognitions (
   cognition_id TEXT PRIMARY KEY,
-  version INTEGER NOT NULL,
+  version INTEGER NOT NULL CHECK (version > 0),
   scope TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  source TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('preference', 'rule', 'fact', 'experience')),
+  source TEXT NOT NULL CHECK (source IN ('user', 'inspector_onboard', 'inspector_audit')),
   status TEXT NOT NULL CHECK (status IN ('pending_review', 'active', 'retired')),
-  important INTEGER NOT NULL,
+  important INTEGER NOT NULL CHECK (important IN (0, 1)),
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   replaced_by TEXT REFERENCES cognitions(cognition_id) ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
@@ -170,7 +175,7 @@ CREATE TABLE IF NOT EXISTS executors (
   profiled_at INTEGER,
   last_observed_seq INTEGER NOT NULL,
   model_json TEXT,
-  archived INTEGER NOT NULL,
+  archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

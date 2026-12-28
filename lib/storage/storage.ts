@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { RiaInvariantError, assertInvariant, canReopen, firstLinePreview, hasAppliedFollower, validatePlanItem } from './rules.ts'
+import { RiaInvariantError, assertInvariant, canReopen, firstLinePreview, hasAppliedFollower, normalizeCwd, validatePlanItem } from './rules.ts'
 import type {
   Cognition,
   CognitionEvent,
@@ -57,6 +57,8 @@ export interface ReadonlyRiaStorage {
   listTickets(): Ticket[]
   listRunningTickets(): Ticket[]
   listOpenTickets(): Ticket[]
+  listOpenTicketsForExecutor(executorId: string): Ticket[]
+  listRunningTicketsForExecutor(executorId: string): Ticket[]
   listInspectorUncleanTickets(): Ticket[]
   listTicketsByPlan(planId: string): Ticket[]
   findLastTopicIdForPlan(planId: string): string | null
@@ -83,13 +85,14 @@ export interface ReadonlyRiaStorage {
   listContinuedQuestions(): ContinuedQuestion[]
   listContinuedQuestionsByExecutor(executorId: string): ContinuedQuestion[]
   listReflectionRuns(): ReflectionRun[]
+  verifyLogProjections(): boolean
 }
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
-  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']'
+  if (Array.isArray(value)) return '[' + value.map(item => (item === undefined ? 'null' : stableStringify(item))).join(',') + ']'
   const record = value as Record<string, unknown>
-  const keys = Object.keys(record).sort()
+  const keys = Object.keys(record).filter(key => record[key] !== undefined).sort()
   return '{' + keys.map(key => JSON.stringify(key) + ':' + stableStringify(record[key])).join(',') + '}'
 }
 
@@ -380,11 +383,78 @@ export class RiaStorage implements ReadonlyRiaStorage {
 
   // ---------- ticket event writes ----------
 
+  private applyFollowEffectsSync(ticketId: string, follows: readonly string[], at: number): void {
+    for (const upstreamId of follows) {
+      const upstream = this.tickets.get(upstreamId)
+      if (!upstream) throw new RiaInvariantError(`ticket ${ticketId}: follow references missing ticket ${upstreamId}`)
+      if (upstream.status === 'blocked') {
+        this.tickets.appendEvent(
+          {
+            ticketId: upstreamId,
+            type: 'ticket.settled',
+            payload: {
+              status: 'cancelled',
+              attemptMode: 'none',
+              resolution: { outcome: 'cancelled', reason: 'superseded_by_follow' },
+              reviewedBy: 'auto_thread',
+            },
+            actor: 'system:follow',
+            at: Math.max(at, upstream.updatedAt),
+          },
+        )
+        this.control.deleteContinuedForTicket(upstreamId)
+      } else if (upstream.status === 'done' || upstream.status === 'failed' || upstream.status === 'cancelled') {
+        if (upstream.reviewedBy !== 'auto_thread') {
+          this.tickets.appendEvent(
+            {
+              ticketId: upstreamId,
+              type: 'ticket.reviewed',
+              payload: { reviewedBy: 'auto_thread' },
+              actor: 'system:follow',
+              at: Math.max(at, upstream.updatedAt),
+            },
+          )
+        }
+        if (upstream.status !== 'done') this.control.deleteContinuedForTicket(upstreamId)
+      }
+    }
+  }
+
+  private assertFollowsAcyclic(ticketId: string, follows: readonly string[]): void {
+    assertInvariant(new Set(follows).size === follows.length, `ticket ${ticketId}: follows must not contain duplicates`)
+    const visited = new Set<string>()
+    const queue = [...follows]
+    for (const upstreamId of follows) {
+      assertInvariant(upstreamId !== ticketId, `ticket ${ticketId}: follows must not reference itself`)
+      assertInvariant(this.tickets.get(upstreamId) !== null, `ticket ${ticketId}: follow references missing ticket ${upstreamId}`)
+    }
+    while (queue.length > 0) {
+      const currentId = queue.shift()!
+      if (currentId === ticketId) {
+        throw new RiaInvariantError(`ticket ${ticketId}: follows creates a cycle`)
+      }
+      if (visited.has(currentId)) continue
+      visited.add(currentId)
+      const node = this.tickets.get(currentId)
+      if (!node) continue
+      for (const nextId of node.follows) queue.push(nextId)
+    }
+  }
+
   appendTicketEvent(draft: TicketEventDraft, expectedVersion?: number, advanceCursor?: CursorAdvance | null): Ticket {
-    if (!advanceCursor) return this.tickets.appendEvent(draft, expectedVersion)
     return this.transaction(() => {
+      const before = draft.type === 'ticket.dispatched' ? this.tickets.get(draft.ticketId) : null
+      const applyFollow = draft.type === 'ticket.dispatched'
+        && before !== null
+        && before.follows.length > 0
+        && before.followAppliedAt === null
       const next = this.tickets.appendEvent(draft, expectedVersion)
-      this.executors.updateObservedSeq(advanceCursor.executorId, advanceCursor.seq, advanceCursor.at)
+      if (advanceCursor) {
+        this.executors.updateObservedSeq(advanceCursor.executorId, advanceCursor.seq, advanceCursor.at)
+      }
+      if (applyFollow && before) {
+        this.applyFollowEffectsSync(draft.ticketId, before.follows, draft.at)
+      }
       return next
     })
   }
@@ -398,13 +468,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
     expectedVersion?: number,
     advanceCursor?: CursorAdvance | null,
   ): Ticket {
-    const draft = {
+    const draft: TicketEventDraft = {
       ticketId,
       type: 'ticket.settled',
       payload: { status, ...payload },
       actor,
       at,
-    } as TicketEventDraft
+    }
     return this.appendTicketEvent(draft, expectedVersion, advanceCursor)
   }
 
@@ -423,7 +493,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
           payload: input.payload,
           actor: input.actor,
           at: input.at,
-        } as TicketEventDraft,
+        },
         input.expectedVersion,
       )
       this.control.deletePendingDispatch(input.ticketId)
@@ -431,73 +501,69 @@ export class RiaStorage implements ReadonlyRiaStorage {
         this.executors.updateObservedSeq(input.advanceCursor.executorId, input.advanceCursor.seq, input.advanceCursor.at)
       }
       if (applyFollow) {
-        for (const upstreamId of before.follows) {
-          const upstream = this.tickets.get(upstreamId)
-          if (!upstream) throw new RiaInvariantError(`ticket ${input.ticketId}: follow references missing ticket ${upstreamId}`)
-          if (upstream.status === 'blocked') {
-            this.tickets.appendEvent(
-              {
-                ticketId: upstreamId,
-                type: 'ticket.settled',
-                payload: {
-                  status: 'cancelled',
-                  attemptMode: 'none',
-                  resolution: { outcome: 'cancelled', reason: 'superseded_by_follow' },
-                  reviewedBy: 'auto_thread',
-                },
-                actor: 'system:follow',
-                at: input.at,
-              } as TicketEventDraft,
-            )
-            this.control.deleteContinuedForTicket(upstreamId)
-          } else if (upstream.status === 'done' || upstream.status === 'failed' || upstream.status === 'cancelled') {
-            if (upstream.reviewedBy !== 'auto_thread') {
-              this.tickets.appendEvent(
-                {
-                  ticketId: upstreamId,
-                  type: 'ticket.reviewed',
-                  payload: { reviewedBy: 'auto_thread' },
-                  actor: 'system:follow',
-                  at: input.at,
-                } as TicketEventDraft,
-              )
-            }
-            if (upstream.status !== 'done') this.control.deleteContinuedForTicket(upstreamId)
-          }
-        }
+        this.applyFollowEffectsSync(input.ticketId, before.follows, input.at)
       }
       return dispatched
     })
   }
 
   private resolveTopicForNewTicket(input: NewTicketInput, at: number, follows: readonly string[], planId: string | null, createdTopics: Topic[]): string {
+    const cleanTitle = (input.topicTitle ?? '').trim()
+    const effectiveTitle = cleanTitle.length > 0 ? cleanTitle : previewTopicTitle(input.goal)
+    const planTopicId = planId !== null ? this.tickets.findLastTopicIdForPlan(planId) : null
+    const upstreamTopicIds = new Set<string>()
+    for (const upstreamId of follows) {
+      const upstream = this.tickets.get(upstreamId)
+      if (upstream) upstreamTopicIds.add(upstream.topicId)
+    }
+
     let topicId: string | null = input.topicId ?? null
-    if (topicId === null) {
+    if (topicId !== null) {
+      const existing = this.topics.get(topicId)
+      if (existing !== null && this.tickets.hasTicketsInTopic(topicId)) {
+        if (follows.length === 0) {
+          assertInvariant(
+            planTopicId !== null && topicId === planTopicId,
+            `ticket ${input.ticketId}: standalone ticket without matching planTopicId must not attach to unrelated existing topic ${topicId}`,
+          )
+        } else {
+          const allowed = upstreamTopicIds.has(topicId) || (planTopicId !== null && topicId === planTopicId)
+          assertInvariant(
+            allowed,
+            `ticket ${input.ticketId}: follow ticket topic ${topicId} must belong to an upstream topic, planTopicId, or a new topic`,
+          )
+        }
+      }
+    } else {
       if (follows.length > 0) {
         const upstream = this.tickets.get(follows[0] ?? '')
         if (upstream) topicId = upstream.topicId
       }
-      if (topicId === null && planId !== null) {
-        topicId = this.tickets.findLastTopicIdForPlan(planId)
+      if (topicId === null && planTopicId !== null) {
+        topicId = planTopicId
       }
     }
+
     if (topicId !== null) {
-      if (this.topics.get(topicId) === null) {
+      const existing = this.topics.get(topicId)
+      if (existing === null) {
         const topic: Topic = {
           topicId,
-          title: input.topicTitle ?? previewTopicTitle(input.goal),
+          title: effectiveTitle,
           createdAt: at,
           updatedAt: at,
         }
         this.topics.insert(topic)
         createdTopics.push(topic)
+      } else if (cleanTitle.length > 0 && cleanTitle !== existing.title) {
+        this.topics.updateTitle(topicId, cleanTitle, Math.max(at, existing.updatedAt))
       }
       return topicId
     }
     const generatedId = `topic-${input.ticketId}`
     const generated: Topic = {
       topicId: generatedId,
-      title: input.topicTitle ?? previewTopicTitle(input.goal),
+      title: effectiveTitle,
       createdAt: at,
       updatedAt: at,
     }
@@ -529,20 +595,23 @@ export class RiaStorage implements ReadonlyRiaStorage {
         this.topics.updateTitle(update.topicId, update.title, update.at ?? fallbackAt)
       }
       for (const workspace of input.newWorkspaces ?? []) {
-        this.workspaces.insert(workspace)
+        this.workspaces.insert({
+          ...workspace,
+          cwd: normalizeCwd(workspace.driverId, workspace.cwd),
+        })
       }
       for (const executor of input.observeExecutors ?? []) {
-        this.executors.upsert(executor)
+        this.executors.observe({
+          ...executor,
+          cwd: normalizeCwd(executor.driverId, executor.cwd),
+        })
       }
 
       const touched = new Map<string, Ticket>()
       for (const ticketInput of input.tickets ?? []) {
         const at = ticketInput.at ?? fallbackAt
         const follows = ticketInput.follows ?? []
-        for (const upstreamId of follows) {
-          assertInvariant(upstreamId !== ticketInput.ticketId, `ticket ${ticketInput.ticketId}: follows must not reference itself`)
-          assertInvariant(this.tickets.get(upstreamId) !== null, `ticket ${ticketInput.ticketId}: follow references missing ticket ${upstreamId}`)
-        }
+        this.assertFollowsAcyclic(ticketInput.ticketId, follows)
         const planId = ticketInput.planId ?? null
         let planNotes: string | null = null
         if (planId !== null) {
@@ -563,7 +632,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
               attachments: (ticketInput.attachments ?? []).map(item => ({ ...item })),
               origin: ticketInput.origin ?? 'ria',
               driverId: ticketInput.driverId,
-              workspaceCwd: ticketInput.workspaceCwd,
+              workspaceCwd: normalizeCwd(ticketInput.driverId, ticketInput.workspaceCwd),
               accessMode: ticketInput.accessMode ?? 'read',
               inspector: ticketInput.inspector ?? false,
               dispatchSpec: ticketInput.dispatchSpec ?? null,
@@ -580,18 +649,20 @@ export class RiaStorage implements ReadonlyRiaStorage {
             },
             actor: ticketInput.actor ?? 'system',
             at,
-          } as TicketEventDraft,
+          },
         )
         touched.set(created.ticketId, created)
       }
 
       for (const action of input.ticketActions ?? []) {
-        const expectedFromAction = (action as TicketBatchAction & { expectedVersion?: number }).expectedVersion
-        const expected = expectedFromAction ?? input.expectedVersions?.[action.ticketId]
+        const expected = action.expectedVersion ?? (touched.has(action.ticketId) ? undefined : input.expectedVersions?.[action.ticketId])
         const at = action.at ?? fallbackAt
         const actor = action.actor ?? 'system'
         if (action.type === 'update') {
           const current = this.tickets.require(action.ticketId)
+          if (action.patch.follows !== undefined) {
+            this.assertFollowsAcyclic(action.ticketId, action.patch.follows)
+          }
           const restored = action.restore ?? current.status === 'blocked'
           const patch: TicketUpdatePatch = { ...action.patch }
           if (current.status === 'open' && current.executorId !== null && patch.executorId === undefined) {
@@ -612,8 +683,8 @@ export class RiaStorage implements ReadonlyRiaStorage {
                 retryNote: action.retryNote,
               },
               actor,
-              at,
-            } as TicketEventDraft,
+              at: Math.max(at, current.updatedAt),
+            },
             expected,
           )
           touched.set(updated.ticketId, updated)
@@ -630,20 +701,21 @@ export class RiaStorage implements ReadonlyRiaStorage {
                 retryNote: action.retryNote,
               },
               actor,
-              at,
-            } as TicketEventDraft,
+              at: Math.max(at, current.updatedAt),
+            },
             expected,
           )
           touched.set(reopened.ticketId, reopened)
         } else if (action.type === 'mark_reviewed') {
+          const current = this.tickets.require(action.ticketId)
           const reviewed = this.tickets.appendEvent(
             {
               ticketId: action.ticketId,
               type: 'ticket.reviewed',
               payload: { reviewedBy: action.reviewedBy ?? 'user' },
               actor,
-              at,
-            } as TicketEventDraft,
+              at: Math.max(at, current.updatedAt),
+            },
             expected,
           )
           touched.set(reviewed.ticketId, reviewed)
@@ -660,8 +732,8 @@ export class RiaStorage implements ReadonlyRiaStorage {
                 reviewedBy: 'user',
               },
               actor,
-              at,
-            } as TicketEventDraft,
+              at: Math.max(at, current.updatedAt),
+            },
             expected,
           )
           touched.set(settled.ticketId, settled)
@@ -678,21 +750,47 @@ export class RiaStorage implements ReadonlyRiaStorage {
   commitCognitionBatch(input: CommitCognitionBatchInput): CommitCognitionBatchResult {
     return this.transaction(() => {
       const fallbackAt = Date.now()
+      const creatingIds = new Set(
+        input.cognitionEvents
+          .filter(event => event.type === 'cognition.created')
+          .map(event => event.cognitionId),
+      )
       for (const [id, expected] of Object.entries(input.expectedVersions ?? {})) {
         const existing = this.cognitions.get(id)
-        if (!existing) throw new RiaInvariantError(`cognition ${id}: expectedVersions references a missing cognition`)
+        if (!existing) {
+          if (!creatingIds.has(id)) throw new RiaInvariantError(`cognition ${id}: expectedVersions references a missing cognition`)
+          assertInvariant(expected === 0, `cognition ${id}: a newly created cognition must be expected at version 0`)
+          continue
+        }
         assertInvariant(existing.version === expected, `cognition ${id}: optimistic version conflict (expected ${expected}, actual ${existing.version})`)
       }
 
       const mergedEvents = input.cognitionEvents.filter(event => event.type === 'cognition.merged')
       for (const merged of mergedEvents) {
+        assertInvariant(
+          new Set(merged.payload.mergedFromIds).size === merged.payload.mergedFromIds.length,
+          `cognition ${merged.cognitionId}: mergedFromIds must not contain duplicates`,
+        )
         for (const sourceId of merged.payload.mergedFromIds) {
           const paired = input.cognitionEvents.some(event =>
             event.type === 'cognition.retired'
             && event.cognitionId === sourceId
             && event.payload.replacedBy === merged.cognitionId
+            && event.source === merged.source
+            && event.reason.trim().length > 0
           )
-          assertInvariant(paired, `cognition ${merged.cognitionId}: merged event requires a paired retired event for ${sourceId}`)
+          assertInvariant(paired, `cognition ${merged.cognitionId}: merged event requires a paired retired event for ${sourceId} with matching source`)
+        }
+      }
+
+      const hasNonUserEvents = input.cognitionEvents.length > 0
+        && input.cognitionEvents.every(event => event.source !== 'user')
+      if (hasNonUserEvents) {
+        for (const update of input.executorTagUpdates ?? []) {
+          assertInvariant(
+            update.posTags === undefined && update.negTags === undefined,
+            `executor ${update.executorId}: non-user cognition batch must not overwrite posTags or negTags`,
+          )
         }
       }
 
@@ -745,26 +843,32 @@ export class RiaStorage implements ReadonlyRiaStorage {
   // ---------- log integrity ----------
 
   verifyLogProjections(): boolean {
-    const tickets = groupByKey(this.tickets.allEvents(), event => event.ticketId)
-    const materializedTickets = this.tickets.list()
-    if (materializedTickets.length !== tickets.size) return false
-    for (const ticket of materializedTickets) {
-      const events = tickets.get(ticket.ticketId)
-      if (!events) return false
-      const replayed = replayTicket(events)
-      if (!jsonEqual(ticket, replayed)) return false
-    }
+    try {
+      const tickets = groupByKey(this.tickets.allEvents(), event => event.ticketId)
+      const materializedTickets = this.tickets.list()
+      if (materializedTickets.length !== tickets.size) return false
+      for (const ticket of materializedTickets) {
+        const events = tickets.get(ticket.ticketId)
+        if (!events) return false
+        const sorted = [...events].sort((left, right) => left.version - right.version)
+        const replayed = replayTicket(sorted)
+        if (!jsonEqual(ticket, replayed)) return false
+      }
 
-    const cognitions = groupByKey(this.cognitions.allEvents(), event => event.cognitionId)
-    const materializedCognitions = this.cognitions.list()
-    if (materializedCognitions.length !== cognitions.size) return false
-    for (const cognition of materializedCognitions) {
-      const events = cognitions.get(cognition.cognitionId)
-      if (!events) return false
-      const replayed = replayCognition(events)
-      if (!jsonEqual(cognition, replayed)) return false
+      const cognitions = groupByKey(this.cognitions.allEvents(), event => event.cognitionId)
+      const materializedCognitions = this.cognitions.list()
+      if (materializedCognitions.length !== cognitions.size) return false
+      for (const cognition of materializedCognitions) {
+        const events = cognitions.get(cognition.cognitionId)
+        if (!events) return false
+        const sorted = [...events].sort((left, right) => left.version - right.version)
+        const replayed = replayCognition(sorted)
+        if (!jsonEqual(cognition, replayed)) return false
+      }
+      return true
+    } catch {
+      return false
     }
-    return true
   }
 
   rebuildProjectionsFromLog(): { tickets: number; cognitions: number } {
@@ -774,15 +878,18 @@ export class RiaStorage implements ReadonlyRiaStorage {
       this.tickets.deleteAllProjections()
       this.cognitions.deleteAllProjections()
 
+      // allEvents() is ordered by seq ASC, so group insertion order preserves original creation rowid order.
       const ticketGroups = groupByKey(this.tickets.allEvents(), event => event.ticketId)
       for (const events of ticketGroups.values()) {
-        const ticket = replayTicket(events)
+        const sorted = [...events].sort((left, right) => left.version - right.version)
+        const ticket = replayTicket(sorted)
         if (ticket) this.tickets.putProjection(ticket)
       }
 
       const cognitionGroups = groupByKey(this.cognitions.allEvents(), event => event.cognitionId)
       for (const events of cognitionGroups.values()) {
-        const cognition = replayCognition(events)
+        const sorted = [...events].sort((left, right) => left.version - right.version)
+        const cognition = replayCognition(sorted)
         if (cognition) this.cognitions.putProjection(cognition)
       }
       return { tickets: ticketGroups.size, cognitions: cognitionGroups.size }

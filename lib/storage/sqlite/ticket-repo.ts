@@ -1,5 +1,6 @@
-import { RiaInvariantError, assertInvariant, validateTicketInvariants } from '../rules.ts'
-import { applyTicketEvent, truncateLatestReply } from '../reducers.ts'
+import { RiaInvariantError, assertInvariant, normalizeCwd, validateTicketInvariants } from '../rules.ts'
+import { MAX_LATEST_REPLY_BYTES, applyTicketEvent, truncateLatestReply } from '../reducers.ts'
+import type { LatestReplyPointer } from '../reducers.ts'
 import type { AttemptRecord, AttachmentRef, DispatchSpec, Ticket, TicketEvent, TicketEventDraft, TicketResolution } from '../types.ts'
 import type { SqliteDatabase } from './db.ts'
 
@@ -195,11 +196,33 @@ function ticketParams(ticket: Ticket): Array<string | number | null> {
   ]
 }
 
-function sanitizeEventDraft(draft: TicketEventDraft): TicketEventDraft {
+function pointerForDraft(prev: Ticket | null, draft: TicketEventDraft): LatestReplyPointer | null {
+  if (draft.type === 'ticket.settled') {
+    const attempt = draft.payload.attempt ?? prev?.attempts[prev.attempts.length - 1]
+    if (!attempt) return null
+    return {
+      executorId: attempt.executorId,
+      claimedSeq: attempt.claimedSeq ?? null,
+      endSeq: draft.payload.endSeq ?? attempt.endSeq ?? null,
+    }
+  }
+  if (draft.type === 'ticket.dispatched') {
+    const prevAttempt = prev?.attempts[prev.attempts.length - 1]
+    if (!prevAttempt) return null
+    return {
+      executorId: prevAttempt.executorId,
+      claimedSeq: prevAttempt.claimedSeq ?? null,
+      endSeq: draft.payload.prevEndSeq ?? prevAttempt.endSeq ?? null,
+    }
+  }
+  return null
+}
+
+function sanitizeEventDraft(prev: Ticket | null, draft: TicketEventDraft): TicketEventDraft {
   if (draft.type !== 'ticket.settled' && draft.type !== 'ticket.dispatched') return draft
   const payload = { ...draft.payload }
   if (payload.latestReply !== undefined && payload.latestReply !== null) {
-    payload.latestReply = truncateLatestReply(payload.latestReply)
+    payload.latestReply = truncateLatestReply(payload.latestReply, MAX_LATEST_REPLY_BYTES, pointerForDraft(prev, draft))
   }
   return { ...draft, payload } as TicketEventDraft
 }
@@ -283,18 +306,26 @@ export class TicketRepo {
   }
 
   listRunningByLocator(driverId: string, workspaceCwd: string, excludeTicketId?: string): Ticket[] {
+    const targetCwd = normalizeCwd(driverId, workspaceCwd)
     const rows = excludeTicketId
       ? this.db.prepare(`
           SELECT * FROM tickets
-          WHERE status = 'running' AND driver_id = ? AND workspace_cwd = ? AND ticket_id != ? AND executor_id IS NOT NULL
+          WHERE status = 'running' AND driver_id = ? AND ticket_id != ? AND executor_id IS NOT NULL
           ORDER BY created_at ASC, rowid ASC
-        `).all(driverId, workspaceCwd, excludeTicketId) as unknown as TicketRow[]
+        `).all(driverId, excludeTicketId) as unknown as TicketRow[]
       : this.db.prepare(`
           SELECT * FROM tickets
-          WHERE status = 'running' AND driver_id = ? AND workspace_cwd = ? AND executor_id IS NOT NULL
+          WHERE status = 'running' AND driver_id = ? AND executor_id IS NOT NULL
           ORDER BY created_at ASC, rowid ASC
-        `).all(driverId, workspaceCwd) as unknown as TicketRow[]
-    return rows.map(decodeTicketRow)
+        `).all(driverId) as unknown as TicketRow[]
+    return rows
+      .map(decodeTicketRow)
+      .filter(ticket => normalizeCwd(ticket.driverId, ticket.workspaceCwd) === targetCwd)
+  }
+
+  hasTicketsInTopic(topicId: string): boolean {
+    const row = this.db.prepare('SELECT 1 AS hit FROM tickets WHERE topic_id = ? LIMIT 1').get(topicId) as unknown as { hit: number } | undefined
+    return row !== undefined
   }
 
   existingTicketIds(ids: readonly string[]): Set<string> {
@@ -339,7 +370,7 @@ export class TicketRepo {
   allEvents(): TicketEvent[] {
     const rows = this.db.prepare(`
       SELECT seq, ticket_id, version, type, payload, actor, at
-      FROM ticket_events ORDER BY ticket_id ASC, version ASC
+      FROM ticket_events ORDER BY seq ASC
     `).all() as unknown as TicketEventRow[]
     return rows.map(decodeTicketEventRow)
   }
@@ -366,7 +397,7 @@ export class TicketRepo {
         }
       }
       const version = prev ? prev.version + 1 : 1
-      const safeDraft = sanitizeEventDraft(draft)
+      const safeDraft = sanitizeEventDraft(prev, draft)
       const inserted = this.db.prepare(`
         INSERT INTO ticket_events (ticket_id, version, type, payload, actor, at)
         VALUES (?, ?, ?, ?, ?, ?) RETURNING seq

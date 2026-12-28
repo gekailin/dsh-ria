@@ -134,21 +134,21 @@ ria_chat_memory({
   │    · 拉取同 scope('user') 全部 active 条目（总量小，全量拉取即可，零向量检索复杂度）；
   │    · Gate 对照 RecentUserBuffer + 同 scope 既有条目做一次结构化 LLM 核验：
   │        1. 确认确为用户明确表达的**长期**偏好（而非一次性临时要求）；
-  │        2. 检查是否与现有 active 条目重复或冲突：无冲突，判定新建 mem_10；
+  │        2. 检查是否与现有 active 条目重复或冲突：无冲突，判定新建 C-10；
   │        3. 保留清晰自然语言 title + body，无额外规则 DSL 负担；
   │    · Gate 返回 approve(resolvedMemoryPlan)
   │
   ├─ [Step 3] Runtime 经 commitCognitionBatch 单事务原子直写 state.sqlite（立即可用，零延迟）
   │    · commitCognitionBatch()：
-  │        - 追加 cognition.created(mem_10, source='user', source_ref='chat:<seq>', reason='用户设立快捷汇报口令 s')
-  │        - 同步物化投影写入 cognitions(mem_10, version=1, scope='user', kind='preference', status='active', source='user')
+  │        - 追加 cognition.created(C-10, source='user', source_ref='chat:<seq>', reason='用户设立快捷汇报口令 s')
+  │        - 同步物化投影写入 cognitions(C-10, version=1, scope='user', kind='preference', status='active', source='user')
   │    · Chat 下一轮系统上下文（或本会话动态注入的偏好区块）实时从 SQLite 读取最新 active preference
   │
   └─ [Step 4] Chat 秒级回复用户
        · 「记住了：以后你单发 `s`，我就会立刻查当前在跑和待确认的工单并简洁报给你。」
 
 【后续验证】用户下一轮真的单发：`s`
-  · Chat 系统提示已实时包含 `mem_10` → 立刻调 1 次 `ria_chat_query({ queries: [{ view: 'tickets', filter: { activeOrNeedsReview: true } }, { view: 'sessions' }] })` → 返回简洁状态清单。
+  · Chat 系统提示已实时包含 `C-10` → 立刻调 1 次 `ria_chat_query({ queries: [{ view: 'tickets', filter: { activeOrNeedsReview: true } }, { view: 'sessions' }] })` → 返回简洁状态清单。
 ```
 
 ---
@@ -178,7 +178,7 @@ ria_chat_memory({
   │    · Gate 返回 approve(resolvedMemoryPlan)
   │
   ├─ [Step 3] Runtime 经 commitCognitionBatch 单事务落地
-  │    · 追加 cognition.created + 同步物化写入 cognitions(mem_11, scope='project:memory-manager', kind='rule', body=...)
+  │    · 追加 cognition.created + 同步物化写入 cognitions(C-11, scope='project:memory-manager', kind='rule', body=...)
   │
   └─ [Step 4] Chat 清晰复述落地细节给用户确认
        · 「已记下 `memory-manager` 的长期规则：后续该项目的 code review 任务将先建轻量计划，自动新建 DSH 执行者（模型固定为 `deepseek-v4-pro (max)`），工单验收完成后顺手归档该新建临时会话（失败或取消则保留现场以便排查与重跑）。」
@@ -199,7 +199,7 @@ ria_chat_memory({
   ├─ [Step 2] Resolve + Gate 裁决
   │    · 预解析 scopeHint='ticket-system'（与执行者阿程所在工作区对应）→ scope='project:ticket-system'，命中执行者 sess_cheng
   │    · Gate 同步产出两项原子联动写入：
-  │        1. cognition_events + cognitions: 新增 mem_12 (scope='project:ticket-system', kind='rule', 正文含阿程负责范围与明确禁区)
+  │        1. cognition_events + cognitions: 新增 C-12 (scope='project:ticket-system', kind='rule', 正文含阿程负责范围与明确禁区)
   │        2. executorTagUpdates:
   │           - sess_cheng.posTags = ['backend', 'api', 'db-migration']（用户锁定正向专长标签）
   │           - sess_cheng.negTags = ['frontend', 'review']（与 posTags 对称的用户锁定负向禁区标签；
@@ -238,14 +238,14 @@ ria_chat_memory({
   │      })
   │
   ├─ [Step 2] Gate 对照同 scope 既有条目做冲突/替换裁决
-  │    · 命中旧条目 mem_10（快捷口令 s）
-  │    · 判定为「替代关系」：retire(mem_10, replacedBy=mem_13) + insert(mem_13)
+  │    · 命中旧条目 C-10（快捷口令 s）
+  │    · 判定为「替代关系」：retire(C-10, replacedBy=C-13) + insert(C-13)
   │    · （若两项规则存在隐性冲突但用户没明说要废掉旧的，如旧规「总是新建会话」vs 新规「优先复用阿程」→
   │       Gate 返回 reject(code='need_user_confirm') 亮出旧条目问「覆盖旧规则还是并存补充？」）
   │
   ├─ [Step 3] Runtime 经 commitCognitionBatch 单事务原子提交（含 expectedVersions 乐观校验）：
-  │    · 追加 cognition.retired(mem_10, replacedBy='mem_13', source='user', reason=...) → 物化 status='retired'
-  │    · 追加 cognition.created(mem_13, source='user', reason=...) → 物化 status='active'（保留历史审计链，不物理删除）
+  │    · 追加 cognition.retired(C-10, replacedBy='C-13', source='user', reason=...) → 物化 status='retired'
+  │    · 追加 cognition.created(C-13, source='user', reason=...) → 物化 status='active'（保留历史审计链，不物理删除）
   │
   └─ [Step 4] Chat 回复确认
        · 「已将原快捷口令 `s` 替换为 `status`：以后单发 `status` 汇报工单状态，单发 `s` 不再触发。」
@@ -279,7 +279,7 @@ ria_chat_memory({
 | 消费方 | 注入哪些 `active` 记忆 | 注入目的 |
 |---|---|---|
 | **Chat 会话（每轮动态上下文）** | `scope='user' AND kind='preference'` + 高相关 `global` 通用准则与活跃工作区规则 `title` 索引 | 响应快捷口令（如 `status`）、沟通风格、汇报习惯；不把大段项目源码事实塞爆 Chat 上下文 |
-| **Gate & Phase A（建单期）** | `scope IN ('global', 'user') AND kind IN ('rule', 'experience')` + 候选项目 `overview` 与 `project:<id>` `kind IN ('rule','fact')`（含成员分工/禁区路由规则）+ **目标工作区 `dispatch` 执行者精简画像（`sandboxMode / posTags / negTags / tags`）** | 判断新项目默认落盘目录、是否归档、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`）与全局避坑约束，并**直接产出本单 `dispatchSpec`（新建/模型/归档）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（点名撞禁区时拦截确认） |
+| **Gate & Phase A（建单期）** | `scope IN ('global', 'user') AND kind IN ('rule', 'experience')` + 候选项目 `overview` 与 `project:<id>` `kind IN ('rule','fact')`（含成员分工/禁区路由规则）+ **目标工作区 `dispatch` 执行者精简画像（`sandboxMode / posTags / negTags / tags`）** | 判断新项目默认落盘目录、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`）与全局避坑约束，并**直接产出本单 `dispatchSpec`（`{ model?, preset? }`，事后归档/压缩/恢复配置统一由关联 `Plan` + `ria_chat_session` 承接）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（点名撞禁区时拦截确认） |
 | **Phase B（选执行者）** | 同 `(driverId, cwd)` 下候选执行者的 `sandboxMode`、驱动能力（`supportsImages`）、`posTags / negTags / tags` 与目标工作区 `project:<id>` `active rule`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱、图片能力不匹配与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`update / reopen` 先优先复用原存活执行者，回落重选遇 `negTags` 或 `project:<id>` 分工规则交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
 | **`TaskBrief`（派发给 Executor）** | ① **直接内联**：目标 `project:<id>` 的 `overview` + 全部用户标为 **`important === true`** 的 `active` 条目（`scope ∈ {'global', 'project:<id>'}`）；<br>② **全量编号目录按需索取**：将 `scope ∈ {'global', 'project:<id>'}`（无工作区行时降级仅 `'global'`）下**全部 `active` 条目（含已内联的重要条目）**渲染为编号目录（短 ID `C-xx` + 标题 + 最后更新时间），执行者按需索取任一条目均返回最新**完整 `body`**（受 `deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)` 同版本防循环保护） | 最大化兼容全部 DSH / ACP 无侵入会话（不注入工具、不改系统提示词），既保证用户指定的硬红线必达，又避免上下文膨胀、绝不泄露 `user` 隐私或无关项目记忆 |
 | **审批风险评估 LLM（案例 08）** | `global`、`user` 与目标 `project:<id>` 中审批/权限相关 `rule`（及 `settings` 全局开关） | 遵守用户的审批松紧约定（如「所有关注会话低风险可代批」「绝不自动批准 `git push`」） |
@@ -311,7 +311,7 @@ ria_chat_memory({
 | 边界场景 | 预期行为 |
 |---|---|
 | **1. 普通闲聊或一次性临时要求**（「这次把汇报写短点」/「今天先这样」） | Chat 不调用 `ria_chat_memory`；即便误调，Gate 对照 `RecentUserBuffer` 判定缺少长期意图 → `reject(code='invalid_intent', reason='仅一次性要求，不应写入长期记忆')` |
-| **2. 重复告知同一条规则** | Gate 比对同 `scope` 既有 `active` 条目判定语义等价 → 幂等返回“已记有相同规则（`mem_xx`）”，不产生重复条目 |
+| **2. 重复告知同一条规则** | Gate 比对同 `scope` 既有 `active` 条目判定语义等价 → 幂等返回“已记有相同规则（`C-xx`）”，不产生重复条目 |
 | **3. 新规则与既有 `active` 规则冲突但用户未明说覆盖** | Gate 返回 `reject(code='need_user_confirm')` 并列出现有冲突条目，由 Chat 问用户「覆盖旧规则还是细化并存？」，确认后再原子落库 |
 | **4. 规则中指定了当前宿主未授权/不存在的模型或 ACP 驱动** | Resolve 阶段预检宿主模型/驱动清单 → 不可用时 `reject(code='need_user_confirm')` 列出可用模型选项，**绝不落一条派单必败的死规则** |
 | **5. 规则针对尚未纳管的工作区或不存在的执行者** | 预解析未命中 → `reject(code='need_user_confirm')` 提示先接管该工作区/确认名称（若用户明说“以后新建任何项目都放 `~/proj`”，则落 `scope='user'`，无需已有工作区） |

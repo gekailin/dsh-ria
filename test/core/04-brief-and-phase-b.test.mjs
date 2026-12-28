@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { buildDispatchBrief, buildFollowsContext, resolveExecutor } from '../../dist/index.js'
+import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 function makeTicket(overrides = {}) {
   return {
@@ -442,4 +443,94 @@ decision = await resolveExecutor(withAttempt, {
   mode: 'reopen',
 })
 assert.equal(decision.kind, 'create')
+
+// Read-only ticket with concurrentPeers includes peer notice without write-only Git safety etiquette.
+{
+  const readPeerBrief = buildDispatchBrief({
+    ticket: makeTicket({ accessMode: 'read' }),
+    workspace,
+    executorId: 'exec-1',
+    cognitions: [],
+    concurrentPeers: [peer],
+  })
+  assert.match(readPeerBrief, /同仓并发同伴/)
+  assert.match(readPeerBrief, /T-peer/)
+  assert.equal(readPeerBrief.includes('共享仓库 Git 安全礼仪'), false)
+}
+
+// tryAutoDispatch passes inspector=true & sandboxMode='read-only' to driver.create and computes hasProjectDispatchRules.
+{
+  const h = makeHarness()
+  try {
+    const createSpecs = []
+    const origCreate = h.driver.create.bind(h.driver)
+    h.driver.create = async spec => {
+      createSpecs.push(spec)
+      return origCreate(spec)
+    }
+    await h.runtime.createTicket({
+      ticketId: 'T-insp-create',
+      goal: 'onboard repo',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/w-insp',
+      accessMode: 'read',
+      inspector: true,
+    })
+    await h.runtime.drain()
+    assert.equal(createSpecs.length, 1)
+    assert.equal(createSpecs[0].inspector, true)
+    assert.equal(createSpecs[0].sandboxMode, 'read-only')
+
+    // dispatchSpec.preset is forwarded to driver.create and registry.listPresets exposes available presets.
+    const presets = await h.registry.listPresets('dsh')
+    assert.ok(presets.some(item => item.id === 'reviewer'))
+    await h.runtime.createTicket({
+      ticketId: 'T-preset-create',
+      goal: 'review with preset',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/w-preset',
+      accessMode: 'read',
+      dispatchSpec: { preset: 'reviewer', model: { provider: 'sim', model: 'sim-model' } },
+    })
+    await h.runtime.drain()
+    assert.equal(createSpecs.length, 2)
+    assert.equal(createSpecs[1].preset, 'reviewer')
+
+    const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/w-rule', workspaceId: 'ws-rule' })
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [{
+        cognitionId: 'C-rule-1',
+        type: 'cognition.created',
+        source: 'user',
+        reason: 'routing rule',
+        at: 1000,
+        payload: { scope: 'project:ws-rule', kind: 'rule', status: 'active', important: false, title: 'Rule', body: 'Route reviews carefully' },
+      }],
+    })
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-rule-reopen',
+        goal: 'retry after dead executor',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/w-rule',
+        status: 'open',
+        attempts: [{
+          attemptNo: 1, executorId: 'gone-exec', dispatchMessageId: 'M-gone', trigger: 'ria',
+          startedAt: 900, claimedAt: 900, claimedSeq: 1, endSeq: 2, finishedAt: 950,
+          outcome: 'failed', error: 'old', summary: null,
+        }],
+        at: 1000,
+      }],
+    })
+    h.judge.p6Results.push({ kind: 'dispatch', executorId: seeded.executorId })
+    await h.runtime.dispatchTicket('T-rule-reopen')
+    await h.runtime.drain()
+    assert.equal(h.judge.p6Inputs.length, 1)
+    assert.equal(h.judge.p6Inputs[0].hasProjectDispatchRules, true)
+    assert.equal(h.storage.getTicket('T-rule-reopen').status, 'running')
+  } finally {
+    h.cleanup()
+  }
+}
+
 console.log('brief-builder and resolveExecutor tests passed')

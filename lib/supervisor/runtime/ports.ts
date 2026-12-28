@@ -42,9 +42,9 @@ export interface TurnVerdictInput {
 }
 
 export type TurnVerdict =
-  | { kind: 'done'; summary?: string; deliverables?: string[]; resolution?: TicketResolution }
-  | { kind: 'failed'; error: string; summary?: string }
-  | { kind: 'blocked'; blockerCode: BlockerCode; blockerMessage: string; summary?: string }
+  | { kind: 'done'; summary?: string; deliverables?: string[]; resolution?: TicketResolution; topicTitle?: string | null }
+  | { kind: 'failed'; error: string; summary?: string; topicTitle?: string | null }
+  | { kind: 'blocked'; blockerCode: BlockerCode; blockerMessage: string; summary?: string; topicTitle?: string | null }
   | { kind: 'waiting_background'; backgroundWorkIds: string[]; summary?: string }
   | { kind: 'request_references'; cognitionIds: string[]; summary?: string }
   | { kind: 'unrelated' }
@@ -151,6 +151,8 @@ export interface SessionReplyMessage {
   executorId: string
   executorTitle: string
   text: string
+  stopReason?: TurnStopReason
+  error?: string
   ticketId?: string
 }
 
@@ -164,11 +166,12 @@ export interface InteractionCardNotice {
   timeoutMode?: 'continue_in_background' | 'fail_closed'
   remainingMs?: number
   callId?: string
+  hint?: string
 }
 
 export interface PlanTriggerNotice {
   plan: PlanItem
-  trigger: PlanTrigger
+  trigger: PlanTrigger | null
   reason?: string
   ticketId?: string
 }
@@ -211,9 +214,11 @@ export interface HostScheduleEditRequest {
 
 export interface HostScheduleCreateRequest {
   id?: string
-  name: string
+  name?: string
+  title?: string
   prompt: string
   timing?: unknown
+  target?: { kind: 'session'; sessionId: string }
   actorSessionId?: string
 }
 

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  ExecutorRegistry,
   RiaStorage,
   appendDailyLog,
   createDefaultStateConfig,
@@ -10,11 +11,13 @@ import {
   normalizeStateConfig,
   readDailyLogs,
   readStateConfig,
+  redactSecrets,
   cleanupStateTmp,
   StateConfigStore,
   updateStateConfig,
 } from '../../dist/index.js'
 import { makeRoot } from '../support/harness.ts'
+import { SimExecutorDriver } from '../support/sim-driver.ts'
 
 const root = makeRoot('dsh-ria-02-')
 const storage = new RiaStorage(root)
@@ -337,6 +340,201 @@ try {
   assert.equal('run_id' in runs[0], false)
   assert.equal('for_date' in runs[0], false)
   assert.equal('started_at' in runs[0], false)
+
+  // rebuildProjectionsFromLog preserves creation rowid order for same-timestamp tickets (T-9 before T-10).
+  storage.commitTicketBatch({
+    tickets: [
+      { ticketId: 'T-9', goal: 'ninth', driverId: 'dsh', workspaceCwd: '/tmp/workspace-one', executorId: 'exec-1', at: 500 },
+      { ticketId: 'T-10', goal: 'tenth', driverId: 'dsh', workspaceCwd: '/tmp/workspace-one', executorId: 'exec-1', at: 500 },
+    ],
+  })
+  assert.deepEqual(storage.listOpenTicketsForExecutor('exec-1').map(t => t.ticketId), ['T-9', 'T-10'])
+  storage.rebuildProjectionsFromLog()
+  assert.deepEqual(storage.listOpenTicketsForExecutor('exec-1').map(t => t.ticketId), ['T-9', 'T-10'])
+
+  // Appending to an already-compressed UTC date merges into .zstd instead of deleting new logs.
+  appendDailyLog(root, 'audit', { event: 'first-entry' }, Date.UTC(2026, 4, 1, 8), 90)
+  await maintainDailyLogs(root, Date.UTC(2026, 4, 2, 1), 90)
+  assert.equal((await readDailyLogs(root, 'audit', '2026-05-01')).length, 1)
+  appendDailyLog(root, 'audit', { event: 'late-backfill' }, Date.UTC(2026, 4, 1, 23), 90)
+  await maintainDailyLogs(root, Date.UTC(2026, 4, 2, 2), 90)
+  const mergedLogs = await readDailyLogs(root, 'audit', '2026-05-01')
+  assert.equal(mergedLogs.length, 2)
+  assert.equal(mergedLogs.some(e => e.event === 'first-entry'), true)
+  assert.equal(mergedLogs.some(e => e.event === 'late-backfill'), true)
+
+  // Path traversal and invalid channel names are rejected by readDailyLogs.
+  await assert.rejects(() => readDailyLogs(root, 'audit', '../2026-05-01'), /invalid daily log date/)
+  await assert.rejects(() => readDailyLogs(root, 'bad-channel', '2026-05-01'), /invalid daily log channel/)
+
+  // redactSecrets preserves LLM token counters & shared DAG objects while redacting secrets.
+  const shared = { ok: true, promptTokens: 120, completionTokens: 45, totalTokens: 165, tokenUsage: { inputTokens: 10 } }
+  const redactedDag = redactSecrets({ a: shared, b: shared, accessToken: 'xyz', text: 'api_key=abc123' })
+  assert.equal(redactedDag.a.promptTokens, 120)
+  assert.equal(redactedDag.b.totalTokens, 165)
+  assert.notEqual(redactedDag.b, '[Circular]')
+  assert.equal(redactedDag.accessToken, '[REDACTED]')
+  assert.equal(redactedDag.text, 'api_key=[REDACTED]')
+
+  // normalizeDrivers omits undefined env and rejects logical names containing ':'; corrupt state.json refuses overwrite.
+  const normDrivers = normalizeStateConfig({
+    drivers: {
+      acp: { good: { command: 'node', args: ['a.js'] }, 'bad:name': { command: 'node' } },
+      remoteDsh: { ok: { url: 'wss://x' }, 'bad:remote': { url: 'wss://y' } },
+    },
+  })
+  assert.equal('env' in normDrivers.drivers.acp.good, false)
+  assert.equal('bad:name' in normDrivers.drivers.acp, false)
+  assert.equal('bad:remote' in normDrivers.drivers.remoteDsh, false)
+  writeFileSync(statePath, '{ broken json,')
+  assert.throws(() => updateStateConfig(root, cfg => { cfg.role = 'master' }), /state\.json is corrupt/)
+  assert.ok(readdirSync(root).some(name => name.startsWith('state.json.corrupt-')))
+
+  // commitTicketBatch: acyclic follows on update, multi-action batch with expectedVersions, non-destructive observeExecutors, topic rules.
+  storage.commitTicketBatch({
+    tickets: [
+      { ticketId: 'T-cyc-1', goal: 'cycle 1', driverId: 'dsh', workspaceCwd: '/tmp/workspace-one', at: 600 },
+      { ticketId: 'T-cyc-2', goal: 'cycle 2', driverId: 'dsh', workspaceCwd: '/tmp/workspace-one', follows: ['T-cyc-1'], at: 601 },
+    ],
+  })
+  assert.throws(() => storage.commitTicketBatch({
+    ticketActions: [{ type: 'update', ticketId: 'T-cyc-1', patch: { follows: ['T-cyc-2'] }, at: 602 }],
+  }), /cycle/)
+  assert.throws(() => storage.commitTicketBatch({
+    ticketActions: [{ type: 'update', ticketId: 'T-cyc-1', patch: { follows: ['T-missing-999'] }, at: 602 }],
+  }), /missing ticket/)
+  storage.commitTicketBatch({
+    ticketActions: [
+      { type: 'update', ticketId: 'T-cyc-1', patch: { goal: 'step 1' }, at: 603 },
+      { type: 'update', ticketId: 'T-cyc-1', patch: { goal: 'step 2' }, at: 604 },
+    ],
+    expectedVersions: { 'T-cyc-1': 1 },
+  })
+  assert.equal(storage.getTicket('T-cyc-1').goal, 'step 2')
+
+  storage.updateExecutorTags({ executorId: 'exec-1', posTags: ['backend'], negTags: ['review'] }, 610)
+  storage.updateExecutorObservedSeq('exec-1', 42, 611)
+  storage.commitTicketBatch({
+    observeExecutors: [{ ...executor('exec-1'), mode: 'observe', posTags: [], negTags: [], lastObservedSeq: 0, updatedAt: 612 }],
+  })
+  const execAfterObserve = storage.getExecutor('exec-1')
+  assert.equal(execAfterObserve.mode, 'dispatch')
+  assert.deepEqual(execAfterObserve.posTags, ['backend'])
+  assert.deepEqual(execAfterObserve.negTags, ['review'])
+  assert.equal(execAfterObserve.lastObservedSeq, 42)
+
+  // Standalone ticket cannot hijack an unrelated existing topic with existing tickets.
+  assert.throws(() => storage.commitTicketBatch({
+    tickets: [{ ticketId: 'T-bad-topic', topicId: 'topic-1', goal: 'unrelated', driverId: 'dsh', workspaceCwd: '/tmp/workspace-one', at: 620 }],
+  }), /must not attach to unrelated existing topic/)
+  // Follow ticket reusing topic updates topicTitle when provided.
+  storage.commitTicketBatch({
+    tickets: [{
+      ticketId: 'T-topic-upd',
+      goal: 'follow with title',
+      topicTitle: 'Updated Topic One',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/workspace-one',
+      follows: ['T-1'],
+      at: 621,
+    }],
+  })
+  assert.equal(storage.getTopic('topic-1').title, 'Updated Topic One')
+
+  // PlanTrigger monotonicity: once fired, cannot be re-armed or replaced with another trigger kind.
+  storage.insertPlan({
+    planId: 'plan-mono',
+    status: 'active',
+    notes: 'monotonic trigger',
+    statusReason: null,
+    trigger: { kind: 'schedule', timing: { kind: 'at', at: 9999 }, scheduleId: 'sc-1', triggerVersion: 1, firedAt: null, deliveryMessageId: null },
+    createdAt: 700,
+    updatedAt: 700,
+  })
+  storage.markPlanTriggerFired('plan-mono', 701, 'msg-1', 701)
+  assert.throws(() => storage.setPlanTrigger('plan-mono', {
+    kind: 'schedule', timing: { kind: 'at', at: 9999 }, scheduleId: 'sc-1', triggerVersion: 2, firedAt: null, deliveryMessageId: null,
+  }, 702), /re-armed/)
+  assert.throws(() => storage.setPlanTrigger('plan-mono', {
+    kind: 'on_boot', armedBootId: 'boot-2', firedAt: 701,
+  }, 702), /cannot replace a fired/)
+  const clearedSched = storage.setPlanTrigger('plan-mono', {
+    kind: 'schedule', timing: { kind: 'at', at: 9999 }, scheduleId: null, triggerVersion: 1, firedAt: 701, deliveryMessageId: 'msg-1',
+  }, 703)
+  assert.equal(clearedSched.trigger.scheduleId, null)
+
+  // latestReply truncation over 64 KiB preserves pointer and verifyLogProjections remains true.
+  storage.commitTicketBatch({
+    tickets: [{
+      ticketId: 'T-big-reply',
+      goal: 'produce giant output',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/workspace-one',
+      status: 'running',
+      executorId: 'exec-big',
+      attempts: [{
+        attemptNo: 1,
+        executorId: 'exec-big',
+        dispatchMessageId: 'M-big',
+        trigger: 'ria',
+        startedAt: 800,
+        claimedAt: 800,
+        claimedSeq: 5,
+        endSeq: null,
+        finishedAt: null,
+        outcome: 'running',
+        error: null,
+        summary: null,
+      }],
+      at: 800,
+    }],
+  })
+  const giant = 'A'.repeat(80 * 1024)
+  const settledBig = storage.settleTicket('T-big-reply', 'done', {
+    attemptMode: 'finalize_current',
+    attemptOutcome: 'done',
+    resolution: { outcome: 'done', summary: 'ok' },
+    latestReply: giant,
+    endSeq: 9,
+  }, 'test', 805)
+  assert.ok(Buffer.byteLength(settledBig.latestReply, 'utf8') <= 64 * 1024)
+  assert.match(settledBig.latestReply, /readTranscript\(executorId=exec-big, claimedSeq=5, endSeq=9\)/)
+
+  // Partial unique index physically forbids two running tickets on the same executor.
+  storage.commitTicketBatch({
+    tickets: [{
+      ticketId: 'T-uniq-1',
+      goal: 'running 1',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/workspace-one',
+      status: 'running',
+      executorId: 'exec-uniq',
+      attempts: [{ attemptNo: 1, executorId: 'exec-uniq', dispatchMessageId: 'M-u1', trigger: 'ria', startedAt: 810, claimedAt: 810, claimedSeq: 1, endSeq: null, finishedAt: null, outcome: 'running', error: null, summary: null }],
+      at: 810,
+    }],
+  })
+  assert.throws(() => storage.commitTicketBatch({
+    tickets: [{
+      ticketId: 'T-uniq-2',
+      goal: 'running 2',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/workspace-one',
+      status: 'running',
+      executorId: 'exec-uniq',
+      attempts: [{ attemptNo: 1, executorId: 'exec-uniq', dispatchMessageId: 'M-u2', trigger: 'ria', startedAt: 811, claimedAt: 811, claimedSeq: 2, endSeq: null, finishedAt: null, outcome: 'running', error: null, summary: null }],
+      at: 811,
+    }],
+  }), /UNIQUE constraint failed/)
+
+  // ExecutorRegistry: validates driverId, triggers onDriverReady on late register, isolates throwing listeners.
+  const reg = new ExecutorRegistry()
+  const readyDrivers = []
+  reg.onDriverReady(id => { throw new Error('boom') })
+  reg.onDriverReady(id => readyDrivers.push(id))
+  const lateDriver = new SimExecutorDriver({ driverId: 'dsh:remote-box' })
+  reg.registerDriver(lateDriver)
+  assert.deepEqual(readyDrivers, ['dsh:remote-box'])
+  assert.throws(() => reg.registerDriver(new SimExecutorDriver({ driverId: 'invalid-driver' })), /invalid driverId/)
 
   assert.equal(storage.verifyLogProjections(), true)
   console.log('storage, logs, FK rebuild, cognition and state config tests passed')

@@ -70,6 +70,7 @@ export interface SessionSnapshot {
   title: string
   cwd: string                    // 按 driverId 规范化后的绝对路径，严格 (driverId, cwd) exact 匹配
   archived: boolean
+  preset?: string | null         // 会话创建时绑定的 Agent Preset ID（DSH 读自 session.header.agentPreset / ctx.agentPresets.presetForSession）
   model?: ModelRef
   sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 宿主会话当前真实文件沙箱档位（DSH 读自 sandboxPolicy / session 投影，供 Phase B 与审批护栏同步）
   permissionPreset?: string | null // 宿主会话当前真实权限预设名（与 sandboxMode 对称同步，供 ria_chat_session 审计 oldValue / newValue）
@@ -187,7 +188,7 @@ export interface ExecutorDriver {
   create(spec: {
     cwd: string
     title?: string
-    preset?: string
+    preset?: string              // Agent Preset ID（DSH 侧经 sessionController.create({ cwd, agentPreset: spec.preset }) 设置；仅建会话时可设，DSH 暂不支持更改已有会话的 Agent preset）
     inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: ModelRef
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' // 可选初始文件沙箱档位（DSH 内部分步初始化；不支持强只读模式的 ACP 驱动须 Fail-closed 拒绝）
@@ -218,7 +219,9 @@ export interface ExecutorDriver {
   // —— 为远程 DSH Relay / 异构主机运维预留的极薄可选契约（零业务状态，上层禁止绕过驱动直连本机 ctx）——
   syncManagedExecutors?(executorIds: readonly string[]): Promise<void>
   listModels?(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>>
-  // DSH 侧切模型严禁调 sessionController.selectModel()（会覆写用户全局默认模型）；须经 ctx.llm.resolveCallConfig 校验后直接调 agent.model.select(selected) + ctx.sessions.flush(agent.session)
+  // 查询目标驱动当前可用的 Agent Preset 目录（DSH 读自 ctx.agentPresets.list() / remoteExportList()，过滤 broken 项，供新建会话 presetHint 消解）
+  listPresets?(): Promise<Array<{ id: string; name?: string; description?: string; isDefault?: boolean }>>
+  // DSH 侧：title 调 sessionController.rename({ sessionId, title }) 重命名；切模型严禁调 sessionController.selectModel()（会覆写用户全局默认模型），须经 ctx.llm.resolveCallConfig 校验后直接调 agent.model.select(selected) + ctx.sessions.flush(agent.session)；注意 DSH 暂不支持更改已有会话的 Agent preset（仅 create() 可设）
   updateSession?(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'; permission?: string }): Promise<void>
   compact?(executorId: string): Promise<void>
   probeWorkspaceHead?(cwd: string): Promise<string | null>

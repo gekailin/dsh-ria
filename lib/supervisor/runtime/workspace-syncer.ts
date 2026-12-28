@@ -39,14 +39,18 @@ export class WorkspaceProfileSyncer {
     if (ticket.status === 'open' || ticket.status === 'running') {
       if (next.activeProfileTicketId === null) next.activeProfileTicketId = ticket.ticketId
     } else if (ticket.status === 'blocked') {
-      // blocked(user_paused) and other non-terminal blockers keep the profile ticket pointer intact.
-    } else if (ticket.status === 'done') {
-      const isCurrent = next.activeProfileTicketId === ticket.ticketId || next.activeProfileTicketId === null
-      if (isCurrent) {
-        const wasActive = next.activeProfileTicketId === ticket.ticketId
+      // Only blocked(user_paused) keeps the profile ticket pointer intact; other blockers release it so onboarding can retry.
+      if (ticket.blockerCode !== 'user_paused' && next.activeProfileTicketId === ticket.ticketId) {
         next.activeProfileTicketId = null
-        next.onboardedAt = wasActive ? at : (next.onboardedAt ?? at)
-        if (ticket.latestReply && ticket.latestReply.trim().length > 0) next.overview = ticket.latestReply
+      }
+    } else if (ticket.status === 'done') {
+      if (next.activeProfileTicketId === ticket.ticketId) {
+        next.activeProfileTicketId = null
+        next.onboardedAt = at
+        const reply = ticket.latestReply && ticket.latestReply.trim().length > 0
+          ? ticket.latestReply
+          : (ticket.resolution?.summary && ticket.resolution.summary.trim().length > 0 ? ticket.resolution.summary : null)
+        if (reply !== null) next.overview = reply
       }
     } else if (ticket.status === 'failed' || ticket.status === 'cancelled') {
       if (next.activeProfileTicketId === ticket.ticketId) next.activeProfileTicketId = null

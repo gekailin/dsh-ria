@@ -166,12 +166,12 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
   }
 
   const peers = input.concurrentPeers ?? []
+  if (peers.length > 0) {
+    parts.push('')
+    parts.push('## 同仓并发同伴')
+    for (const peer of peers) parts.push(`- ${summarizeTicket(peer)}`)
+  }
   if (ticket.accessMode === 'write' && (peers.length > 0 || input.sharedWorkspace === true)) {
-    if (peers.length > 0) {
-      parts.push('')
-      parts.push('## 同仓并发同伴')
-      for (const peer of peers) parts.push(`- ${summarizeTicket(peer)}`)
-    }
     parts.push('')
     parts.push('## 共享仓库 Git 安全礼仪')
     parts.push('- 收敛改动范围，只修改本单相关文件。')

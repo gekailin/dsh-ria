@@ -22,8 +22,10 @@ assert.ok(files.length >= 10, 'lib must contain the stage-1 TypeScript modules')
 const banned = [
   { name: 'setTimeout', pattern: /\bsetTimeout\s*\(/ },
   { name: 'setInterval', pattern: /\bsetInterval\s*\(/ },
+  { name: 'setImmediate', pattern: /\bsetImmediate\s*\(/ },
   { name: '@ts-nocheck', pattern: /@ts-nocheck/ },
   { name: '@ts-ignore', pattern: /@ts-ignore/ },
+  { name: '@ts-expect-error', pattern: /@ts-expect-error/ },
   { name: 'as any', pattern: /\bas\s+any\b/ },
   { name: 'sessionController.selectModel', pattern: /sessionController\.selectModel/ },
 ]

@@ -23,7 +23,7 @@
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量与派生函数libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`posTags`（用户正向专长标签）、`negTags`（用户负向禁区标签，如「不接 review」）与 `tags`（自动打标），让分工与禁区一目了然、绝非黑盒隐藏规则。
-  - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`10:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: plan_xxx]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`14:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: PL-01]` 锚点走 Chat 标准流程）。
   - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）、`status`（`pending_review / active / retired`）与 **`important`（用户可控「重要」内联标记）**筛选展示，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）；与 Plans 面板及 §1.3 看板交互红线保持一致，写操作不绕过 Gate，提供一键「送入 Chat 调整 / 标记重要 / 审查草稿」（附 `[来自认知: C-xxx]` 锚点走 Chat → `ria_chat_memory` → Gate 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）
@@ -60,7 +60,7 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 - **弱耦合外围能力（阶段 3 按需装配）**：
   - 本地图片/文件主动外发（强制过滤 `.env`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/**`、`credentials*` 等敏感路径）；
   - 通道级暂停/恢复推送开关（不牵动工单 `pause / cancel` 状态机）；
-  - 高并发完成通知的轻量合并防刷屏。
+  - 高并发完成通知的轻量合并防刷屏（仅限同一同步事件批或通道发送背压队列合并，**严禁使用 `setTimeout` 防抖定时器**，严守零定时器红线）。
 
 ---
 
@@ -94,7 +94,7 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
   - 推荐由远端 `RelayAgent` 主动通过 WSS（反向 WebSocket）长连接 Master（天然穿透 NAT/内网防火墙）并完成预共享 Token 与稳定逻辑名 `<name>` 身份校验（不绑定 IP/port，换机/改地址改配置重连不丢历史主键）；
   - Master 为每个在线远程 DSH 向 `ExecutorRegistry` 动态注册一个 `RemoteDshDriver(kind='dsh', driverId='dsh:<name>')`（完整保留 `rawForward / supportsImages / supportsReadOnlyInspector` 与 DSH 全部原生传输能力），会话主键统一 `${driverId}:${rawSessionId}`，工作区按 `('dsh:<name>', cwd)` 隔离并原生支持跨机器 `Plan` 与跨机器 `follows` 接棒。
 - **四项协议层关键契约（已在阶段 1 抽象层对齐）**：
-  1. **全能力 RPC 与增量事件流**：直接透传 `ExecutorDriver` 全部 JSON 异步方法（含 `listModels / updateSession / compact / probeWorkspaceHead`）与基于远端持久化单调 `seq` 的实时事件流；
+  1. **全能力 RPC 与增量事件流**：直接透传 `ExecutorDriver` 全部 JSON 异步方法（含 `listModels / listPresets / updateSession / compact / probeWorkspaceHead`）与基于远端持久化单调 `seq` 的实时事件流；
   2. **审批/问答 4 帧双向竞速 + 断网 Fail-open**：
      - Master 通过 `syncManagedExecutors(ids)` 将 `isBridgeActive` 白名单镜像下发至远端 `RelayAgent` 本地缓存，远端 waterfall 在本地 O(1) 同步判断 `isManaged`；**若与 Master 断网则自动 Fail-open 直接 `return next()` 放行给远端原生 UI**，绝不锁死远端用户操作；
      - 在线命中受管会话时，通过 4 个轻量协议帧（`interaction/request`、`interaction/native_settled`、`interaction/decision`、`interaction/abort_native`）把远端 `bridge.signal` 与 Master 侧 `LiveDecisionSlot` 桥接起来，实现「远端原生 Web UI ↔ Master Chat / 微信 / 看板」毫秒级多端竞速与自动撤卡；

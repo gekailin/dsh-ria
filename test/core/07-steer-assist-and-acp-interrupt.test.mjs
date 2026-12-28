@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readDailyLogs, utcDate } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 const harnesses = []
@@ -368,6 +369,74 @@ try {
       activeTurnWakeTicketIds: new Set(['T-scope-iso']),
     })
     assert.equal(secondAssist.ok, true)
+    const auditLogs = await readDailyLogs(h.root, 'audit', utcDate(h.clock.now()))
+    assert.ok(auditLogs.some(entry => entry.event === 'steer.context_assist' && entry.ticketId === 'T-scope-iso'))
+  }
+
+  // Steer discarded AFTER prior turn_end was held during steering recovers immediately into TurnVerdict (never deadlocks).
+  {
+    const { h, executorId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-steer-discard-recover')
+    const steered = await h.runtime.steerTicket({ ticketId: 'T-steer-discard-recover', message: 'will be discarded' })
+    assert.equal(steered.ok, true)
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'completed before discarded steer', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-steer-discard-recover').status, 'running')
+    assert.equal(h.judge.verdictInputs.length, 0)
+    h.clock.advance(20)
+    h.driver.emitInputDiscarded(executorId, steered.messageId, 'queue cleared', h.clock.now())
+    await h.runtime.drain()
+    const recovered = h.storage.getTicket('T-steer-discard-recover')
+    assert.equal(recovered.status, 'done')
+    assert.equal(recovered.latestReply, 'completed before discarded steer')
+    assert.equal(h.judge.verdictInputs.length, 1)
+  }
+
+  // Pending steer while waiting_background still holds turn_end settlement until steer finishes.
+  {
+    const { h, executorId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-bg-steer')
+    h.judge.verdicts.push({ kind: 'waiting_background', backgroundWorkIds: ['bg-1'] })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, {
+      finalText: 'waiting bg',
+      activeBackground: [{ id: 'bg-1', kind: 'job', label: 'bg-1' }],
+      at: h.clock.now(),
+    })
+    await h.runtime.drain()
+    assert.deepEqual(h.storage.getTicket('T-bg-steer').backgroundWorkIds, ['bg-1'])
+    const steered = await h.runtime.steerTicket({ ticketId: 'T-bg-steer', message: 'extra requirement during bg wait' })
+    assert.equal(steered.ok, true)
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'bg sub-turn ended before steer', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-bg-steer').status, 'running', 'turn_end must be held while pendingMessageIds is non-empty even if backgroundWorkIds is non-empty')
+    assert.equal(h.judge.verdictInputs.length, 1)
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'finished with steer', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-bg-steer').status, 'done')
+    assert.equal(h.judge.verdictInputs.length, 2)
+  }
+
+  // ACP interruptAndContinue writes an audit.jsonl record.
+  {
+    const { h, executorId } = fresh({
+      driverId: 'acp:sim',
+      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+    })
+    await dispatchAndClaim(h, executorId, 'T-acp-audit')
+    const steered = await h.runtime.steerTicket({
+      ticketId: 'T-acp-audit',
+      message: 'audited interrupt',
+      interruptAndContinue: true,
+    })
+    assert.equal(steered.ok, true)
+    const auditLogs = await readDailyLogs(h.root, 'audit', utcDate(h.clock.now()))
+    assert.ok(auditLogs.some(entry => entry.event === 'steer.interrupt_and_continue' && entry.ticketId === 'T-acp-audit'))
   }
 
   console.log('steer, context assist and ACP interrupt tests passed')

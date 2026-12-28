@@ -28,6 +28,21 @@ function encodeTrigger(trigger: PlanItem['trigger']): string | null {
   return trigger == null ? null : JSON.stringify(trigger)
 }
 
+function assertTriggerMonotonic(
+  planId: string,
+  previous: PlanTrigger | null | undefined,
+  next: PlanTrigger | null | undefined,
+): void {
+  if (!previous || previous.firedAt == null) return
+  if (next == null) return
+  if (next.kind !== previous.kind) {
+    throw new RiaInvariantError(`plan ${planId}: cannot replace a fired ${previous.kind} trigger with ${next.kind}`)
+  }
+  if (next.firedAt == null || next.firedAt !== previous.firedAt) {
+    throw new RiaInvariantError(`plan ${planId}: fired trigger cannot be re-armed or have firedAt modified`)
+  }
+}
+
 export class PlanRepo {
   private readonly db: SqliteDatabase
 
@@ -64,6 +79,8 @@ export class PlanRepo {
   }
 
   update(plan: PlanItem): void {
+    const existing = this.require(plan.planId)
+    assertTriggerMonotonic(plan.planId, existing.trigger, plan.trigger)
     const result = this.db.prepare(`
       UPDATE plans SET status = ?, notes = ?, status_reason = ?, trigger_json = ?, updated_at = ?
       WHERE plan_id = ?
@@ -86,7 +103,9 @@ export class PlanRepo {
 
   setTrigger(planId: string, trigger: PlanTrigger | null | undefined, at: number): PlanItem {
     const plan = this.require(planId)
-    plan.trigger = trigger
+    const normalized = trigger ?? null
+    assertTriggerMonotonic(planId, plan.trigger, normalized)
+    plan.trigger = normalized
     plan.updatedAt = at
     this.update(plan)
     return plan

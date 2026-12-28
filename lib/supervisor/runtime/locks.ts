@@ -89,7 +89,10 @@ export class TaskTracker {
 
   track<T>(promise: Promise<T>): Promise<T> {
     this.pending.add(promise)
-    void promise.finally(() => this.pending.delete(promise))
+    promise.then(
+      () => { this.pending.delete(promise) },
+      () => { this.pending.delete(promise) },
+    )
     return promise
   }
 

@@ -1,5 +1,6 @@
-import { appendDailyLog } from '../../storage/daily-logs.ts'
-import { normalizeCwd } from '../../storage/rules.ts'
+import { randomBytes } from 'node:crypto'
+import { appendDailyLog, cleanupLogTemps, maintainDailyLogs } from '../../storage/daily-logs.ts'
+import { isClaimed, normalizeCwd } from '../../storage/rules.ts'
 import { RiaStorage } from '../../storage/storage.ts'
 import { StateConfigStore } from '../../storage/state-config.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, NewTicketInput, RiaSettings, Ticket } from '../../storage/types.ts'
@@ -46,11 +47,12 @@ export interface BootReconcileResult {
   inspectorCleaned: string[]
 }
 
-class SequentialIdGenerator implements IdGeneratorPort {
+class RuntimeIdGenerator implements IdGeneratorPort {
   private counter = 0
+  private readonly runToken = randomBytes(4).toString('hex')
   next(prefix = 'id'): string {
     this.counter += 1
-    return `${prefix}-${this.counter}`
+    return `${prefix}-${this.runToken}-${this.counter}`
   }
 }
 
@@ -83,7 +85,7 @@ export class CoreRuntime {
     this.locks = new LockManager()
     this.tasks = new TaskTracker()
     this.clock = options.clock ?? defaultClock
-    this.ids = options.ids ?? new SequentialIdGenerator()
+    this.ids = options.ids ?? new RuntimeIdGenerator()
     this.stateConfig = options.stateConfig ?? new StateConfigStore(this.storage.riaRoot)
     this.bootId = options.bootId ?? `boot-${this.clock.now()}`
     this.getSettings = options.getSettings
@@ -177,6 +179,7 @@ export class CoreRuntime {
       ids: this.ids,
       chat: options.chat,
       getSettings: this.getSettings,
+      capabilitiesFor: driverId => this.registry.getDriver(driverId)?.capabilities,
       onSlotReleased: (executorId, opts) => this.engine.onObservedSlotReleased(executorId, opts),
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
@@ -214,48 +217,62 @@ export class CoreRuntime {
 
   async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
     const at = this.clock.now()
-    const cancelActions = (input.ticketActions ?? []).filter(action => action.type === 'cancel')
-    const remainingActions = (input.ticketActions ?? []).filter(action => action.type !== 'cancel')
-
-    // Pre-check optimistic versions for cancel actions before stopping live turns.
     const cancelledIds = new Set<string>()
-    for (const action of cancelActions) {
-      const expected = action.expectedVersion ?? input.expectedVersions?.[action.ticketId]
+    const cancelPreps: Array<{
+      ticket: Ticket
+      executorId: string | null
+      wasClaimed: boolean
+      pendingMessageIds: string[]
+      backgroundWorkIds: string[]
+      reason: string
+    }> = []
+    const cursorUpdates: Array<{ executorId: string; seq: number; at: number }> = []
+
+    const adjustedActions = (input.ticketActions ?? []).map(action => {
       const current = this.storage.getTicket(action.ticketId)
-      if (expected !== undefined) {
-        if (!current) throw new Error(`ticket ${action.ticketId}: expectedVersions references a missing ticket`)
-        if (current.version !== expected) {
-          throw new Error(`ticket ${action.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
+      const actionAt = Math.max(action.at ?? at, current?.updatedAt ?? 0)
+      if (action.type === 'cancel') {
+        cancelledIds.add(action.ticketId)
+        if (current) {
+          const reason = action.reason?.trim() || 'user_cancelled'
+          const activeInfo = this.engine.activeVerdictCancelInfo(action.ticketId)
+          if (current.status === 'running' && activeInfo?.commitSeq != null && current.executorId !== null) {
+            cursorUpdates.push({ executorId: current.executorId, seq: activeInfo.commitSeq, at: actionAt })
+          }
+          if (current.status === 'open' || current.status === 'running' || current.status === 'blocked') {
+            cancelPreps.push({
+              ticket: current,
+              executorId: current.executorId,
+              wasClaimed: current.status === 'running' ? isClaimed(current) : false,
+              pendingMessageIds: [...current.pendingMessageIds],
+              backgroundWorkIds: [...current.backgroundWorkIds],
+              reason,
+            })
+          }
+          const expectedFromBatch = action.expectedVersion === undefined ? input.expectedVersions?.[action.ticketId] : undefined
+          return {
+            ...action,
+            reason,
+            at: actionAt,
+            ...(expectedFromBatch !== undefined ? { expectedVersion: expectedFromBatch } : {}),
+            ...(activeInfo !== null ? { endSeq: activeInfo.endSeq, latestReply: activeInfo.latestReply } : {}),
+          }
+        }
+        return { ...action, at: actionAt }
+      }
+
+      // Detach queued open tickets if an update adds image attachments on an executor whose driver lacks supportsImages.
+      if (action.type === 'update' && action.patch.executorId === undefined) {
+        if (current && current.status === 'open' && current.executorId !== null && action.patch.attachments !== undefined) {
+          const hasImage = action.patch.attachments.some(item => item.mime.startsWith('image/'))
+          const executor = this.storage.getExecutor(current.executorId)
+          const driver = executor ? this.registry.getDriver(executor.driverId) : undefined
+          if (hasImage && driver?.capabilities.supportsImages === false) {
+            return { ...action, patch: { ...action.patch, executorId: null }, at: actionAt }
+          }
         }
       }
-      cancelledIds.add(action.ticketId)
-    }
-
-    const cancelledTickets: Ticket[] = []
-    for (const action of cancelActions) {
-      await this.engine.stopTickets({
-        mode: 'cancel',
-        scope: 'ticket',
-        ticketIds: [action.ticketId],
-        reason: action.reason,
-      })
-      const latest = this.storage.getTicket(action.ticketId)
-      if (latest) cancelledTickets.push(latest)
-    }
-
-    // Detach queued open tickets if an update adds image attachments on an executor whose driver lacks supportsImages.
-    const adjustedActions = remainingActions.map(action => {
-      if (action.type !== 'update' || action.patch.executorId !== undefined) return { ...action, at: action.at ?? at }
-      const current = this.storage.getTicket(action.ticketId)
-      if (current && current.status === 'open' && current.executorId !== null && action.patch.attachments !== undefined) {
-        const hasImage = action.patch.attachments.some(item => item.mime.startsWith('image/'))
-        const executor = this.storage.getExecutor(current.executorId)
-        const driver = executor ? this.registry.getDriver(executor.driverId) : undefined
-        if (hasImage && driver?.capabilities.supportsImages === false) {
-          return { ...action, patch: { ...action.patch, executorId: null }, at: action.at ?? at }
-        }
-      }
-      return { ...action, at: action.at ?? at }
+      return { ...action, at: actionAt }
     })
 
     const filteredExpected: Record<string, number> | undefined = input.expectedVersions
@@ -278,18 +295,35 @@ export class CoreRuntime {
         topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
         expectedVersions: filteredExpected,
       }
-      result = this.storage.commitTicketBatch(normalized)
+      result = this.storage.transaction(() => {
+        const committed = this.storage.commitTicketBatch(normalized)
+        for (const cursor of cursorUpdates) {
+          this.storage.updateExecutorObservedSeq(cursor.executorId, cursor.seq, cursor.at)
+        }
+        return committed
+      })
+      const effects = cancelPreps.flatMap(prep => {
+        const ticket = result.tickets.find(candidate => candidate.ticketId === prep.ticket.ticketId)
+        if (!ticket) return []
+        return [{
+          ticket,
+          previousStatus: prep.ticket.status,
+          executorId: prep.executorId,
+          wasClaimed: prep.wasClaimed,
+          pendingMessageIds: prep.pendingMessageIds,
+          backgroundWorkIds: prep.backgroundWorkIds,
+          reason: prep.reason,
+        }]
+      })
+      await this.engine.completeBatchCancellations(effects)
       for (const ticket of result.tickets) {
         if (ticket.status === 'open') await this.engine.tryAutoDispatch(ticket.ticketId)
       }
     }
 
-    const mergedById = new Map<string, Ticket>()
-    for (const ticket of cancelledTickets) mergedById.set(ticket.ticketId, this.storage.getTicket(ticket.ticketId) ?? ticket)
-    for (const ticket of result.tickets) mergedById.set(ticket.ticketId, this.storage.getTicket(ticket.ticketId) ?? ticket)
     return {
       ...result,
-      tickets: [...mergedById.values()],
+      tickets: result.tickets.map(ticket => this.storage.getTicket(ticket.ticketId) ?? ticket),
     }
   }
 
@@ -335,6 +369,12 @@ export class CoreRuntime {
   }
 
   async reconcileOnBoot(): Promise<BootReconcileResult> {
+    try {
+      cleanupLogTemps(this.storage.riaRoot)
+      await maintainDailyLogs(this.storage.riaRoot, this.clock.now(), this.getSettings().logRetentionDays)
+    } catch {
+      // Log maintenance must never prevent core reconciliation from running.
+    }
     const drivers = await this.engine.reconcileOnBoot()
     const plans = await this.planTrigger.reconcilePlansOnBoot(this.bootId)
     for (const workspace of this.storage.listWorkspaces()) {

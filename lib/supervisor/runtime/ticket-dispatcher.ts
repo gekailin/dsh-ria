@@ -141,6 +141,11 @@ export class TicketDispatcher {
     const advanceCursor: CursorAdvance | null = targetSeq != null
       ? { executorId: executor.executorId, seq: targetSeq, at }
       : null
+    const followBlocked = ticket.follows.length > 0 && ticket.followAppliedAt === null
+      ? ticket.follows
+        .map(upstreamId => this.deps.storage.getTicket(upstreamId))
+        .filter((upstream): upstream is Ticket => upstream !== null && upstream.status === 'blocked')
+      : []
 
     try {
       const updated = this.deps.storage.completeDispatch({
@@ -151,6 +156,14 @@ export class TicketDispatcher {
         at,
         advanceCursor,
       })
+      for (const upstream of followBlocked) {
+        const upstreamId = upstream.ticketId
+        this.deps.tasks.track(this.deps.locks.outside(async () => {
+          const current = this.deps.storage.getTicket(upstreamId)
+          if (!current || current.status !== 'cancelled' || current.resolution?.reason !== 'superseded_by_follow') return
+          await this.deps.onTicketSettled(current, 'superseded_by_follow')
+        }))
+      }
       return { ok: true, ticket: updated, messageId }
     } catch (error) {
       this.deps.storage.deletePendingDispatch(ticket.ticketId)
@@ -374,6 +387,10 @@ export class TicketDispatcher {
       if (probe.status === 'archived' || executor.archived) {
         this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
         settleBlock('environment_lost', '目标执行者已归档')
+        return
+      }
+      if (executor.driverId !== ticket.driverId) {
+        settleBlock('choose_executor', '执行者驱动与工单不一致')
         return
       }
       if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) {

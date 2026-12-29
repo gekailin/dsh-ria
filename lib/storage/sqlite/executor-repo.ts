@@ -121,8 +121,8 @@ export class ExecutorRepo {
       this.upsert(executor)
       return
     }
-    const mode = existing.mode === 'dispatch' && executor.mode === 'observe'
-      ? 'dispatch'
+    const mode = existing.mode === 'unfollowed' || existing.mode === 'dispatch'
+      ? existing.mode
       : executor.mode
     this.upsert({
       ...existing,
@@ -139,7 +139,7 @@ export class ExecutorRepo {
       profiledAt: existing.profiledAt ?? executor.profiledAt,
       lastObservedSeq: Math.max(existing.lastObservedSeq, executor.lastObservedSeq),
       model: executor.model ?? existing.model,
-      archived: executor.archived,
+      archived: existing.archived || executor.archived,
       updatedAt: Math.max(existing.updatedAt, executor.updatedAt),
     })
   }

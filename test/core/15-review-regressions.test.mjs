@@ -237,6 +237,33 @@ check('submitTicketBatch cancel action must be atomic with the rest of the batch
   })
 })
 
+check('repeating a batch cancel on an already cancelled ticket is idempotent', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-cancel-idempotent'
+    const { executorId } = fresh(h, cwd)
+    await runningTicket(h, executorId, 'T-cancel-idempotent', cwd)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'cancel', ticketId: 'T-cancel-idempotent', reason: 'replace' }],
+    })
+    await h.runtime.drain()
+    const cancelsBefore = h.driver.cancelCalls.length
+    const repeated = await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'cancel', ticketId: 'T-cancel-idempotent', reason: 'again' }],
+    })
+    await h.runtime.drain()
+    assert.ok(h.storage.getTicket('T-cancel-idempotent').status === 'cancelled', 'ticket must stay cancelled')
+    assert.ok(
+      repeated.tickets.some(ticket => ticket.ticketId === 'T-cancel-idempotent'),
+      'idempotent cancel must still return the final ticket',
+    )
+    assert.equal(
+      h.driver.cancelCalls.length,
+      cancelsBefore,
+      'idempotent repeated cancel must not call driver.cancel again',
+    )
+  })
+})
+
 check('fresh runtime with reset id generator must not collide with existing tickets', async () => {
   await withHarness(async h => {
     h.storage.commitTicketBatch({

@@ -540,7 +540,7 @@ export type TicketBatchAction =
   | { type: 'update'; ticketId: string; patch: TicketUpdatePatch; restore?: boolean; retryNote?: string | null; actor?: string; at?: number; expectedVersion?: number }
   | { type: 'reopen'; ticketId: string; preferredExecutorId?: string | null; retryNote?: string | null; actor?: string; at?: number; expectedVersion?: number }
   | { type: 'mark_reviewed'; ticketId: string; reviewedBy?: 'user' | 'auto_thread'; actor?: string; at?: number; expectedVersion?: number }
-  | { type: 'cancel'; ticketId: string; actor?: string; at?: number; reason?: string; expectedVersion?: number }
+  | { type: 'cancel'; ticketId: string; actor?: string; at?: number; reason?: string; expectedVersion?: number; endSeq?: number; latestReply?: string }
 
 export interface CommitTicketBatchInput {
   newTopics?: Topic[]

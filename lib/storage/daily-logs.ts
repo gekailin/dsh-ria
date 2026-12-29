@@ -199,22 +199,23 @@ export function readDailyLogsSync(
   assertValidDate(date)
   const zstdPath = logPath(riaRoot, date, channel, true)
   const plainPath = logPath(riaRoot, date, channel, false)
-  const chunks: string[] = []
+  let content: string | null = null
   const zstd = readZstdIfExists(zstdPath)
-  if (zstd !== null) chunks.push(zstd)
+  if (zstd !== null) content = zstd
   const plain = readFileIfExists(plainPath)
-  if (plain !== null) chunks.push(plain)
-  if (chunks.length === 0) return []
+  if (plain !== null) {
+    if (content === null || content.length === 0) content = plain
+    else if (!content.endsWith(plain)) content = content + (content.endsWith('\n') ? '' : '\n') + plain
+  }
+  if (content === null) return []
   const entries: LogEntry[] = []
-  for (const content of chunks) {
-    for (const line of content.split('\n')) {
-      if (line.trim().length === 0) continue
-      try {
-        const parsed = JSON.parse(line) as unknown
-        if (isRecord(parsed)) entries.push(parsed)
-      } catch {
-        // Ignore a partially written trailing line; the next append starts cleanly.
-      }
+  for (const line of content.split('\n')) {
+    if (line.trim().length === 0) continue
+    try {
+      const parsed = JSON.parse(line) as unknown
+      if (isRecord(parsed)) entries.push(parsed)
+    } catch {
+      // Ignore a partially written trailing line; the next append starts cleanly.
     }
   }
   return entries
@@ -256,6 +257,9 @@ function mergePayloadBytes(source: string, target: string): Buffer {
     const existing = zstdDecompressSync(readFileSync(target))
     if (existing.length === 0) return raw
     if (raw.length === 0) return existing
+    if (existing.length >= raw.length && existing.subarray(existing.length - raw.length).equals(raw)) {
+      return existing
+    }
     const needsNewline = existing[existing.length - 1] !== 0x0a
     return needsNewline ? Buffer.concat([existing, Buffer.from('\n'), raw]) : Buffer.concat([existing, raw])
   } catch {

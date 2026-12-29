@@ -6,6 +6,7 @@ import {
   currentAttempt,
   deliveredRefKeys,
   hasAppliedFollower,
+  isBlockerCode,
   isClaimed,
   normalizeCwd,
   runningPhase,
@@ -58,6 +59,16 @@ export interface ActiveVerdictView {
   commitSeq: number | null
   baseVersion: number
   deferredCount: number
+}
+
+export interface BatchCancellationEffect {
+  ticket: Ticket
+  previousStatus: Ticket['status']
+  executorId: string | null
+  wasClaimed: boolean
+  pendingMessageIds: string[]
+  backgroundWorkIds: string[]
+  reason: string
 }
 
 interface ActiveVerdictEntry {
@@ -128,6 +139,56 @@ interface TurnInput {
 type ReleaseMode = 'wake' | 'block_queued' | 'block_environment' | 'none'
 
 const MAX_DEFERRED_EVENTS = 256
+const TURN_VERDICT_KINDS = new Set(['done', 'failed', 'blocked', 'waiting_background', 'request_references', 'unrelated'])
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function stringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+}
+
+function invalidTurnVerdictReason(value: unknown): string | null {
+  if (!isPlainRecord(value)) return '裁决必须是对象'
+  const kind = value.kind
+  if (typeof kind !== 'string' || !TURN_VERDICT_KINDS.has(kind)) return `未知裁决类型 ${String(kind)}`
+  if (value.summary !== undefined && typeof value.summary !== 'string') return 'summary 必须是字符串'
+  if (value.topicTitle !== undefined && value.topicTitle !== null && typeof value.topicTitle !== 'string') {
+    return 'topicTitle 必须是字符串或 null'
+  }
+  if (kind === 'blocked') {
+    if (!isBlockerCode(value.blockerCode)) return `非法 blockerCode ${String(value.blockerCode)}`
+    if (typeof value.blockerMessage !== 'string' || value.blockerMessage.trim().length === 0) return 'blockerMessage 不能为空'
+  }
+  if (kind === 'failed') {
+    if (typeof value.error !== 'string' || value.error.trim().length === 0) return 'failed 裁决缺少 error'
+  }
+  if (kind === 'done') {
+    if (value.deliverables !== undefined && !stringArray(value.deliverables)) return 'deliverables 必须是字符串数组'
+    if (value.resolution !== undefined && value.resolution !== null) {
+      if (!isPlainRecord(value.resolution)) return 'resolution 必须是对象'
+      if (value.resolution.outcome !== 'done') return 'done 裁决的 resolution.outcome 必须是 done'
+      if (value.resolution.deliverables !== undefined && !stringArray(value.resolution.deliverables)) {
+        return 'resolution.deliverables 必须是字符串数组'
+      }
+      for (const key of ['summary', 'reason'] as const) {
+        const field = value.resolution[key]
+        if (field !== undefined && field !== null && typeof field !== 'string') return `resolution.${key} 必须是字符串`
+      }
+    }
+  }
+  if (kind === 'waiting_background' && !stringArray(value.backgroundWorkIds)) {
+    return 'backgroundWorkIds 必须是字符串数组'
+  }
+  if (
+    kind === 'request_references'
+    && (!stringArray(value.cognitionIds) || value.cognitionIds.some(id => id.length === 0))
+  ) {
+    return 'cognitionIds 必须是非空字符串数组'
+  }
+  return null
+}
 
 function snapshotFromTurnEnd(
   event: Extract<ExecutorEvent, { type: 'turn_end' }>,
@@ -222,6 +283,12 @@ export class TicketEngine {
     return this.deferredEvents.get(executorId)?.length ?? 0
   }
 
+  activeVerdictCancelInfo(ticketId: string): { commitSeq: number | null; endSeq: number; latestReply: string } | null {
+    const entry = this.activeVerdicts.get(ticketId)
+    if (!entry) return null
+    return { commitSeq: entry.commitSeq, endSeq: entry.endSeq, latestReply: entry.snapshot.finalText }
+  }
+
   activeVerdictViews(): ActiveVerdictView[] {
     return [...this.activeVerdicts.values()].map(entry => ({
       ticketId: entry.ticketId,
@@ -280,6 +347,10 @@ export class TicketEngine {
     return (this.deferredEvents.get(executorId) ?? []).some(
       event => event.type === 'input_committed' && event.origin === 'human',
     )
+  }
+
+  private hasDeferredBacklog(executorId: string): boolean {
+    return (this.deferredEvents.get(executorId)?.length ?? 0) > 0 || this.overflowNeedsReplay.has(executorId)
   }
 
   private peekDeferredTurnEnd(executorId: string): TurnEndSnapshot | null {
@@ -441,6 +512,57 @@ export class TicketEngine {
     }
   }
 
+  /**
+   * Apply driver and in-memory side effects for cancellations that were already
+   * committed atomically with the surrounding ticket batch. All active-verdict
+   * entries are cleared synchronously before the first await so no late verdict
+   * can overwrite the committed cancellation.
+   */
+  async completeBatchCancellations(effects: readonly BatchCancellationEffect[]): Promise<void> {
+    const running: Array<{ effect: BatchCancellationEffect; abortTurn: boolean }> = []
+    for (const effect of effects) {
+      if (effect.previousStatus !== 'running' || effect.executorId === null) continue
+      const executorId = effect.executorId
+      const entry = this.activeVerdicts.get(effect.ticket.ticketId)
+      if (entry) this.activeVerdicts.delete(effect.ticket.ticketId)
+      const abortTurn = entry === undefined
+      if (abortTurn) this.expectStoppedAbort.add(executorId)
+      this.deferredSteeringTurnEnd.delete(executorId)
+      this.deps.liveDecision.settleAllForStop(executorId, 'reject')
+      this.deps.liveDecision.clearTurnDeliveredRefKeys(executorId)
+      running.push({ effect, abortTurn })
+    }
+    for (const item of running) {
+      const executorId = item.effect.executorId
+      if (executorId === null) continue
+      try {
+        await this.deps.registry.cancel(executorId, {
+          removeMessageIds: [...item.effect.pendingMessageIds],
+          stopBackgroundIds: [...item.effect.backgroundWorkIds],
+          abortTurn: item.abortTurn,
+        })
+      } catch { /* executor may already be gone */ }
+    }
+    for (const effect of effects) {
+      if (effect.previousStatus === 'running' && effect.executorId !== null) {
+        this.postSettlement(effect.ticket, {
+          claimed: effect.wasClaimed,
+          executorId: effect.executorId,
+          release: effect.wasClaimed ? 'block_queued' : 'wake',
+          reason: effect.reason,
+        })
+      } else if (effect.previousStatus === 'open' && effect.executorId !== null) {
+        const executorId = effect.executorId
+        this.deps.tasks.track(this.deps.locks.outside(async () => {
+          await this.emitSettled(effect.ticket, effect.reason)
+          if (!this.hasOccupancy(executorId)) await this.dispatcher.wakeExecutorQueue(executorId)
+        }))
+      } else {
+        this.deps.tasks.track(this.emitSettled(effect.ticket, effect.reason))
+      }
+    }
+  }
+
   // ---------- event ingestion (zero outbound awaits inside executorLock) ----------
 
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
@@ -482,8 +604,7 @@ export class TicketEngine {
 
       // Pause all domain events while any async judgment window is open OR while draining deferred events
       // (so new live events never jump ahead of older buffered events).
-      const hasBacklog = (this.deferredEvents.get(event.executorId)?.length ?? 0) > 0
-        || this.overflowNeedsReplay.has(event.executorId)
+      const hasBacklog = this.hasDeferredBacklog(event.executorId)
       if (this.isExecutorPaused(event.executorId) || (!fromDrain && (this.drainingExecutors.has(event.executorId) || hasBacklog))) {
         this.enqueueDeferred(event.executorId, event, fromDrain)
         return
@@ -515,6 +636,15 @@ export class TicketEngine {
     for (const run of effects) {
       await run()
     }
+  }
+
+  private queueOrphanMessageCleanup(executorId: string, messageIds: readonly string[], effects: Array<() => Promise<void>>): void {
+    if (messageIds.length === 0) return
+    effects.push(async () => {
+      try {
+        await this.deps.registry.cancel(executorId, { removeMessageIds: [...messageIds], abortTurn: false })
+      } catch { /* best effort */ }
+    })
   }
 
   private teardownExecutorSync(
@@ -588,7 +718,12 @@ export class TicketEngine {
         this.deps.storage.setExecutorMode(old.executorId, 'observe', event.at)
       }
     }
-    if (!this.isExecutorPaused(old.executorId) && event.seq != null) {
+    if (
+      !this.isExecutorPaused(old.executorId)
+      && !this.drainingExecutors.has(old.executorId)
+      && !this.hasDeferredBacklog(old.executorId)
+      && event.seq != null
+    ) {
       this.deps.storage.updateExecutorObservedSeq(old.executorId, event.seq, event.at)
     }
   }
@@ -757,6 +892,7 @@ export class TicketEngine {
     const attempt = currentAttempt(running)
     if (attempt && attempt.claimedSeq == null && attempt.dispatchMessageId === event.messageId) {
       this.deferredSteeringTurnEnd.delete(event.executorId)
+      const staleMessageIds = running.pendingMessageIds.filter(id => id !== event.messageId)
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -774,6 +910,7 @@ export class TicketEngine {
         cursor,
       )
       this.deps.liveDecision.clearTurnDeliveredRefKeys(event.executorId)
+      this.queueOrphanMessageCleanup(event.executorId, staleMessageIds, effects)
       effects.push(async () => this.postSettlement(blocked, { claimed: false, executorId: event.executorId, release: 'wake' }))
       return
     }
@@ -876,6 +1013,7 @@ export class TicketEngine {
     const cursor: CursorAdvance = { executorId: event.executorId, seq: event.seq, at: event.at }
     if (event.stopReason === 'interrupted') {
       this.deferredSteeringTurnEnd.delete(event.executorId)
+      const staleMessageIds = [...running.pendingMessageIds]
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -894,11 +1032,13 @@ export class TicketEngine {
         cursor,
       )
       this.deps.liveDecision.clearTurnDeliveredRefKeys(event.executorId)
+      this.queueOrphanMessageCleanup(event.executorId, staleMessageIds, effects)
       effects.push(async () => this.postSettlement(blocked, { claimed: true, executorId: event.executorId, release: 'block_queued' }))
       return
     }
     if (event.stopReason === 'aborted') {
       this.deferredSteeringTurnEnd.delete(event.executorId)
+      const staleMessageIds = [...running.pendingMessageIds]
       const blocked = this.deps.storage.settleTicket(
         running.ticketId,
         'blocked',
@@ -917,6 +1057,7 @@ export class TicketEngine {
         cursor,
       )
       this.deps.liveDecision.clearTurnDeliveredRefKeys(event.executorId)
+      this.queueOrphanMessageCleanup(event.executorId, staleMessageIds, effects)
       effects.push(async () => this.postSettlement(blocked, { claimed: true, executorId: event.executorId, release: 'block_queued' }))
       return
     }
@@ -1034,6 +1175,10 @@ export class TicketEngine {
         blockerCode: 'verdict_unavailable',
         blockerMessage: `回合裁决不可用：${error instanceof Error ? error.message : String(error)}`,
       }
+    }
+    const invalidReason = invalidTurnVerdictReason(verdict)
+    if (invalidReason !== null) {
+      return { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: `回合裁决格式无效：${invalidReason}` }
     }
     if (verdict.kind === 'unrelated') {
       return { kind: 'blocked', blockerCode: 'verdict_unavailable', blockerMessage: '回合裁决返回 unrelated，按 Fail-closed 处理' }
@@ -2012,6 +2157,7 @@ export class TicketEngine {
     } catch {
       return { status: 'ambiguous' }
     }
+    if (invalidTurnVerdictReason(verdict) !== null) return { status: 'ambiguous' }
     if (verdict.kind === 'unrelated') return { status: 'unrelated' }
     if (verdict.kind === 'waiting_background' || verdict.kind === 'request_references') return { status: 'ambiguous' }
 

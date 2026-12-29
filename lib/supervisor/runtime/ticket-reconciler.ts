@@ -182,12 +182,19 @@ export class TicketReconciler {
       }
 
       let completed: Ticket | null = null
+      const followSettled: Ticket[] = []
       await this.deps.locks.withTicketLock(pending.ticketId, () => this.deps.locks.withExecutorLock(executor.executorId, () => {
         const ticket = this.deps.storage.getTicket(pending.ticketId)
         if (!ticket || (ticket.status !== 'open' && ticket.status !== 'running')) {
           this.deps.storage.deletePendingDispatch(pending.ticketId)
           return
         }
+        const followBlocked = ticket.follows.length > 0 && ticket.followAppliedAt === null
+          ? ticket.follows
+            .map(upstreamId => this.deps.storage.getTicket(upstreamId))
+            .filter((upstream): upstream is Ticket => upstream !== null && upstream.status === 'blocked')
+            .map(upstream => upstream.ticketId)
+          : []
         const effectiveAt = Math.max(this.deps.clock.now(), ticket.updatedAt)
         completed = this.deps.storage.completeDispatch({
           ticketId: pending.ticketId,
@@ -198,9 +205,18 @@ export class TicketReconciler {
           advanceCursor: pending.commitSeq != null ? { executorId: executor.executorId, seq: pending.commitSeq, at: effectiveAt } : null,
         })
         this.deps.clearActiveVerdict(pending.ticketId)
+        for (const upstreamId of followBlocked) {
+          const upstream = this.deps.storage.getTicket(upstreamId)
+          if (upstream && upstream.status === 'cancelled' && upstream.resolution?.reason === 'superseded_by_follow') {
+            followSettled.push(upstream)
+          }
+        }
       }))
       if (completed) {
         recovered.push(pending.ticketId)
+        for (const upstream of followSettled) {
+          this.deps.postSettlement(upstream, { claimed: false, executorId: null, release: 'none' })
+        }
         await this.deps.notifyTicket('ticket.dispatched', completed, 'reconcile_pending_dispatch')
       }
     }
@@ -475,7 +491,27 @@ export class TicketReconciler {
         at,
         attachments: ticket.attachments,
       })
-      if (result.ok) dispatchedNotice = result.ticket
+      if (result.ok) {
+        dispatchedNotice = result.ticket
+      } else {
+        const current = this.deps.storage.getTicket(ticket.ticketId)
+        if (current && current.status === 'running') {
+          blockedNotice = this.deps.storage.settleTicket(
+            ticket.ticketId,
+            'blocked',
+            {
+              blockerCode: 'environment_lost',
+              blockerMessage: `派发消息滞留后补发失败：${result.error}`,
+              attemptMode: 'finalize_current',
+              attemptOutcome: 'blocked',
+              summary: '派发消息滞留后补发失败',
+            },
+            'system:reconcile',
+            Math.max(at, current.updatedAt),
+            current.version,
+          )
+        }
+      }
     }))
 
     if (dispatchedNotice) {

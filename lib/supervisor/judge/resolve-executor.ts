@@ -125,6 +125,9 @@ async function runP6(
     return { kind: 'dispatch', executorId: chosen.executorId, reason: 'p6' }
   }
   if (selection.kind === 'create') {
+    if (selection.driverId !== ticket.driverId) {
+      return asAsk('selected driver does not match the ticket driver', [selection.driverId])
+    }
     if (hasImageAttachment(ticket) && capsFor(snapshot, selection.driverId)?.supportsImages === false) {
       return asAsk('target driver does not support image attachments')
     }

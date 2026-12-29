@@ -1,5 +1,5 @@
-import type { ExecutorEvent } from '../../executor/types.ts'
-import { blockerOwner, ticketExecutorId } from '../../storage/rules.ts'
+import type { ExecutorCapabilities, ExecutorEvent } from '../../executor/types.ts'
+import { blockerOwner, normalizeCwd, ticketExecutorId } from '../../storage/rules.ts'
 import type { RiaStorage } from '../../storage/storage.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
@@ -28,6 +28,7 @@ export interface ObservedSlotDeps {
   ids: IdGeneratorPort
   chat: ChatOutboundPort
   getSettings: () => RiaSettings
+  capabilitiesFor?: (driverId: string) => ExecutorCapabilities | undefined
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
 }
@@ -83,6 +84,18 @@ export class ObservedSlotManager {
   isEnrolled(executorId: string): boolean {
     const executor = this.deps.storage.getExecutor(executorId)
     return executor !== null && executor.mode !== 'unfollowed'
+  }
+
+  private executorCanResume(ticket: Ticket, executor: Executor): boolean {
+    if (executor.archived || executor.mode === 'unfollowed') return false
+    if (executor.driverId !== ticket.driverId) return false
+    if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) return false
+    if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') return false
+    if (
+      ticket.attachments.some(item => item.mime.startsWith('image/'))
+      && this.deps.capabilitiesFor?.(executor.driverId)?.supportsImages === false
+    ) return false
+    return true
   }
 
   private blockedUserTickets(executorId: string): Ticket[] {
@@ -237,13 +250,18 @@ export class ObservedSlotManager {
     executorId: string,
     slot: ObservedSlot,
     epoch: number,
-    executor: Executor,
+    _executor: Executor,
     classification: Extract<ObservedTurnClassification, { kind: 'new_task' }>,
   ): Promise<Ticket | null> {
     return this.deps.locks.withExecutorLock(executorId, () => {
       if (!this.isCurrent(executorId, slot, epoch)) return null
       if (!this.isEnrolled(executorId)) return null
+      const currentExecutor = this.deps.storage.getExecutor(executorId)
+      if (!currentExecutor || currentExecutor.archived) return null
       if (this.deps.storage.listRunningTicketsForExecutor(executorId).length > 0) return null
+      const accessMode = classification.accessMode === 'write' && currentExecutor.sandboxMode === 'read-only'
+        ? 'read'
+        : classification.accessMode
       const now = this.deps.clock.now()
       const ticketId = this.deps.ids.next('T')
       const created = this.deps.storage.transaction(() => {
@@ -254,15 +272,15 @@ export class ObservedSlotManager {
             acceptance: classification.acceptance ?? null,
             topicTitle: classification.topicTitle ?? null,
             origin: 'observed',
-            driverId: executor.driverId,
-            workspaceCwd: executor.cwd,
-            accessMode: classification.accessMode,
+            driverId: currentExecutor.driverId,
+            workspaceCwd: currentExecutor.cwd,
+            accessMode,
             status: 'running',
-            executorId: executor.executorId,
-            preferredExecutorId: executor.executorId,
+            executorId: currentExecutor.executorId,
+            preferredExecutorId: currentExecutor.executorId,
             attempts: [{
               attemptNo: 1,
-              executorId: executor.executorId,
+              executorId: currentExecutor.executorId,
               dispatchMessageId: slot.message.msgId ?? null,
               trigger: 'human_direct',
               startedAt: now,
@@ -307,6 +325,8 @@ export class ObservedSlotManager {
       if (!ticket || ticket.status !== 'blocked' || blockerOwner(ticket.blockerCode) !== 'user' || ticket.version !== expectedVersion) {
         return null
       }
+      const currentExecutor = this.deps.storage.getExecutor(executorId)
+      if (!currentExecutor || !this.executorCanResume(ticket, currentExecutor)) return null
       const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
       const resumed = this.deps.storage.transaction(() => {
         const next = this.deps.storage.appendTicketEvent(

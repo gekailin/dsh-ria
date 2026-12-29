@@ -322,9 +322,18 @@ export class LiveDecisionSlotManager {
     } catch {
       return null
     }
-    if (assessment.kind !== 'reference_request') return null
-    const allowedById = new Map(allowed.map(cognition => [cognition.cognitionId, cognition]))
-    if (assessment.cognitionIds.length === 0) return null
+    if (this.isSettled(slot) || request.signal.aborted) return null
+    if (
+      assessment.kind !== 'reference_request'
+      || !Array.isArray(assessment.cognitionIds)
+      || assessment.cognitionIds.length === 0
+    ) return null
+    const currentExecutor = this.deps.storage.getExecutor(executor.executorId) ?? executor
+    const { allowed: currentAllowed } = this.allowedCognitionsFor(currentExecutor)
+    const allowedById = new Map(currentAllowed.map(cognition => [cognition.cognitionId, cognition]))
+    const currentTicket = slot.ticketId !== null ? this.deps.storage.getTicket(slot.ticketId) : null
+    const currentDelivered = new Set<string>(currentTicket ? [...deliveredRefKeys(currentTicket)] : [])
+    for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) currentDelivered.add(key)
     const chosen = []
     for (const cognitionId of assessment.cognitionIds) {
       const cognition = allowedById.get(cognitionId)
@@ -342,7 +351,9 @@ export class LiveDecisionSlotManager {
         }
         return null
       }
-      if (delivered.has(`${cognition.cognitionId}@${cognition.version}`)) return null
+      const key = `${cognition.cognitionId}@${cognition.version}`
+      if (currentDelivered.has(key)) return null
+      currentDelivered.add(key)
       chosen.push(cognition)
     }
     const turnKeys = this.turnDeliveredRefKeys.get(executor.executorId) ?? new Set<string>()

@@ -721,6 +721,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
           touched.set(reviewed.ticketId, reviewed)
         } else {
           const current = this.tickets.require(action.ticketId)
+          if (current.status === 'done' || current.status === 'failed' || current.status === 'cancelled') {
+            if (expected !== undefined) {
+              assertInvariant(current.version === expected, `ticket ${current.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
+            }
+            touched.set(current.ticketId, current)
+            continue
+          }
           const settled = this.tickets.appendEvent(
             {
               ticketId: action.ticketId,
@@ -730,6 +737,8 @@ export class RiaStorage implements ReadonlyRiaStorage {
                 resolution: { outcome: 'cancelled', reason: action.reason ?? null },
                 attemptMode: current.status === 'running' ? 'finalize_current' : 'none',
                 reviewedBy: 'user',
+                ...(action.endSeq !== undefined ? { endSeq: action.endSeq } : {}),
+                ...(action.latestReply !== undefined ? { latestReply: action.latestReply } : {}),
               },
               actor,
               at: Math.max(at, current.updatedAt),

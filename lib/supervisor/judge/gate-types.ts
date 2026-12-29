@@ -770,7 +770,7 @@ export interface ResolvedScopeCreateExecutor {
 export interface ResolvedScopeRule {
   title: string
   body: string
-  executorId: string
+  executorId: string | null
   posTags: string[]
   negTags: string[]
 }
@@ -881,7 +881,7 @@ export type ResolvedTicketAction =
       ticketId: string
       patch: TicketUpdatePatch
       restore: boolean
-      retryNote: string | null
+      retryNote?: string | null
       reason: string | null
       expectedVersion: number
     }
@@ -1174,6 +1174,88 @@ export function semanticGateReject(decision: Extract<SemanticGateDecision, { dec
     ...(decision.options !== undefined ? { options: decision.options } : {}),
     ...(decision.candidates !== undefined ? { candidates: decision.candidates } : {}),
   })
+}
+
+export function normalizePhaseAResult(value: unknown): PhaseAResult | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const workspaceRaw = record.workspace
+  if (workspaceRaw === null || typeof workspaceRaw !== 'object' || Array.isArray(workspaceRaw)) return null
+  const w = workspaceRaw as Record<string, unknown>
+  let workspace: PhaseAWorkspaceDecision | null = null
+  if (w.kind === 'existing' && typeof w.workspaceId === 'string' && w.workspaceId.trim().length > 0) {
+    workspace = { kind: 'existing', workspaceId: w.workspaceId }
+  } else if (
+    w.kind === 'create'
+    && typeof w.name === 'string' && w.name.trim().length > 0
+    && typeof w.path === 'string' && w.path.trim().length > 0
+  ) {
+    workspace = {
+      kind: 'create',
+      name: w.name,
+      path: w.path,
+      ...(typeof w.driverId === 'string' && w.driverId.trim().length > 0 ? { driverId: w.driverId } : {}),
+    }
+  } else if (w.kind === 'temp') {
+    workspace = {
+      kind: 'temp',
+      ...(typeof w.name === 'string' && w.name.trim().length > 0 ? { name: w.name } : {}),
+    }
+  } else if (w.kind === 'need_user_confirm' && typeof w.reason === 'string' && w.reason.trim().length > 0) {
+    const options = Array.isArray(w.options) && w.options.every(item => typeof item === 'string')
+      ? [...w.options]
+      : undefined
+    workspace = { kind: 'need_user_confirm', reason: w.reason, ...(options !== undefined ? { options } : {}) }
+  }
+  if (workspace === null) return null
+  if (record.accessMode !== 'read' && record.accessMode !== 'write') return null
+  const result: PhaseAResult = {
+    workspace,
+    accessMode: record.accessMode,
+    concurrentWriteConflict: record.concurrentWriteConflict === true,
+  }
+  if (typeof record.acceptance === 'string') result.acceptance = record.acceptance
+  else if (record.acceptance === null) result.acceptance = null
+  if (typeof record.preferredExecutorId === 'string' && record.preferredExecutorId.trim().length > 0) {
+    result.preferredExecutorId = record.preferredExecutorId
+  } else if (record.preferredExecutorId === null) {
+    result.preferredExecutorId = null
+  }
+  if (typeof record.ruleTargetExecutorId === 'string' && record.ruleTargetExecutorId.trim().length > 0) {
+    result.ruleTargetExecutorId = record.ruleTargetExecutorId
+  } else if (record.ruleTargetExecutorId === null) {
+    result.ruleTargetExecutorId = null
+  }
+  if (Array.isArray(record.excludedExecutorIds) && record.excludedExecutorIds.every(item => typeof item === 'string')) {
+    result.excludedExecutorIds = [...record.excludedExecutorIds]
+  }
+  if (record.dispatchSpec === null) {
+    result.dispatchSpec = null
+  } else if (record.dispatchSpec !== null && typeof record.dispatchSpec === 'object' && !Array.isArray(record.dispatchSpec)) {
+    const spec = record.dispatchSpec as Record<string, unknown>
+    const out: DispatchSpec = {}
+    if (typeof spec.preset === 'string' && spec.preset.trim().length > 0) out.preset = spec.preset
+    if (spec.model !== undefined && spec.model !== null && typeof spec.model === 'object' && !Array.isArray(spec.model)) {
+      const m = spec.model as Record<string, unknown>
+      const model: ModelRef = {}
+      if (typeof m.provider === 'string' && m.provider.trim().length > 0) model.provider = m.provider
+      if (typeof m.model === 'string' && m.model.trim().length > 0) model.model = m.model
+      if (typeof m.reasoningEffort === 'string' && m.reasoningEffort.trim().length > 0) model.reasoningEffort = m.reasoningEffort
+      if (Object.keys(model).length > 0) out.model = model
+    }
+    result.dispatchSpec = out
+  }
+  if (typeof record.topicTitle === 'string') result.topicTitle = record.topicTitle
+  else if (record.topicTitle === null) result.topicTitle = null
+  if (typeof record.planId === 'string' && record.planId.trim().length > 0) result.planId = record.planId
+  else if (record.planId === null) result.planId = null
+  if (Array.isArray(record.follows) && record.follows.every(item => typeof item === 'string')) {
+    result.follows = [...record.follows]
+  }
+  if (typeof record.requiresPlanForWrapUp === 'boolean') result.requiresPlanForWrapUp = record.requiresPlanForWrapUp
+  if (typeof record.requiresPlanReason === 'string') result.requiresPlanReason = record.requiresPlanReason
+  else if (record.requiresPlanReason === null) result.requiresPlanReason = null
+  return result
 }
 
 // ---------------------------------------------------------------------------

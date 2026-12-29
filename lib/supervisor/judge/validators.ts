@@ -108,9 +108,9 @@ export function invalidP6SelectionReason(value: unknown): string | null {
     if (typeof value.driverId !== 'string' || value.driverId.trim().length === 0) return 'driverId 不能为空'
     if (value.model !== undefined) {
       if (!isPlainRecord(value.model)) return 'model 必须是对象'
-      for (const key of ['provider', 'model', 'reasoningEffort'] as const) {
-        if (!optionalString(value.model[key])) return `model.${key} 必须是字符串`
-      }
+      if (typeof value.model.provider !== 'string' || value.model.provider.trim().length === 0) return 'model.provider 必须是非空字符串'
+      if (typeof value.model.model !== 'string' || value.model.model.trim().length === 0) return 'model.model 必须是非空字符串'
+      if (!optionalString(value.model.reasoningEffort)) return 'model.reasoningEffort 必须是字符串'
     }
     return null
   }

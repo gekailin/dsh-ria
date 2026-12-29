@@ -1,0 +1,675 @@
+// Structured prompts for the five JudgePort verdicts, the binary semantic Gate,
+// and Phase A. Builders only inject the minimal exact context for their role and
+// defensively drop pending_review / out-of-scope memory.
+
+import type {
+  ApprovalRiskInput,
+  ObservedTurnInput,
+  P6SelectionInput,
+  QuestionAssessmentInput,
+  TurnVerdictInput,
+} from '../ports.ts'
+import type { Cognition, Ticket } from '../../storage/types.ts'
+import type {
+  PhaseACognitionEntry,
+  PhaseAInput,
+  PhaseAWorkspaceProfile,
+  SemanticGateInput,
+} from './gate-types.ts'
+
+export interface JudgePrompt {
+  stage: string
+  system: string
+  prompt: string
+}
+
+function clip(text: string, max = 4000): string {
+  if (text.length <= max) return text
+  return text.slice(0, max) + `…（已截断，原长度 ${text.length}）`
+}
+
+function json(value: unknown): string {
+  return JSON.stringify(value, null, 2)
+}
+
+function activeOnly(cognitions: readonly Cognition[]): Cognition[] {
+  return cognitions.filter(cognition => cognition.status === 'active')
+}
+
+function renderCognitions(cognitions: readonly Cognition[], options: { withBody?: boolean } = {}): string {
+  const list = activeOnly(cognitions)
+  if (list.length === 0) return '（无）'
+  return list
+    .slice()
+    .sort((a, b) => a.cognitionId.localeCompare(b.cognitionId))
+    .map(cognition => {
+      const head = `- [${cognition.cognitionId}] scope=${cognition.scope} kind=${cognition.kind} important=${cognition.important ? 'true' : 'false'} 标题：${cognition.title}`
+      if (!options.withBody) return head
+      return `${head}\n  正文：${clip(cognition.body, 1200)}`
+    })
+    .join('\n')
+}
+
+function renderPhaseACognitions(entries: readonly PhaseACognitionEntry[]): string {
+  if (entries.length === 0) return '（无）'
+  return entries
+    .slice()
+    .sort((a, b) => a.cognitionId.localeCompare(b.cognitionId))
+    .map(entry => `- [${entry.cognitionId}] scope=${entry.scope} kind=${entry.kind} important=${entry.important ? 'true' : 'false'} 标题：${entry.title}\n  正文：${clip(entry.body, 1200)}`)
+    .join('\n')
+}
+
+const JSON_ONLY_RULE = '只输出一个合法 JSON 对象，不要输出 Markdown 代码块、解释或额外文字。'
+
+// ---------------------------------------------------------------------------
+// 1. evaluateTurnVerdict
+// ---------------------------------------------------------------------------
+
+export function buildTurnVerdictPrompt(input: TurnVerdictInput): JudgePrompt {
+  const { ticket, executor, snapshot } = input
+  const humanSteers = input.humanSteers
+  const allowWaitingBackground = input.allowWaitingBackground !== false
+  const system = [
+    '你是阿汐（Ria）监督控制面的回合结算裁决器。',
+    '你只依据提供的工单、执行者、回合快照和人类中途消息判断本轮执行结果。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：evaluateTurnVerdict',
+    '判断执行者在本次回合结束后，工单应落到哪一种结果。',
+    '',
+    '## 工单',
+    json({
+      ticketId: ticket.ticketId,
+      status: ticket.status,
+      goal: ticket.goal,
+      acceptance: ticket.acceptance,
+      accessMode: ticket.accessMode,
+      workspaceCwd: ticket.workspaceCwd,
+      driverId: ticket.driverId,
+      planId: ticket.planId,
+      planNotes: ticket.planNotes === null ? null : clip(ticket.planNotes, 3000),
+      latestReply: ticket.latestReply === null ? null : clip(ticket.latestReply, 2000),
+      attempts: ticket.attempts.map(attempt => ({
+        attemptNo: attempt.attemptNo,
+        executorId: attempt.executorId,
+        outcome: attempt.outcome,
+        trigger: attempt.trigger,
+      })),
+    }),
+    '',
+    '## 执行者',
+    json({
+      executorId: executor.executorId,
+      driverId: executor.driverId,
+      title: executor.title,
+      cwd: executor.cwd,
+      mode: executor.mode,
+      sandboxMode: executor.sandboxMode,
+      posTags: executor.posTags,
+      negTags: executor.negTags,
+      tags: executor.tags,
+      model: executor.model,
+    }),
+    '',
+    '## 本回合快照',
+    json({
+      ticketId: snapshot.ticketId,
+      executorId: snapshot.executorId,
+      attemptNo: snapshot.attemptNo,
+      claimedSeq: snapshot.claimedSeq,
+      endSeq: snapshot.endSeq,
+      stopReason: snapshot.stopReason,
+      finalText: clip(snapshot.finalText, 12000),
+      deliverables: snapshot.deliverables,
+      activeBackground: snapshot.activeBackground,
+    }),
+    '',
+    '## 人类中途消息（按 seq 升序）',
+    humanSteers.length === 0
+      ? '（无）'
+      : humanSteers.map(steer => `- seq=${steer.seq} origin=${steer.origin}${steer.messageId ? ` messageId=${steer.messageId}` : ''}：${clip(steer.text, 2000)}`).join('\n'),
+    '',
+    '## 约束（必须严格遵守）',
+    `- humanSteers 非空时，必须以用户最新修正意图为准，不得依据已被用户修正的旧目标判失败或要求返工。`,
+    `- contextAssistSeen = ${input.contextAssistSeen ? 'true' : 'false'}：若为 true，本轮包含阿汐补充的可选参考（非强制指令）；不得因执行者未采纳可选参考而判 failed 或 blocked。`,
+    `- allowWaitingBackground = ${allowWaitingBackground ? 'true' : 'false'}：若为 false，禁止返回 waiting_background（后台工作已全部结清）。`,
+    '- kind 只能是 done / failed / blocked / waiting_background / request_references / unrelated。',
+    '- blocked 必须给合法 blockerCode（user_paused | need_clarification | choose_executor | executor_interrupted | concurrent_write_conflict | turn_aborted | environment_lost | verdict_unavailable）与非空 blockerMessage。',
+    '- failed 必须给非空 error。',
+    '- done 可给 summary / deliverables（字符串数组）/ resolution（若给则 outcome 必须为 "done"）/ topicTitle。',
+    '- waiting_background 必须给非空 backgroundWorkIds（字符串数组，取自 activeBackground）。',
+    '- request_references 必须给非空 cognitionIds（字符串数组），仅当执行者明确向阿汐索取参考资料时使用。',
+    '- unrelated 仅当本轮内容与该工单无关时使用。',
+    '',
+    '## 输出 JSON 结构',
+    json({
+      kind: 'done | failed | blocked | waiting_background | request_references | unrelated',
+      summary: '可选字符串',
+      topicTitle: '可选字符串或 null',
+      deliverables: ['可选字符串数组（done）'],
+      resolution: { outcome: 'done', summary: '可选', deliverables: ['可选'] },
+      error: 'failed 时必填',
+      blockerCode: 'blocked 时必填',
+      blockerMessage: 'blocked 时必填',
+      backgroundWorkIds: ['waiting_background 时必填'],
+      cognitionIds: ['request_references 时必填'],
+    }),
+  ].join('\n')
+  return { stage: 'turn_verdict', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// 2. classifyObservedTurn
+// ---------------------------------------------------------------------------
+
+export function buildObservedTurnPrompt(input: ObservedTurnInput): JudgePrompt {
+  const system = [
+    '你是阿汐（Ria）监听会话的回合分类器。',
+    '你只根据执行者会话中用户直接发送的消息，判断它属于新任务、续跑已阻塞工单还是忽略。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：classifyObservedTurn',
+    '识别用户在已纳管监听会话中的这次直接发言意图。',
+    '',
+    '## 执行者',
+    json({
+      executorId: input.executor.executorId,
+      driverId: input.executor.driverId,
+      title: input.executor.title,
+      cwd: input.executor.cwd,
+      mode: input.executor.mode,
+      sandboxMode: input.executor.sandboxMode,
+      posTags: input.executor.posTags,
+      negTags: input.executor.negTags,
+      tags: input.executor.tags,
+    }),
+    '',
+    '## 用户消息',
+    input.messages.length === 0
+      ? '（无）'
+      : input.messages.map(message => `- seq=${message.seq} origin=${message.origin}${message.msgId ? ` msgId=${message.msgId}` : ''}：${clip(message.text, 4000)}`).join('\n'),
+    '',
+    '## 最近结束的回合',
+    input.endedSnapshot === null
+      ? '（无）'
+      : json({
+          stopReason: input.endedSnapshot.stopReason,
+          finalText: clip(input.endedSnapshot.finalText, 4000),
+          deliverables: input.endedSnapshot.deliverables,
+        }),
+    '',
+    '## 可续跑的阻塞工单',
+    input.blockedTickets.length === 0
+      ? '（无）'
+      : input.blockedTickets.map(ticket => `- [${ticket.ticketId}] status=${ticket.status} goal=${clip(ticket.goal, 400)} blockerCode=${ticket.blockerCode ?? 'null'} blockerMessage=${clip(ticket.blockerMessage ?? '', 400)} latestReply=${clip(ticket.latestReply ?? '', 600)}`).join('\n'),
+    '',
+    '## 设置摘要',
+    json({
+      observeAutoApprove: input.settings.observeAutoApprove,
+      approvalPolicy: input.settings.approvalPolicy,
+      contextAssist: input.settings.contextAssist,
+    }),
+    '',
+    '## 约束',
+    '- kind 只能是 new_task / resume_existing / ignore。',
+    '- new_task 必须提供非空 goal 与 accessMode（"read" 或 "write"）；无法确定读写时取 "read"。可给 topicTitle / acceptance。',
+    '- resume_existing 必须提供 ticketId，且只能从上方“可续跑的阻塞工单”中选取；没有合适工单时不要猜测。',
+    '- 闲聊、极短确认词、与任务无关的内容、无法判断时返回 ignore。',
+    '- 不得把用户对执行者任务的补充/修正误判为忽略；若明确是继续此前任务，选择对应工单续跑。',
+    '',
+    '## 输出 JSON 结构',
+    json({
+      kind: 'new_task | resume_existing | ignore',
+      goal: 'new_task 必填',
+      accessMode: 'new_task 必填：read | write',
+      topicTitle: '可选字符串或 null',
+      acceptance: '可选字符串或 null',
+      ticketId: 'resume_existing 必填',
+    }),
+  ].join('\n')
+  return { stage: 'observed_turn', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// 3. assessApprovalRisk
+// ---------------------------------------------------------------------------
+
+export function buildApprovalRiskPrompt(input: ApprovalRiskInput, rules: readonly Cognition[] = []): JudgePrompt {
+  const { request, ticket, executor, settings } = input
+  const activeRules = activeOnly(rules).filter(cognition => cognition.kind === 'rule')
+  const system = [
+    '你是阿汐（Ria）的审批风险评估器。',
+    '你只判断这一次工具审批请求是否可在不打断用户的前提下自动“允许一次”，或必须询问用户，或必须硬拒绝。',
+    '任何不确定都必须返回 ask_human。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：assessApprovalRisk',
+    '',
+    '## 审批请求',
+    json({
+      requestId: request.requestId,
+      executorId: request.executorId,
+      toolName: request.toolName,
+      detail: request.detail === undefined ? { argsUnknown: true } : request.detail,
+    }),
+    '',
+    '## 工单',
+    ticket === null
+      ? '（无关联工单）'
+      : json({
+          ticketId: ticket.ticketId,
+          status: ticket.status,
+          goal: clip(ticket.goal, 1200),
+          acceptance: ticket.acceptance === null ? null : clip(ticket.acceptance, 800),
+          accessMode: ticket.accessMode,
+          inspector: ticket.inspector,
+          workspaceCwd: ticket.workspaceCwd,
+          driverId: ticket.driverId,
+          planId: ticket.planId,
+          planNotes: ticket.planNotes === null ? null : clip(ticket.planNotes, 2000),
+        }),
+    '',
+    '## 执行者',
+    json({
+      executorId: executor.executorId,
+      driverId: executor.driverId,
+      title: executor.title,
+      cwd: executor.cwd,
+      mode: executor.mode,
+      sandboxMode: executor.sandboxMode,
+      permissionPreset: executor.permissionPreset,
+      negTags: executor.negTags,
+    }),
+    '',
+    '## 审批相关长期规则（仅 active）',
+    renderCognitions(activeRules, { withBody: true }),
+    '',
+    '## 设置',
+    json({
+      approvalPolicy: settings.approvalPolicy,
+      observeAutoApprove: settings.observeAutoApprove,
+    }),
+    '',
+    '## 约束',
+    '- decision 只能是 allow_once / ask_human / hard_deny；任何不确定返回 ask_human。',
+    '- 明显破坏性、不可逆、越权、越过项目红线或被长期规则明确禁止的操作返回 hard_deny。',
+    '- 只读/检查类且与任务目标直接相关的低风险操作可返回 allow_once。',
+    '- 参数未知（argsUnknown=true）、超出任务范围、涉及外部发布/网络/删除/权限提升等无法确认安全时返回 ask_human。',
+    '- 不得仅凭工具名称猜测；务必结合 detail 与任务目标。',
+    '',
+    '## 输出 JSON 结构',
+    json({ decision: 'allow_once | ask_human | hard_deny', reason: '简短理由' }),
+  ].join('\n')
+  return { stage: 'approval_risk', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// 4. assessQuestion
+// ---------------------------------------------------------------------------
+
+export function buildQuestionAssessmentPrompt(input: QuestionAssessmentInput): JudgePrompt {
+  const delivered = new Set(input.deliveredRefKeys)
+  const allowed = input.allowedCognitions.filter(cognition =>
+    cognition.status === 'active' && !delivered.has(`${cognition.cognitionId}@${cognition.version}`)
+  )
+  const { request, ticket, executor, settings } = input
+  const system = [
+    '你是阿汐（Ria）的资料索取提问评估器。',
+    '只有当执行者纯粹索取下方“可用参考资料目录”中的条目、且不夹带任何业务问题时，才可返回 reference_request。',
+    '其他任何情况返回 ask_human。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：assessQuestion',
+    '',
+    '## 执行者提问',
+    json({
+      requestId: request.requestId,
+      executorId: request.executorId,
+      intent: request.intent,
+      questions: request.questions,
+    }),
+    '',
+    '## 工单',
+    ticket === null
+      ? '（无关联工单）'
+      : json({
+          ticketId: ticket.ticketId,
+          status: ticket.status,
+          goal: clip(ticket.goal, 1200),
+          workspaceCwd: ticket.workspaceCwd,
+          driverId: ticket.driverId,
+        }),
+    '',
+    '## 执行者',
+    json({
+      executorId: executor.executorId,
+      driverId: executor.driverId,
+      title: executor.title,
+      cwd: executor.cwd,
+      mode: executor.mode,
+    }),
+    '',
+    '## 可用参考资料目录（仅 active，已排除本轮已交付版本）',
+    allowed.length === 0
+      ? '（无可索取条目）'
+      : allowed
+          .slice()
+          .sort((a, b) => a.cognitionId.localeCompare(b.cognitionId))
+          .map(cognition => `- [${cognition.cognitionId}] ${cognition.title}（version=${cognition.version}，最后更新 ${new Date(cognition.updatedAt).toISOString()}）\n  ${clip(cognition.body, 800)}`)
+          .join('\n'),
+    '',
+    '## 设置摘要',
+    json({ observeAutoApprove: settings.observeAutoApprove, approvalPolicy: settings.approvalPolicy }),
+    '',
+    '## 约束',
+    '- kind 只能是 reference_request 或 ask_human。',
+    '- reference_request 仅在执行者纯粹索取上述目录内条目（可按编号/标题/内容指代）且不夹带业务问题、确认请求或越权内容时返回；cognitionIds 必须是非空字符串数组，且每个 id 必须来自上方目录。',
+    '- 只要夹带业务问题、要求执行新任务、请求目录外或已交付条目，返回 ask_human。',
+    '',
+    '## 输出 JSON 结构',
+    json({ kind: 'reference_request | ask_human', cognitionIds: ['reference_request 时必填'], reason: '简短理由' }),
+  ].join('\n')
+  return { stage: 'question_assessment', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// 5. selectExecutorP6
+// ---------------------------------------------------------------------------
+
+export interface P6PromptContext {
+  rules?: readonly Cognition[]
+  overview?: string | null
+  concurrentWrites?: readonly Ticket[]
+}
+
+export function buildP6Prompt(input: P6SelectionInput, context: P6PromptContext = {}): JudgePrompt {
+  const candidateIds = new Set(input.candidates.map(executor => executor.executorId))
+  const rules = activeOnly(context.rules ?? []).filter(cognition => cognition.kind === 'rule')
+  const system = [
+    '你是阿汐（Ria）的 Phase B 选人裁决器。',
+    '你只能在给定过滤后候选池中挑选执行者，或按同一驱动新建执行者，或请求用户确认。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：selectExecutorP6',
+    '',
+    '## 工单信息',
+    json(input.ticket),
+    '',
+    '## 目标驱动与访问模式',
+    json({
+      driverId: input.driverId,
+      accessMode: input.accessMode,
+      hasImages: input.hasImages,
+      hasProjectDispatchRules: input.hasProjectDispatchRules,
+      excludedExecutorIds: input.excludedExecutorIds,
+    }),
+    '',
+    '## 候选执行者（过滤后）',
+    input.candidates.length === 0
+      ? '（无）'
+      : json(input.candidates.map(executor => ({
+          executorId: executor.executorId,
+          title: executor.title,
+          driverId: executor.driverId,
+          mode: executor.mode,
+          sandboxMode: executor.sandboxMode,
+          createdBy: executor.createdBy,
+          posTags: executor.posTags,
+          negTags: executor.negTags,
+          tags: executor.tags,
+          archived: executor.archived,
+          model: executor.model,
+          probe: input.probes[executor.executorId] ?? 'unknown',
+        }))),
+    '',
+    '## 项目长期分工/禁区规则（仅 active rule）',
+    renderCognitions(rules, { withBody: true }),
+    '',
+    '## 项目概览',
+    context.overview == null || context.overview.trim().length === 0 ? '（无）' : clip(context.overview, 2000),
+    '',
+    '## 同仓正在运行的写工单摘要',
+    (context.concurrentWrites ?? []).length === 0
+      ? '（无）'
+      : (context.concurrentWrites ?? []).map(ticket => `- [${ticket.ticketId}] executor=${ticket.executorId ?? 'null'} status=${ticket.status} goal=${clip(ticket.goal, 300)}`).join('\n'),
+    '',
+    '## 约束',
+    '- kind 只能是 dispatch / create / ask。',
+    `- dispatch 的 executorId 必须来自上方候选池（candidateIds=${[...candidateIds].join(',')}），不得选择被排除或不兼容的执行者。`,
+    `- create 的 driverId 必须严格等于 "${input.driverId}"，可选给出 model（provider/model/reasoningEffort）。`,
+    '- 仅有唯一合理候选时选 dispatch；候选均明显不合适或存在明显同仓写撞车时选 ask 并说明理由。',
+    '- 遵守项目长期分工与 negTags 语义禁区，不得只看字段子串。',
+    '',
+    '## 输出 JSON 结构',
+    json({
+      kind: 'dispatch | create | ask',
+      executorId: 'dispatch 时必填',
+      driverId: 'create 时必填，必须等于目标驱动',
+      model: { provider: '可选', model: '可选', reasoningEffort: '可选' },
+      reason: 'ask 时说明',
+    }),
+  ].join('\n')
+  return { stage: 'executor_p6', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// Binary semantic Gate
+// ---------------------------------------------------------------------------
+
+export function buildSemanticGatePrompt(input: SemanticGateInput): JudgePrompt {
+  const { resolvedPlan, snapshot, settings, evidence } = input
+  const rules = evidence.relevantRules.filter(rule => rule.status === 'active')
+  const system = [
+    '你是阿汐（Ria）控制面的二元语义 Gate。',
+    'Resolve 已完成精确展开；你只依据用户原话、近期工单/计划/规则与展开结果，裁决 approve 或 reject。',
+    '不得扩大、改写或编造用户意图；信息不足、存在多义或高风险未确认时必须 reject。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：semantic_gate',
+    `工具：${input.tool}`,
+    `isHumanTurn：${snapshot.isHumanTurn ? 'true' : 'false'}；activeTurn：${snapshot.activeTurn}`,
+    `isScheduleTurn：${snapshot.isScheduleTurn === true ? 'true' : 'false'}；isScheduleChange：${snapshot.isScheduleChange === true ? 'true' : 'false'}`,
+    `activeTurnWakePlanIds：${JSON.stringify(evidence.activeTurnWakePlanIds)}`,
+    `activeTurnWakeTicketIds：${JSON.stringify(evidence.activeTurnWakeTicketIds)}`,
+    `usedContextAssistTicketIds：${JSON.stringify(evidence.usedContextAssistTicketIds)}`,
+    '',
+    '## 声明式 Intent',
+    json(input.intent),
+    '',
+    '## Resolve 展开结果',
+    json(resolvedPlan),
+    '',
+    '## 近期真实人类消息（旧→新）',
+    evidence.recentUserMessages.length === 0
+      ? '（无）'
+      : evidence.recentUserMessages.map(message => `- seq=${message.seq} turn=${message.turn} channel=${message.channel}：${clip(message.text, 3000)}`).join('\n'),
+    '',
+    '## 本回合人类原话（仅 current turn）',
+    evidence.currentTurnHumanMessages.length === 0
+      ? '（无）'
+      : evidence.currentTurnHumanMessages.map(message => `- seq=${message.seq}：${clip(message.text, 3000)}`).join('\n'),
+    '',
+    '## 活跃 Topic',
+    evidence.activeTopics.length === 0
+      ? '（无）'
+      : evidence.activeTopics.map(topic => `- [${topic.topicId}] ${topic.title}`).join('\n'),
+    '',
+    '## 近期工单',
+    evidence.recentTickets.length === 0
+      ? '（无）'
+      : evidence.recentTickets.map(ticket => `- [${ticket.ticketId}] ${ticket.status} access=${ticket.accessMode} plan=${ticket.planId ?? 'null'} goal=${clip(ticket.goal, 300)} latestReply=${clip(ticket.latestReply ?? '', 500)}`).join('\n'),
+    '',
+    '## 目标工单',
+    evidence.targetTickets.length === 0
+      ? '（无）'
+      : json(evidence.targetTickets.map(ticket => ({
+          ticketId: ticket.ticketId,
+          status: ticket.status,
+          goal: clip(ticket.goal, 800),
+          acceptance: ticket.acceptance === null ? null : clip(ticket.acceptance, 500),
+          planId: ticket.planId,
+          planNotes: ticket.planNotes === null ? null : clip(ticket.planNotes, 2000),
+          latestReply: ticket.latestReply === null ? null : clip(ticket.latestReply, 1000),
+          version: ticket.version,
+          workspaceCwd: ticket.workspaceCwd,
+          driverId: ticket.driverId,
+          accessMode: ticket.accessMode,
+        }))),
+    '',
+    '## 目标执行者',
+    evidence.targetExecutors.length === 0
+      ? '（无）'
+      : json(evidence.targetExecutors.map(executor => ({
+          executorId: executor.executorId,
+          driverId: executor.driverId,
+          title: executor.title,
+          cwd: executor.cwd,
+          mode: executor.mode,
+          sandboxMode: executor.sandboxMode,
+          permissionPreset: executor.permissionPreset,
+          createdBy: executor.createdBy,
+          posTags: executor.posTags,
+          negTags: executor.negTags,
+          tags: executor.tags,
+          archived: executor.archived,
+          model: executor.model,
+        }))),
+    '',
+    '## 相关计划',
+    evidence.relevantPlans.length === 0 ? '（无）' : json(evidence.relevantPlans),
+    '',
+    '## 相关长期记忆与规则（仅 active，已排除 pending_review）',
+    rules.length === 0
+      ? '（无）'
+      : rules.map(rule => `- [${rule.cognitionId}] scope=${rule.scope} kind=${rule.kind} important=${rule.important ? 'true' : 'false'} 标题：${rule.title}\n  正文：${clip(rule.body, 1200)}`).join('\n'),
+    '',
+    '## 设置摘要',
+    json({
+      contextAssist: settings.contextAssist,
+      allowHighRiskSessionOps: settings.allowHighRiskSessionOps,
+      observeAutoApprove: settings.observeAutoApprove,
+      approvalPolicy: settings.approvalPolicy,
+    }),
+    '',
+    '## 约束',
+    '- 只输出 decision = "approve" 或 "reject"。',
+    '- reject 时必须给出 reason，并可选 code（invalid_intent | need_user_confirm | executor_busy | already_decided）、question、options、candidates。',
+    '- 用户原话不明确、目标多义、任务与已有项目领域相关但无法确认、或意图夹带未授权操作时，reject 且 code="need_user_confirm"。',
+    '- 明显调错工具、篡改原文、引用不存在对象、系统回调无授权时，reject 且 code="invalid_intent"。',
+    '- 不得因为硬规则已经放行就盲目 approve；仍需核对用户最新原话与展开结果一致。',
+    '',
+    '## 输出 JSON 结构',
+    json({
+      decision: 'approve | reject',
+      code: '仅 reject 时可选：invalid_intent | need_user_confirm | executor_busy | already_decided',
+      reason: '仅 reject 时必填',
+      question: '可选反问句',
+      options: ['可选候选项'],
+      candidates: ['可选候选 ID'],
+    }),
+  ].join('\n')
+  return { stage: 'semantic_gate', system, prompt }
+}
+
+// ---------------------------------------------------------------------------
+// Phase A (Gate + Phase A single no-session structured LLM call for ticket creation)
+// ---------------------------------------------------------------------------
+
+function renderPhaseAWorkspace(workspace: PhaseAWorkspaceProfile): string {
+  const rules = workspace.rules
+    .filter(rule => rule.scope.startsWith('project:') && (rule.kind === 'rule' || rule.kind === 'fact'))
+  const env = workspace.executors.filter(executor => !executor.archived)
+  const lines = [
+    `### 工作区 ${workspace.name}（workspaceId=${workspace.workspaceId}，kind=${workspace.kind}，driverId=${workspace.driverId}，cwd=${workspace.cwd}）`,
+    `overview：${workspace.overview == null || workspace.overview.trim().length === 0 ? '（无）' : clip(workspace.overview, 1500)}`,
+    '项目规则/事实（仅 active）：',
+    renderPhaseACognitions(rules),
+    '执行者画像：',
+    env.length === 0
+      ? '（无）'
+      : env.map(executor => `- ${executor.executorId}「${executor.title}」mode=${executor.mode} createdBy=${executor.createdBy} sandboxMode=${executor.sandboxMode ?? 'null'} posTags=${JSON.stringify(executor.posTags)} negTags=${JSON.stringify(executor.negTags)} tags=${JSON.stringify(executor.tags)} model=${JSON.stringify(executor.model)}`).join('\n'),
+  ]
+  return lines.join('\n')
+}
+
+export function buildPhaseAPrompt(input: PhaseAInput): JudgePrompt {
+  const globalRules = input.globalRules.filter(rule => rule.kind === 'rule' || rule.kind === 'experience')
+  const userRules = input.userRules.filter(rule => rule.kind === 'rule' || rule.kind === 'experience')
+  const system = [
+    '你是阿汐（Ria）的 Gate & Phase A 派活预解析器。',
+    '你只依据用户原话、近期对话、长期规则、候选项目与执行者画像，产出本次建单所需的结构化决策。',
+    '不得引用未提供的其他项目或用户私人偏好；不得编造 workspaceId / executorId / preset / model。',
+    JSON_ONLY_RULE,
+  ].join('\n')
+  const prompt = [
+    '## 裁决任务：phase_a_ticket_create',
+    '',
+    '## 待建工单请求',
+    json(input.create),
+    '',
+    '## 可选对话背景（chatContext）',
+    input.chatContext == null || input.chatContext.trim().length === 0 ? '（无）' : clip(input.chatContext, 600),
+    '',
+    '## 近期真实人类消息（旧→新）',
+    input.recentUserMessages.length === 0
+      ? '（无）'
+      : input.recentUserMessages.map(message => `- seq=${message.seq} turn=${message.turn}：${clip(message.text, 2000)}`).join('\n'),
+    '',
+    '## 全局规则/经验（仅 active，scope=global）',
+    renderPhaseACognitions(globalRules),
+    '',
+    '## 用户级规则/经验（仅 active，scope=user）',
+    renderPhaseACognitions(userRules),
+    '',
+    '## 候选工作区与执行者画像',
+    input.workspaces.length === 0 ? '（无）' : input.workspaces.map(renderPhaseAWorkspace).join('\n\n'),
+    '',
+    '## 可关联的 active 计划',
+    input.plans.length === 0
+      ? '（无）'
+      : input.plans.map(plan => `- [${plan.planId}] status=${plan.status} updatedAt=${plan.updatedAt} notes=${clip(plan.notes, 1000)}`).join('\n'),
+    '',
+    '## 环境',
+    json({
+      drivers: input.drivers,
+      scratchRoot: input.scratchRoot,
+      settings: input.settings,
+    }),
+    '',
+    '## 约束',
+    '- workspace 必须是四选一：existing(workspaceId) / create(name, path, driverId?) / temp(name?) / need_user_confirm(reason, options?)。',
+    '- 只在用户原话明确指向已有项目或 workspaceHint 命中时选 existing；新建目录若原话未明确确认路径，选 need_user_confirm。',
+    '- 通用调研与已有项目领域相关但无法确定归属时选 need_user_confirm。',
+    '- accessMode 只能是 "read" 或 "write"，依据用户原话判断（只读审阅/调研/解释默认 read；修改文件/实现/提交为 write）。',
+    '- preferredExecutorId 仅在用户显式点名执行者时填写，且必须来自上方执行者画像；否则为 null。',
+    '- ruleTargetExecutorId 由项目项目规则中的分工规则推导，且必须来自画像或为 null；excludedExecutorIds 仅用于语义负向禁区（negTags / 规则），必须来自画像。',
+    '- dispatchSpec 仅当规则或用户原话明确要求新建执行者并指定 model / preset 时给出；否则为 null。model 必须来自已知目录时由外部校验；不确定时留空。',
+    '- concurrentWriteConflict 仅当本单与同仓在跑写工单存在明显同文件/同核心撞车时为 true。',
+    '- 若项目规则约定工单完成后还要归档/压缩/恢复权限等收尾步骤，且本次请求未提供 planId，则 requiresPlanForWrapUp=true 并说明原因。',
+    '- topicTitle 可给简短标题或 null；planId 仅可沿用请求中已给出的 active planId，不得编造。',
+    '',
+    '## 输出 JSON 结构',
+    json({
+      workspace: { kind: 'existing | create | temp | need_user_confirm', workspaceId: 'existing 时', name: 'create/temp 时', path: 'create 时', driverId: '可选', reason: 'need_user_confirm 时', options: ['可选'] },
+      accessMode: 'read | write',
+      acceptance: '可选字符串或 null',
+      preferredExecutorId: '可选字符串或 null',
+      ruleTargetExecutorId: '可选字符串或 null',
+      excludedExecutorIds: ['可选执行者 ID 数组'],
+      dispatchSpec: { model: { provider: '可选', model: '可选', reasoningEffort: '可选' }, preset: '可选' },
+      concurrentWriteConflict: false,
+      topicTitle: '可选字符串或 null',
+      planId: '可选字符串或 null',
+      follows: ['可选工单 ID'],
+      requiresPlanForWrapUp: false,
+      requiresPlanReason: '可选字符串或 null',
+    }),
+  ].join('\n')
+  return { stage: 'phase_a', system, prompt }
+}

@@ -121,6 +121,23 @@ export class GuardedJudgePort implements JudgePort {
       this.reject('selectExecutorP6', reason)
       return { kind: 'ask' }
     }
+    if (value.kind === 'dispatch') {
+      if (Array.isArray(input.candidates)) {
+        const candidate = input.candidates.find(item => item !== null && typeof item === 'object' && (item as { executorId?: unknown }).executorId === value.executorId)
+        if (candidate === undefined) {
+          this.reject('selectExecutorP6', `dispatch target ${value.executorId} is not in the filtered candidate pool`)
+          return { kind: 'ask' }
+        }
+      }
+      if (Array.isArray(input.excludedExecutorIds) && input.excludedExecutorIds.includes(value.executorId)) {
+        this.reject('selectExecutorP6', `dispatch target ${value.executorId} is excluded`)
+        return { kind: 'ask' }
+      }
+    }
+    if (value.kind === 'create' && typeof input.driverId === 'string' && input.driverId.length > 0 && value.driverId !== input.driverId) {
+      this.reject('selectExecutorP6', `cross-driver create ${value.driverId} does not match ticket driver ${input.driverId}`)
+      return { kind: 'ask' }
+    }
     return value
   }
 }

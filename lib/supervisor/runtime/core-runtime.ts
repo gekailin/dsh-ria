@@ -3,6 +3,7 @@ import { appendDailyLog, cleanupLogTemps, maintainDailyLogs } from '../../storag
 import { normalizeCwd } from '../../storage/rules.ts'
 import { RiaStorage } from '../../storage/storage.ts'
 import { createSupervisorStorage } from '../../storage/supervisor-storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { StateConfigStore } from '../../storage/state-config.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, NewTicketInput, RiaSettings, Ticket } from '../../storage/types.ts'
 import { ExecutorRegistry } from '../../executor/registry.ts'
@@ -64,6 +65,7 @@ const defaultClock: ClockPort = { now: () => Date.now() }
 /** Unified assembly of the step-1 core control plane. */
 export class CoreRuntime {
   readonly storage: RiaStorage
+  readonly runtimeStorage: SupervisorStorage
   readonly registry: ExecutorRegistry
   readonly locks: LockManager
   readonly tasks: TaskTracker
@@ -83,6 +85,7 @@ export class CoreRuntime {
   private readonly readyUnsub: () => void
   private readonly bridgeUnsub: () => void
   private readonly getSettings: () => RiaSettings
+  private readonly ticketSettledListeners = new Set<(ticket: Ticket) => Promise<void> | void>()
 
   constructor(options: CoreRuntimeOptions) {
     this.storage = options.storage ?? new RiaStorage(options.riaRoot ?? '.')
@@ -102,9 +105,10 @@ export class CoreRuntime {
     this.judge = new GuardedJudgePort(options.judge, {
       onInvalid: info => writeAudit({ event: 'judge.invalid_output', ...info }),
     })
-    const runtimeStorage = createSupervisorStorage(this.storage, events => {
+    this.runtimeStorage = createSupervisorStorage(this.storage, events => {
       this.engine?.handleCommittedDomainEvents(events)
     })
+    const runtimeStorage = this.runtimeStorage
 
     this.inspectorLifecycle = new InspectorLifecycle({
       storage: runtimeStorage,
@@ -114,7 +118,11 @@ export class CoreRuntime {
       onExecutorArchived: driverId => this.registry.syncManagedExecutors(this.liveDecision.managedExecutorIds(), driverId),
     })
 
-    this.workspaceSyncer = new WorkspaceProfileSyncer(runtimeStorage)
+    this.workspaceSyncer = new WorkspaceProfileSyncer(runtimeStorage, {
+      chat: options.chat,
+      clock: this.clock,
+      tasks: this.tasks,
+    })
 
     this.planTrigger = new PlanTriggerEngine({
       storage: runtimeStorage,
@@ -176,6 +184,9 @@ export class CoreRuntime {
       onTicketSettled: async ticket => {
         await this.planTrigger.onTicketSettled(ticket)
         this.workspaceSyncer.onTicketSettled(ticket)
+        for (const listener of [...this.ticketSettledListeners]) {
+          await listener(ticket)
+        }
         await this.inspectorLifecycle.onTicketSettled(ticket)
       },
       syncPausedPlanSchedule: planId => this.planTrigger.syncPausedPlanSchedule(planId),
@@ -306,6 +317,21 @@ export class CoreRuntime {
   /** Clear Chat-turn-scoped guards (e.g. usedContextAssistTicketIds). Does NOT touch executor-turn ref keys. */
   clearTurnScopedSets(): void {
     this.engine.clearTurnScopedSets()
+  }
+
+  addTicketSettledListener(fn: (ticket: Ticket) => Promise<void> | void): () => void {
+    this.ticketSettledListeners.add(fn)
+    return () => { this.ticketSettledListeners.delete(fn) }
+  }
+
+  tryReserveContextAssist(ticketId: string): boolean {
+    if (this.engine.state.usedContextAssistTicketIds.has(ticketId)) return false
+    this.engine.state.usedContextAssistTicketIds.add(ticketId)
+    return true
+  }
+
+  releaseContextAssist(ticketId: string): void {
+    this.engine.state.usedContextAssistTicketIds.delete(ticketId)
   }
 
   previewBrief(ticketId: string): string | null {

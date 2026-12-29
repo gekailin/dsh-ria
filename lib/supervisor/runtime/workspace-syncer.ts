@@ -1,9 +1,17 @@
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Ticket, Workspace } from '../../storage/types.ts'
+import type { ChatOutboundPort, ClockPort } from '../ports.ts'
+import type { TaskTracker } from './locks.ts'
 
 export interface WorkspaceLocatorInput {
   driverId: string
   cwd: string
+}
+
+export interface WorkspaceProfileSyncerDeps {
+  chat?: ChatOutboundPort
+  clock?: ClockPort
+  tasks?: TaskTracker
 }
 
 function isTicket(value: Ticket | WorkspaceLocatorInput): value is Ticket {
@@ -16,9 +24,11 @@ function isTicket(value: Ticket | WorkspaceLocatorInput): value is Ticket {
  */
 export class WorkspaceProfileSyncer {
   private readonly storage: SupervisorStorage
+  private readonly deps: WorkspaceProfileSyncerDeps
 
-  constructor(storage: SupervisorStorage) {
+  constructor(storage: SupervisorStorage, deps: WorkspaceProfileSyncerDeps = {}) {
     this.storage = storage
+    this.deps = deps
   }
 
   syncWorkspaceProfile(target: Ticket | WorkspaceLocatorInput): Workspace | null {

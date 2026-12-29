@@ -10,6 +10,7 @@ import type {
   AttemptRecord,
   AttemptTrigger,
   BlockerCode,
+  DispatchSpec,
   Executor,
   PendingDispatch,
   Ticket,
@@ -222,6 +223,10 @@ export class TicketDispatcher {
       await this.wakeExecutorQueue(ticket.executorId)
       return
     }
+    if (ticket.inspector && ticket.preferredExecutorId === null) {
+      await this.createExecutorAndDispatch(ticketId, ticket, { driverId: ticket.driverId })
+      return
+    }
     const executors = this.deps.storage.listExecutors()
     const capabilitiesByDriver: Record<string, ExecutorCapabilities> = {}
     for (const driverId of this.deps.registry.listDrivers()) {
@@ -259,43 +264,54 @@ export class TicketDispatcher {
       return
     }
     if (decision.kind === 'create') {
-      try {
-        const snapshot = await this.deps.registry.create(decision.driverId, {
-          cwd: ticket.workspaceCwd,
-          title: firstLinePreview(ticket.goal),
-          ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
-          model: decision.spec?.model,
-          ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
-        })
-        const now = this.deps.clock.now()
-        this.deps.storage.upsertExecutor({
-          executorId: snapshot.executorId,
-          driverId: snapshot.driverId,
-          title: snapshot.title,
-          cwd: normalizeCwd(snapshot.driverId, snapshot.cwd),
-          mode: 'dispatch',
-          sandboxMode: snapshot.sandboxMode ?? (ticket.inspector ? 'read-only' : null),
-          permissionPreset: snapshot.permissionPreset ?? null,
-          createdBy: 'ria',
-          posTags: [],
-          negTags: [],
-          tags: [],
-          profiledAt: now,
-          lastObservedSeq: 0,
-          model: snapshot.model ?? null,
-          archived: snapshot.archived,
-          createdAt: now,
-          updatedAt: now,
-        })
-        await this.deps.syncManagedForDriver(snapshot.driverId)
-        await this.dispatchOpenTicketToExecutor(ticketId, snapshot.executorId)
-      } catch (error) {
-        const message = `新建执行者失败：${error instanceof Error ? error.message : String(error)}`
-        await this.blockOpenUnassigned(ticketId, 'choose_executor', message)
-      }
+      await this.createExecutorAndDispatch(ticketId, ticket, {
+        driverId: decision.driverId,
+        ...(decision.spec ? { spec: decision.spec } : {}),
+      })
       return
     }
     await this.blockOpenUnassigned(ticketId, 'choose_executor', decision.reason)
+  }
+
+  private async createExecutorAndDispatch(
+    ticketId: string,
+    ticket: Ticket,
+    decision: { driverId: string; spec?: DispatchSpec },
+  ): Promise<void> {
+    try {
+      const snapshot = await this.deps.registry.create(decision.driverId, {
+        cwd: ticket.workspaceCwd,
+        title: firstLinePreview(ticket.goal),
+        ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
+        model: decision.spec?.model,
+        ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
+      })
+      const now = this.deps.clock.now()
+      this.deps.storage.upsertExecutor({
+        executorId: snapshot.executorId,
+        driverId: snapshot.driverId,
+        title: snapshot.title,
+        cwd: normalizeCwd(snapshot.driverId, snapshot.cwd),
+        mode: ticket.inspector ? 'observe' : 'dispatch',
+        sandboxMode: snapshot.sandboxMode ?? (ticket.inspector ? 'read-only' : null),
+        permissionPreset: snapshot.permissionPreset ?? null,
+        createdBy: 'ria',
+        posTags: [],
+        negTags: [],
+        tags: [],
+        profiledAt: now,
+        lastObservedSeq: 0,
+        model: snapshot.model ?? null,
+        archived: snapshot.archived,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await this.deps.syncManagedForDriver(snapshot.driverId)
+      await this.dispatchOpenTicketToExecutor(ticketId, snapshot.executorId)
+    } catch (error) {
+      const message = `新建执行者失败：${error instanceof Error ? error.message : String(error)}`
+      await this.blockOpenUnassigned(ticketId, 'choose_executor', message)
+    }
   }
 
   private async blockOpenUnassigned(ticketId: string, blockerCode: BlockerCode, blockerMessage: string): Promise<void> {

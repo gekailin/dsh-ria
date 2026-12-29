@@ -43,7 +43,10 @@ export class TicketSteerController {
           if (!isClaimed(ticket)) { result = { ok: false, code: 'not_claimed' }; return }
           if (!(opts.activeTurnWakeTicketIds?.has(ticketId) ?? false)) { result = { ok: false, code: 'not_awake' }; return }
           if (executor.mode === 'unfollowed') { result = { ok: false, code: 'not_enrolled' }; return }
-          if (this.host.state.usedContextAssistTicketIds.has(ticketId)) { result = { ok: false, code: 'already_used' }; return }
+          if (!opts.reservationHeld && this.host.state.usedContextAssistTicketIds.has(ticketId)) {
+            result = { ok: false, code: 'already_used' }
+            return
+          }
 
           const messageId = this.host.deps.ids.next('S')
           this.host.state.usedContextAssistTicketIds.add(ticketId)

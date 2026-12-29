@@ -88,6 +88,11 @@ export interface ReadonlyRiaStorage {
   listContinuedQuestions(): ContinuedQuestion[]
   listContinuedQuestionsByExecutor(executorId: string): ContinuedQuestion[]
   listReflectionRuns(): ReflectionRun[]
+  getReflectionRun(runId: string): ReflectionRun | null
+  listTicketEvents(ticketId: string): TicketEvent[]
+  allTicketEvents(): TicketEvent[]
+  listCognitionEvents(cognitionId: string): CognitionEvent[]
+  allCognitionEvents(): CognitionEvent[]
   verifyLogProjections(): boolean
 }
 
@@ -321,6 +326,10 @@ export class RiaStorage implements ReadonlyRiaStorage {
     return this.control.listReflectionRuns()
   }
 
+  getReflectionRun(runId: string): ReflectionRun | null {
+    return this.control.getReflectionRun(runId)
+  }
+
   // ---------- topic / plan / workspace / executor writes ----------
 
   updateTopicTitle(topicId: string, title: string, at: number): Topic {
@@ -386,6 +395,15 @@ export class RiaStorage implements ReadonlyRiaStorage {
 
   updateWorkspace(workspace: Workspace): void {
     this.transaction(() => this.workspaces.update(workspace))
+  }
+
+  insertWorkspace(workspace: Workspace): void {
+    this.transaction(() => {
+      this.workspaces.insert({
+        ...workspace,
+        cwd: normalizeCwd(workspace.driverId, workspace.cwd),
+      })
+    })
   }
 
   upsertExecutor(executor: Executor): void {
@@ -1047,6 +1065,22 @@ export class RiaStorage implements ReadonlyRiaStorage {
 
   putReflectionRun(run: ReflectionRun): void {
     this.transaction(() => this.control.putReflectionRun(run))
+  }
+
+  listTicketEvents(ticketId: string): TicketEvent[] {
+    return this.tickets.eventsFor(ticketId)
+  }
+
+  allTicketEvents(): TicketEvent[] {
+    return this.tickets.allEvents()
+  }
+
+  listCognitionEvents(cognitionId: string): CognitionEvent[] {
+    return this.cognitions.eventsFor(cognitionId)
+  }
+
+  allCognitionEvents(): CognitionEvent[] {
+    return this.cognitions.allEvents()
   }
 
   // ---------- log integrity ----------

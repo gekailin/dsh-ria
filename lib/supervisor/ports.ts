@@ -209,7 +209,7 @@ export interface HostScheduleView {
 export interface HostScheduleEditRequest {
   id: string
   action: 'update' | 'delete'
-  patch?: { active?: boolean; title?: string }
+  patch?: { active?: boolean; title?: string; timing?: unknown; prompt?: string }
 }
 
 export interface HostScheduleCreateRequest {
@@ -227,6 +227,7 @@ export interface HostSchedulePort {
   edit(req: HostScheduleEditRequest, actorSessionId: string): Promise<void>
   delete(id: string, actorSessionId: string): Promise<void>
   create?(req: HostScheduleCreateRequest, actorSessionId: string): Promise<{ id: string }>
+  list?(): Promise<HostScheduleView[]>
 }
 
 export type ExecutorEventListener = (event: ExecutorEvent) => void

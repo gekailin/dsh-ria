@@ -143,7 +143,16 @@ export class ControlRepo {
 
   listReflectionRuns(): ReflectionRun[] {
     const rows = this.db.prepare('SELECT * FROM reflection_runs ORDER BY started_at DESC, rowid DESC').all() as unknown as ReflectionRow[]
-    return rows.map(row => ({
+    return rows.map(row => this.mapReflection(row))
+  }
+
+  getReflectionRun(runId: string): ReflectionRun | null {
+    const row = this.db.prepare('SELECT * FROM reflection_runs WHERE run_id = ?').get(runId) as unknown as ReflectionRow | undefined
+    return row ? this.mapReflection(row) : null
+  }
+
+  private mapReflection(row: ReflectionRow): ReflectionRun {
+    return {
       runId: row.run_id,
       forDate: row.for_date,
       ticketId: row.ticket_id,
@@ -151,7 +160,7 @@ export class ControlRepo {
       startedAt: row.started_at,
       finishedAt: row.finished_at,
       error: row.error,
-    }))
+    }
   }
 
   putReflectionRun(run: ReflectionRun): void {

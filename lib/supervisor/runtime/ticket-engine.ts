@@ -71,6 +71,7 @@ export interface SteerTicketOptions {
   kind?: 'user' | 'context_assist'
   interruptAndContinue?: boolean
   activeTurnWakeTicketIds?: ReadonlySet<string>
+  reservationHeld?: boolean
 }
 
 export interface SteerTicketResult {

@@ -129,6 +129,8 @@ import { executorCompatibilityIssue } from './compat.ts'
 import { resolveExecutor } from './resolve-executor.ts'
 import type { ResolveExecutorSnapshot, ResolveExecutorTicket } from './resolve-executor.ts'
 import type { HostSchedulePort, P6Selection, P6SelectionInput } from '../ports.ts'
+import { TrackedReadonlyStorage } from './tracked-storage.ts'
+import type { EvidenceTargets } from './tracked-storage.ts'
 
 export type ResolveIntentBase = ResolvedIntentBase
 export type ResolveIntentInput = ResolvedIntentBase & { intent: ChatToolIntent }
@@ -3524,27 +3526,56 @@ export async function resolveSessionIntent(input: ResolveSessionInput): Promise<
 // Unified dispatcher
 // ---------------------------------------------------------------------------
 
+const trackedEvidenceByPlan = new WeakMap<object, EvidenceTargets>()
+
+function isPreconditionPlan(plan: ResolvedToolPlan): plan is ResolvedPreconditions & ResolvedToolPlan {
+  return 'expectedTicketVersions' in plan
+}
+
 export async function resolveIntent(input: ResolveIntentInput): Promise<GateOutcome<ResolvedToolPlan>> {
-  switch (input.intent.tool) {
-    case 'ria_chat_query':
-      return resolveQueryIntent({ ...input, intent: input.intent })
-    case 'ria_chat_scope':
-      return resolveScopeIntent({ ...input, intent: input.intent })
-    case 'ria_chat_plan':
-      return resolvePlanIntent({ ...input, intent: input.intent })
-    case 'ria_chat_tickets':
-      return resolveTicketsIntent({ ...input, intent: input.intent })
-    case 'ria_chat_stop':
-      return resolveStopIntent({ ...input, intent: input.intent })
-    case 'ria_chat_forward':
-      return resolveForwardIntent({ ...input, intent: input.intent })
-    case 'ria_chat_respond':
-      return resolveRespondIntent({ ...input, intent: input.intent })
-    case 'ria_chat_memory':
-      return resolveMemoryIntent({ ...input, intent: input.intent })
-    case 'ria_chat_session':
-      return resolveSessionIntent({ ...input, intent: input.intent })
+  if (input.intent.tool === 'ria_chat_query') {
+    return resolveQueryIntent({ ...input, intent: input.intent })
   }
+  // Every resolver reads through the tracking wrapper: point lookups become
+  // preconditions automatically and feed semantic-gate evidence targets.
+  const tracked = new TrackedReadonlyStorage(input.storage)
+  const base: ResolveIntentInput = { ...input, storage: tracked }
+  let outcome: GateOutcome<ResolvedToolPlan>
+  switch (base.intent.tool) {
+    case 'ria_chat_scope':
+      outcome = await resolveScopeIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_plan':
+      outcome = await resolvePlanIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_tickets':
+      outcome = await resolveTicketsIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_stop':
+      outcome = await resolveStopIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_forward':
+      outcome = await resolveForwardIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_respond':
+      outcome = await resolveRespondIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_memory':
+      outcome = await resolveMemoryIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_session':
+      outcome = await resolveSessionIntent({ ...base, intent: base.intent })
+      break
+    case 'ria_chat_query':
+      outcome = await resolveQueryIntent({ ...base, intent: base.intent })
+      break
+  }
+  if (!outcome.ok) return outcome
+  if (isPreconditionPlan(outcome.resolvedPlan)) {
+    mergePreconditions(outcome.resolvedPlan, tracked.toPreconditions())
+  }
+  trackedEvidenceByPlan.set(outcome.resolvedPlan, tracked.toEvidenceTargets())
+  return outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -3603,19 +3634,13 @@ function semanticRule(cognition: Cognition): SemanticRuleSummary {
   }
 }
 
-interface EvidenceTargets {
-  ticketIds: Set<string>
-  executorIds: Set<string>
-  planIds: Set<string>
-  workspaceIds: Set<string>
-}
-
 function collectEvidenceTargets(input: ResolveIntentBase, intent: ChatToolIntent, plan: ResolvedToolPlan): EvidenceTargets {
+  const tracked = trackedEvidenceByPlan.get(plan)
   const targets: EvidenceTargets = {
-    ticketIds: new Set<string>(),
-    executorIds: new Set<string>(),
-    planIds: new Set<string>(),
-    workspaceIds: new Set<string>(),
+    ticketIds: new Set<string>(tracked?.ticketIds ?? []),
+    executorIds: new Set<string>(tracked?.executorIds ?? []),
+    planIds: new Set<string>(tracked?.planIds ?? []),
+    workspaceIds: new Set<string>(tracked?.workspaceIds ?? []),
   }
   switch (intent.tool) {
     case 'ria_chat_scope': {

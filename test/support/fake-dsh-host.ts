@@ -777,6 +777,7 @@ class FakeAgent implements DshAgent {
   readonly ctx: DshAgentContext
   readonly inbox: FakeInbox
   readonly model: FakeAgentModel
+  readonly promptSections: unknown[]
   wakeCalls = 0
   private statusValue: 'idle' | 'running' = 'idle'
   private maintenanceController: AbortController | undefined
@@ -787,7 +788,20 @@ class FakeAgent implements DshAgent {
     this.session = session
     this.inbox = new FakeInbox(host, session, host.inboxState(session.id))
     this.model = new FakeAgentModel(host, session.id)
-    this.ctx = { tools: new FakeToolsService() }
+    this.promptSections = []
+    this.ctx = {
+      tools: new FakeToolsService(),
+      systemPrompt: {
+        section: spec => {
+          this.promptSections.push(spec)
+          return () => {
+            const index = this.promptSections.indexOf(spec)
+            if (index >= 0) this.promptSections.splice(index, 1)
+          }
+        },
+      },
+      effect: callback => callback(),
+    }
   }
 
   get status(): 'idle' | 'running' {
@@ -957,6 +971,7 @@ class FakeSessionController implements DshSessionController {
 class FakeToolsService implements DshToolsService {
   readonly restrictions: DshToolRestriction[] = []
   readonly history: DshToolRestriction[] = []
+  readonly registeredTools: unknown[] = []
   restrict(filter: DshToolRestriction): () => void {
     this.restrictions.push(filter)
     this.history.push(filter)
@@ -965,7 +980,13 @@ class FakeToolsService implements DshToolsService {
       if (index >= 0) this.restrictions.splice(index, 1)
     }
   }
-  register(): () => void { return () => {} }
+  register(tool?: unknown): () => void {
+    if (tool !== undefined) this.registeredTools.push(tool)
+    return () => {
+      const index = this.registeredTools.indexOf(tool)
+      if (index >= 0) this.registeredTools.splice(index, 1)
+    }
+  }
 }
 
 class FakeModelEntry {

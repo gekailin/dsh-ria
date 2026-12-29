@@ -1,0 +1,616 @@
+import { randomBytes } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { appendDailyLog } from './storage/daily-logs.ts'
+import { RiaStorage } from './storage/storage.ts'
+import { StateConfigStore, cleanupStateTmp } from './storage/state-config.ts'
+import { ExecutorRegistry } from './executor/registry.ts'
+import { DshHostSchedulePort, DshSessionDriver } from './executor/dsh/index.ts'
+import type {
+  DshAgent,
+  DshHostContext,
+  DshSession,
+  DshSessionEvent,
+} from './executor/dsh/host-types.ts'
+import type { DshInspectorCreatedResult } from './executor/dsh/dsh-driver.ts'
+import { CoreRuntime } from './supervisor/runtime/core-runtime.ts'
+import { SupervisorService } from './supervisor/runtime/supervisor-service.ts'
+import type { PlanPreStepDecision, PlanPreStepNext, PlanPreStepPayload } from './supervisor/runtime/plan-coordinator.ts'
+import {
+  LlmJudgePort,
+  createLlmPhaseAPort,
+  createLlmSemanticGatePort,
+  createReadonlyJudgeContext,
+} from './supervisor/judge/llm-judge.ts'
+import { DshJudgeLlmClient } from './supervisor/judge/llm-client.ts'
+import type { DshJudgeLlmHost, JudgeLlmRoute } from './supervisor/judge/llm-client.ts'
+import type { HostQueryPort, ChatHostPort, ChatSessionDrivePort } from './chat/types.ts'
+import { RecentUserBuffer } from './chat/recent-user-buffer.ts'
+import { ChatOutboundAdapter } from './chat/outbound.ts'
+import { ChatAgentsMdSyncer } from './chat/agents-md-syncer.ts'
+import { ChatSessionController } from './chat/chat-controller.ts'
+import { ChannelManager } from './channels/channel-manager.ts'
+import { validateOutboundPath } from './channels/path-guard.ts'
+import { ControlHttpRouter } from './control-http.ts'
+import type { ControlHttpServer } from './control-http.ts'
+import { createInspectorReadonlyTools } from './supervisor/inspector/readonly-tools.ts'
+import { createInspectorSessionReviewTools } from './supervisor/inspector/session-review/index.ts'
+import type { SessionReviewHost, SessionSnapshotItem } from './supervisor/inspector/session-review/types.ts'
+import type { InspectorReadonlyTool, InspectorReadonlyToolset } from './supervisor/inspector/readonly-tools.ts'
+import type { InspectorSessionReviewToolset } from './supervisor/inspector/session-review/toolset.ts'
+
+export interface RiaPluginConfig {
+  stateDir?: string
+  role?: 'master' | 'relay'
+  chatPreset?: string
+}
+
+export interface RiaPluginContext extends DshHostContext {
+  readonly webServer?: ControlHttpServer
+  readonly sessionPersistence?: SessionReviewHost['sessionPersistence']
+  readonly sessionProjectionCache?: SessionReviewHost['sessionProjectionCache']
+  readonly logger?: {
+    info?(message: string): void
+    warn?(message: string): void
+    error?(message: string): void
+  }
+  effect?<T>(callback: () => T, label?: string): T
+  get?<T = unknown>(name: string): T | undefined
+}
+
+function resolveDshHome(): string {
+  const configured = process.env.DSH_HOME
+  if (typeof configured === 'string' && configured.trim().length > 0) return configured
+  return join(homedir(), '.dsh')
+}
+
+function optionalService<T>(ctx: RiaPluginContext, name: string): T | undefined {
+  const getter = ctx.get
+  if (typeof getter === 'function') {
+    try {
+      const viaGetter = getter.call(ctx, name) as T | undefined
+      if (viaGetter !== undefined) return viaGetter
+    } catch { /* fall back to direct property access */ }
+  }
+  const direct = (ctx as unknown as Record<string, unknown>)[name]
+  return direct as T | undefined
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function routeOf(selection: unknown): JudgeLlmRoute | undefined {
+  if (!isRecord(selection)) return undefined
+  const provider = selection.provider
+  const model = selection.model
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  const reasoningEffort = selection.reasoningEffort
+  return {
+    provider,
+    model,
+    ...(typeof reasoningEffort === 'string' && reasoningEffort.length > 0 ? { reasoningEffort } : {}),
+  }
+}
+
+/**
+ * Supervisor Judge calls follow the Chat session's current model selection.
+ * The live Agent wins; a cold session falls back to its request header and then
+ * projections; a brand-new Chat session returns null for the built-in fallback.
+ */
+export async function resolveChatModelRoute(
+  ctx: RiaPluginContext,
+  getChatSessionId: () => string | null,
+  signal?: AbortSignal,
+): Promise<JudgeLlmRoute | null> {
+  signal?.throwIfAborted()
+  const sessionId = getChatSessionId()
+  if (sessionId === null) return null
+  const agent = ctx.agents.get(sessionId)
+  const live = routeOf(agent?.model.current())
+  if (live !== undefined) return live
+  const session = ctx.sessions.get(sessionId) as unknown as {
+    requestHeader?(): unknown
+  } | undefined
+  if (typeof session?.requestHeader === 'function') {
+    try {
+      const header = session.requestHeader()
+      if (isRecord(header) && isRecord(header.config)) {
+        const configRoute = routeOf(header.config)
+        if (configRoute !== undefined) return configRoute
+      }
+    } catch { /* fall through to projections */ }
+  }
+  const controller = ctx.sessionController as unknown as {
+    projections?(request: { sessionId: string }, signal: AbortSignal): Promise<unknown>
+  }
+  if (typeof controller.projections === 'function') {
+    try {
+      const projection = await controller.projections(
+        { sessionId },
+        signal ?? new AbortController().signal,
+      )
+      const values = isRecord(projection) && isRecord(projection.values) ? projection.values : projection
+      if (isRecord(values) && isRecord(values.modelSelection)) {
+        const selection = values.modelSelection
+        for (const candidate of [selection.pending, selection.next, selection.current, selection.lastUsed, selection]) {
+          const route = routeOf(candidate)
+          if (route !== undefined) return route
+        }
+      }
+    } catch { /* no persisted projection yet */ }
+  }
+  return null
+}
+
+function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
+  const persistence = optionalService<RiaPluginContext['sessionPersistence']>(ctx, 'sessionPersistence')
+  return {
+    attachments: ctx.attachments,
+    async createSession(request) {
+      const created = await ctx.sessionController.create({
+        cwd: request.cwd,
+        agentPreset: request.agentPreset,
+      })
+      return { sessionId: created.sessionId }
+    },
+    async resolveAgent(sessionId) {
+      const resolved = await ctx.sessionController.resolveAgent(sessionId)
+      return 'agent' in resolved ? resolved.agent : undefined
+    },
+    getAgent(sessionId) {
+      return ctx.agents.get(sessionId)
+    },
+    async listSessions(signal) {
+      const listed = await ctx.sessionController.list({}, signal)
+      const archived = new Set(
+        (ctx.workspaceRegistry?.archivedSessionIds ?? []).map(item => String(item)),
+      )
+      return listed.items.map(item => ({
+        sessionId: item.sessionId,
+        archived: archived.has(item.sessionId) || item.projections?.values?.archived === true,
+      }))
+    },
+    async renameSession(sessionId, title) {
+      await ctx.sessionController.rename({ sessionId, title })
+    },
+    async flushSession(session) {
+      await ctx.sessions.flush(session)
+    },
+    async readSessionEvents(sessionId, options, signal) {
+      const live = ctx.sessions.get(sessionId)
+      if (live !== undefined) return live.snapshotEvents()
+      const controller = ctx.sessionController as unknown as {
+        events?(
+          request: { address: { kind: 'session'; sessionId: string }; maxMessages?: number },
+          signal: AbortSignal,
+        ): Promise<{ records?: readonly { type?: string; event?: DshSessionEvent }[] }>
+      }
+      if (typeof controller.events === 'function') {
+        try {
+          const page = await controller.events(
+            { address: { kind: 'session', sessionId }, maxMessages: options.maxMessages },
+            signal,
+          )
+          const events: DshSessionEvent[] = []
+          for (const record of page.records ?? []) {
+            if (record.type === 'event' && record.event !== undefined) events.push(record.event)
+          }
+          return events
+        } catch { /* fall through to persistence */ }
+      }
+      if (persistence !== undefined) {
+        try {
+          const handle = await persistence.open(sessionId, 'read', { signal })
+          try {
+            const { events } = await handle.read(0, undefined, { signal })
+            const mapped: DshSessionEvent[] = []
+            for (let index = 0; index < events.length; index += 1) {
+              const event = events[index]
+              if (event === undefined) continue
+              const record = event as unknown as Record<string, unknown>
+              const surfaceOp = record.surfaceOp
+              mapped.push({
+                type: event.type,
+                seq: typeof event.seq === 'number' ? event.seq : index,
+                time: typeof event.time === 'number' ? event.time : 0,
+                data: event.data ?? {},
+                ...(surfaceOp === undefined ? {} : { surfaceOp: surfaceOp as DshSessionEvent['surfaceOp'] }),
+              })
+            }
+            return mapped
+          } finally {
+            await handle.close()
+          }
+        } catch { /* best-effort cold hydration */ }
+      }
+      return []
+    },
+  }
+}
+
+function renderSessionReviewHost(ctx: RiaPluginContext): SessionReviewHost | null {
+  const persistence = optionalService<RiaPluginContext['sessionPersistence']>(ctx, 'sessionPersistence')
+  if (persistence === undefined) return null
+  const projectionCache = optionalService<RiaPluginContext['sessionProjectionCache']>(ctx, 'sessionProjectionCache')
+  return {
+    sessions: ctx.sessions as unknown as SessionReviewHost['sessions'],
+    sessionPersistence: persistence,
+    ...(projectionCache === undefined ? {} : { sessionProjectionCache: projectionCache }),
+    ...(ctx.workspaceRegistry === undefined
+      ? {}
+      : { workspaceRegistry: ctx.workspaceRegistry as unknown as SessionReviewHost['workspaceRegistry'] }),
+  }
+}
+
+export class RiaBootstrap {
+  readonly ctx: RiaPluginContext
+  readonly config: RiaPluginConfig
+  readonly riaRoot: string
+  readonly role: 'master' | 'relay'
+  readonly bootId: string
+  readonly stateConfig: StateConfigStore
+  storage: RiaStorage | undefined
+  registry: ExecutorRegistry | undefined
+  driver: DshSessionDriver | undefined
+  core: CoreRuntime | undefined
+  supervisor: SupervisorService | undefined
+  recentUserBuffer: RecentUserBuffer | undefined
+  chatOutbound: ChatOutboundAdapter | undefined
+  agentsMdSyncer: ChatAgentsMdSyncer | undefined
+  chatController: ChatSessionController | undefined
+  channelManager: ChannelManager | undefined
+  controlHttp: ControlHttpRouter | undefined
+  private readonly disposers: Array<() => void> = []
+  private readonly inspectorDisposers = new Map<string, () => void>()
+  private startPromise: Promise<void> | null = null
+  private disposed = false
+
+  constructor(ctx: RiaPluginContext, config: RiaPluginConfig = {}) {
+    this.ctx = ctx
+    this.config = config
+    this.riaRoot = config.stateDir ?? join(resolveDshHome(), 'state', 'ria')
+    mkdirSync(this.riaRoot, { recursive: true, mode: 0o700 })
+    cleanupStateTmp(this.riaRoot)
+    this.stateConfig = new StateConfigStore(this.riaRoot)
+    this.role = config.role ?? this.stateConfig.read().role
+    this.bootId = 'boot-' + randomBytes(4).toString('hex')
+    if (this.role === 'relay') {
+      try {
+        this.driver = new DshSessionDriver(ctx as DshHostContext)
+      } catch { /* relay stays a lightweight placeholder even without full host services */ }
+      this.log('info', 'dsh-ria relay mode: state.sqlite, Chat, Supervisor, reflection and channels are disabled')
+      return
+    }
+    this.setupMaster()
+  }
+
+  private log(level: 'info' | 'warn' | 'error', message: string): void {
+    const logger = this.ctx.logger
+    const target = logger?.[level]
+    if (typeof target === 'function') {
+      try { target.call(logger, message) } catch { /* logging is best effort */ }
+    }
+  }
+
+  reportError(error: unknown): void {
+    this.log('error', error instanceof Error ? error.message : String(error))
+  }
+
+  private writeAudit(entry: Record<string, unknown>): void {
+    try {
+      appendDailyLog(
+        this.riaRoot,
+        'audit',
+        entry,
+        Date.now(),
+        this.stateConfig.read().settings.logRetentionDays,
+      )
+    } catch { /* audit failure must not break control flow */ }
+  }
+
+  private setupMaster(): void {
+    const ctx = this.ctx
+    const storage = new RiaStorage(this.riaRoot)
+    this.storage = storage
+    const registry = new ExecutorRegistry()
+    this.registry = registry
+    const getChatSessionId = (): string | null => this.stateConfig.read().chatSessionId
+    const getSettings = (): ReturnType<StateConfigStore['read']>['settings'] => this.stateConfig.read().settings
+    const driver = new DshSessionDriver(ctx as DshHostContext, {
+      onInspectorCreated: (agent, spec) => this.mountInspectorTools(agent, spec),
+      onAudit: entry => this.writeAudit(entry),
+    })
+    this.driver = driver
+    registry.registerDriver(driver)
+    const hostSchedule = new DshHostSchedulePort(ctx as DshHostContext)
+
+    const chatHost = createChatHostPort(ctx)
+    const buffer = new RecentUserBuffer({
+      getChatSessionId,
+      host: chatHost,
+      clearTurnScopedSets: () => { this.core?.clearTurnScopedSets() },
+    })
+    this.recentUserBuffer = buffer
+    const outbound = new ChatOutboundAdapter({
+      buffer,
+      host: chatHost,
+      storage,
+      getChatSessionId,
+      writeAudit: entry => this.writeAudit(entry),
+    })
+    this.chatOutbound = outbound
+
+    const judgeClient = new DshJudgeLlmClient({
+      riaRoot: this.riaRoot,
+      host: ctx as unknown as DshJudgeLlmHost,
+      resolveRoute: signal => resolveChatModelRoute(ctx, getChatSessionId, signal),
+      logRetentionDays: () => getSettings().logRetentionDays,
+    })
+    const judge = new LlmJudgePort(judgeClient, { context: createReadonlyJudgeContext(storage) })
+    const core = new CoreRuntime({
+      riaRoot: this.riaRoot,
+      storage,
+      registry,
+      judge,
+      chat: outbound,
+      schedule: hostSchedule,
+      stateConfig: this.stateConfig,
+      bootId: this.bootId,
+      wasMessageDelivered: messageId => outbound.wasMessageDelivered(messageId),
+    })
+    this.core = core
+    const supervisor = new SupervisorService({
+      core,
+      chat: outbound,
+      hostSchedule,
+      semanticGate: createLlmSemanticGatePort(judgeClient),
+      phaseA: createLlmPhaseAPort(judgeClient),
+      resolveHostWorkspace: async hint => {
+        const workspace = await ctx.workspaceRegistry?.resolveByPath?.(hint)
+        if (workspace === undefined) return null
+        return {
+          ...(workspace.id === undefined ? {} : { workspaceId: workspace.id }),
+          driverId: 'dsh',
+          cwd: hint,
+        }
+      },
+      writeAudit: entry => this.writeAudit(entry),
+    })
+    this.supervisor = supervisor
+
+    const syncer = new ChatAgentsMdSyncer({
+      riaRoot: this.riaRoot,
+      storage,
+      getSettings,
+    })
+    this.agentsMdSyncer = syncer
+
+    const channelManager = new ChannelManager({
+      riaRoot: this.riaRoot,
+      getSettings,
+      submitHumanMessage: input => {
+        const controller = this.chatController
+        if (controller === undefined) return Promise.reject(new Error('Chat controller is not ready'))
+        return controller.submitHumanMessage(input)
+      },
+    })
+    this.channelManager = channelManager
+
+    const hostQuery: HostQueryPort = {
+      readTranscript: async (target, options) => registry.readTranscript(target, options),
+      listModels: async driverId => registry.listModels(driverId ?? 'dsh'),
+      listPresets: async driverId => registry.listPresets(driverId ?? 'dsh'),
+    }
+    const chatController = new ChatSessionController({
+      host: chatHost,
+      supervisor,
+      buffer,
+      hostQuery,
+      riaRoot: this.riaRoot,
+      ...(this.config.chatPreset === undefined ? {} : { chatPreset: this.config.chatPreset }),
+      hostSchedule,
+      channelSend: channelManager,
+      channelPathGuard: filePath => {
+        const guarded = validateOutboundPath(filePath, { riaRoot: this.riaRoot })
+        return guarded.ok ? { ok: true } : { ok: false, reason: guarded.reason }
+      },
+      writeAudit: entry => this.writeAudit(entry),
+    })
+    this.chatController = chatController
+
+    const controlHttp = new ControlHttpRouter({
+      role: 'master',
+      bootId: this.bootId,
+      getChatSessionId,
+      ensureChatSession: () => chatController.ensureChatSession(),
+      getChatModel: () => resolveChatModelRoute(ctx, getChatSessionId, new AbortController().signal),
+      supervisor,
+      stateConfig: this.stateConfig,
+      channelManager,
+      writeAudit: entry => this.writeAudit(entry),
+      onSettingsChanged: () => {
+        syncer.sync()
+        channelManager.syncFromSettings()
+      },
+    })
+    this.controlHttp = controlHttp
+
+    const registerAll = (): (() => void) => {
+      const listeners: Array<() => void> = []
+      listeners.push(ctx.on('agent/created', payload => {
+        this.chatController?.onAgentCreated(payload.agent)
+        return undefined
+      }))
+      listeners.push(ctx.on('agent/pre-step', (payload, next) => {
+        const controller = this.chatController
+        if (controller === undefined) return next()
+        return controller.handlePreStep(
+          payload as unknown as PlanPreStepPayload,
+          next as unknown as PlanPreStepNext,
+        ) as unknown as Promise<PlanPreStepDecision>
+      }))
+      listeners.push(ctx.on('session/event', (session, event) => {
+        const chatSessionId = getChatSessionId()
+        if (chatSessionId === null || session.id !== chatSessionId) return
+        buffer.onSessionEvent(session.id, event)
+        this.channelManager?.handleChatEvent(event)
+      }))
+      listeners.push(core.liveDecision.onSlotChanged(event => {
+        this.channelManager?.handleSlotChanged(event)
+      }))
+      listeners.push(core.onCognitionsChanged(() => {
+        this.agentsMdSyncer?.sync()
+      }))
+      listeners.push(this.stateConfig.subscribe(() => {
+        this.agentsMdSyncer?.sync()
+        this.channelManager?.syncFromSettings()
+      }))
+      if (ctx.webServer !== undefined) {
+        listeners.push(controlHttp.attach(ctx.webServer))
+      }
+      return () => {
+        for (const dispose of listeners.splice(0).reverse()) {
+          try { dispose() } catch { /* ignore */ }
+        }
+      }
+    }
+    this.disposers.push(
+      typeof ctx.effect === 'function'
+        ? ctx.effect(() => registerAll(), 'dsh-ria listeners')
+        : registerAll(),
+    )
+    const existingChatId = getChatSessionId()
+    if (existingChatId !== null) {
+      const existing = ctx.agents.get(existingChatId)
+      if (existing !== undefined) chatController.onAgentCreated(existing)
+    }
+  }
+
+  private mountInspectorTools(
+    agent: DshAgent,
+    spec: { allowInheritedTools?: readonly string[] },
+  ): DshInspectorCreatedResult | void {
+    if (this.disposed) return
+    const storage = this.storage
+    const registry = this.registry
+    if (storage === undefined || registry === undefined) return
+    const degraded = spec.allowInheritedTools !== undefined && spec.allowInheritedTools.length === 0
+    const readonlyTools: InspectorReadonlyToolset = createInspectorReadonlyTools({
+      registry,
+      storage,
+      riaRoot: this.riaRoot,
+      ...(this.core === undefined ? {} : { clock: this.core.clock }),
+    })
+    let reviewTools: InspectorSessionReviewToolset | undefined
+    if (!degraded) {
+      const host = renderSessionReviewHost(this.ctx)
+      if (host !== null) {
+        reviewTools = createInspectorSessionReviewTools({
+          host,
+          storage,
+          includeArchivedByDefault: false,
+        })
+      }
+    }
+    const definitions: unknown[] = []
+    const readonlyOutput = {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }],
+    }
+    for (const tool of readonlyTools.tools) {
+      definitions.push({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        output: readonlyOutput,
+        isConcurrencySafe: () => true,
+        execute: async (args: unknown) => tool.execute(args),
+      })
+    }
+    for (const tool of reviewTools?.tools ?? []) {
+      definitions.push({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        output: tool.output,
+        isConcurrencySafe: () => true,
+        execute: async (args: unknown, exec?: { signal?: AbortSignal }) =>
+          tool.execute(args as Record<string, unknown> | undefined, exec),
+      })
+    }
+    const toolsService = agent.ctx.tools
+    const register = toolsService.register
+    if (typeof register === 'function') {
+      const apply = (): (() => void) => {
+        const disposers: Array<() => void> = []
+        for (const definition of definitions) {
+          const disposer = register.call(toolsService, definition)
+          if (typeof disposer === 'function') disposers.push(disposer)
+        }
+        return () => {
+          for (const dispose of disposers.splice(0).reverse()) {
+            try { dispose() } catch { /* ignore */ }
+          }
+        }
+      }
+      const dispose = typeof agent.ctx.effect === 'function'
+        ? agent.ctx.effect(() => apply(), 'dsh-ria inspector tools')
+        : apply()
+      this.inspectorDisposers.set(agent.id, dispose)
+    }
+    return degraded ? { allowInheritedTools: [] } : undefined
+  }
+
+  start(): Promise<void> {
+    if (this.startPromise !== null) return this.startPromise
+    if (this.role === 'relay') {
+      this.startPromise = Promise.resolve()
+      return this.startPromise
+    }
+    const promise = (async () => {
+      this.agentsMdSyncer?.sync()
+      await this.chatController?.ensureChatSession()
+      await this.supervisor?.reconcileOnBoot()
+      this.agentsMdSyncer?.sync()
+      await this.channelManager?.startFromSavedCredentials()
+    })()
+    this.startPromise = promise
+    return promise
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    try { await this.startPromise?.catch(() => undefined) } catch { /* ignore */ }
+    try { this.channelManager?.dispose() } catch { /* ignore */ }
+    for (const dispose of this.disposers.splice(0).reverse()) {
+      try { dispose() } catch { /* ignore */ }
+    }
+    try { this.chatController?.dispose() } catch { /* ignore */ }
+    for (const dispose of this.inspectorDisposers.values()) {
+      try { dispose() } catch { /* ignore */ }
+    }
+    this.inspectorDisposers.clear()
+    try { this.supervisor?.dispose() } catch { /* ignore */ }
+    try { this.driver?.dispose() } catch { /* ignore */ }
+    try { this.core?.dispose() } catch { /* ignore */ }
+  }
+}
+
+export function createRiaBootstrap(ctx: RiaPluginContext, config: RiaPluginConfig = {}): RiaBootstrap {
+  return new RiaBootstrap(ctx, config)
+}
+
+export function applyRiaPlugin(ctx: RiaPluginContext, config: RiaPluginConfig = {}): RiaBootstrap {
+  const bootstrap = new RiaBootstrap(ctx, config)
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => { void bootstrap.dispose() }, 'dsh-ria plugin')
+  }
+  void bootstrap.start().catch(error => { bootstrap.reportError(error) })
+  return bootstrap
+}
+
+export type { ChatSessionDrivePort, DshSession }

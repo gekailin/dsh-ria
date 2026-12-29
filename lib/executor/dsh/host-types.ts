@@ -601,7 +601,37 @@ export interface DshHostListenerOptions {
   readonly prepend?: boolean
 }
 
+export interface DshPreStepMessage {
+  readonly id: string
+  readonly role?: string
+  readonly content: readonly unknown[] | string
+  readonly source?: unknown
+}
+
+export interface DshPreStepDecision {
+  readonly kind: 'reject' | 'enter'
+  readonly messages?: readonly DshPreStepMessage[]
+  readonly startsRequestSeries?: true
+}
+
+export interface DshPreStepPayload {
+  readonly agent: DshAgent
+  readonly messages?: readonly DshPreStepMessage[]
+  readonly turn?: number
+  readonly step?: number
+  readonly signal?: AbortSignal
+}
+
 export interface DshHostEventMap {
+  'agent/created': (payload: {
+    readonly agent: DshAgent
+    readonly source?: unknown
+    readonly signal?: AbortSignal
+  }) => undefined | Promise<undefined>
+  'agent/pre-step': (
+    payload: DshPreStepPayload,
+    next: () => Promise<DshPreStepDecision>,
+  ) => Promise<DshPreStepDecision>
   'session/event': (session: DshSession, event: DshSessionEvent) => void
   'workspace/session-archived': (request: { readonly sessionId: string }) => void
   'agent/status': (payload: { readonly agent: DshAgent; readonly status: DshAgentStatus }) => void

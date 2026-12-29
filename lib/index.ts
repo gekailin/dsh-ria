@@ -1,4 +1,6 @@
 // Stage-1 public surface: storage, executor transport and supervisor core runtime.
+import { applyRiaPlugin } from './bootstrap.ts'
+
 export * from './storage/types.ts'
 export * from './storage/rules.ts'
 export * from './storage/reducers.ts'
@@ -91,3 +93,14 @@ export * from './supervisor/runtime/recon-manager.ts'
 export * from './supervisor/inspector/index.ts'
 export * from './supervisor/runtime/supervisor-service.ts'
 export * from './supervisor/runtime/core-runtime.ts'
+export * from './chat/index.ts'
+export * from './channels/index.ts'
+export * from './control-http.ts'
+export * from './bootstrap.ts'
+
+export const name = 'dsh-ria'
+export const inject = ['webServer', 'sessionController', 'sessions', 'agents', 'llm'] as const
+
+export function apply(ctx: import('./bootstrap.ts').RiaPluginContext, config: import('./bootstrap.ts').RiaPluginConfig = {}) {
+  return applyRiaPlugin(ctx, config)
+}

@@ -2,6 +2,7 @@
   "name": "dsh-ria",
   "version": "0.1.0",
   "description": "Ria for DeepSeek Harness: one resident manager that relays requests, tracks tickets, watches executors, and keeps your memory.",
+  "icon": "./icon.svg",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -25,14 +26,17 @@
   },
   "exports": {
     ".": "./dist/index.js",
-    "./client": "./dist/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "scripts",
     "cordis.patch.yml",
+    "locale",
+    "icon.svg",
     "DESIGN.md",
     "README.md",
     "docs"
@@ -43,16 +47,6 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "inject": [
-        "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-api-workspace-controller",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-workspace"
-      ]
     }
   },
   "peerDependencies": {

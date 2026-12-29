@@ -1,0 +1,322 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { applyRiaPlugin, resolveChatModelRoute } from '../../lib/bootstrap.ts'
+import { readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
+import { FakeDshHost } from '../support/fake-dsh-host.ts'
+
+const roots = []
+function freshRoot(prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix))
+  roots.push(root)
+  return root
+}
+
+function makeHostContext() {
+  const fake = new FakeDshHost({ autoRun: false })
+  const routes = []
+  const effects = []
+  const webServer = {
+    register(route) {
+      routes.push(route)
+      return () => {
+        const index = routes.indexOf(route)
+        if (index >= 0) routes.splice(index, 1)
+      }
+    },
+  }
+  const sessionPersistence = {
+    async list() { return [] },
+    async stat() { return undefined },
+    async open() { throw new Error('no persisted session in fake host') },
+  }
+  const sessionProjectionCache = { cachedSnapshot() { return undefined } }
+  const logger = { info() {}, warn() {}, error() {} }
+  Object.assign(fake, {
+    webServer,
+    sessionPersistence,
+    sessionProjectionCache,
+    logger,
+    effect: callback => {
+      const result = callback()
+      if (typeof result === 'function') effects.push(result)
+      return result
+    },
+    get: name => fake[name],
+  })
+  return { fake, routes, effects }
+}
+
+function makeRequest(method, url, body, headers = {}) {
+  const stream = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+  stream.method = method
+  stream.url = url
+  stream.headers = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]))
+  return stream
+}
+
+async function invoke(route, method, path, body, headers = {}) {
+  const req = makeRequest(method, '/plugins/dsh-ria/api' + path, body, headers)
+  let text = ''
+  const res = {
+    statusCode: 200,
+    headersSent: false,
+    writeHead(status) {
+      this.statusCode = status
+      this.headersSent = true
+    },
+    end(chunk) {
+      if (chunk !== undefined) text += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+    },
+  }
+  await route.handler(req, res)
+  return { status: res.statusCode, body: text.length > 0 ? JSON.parse(text) : null }
+}
+
+try {
+  const riaRoot = freshRoot('dsh-ria-bootstrap-')
+  const { fake, routes, effects } = makeHostContext()
+  const createOrder = []
+  const originalCreate = fake.sessionController.create.bind(fake.sessionController)
+  fake.sessionController.create = async request => {
+    createOrder.push({ fileExists: existsSync(join(riaRoot, 'AGENTS.md')), request })
+    return await originalCreate(request)
+  }
+
+  const boot = applyRiaPlugin(fake, { stateDir: riaRoot, chatPreset: 'standard' })
+  assert.ok(boot.supervisor)
+  let reconcileCalls = 0
+  const originalReconcile = boot.supervisor.reconcileOnBoot.bind(boot.supervisor)
+  boot.supervisor.reconcileOnBoot = async () => {
+    reconcileCalls += 1
+    return await originalReconcile()
+  }
+  await boot.start()
+  assert.equal(reconcileCalls, 1)
+  assert.equal(createOrder.length, 1)
+  assert.equal(createOrder[0].fileExists, true, 'AGENTS.md must exist before the Chat session is created')
+  assert.deepEqual(createOrder[0].request, { cwd: riaRoot, agentPreset: 'standard' })
+
+  const chatSessionId = boot.stateConfig.read().chatSessionId
+  assert.ok(chatSessionId)
+  const chatSession = fake.sessions.get(chatSessionId)
+  assert.ok(chatSession)
+  assert.equal(chatSession.header.agentPreset, 'standard')
+  assert.ok(chatSession.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
+  const chatAgent = fake.getAgent(chatSessionId)
+  assert.ok(chatAgent)
+  const chatToolNames = chatAgent.ctx.tools.registeredTools.map(tool => tool.name).sort()
+  assert.ok(chatToolNames.includes('ria_chat_query'))
+  assert.ok(chatToolNames.includes('ria_chat_session'))
+  assert.ok(chatToolNames.includes('ria_host_query'))
+  assert.ok(chatToolNames.includes('ria_channel_send'))
+  assert.equal(chatToolNames.length, 11)
+  assert.equal(chatAgent.promptSections.length, 1)
+  assert.equal(chatAgent.promptSections[0].name, 'ria-chat')
+  assert.equal(chatAgent.promptSections[0].order, 40)
+  assert.equal(chatAgent.promptSections[0].interpolate, false)
+
+  const agentsPath = join(riaRoot, 'AGENTS.md')
+  assert.equal(existsSync(agentsPath), true)
+  assert.match(readFileSync(agentsPath, 'utf8'), /当前运行时协作策略/)
+
+  // HTTP meta/chat/settings/reflection/channels routes.
+  const apiRoute = routes.find(route => route.path === '/plugins/dsh-ria/api')
+  assert.ok(apiRoute)
+  const meta = await invoke(apiRoute, 'GET', '/meta')
+  assert.equal(meta.status, 200)
+  assert.equal(meta.body.chatSessionId, chatSessionId)
+  assert.equal(meta.body.role, 'master')
+  assert.equal(meta.body.chatModel.provider, 'deepseek')
+  assert.equal(meta.body.chatModel.model, 'deepseek-chat')
+
+  const unauth = await invoke(apiRoute, 'POST', '/chat/ensure', {})
+  assert.equal(unauth.status, 403)
+  const ensured = await invoke(apiRoute, 'POST', '/chat/ensure', {}, { 'x-dsh-ria': '1' })
+  assert.equal(ensured.status, 200)
+  assert.equal(ensured.body.chatSessionId, chatSessionId)
+
+  let reflectionSyncCalls = 0
+  boot.supervisor.syncReflectionSchedule = async () => {
+    reflectionSyncCalls += 1
+    return { ok: true, scheduled: false, scheduleId: null }
+  }
+  const patched = await invoke(apiRoute, 'PATCH', '/settings', {
+    style: { enabled: true, preset: 'formal', custom: '稳重克制' },
+    observeAutoApprove: true,
+    reflection: { enabled: true },
+  }, { 'x-dsh-ria': '1' })
+  assert.equal(patched.status, 200)
+  assert.equal(patched.body.style.preset, 'formal')
+  assert.equal(patched.body.observeAutoApprove, true)
+  assert.equal(reflectionSyncCalls, 1)
+  const projection = readFileSync(agentsPath, 'utf8')
+  assert.match(projection, /正式克制/)
+  assert.match(projection, /稳重克制/)
+  assert.match(projection, /observeAutoApprove: true/)
+  const auditEntries = readDailyLogsSync(riaRoot, 'audit', utcDate(Date.now()))
+  assert.ok(auditEntries.some(entry => entry.event === 'settings.security_changed'))
+
+  // A memory commit synchronously refreshes the projection.
+  boot.core.runtimeStorage.commitCognitionBatch({
+    cognitionEvents: [{
+      cognitionId: 'C-boot',
+      type: 'cognition.created',
+      payload: { scope: 'global', kind: 'rule', status: 'active', important: true, title: 'Boot rule', body: 'Remember this' },
+      source: 'user',
+      reason: 'seed',
+      at: 1,
+    }],
+  })
+  assert.match(readFileSync(agentsPath, 'utf8'), /Boot rule/)
+
+  const settings = await invoke(apiRoute, 'GET', '/settings')
+  assert.equal(settings.status, 200)
+  assert.equal(settings.body.style.preset, 'formal')
+
+  let reflectionRunCalls = 0
+  let lastReflectionOptions = null
+  boot.supervisor.runReflection = async options => {
+    reflectionRunCalls += 1
+    lastReflectionOptions = options
+    return { ok: true, ticketId: 'T-reflection' }
+  }
+  const reflectionRun = await invoke(apiRoute, 'POST', '/reflection/run', { force: true }, { 'x-dsh-ria': '1' })
+  assert.equal(reflectionRun.status, 200)
+  assert.equal(reflectionRun.body.ticketId, 'T-reflection')
+  assert.equal(reflectionRunCalls, 1)
+  assert.deepEqual(lastReflectionOptions, { force: true })
+
+  const channelCalls = []
+  boot.channelManager.startLogin = async channelId => {
+    channelCalls.push('login:' + channelId)
+    return { channelId, phase: 'pending', qrDataUrl: 'data:image/png;base64,AA' }
+  }
+  boot.channelManager.pollLogin = async channelId => {
+    channelCalls.push('poll:' + channelId)
+    return { channelId, phase: 'confirmed' }
+  }
+  boot.channelManager.logout = async channelId => { channelCalls.push('logout:' + channelId) }
+  boot.channelManager.reconnect = async channelId => { channelCalls.push('reconnect:' + channelId) }
+  const channels = await invoke(apiRoute, 'GET', '/channels')
+  assert.equal(channels.status, 200)
+  assert.equal(channels.body.channels.length, 2)
+  const login = await invoke(apiRoute, 'POST', '/channels/wechat-claw/login', {}, { 'x-dsh-ria': '1' })
+  assert.equal(login.status, 200)
+  assert.equal(login.body.phase, 'pending')
+  const poll = await invoke(apiRoute, 'POST', '/channels/wechat-claw/login/poll', {}, { 'x-dsh-ria': '1' })
+  assert.equal(poll.body.phase, 'confirmed')
+  const logout = await invoke(apiRoute, 'POST', '/channels/wechat-claw/logout', {}, { 'x-dsh-ria': '1' })
+  assert.equal(logout.status, 200)
+  const reconnect = await invoke(apiRoute, 'POST', '/channels/qq-bot/reconnect', {}, { 'x-dsh-ria': '1' })
+  assert.equal(reconnect.status, 200)
+  const pause = await invoke(apiRoute, 'POST', '/channels/qq-bot/pause', { paused: true }, { 'x-dsh-ria': '1' })
+  assert.equal(pause.status, 200)
+  assert.equal(pause.body.paused, true)
+  assert.deepEqual(channelCalls, ['login:wechat-claw', 'poll:wechat-claw', 'logout:wechat-claw', 'reconnect:qq-bot'])
+
+  // Live / cold / blank Chat model resolution used by the Judge client.
+  chatAgent.model.select({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+  const liveRoute = await resolveChatModelRoute(fake, () => chatSessionId, new AbortController().signal)
+  assert.deepEqual(liveRoute, { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+  const coldCtx = {
+    agents: { get: () => undefined },
+    sessions: { get: () => ({ requestHeader: () => ({ config: { provider: 'cold', model: 'cold-model' } }) }) },
+    sessionController: {},
+  }
+  assert.deepEqual(
+    await resolveChatModelRoute(coldCtx, () => 'S-cold', new AbortController().signal),
+    { provider: 'cold', model: 'cold-model' },
+  )
+  const projectionCtx = {
+    agents: { get: () => undefined },
+    sessions: { get: () => undefined },
+    sessionController: {
+      projections: async () => ({
+        values: { modelSelection: { pending: { provider: 'proj', model: 'proj-model' }, lastUsed: null } },
+      }),
+    },
+  }
+  assert.deepEqual(
+    await resolveChatModelRoute(projectionCtx, () => 'S-proj', new AbortController().signal),
+    { provider: 'proj', model: 'proj-model' },
+  )
+  assert.equal(await resolveChatModelRoute({ agents: { get: () => undefined }, sessions: { get: () => undefined }, sessionController: {} }, () => 'S-blank', new AbortController().signal), null)
+
+  // Inspector normal and degraded tool mounting.
+  const normalInspector = await boot.driver.create({ cwd: '/tmp/inspector-normal', title: 'Normal inspector', inspector: true })
+  const normalAgent = fake.getAgent(normalInspector.executorId)
+  const normalTools = normalAgent.ctx.tools.registeredTools.map(tool => tool.name).sort()
+  assert.equal(normalTools.length, 9)
+  assert.ok(normalTools.includes('ria_inspector_list_sessions'))
+  assert.ok(normalTools.includes('ria_inspector_session_summary'))
+  assert.ok(normalTools.includes('ria_inspector_turn_outline'))
+  assert.ok(normalTools.includes('ria_inspector_read_turns'))
+  assert.ok(normalTools.includes('ria_inspector_diagnose'))
+  assert.ok(normalTools.includes('ria_inspector_search_events'))
+  assert.ok(normalTools.includes('ria_session_list'))
+  assert.ok(normalTools.includes('ria_session_events'))
+  assert.ok(normalTools.includes('ria_inspector_storage_read'))
+
+  const degradedInspector = await boot.driver.create({
+    cwd: '/tmp/inspector-degraded',
+    title: 'Degraded inspector',
+    inspector: true,
+    allowInheritedTools: [],
+  })
+  const degradedAgent = fake.getAgent(degradedInspector.executorId)
+  const degradedTools = degradedAgent.ctx.tools.registeredTools.map(tool => tool.name).sort()
+  assert.deepEqual(degradedTools, [
+    'ria_inspector_storage_read',
+    'ria_session_events',
+    'ria_session_list',
+  ])
+  assert.deepEqual(degradedAgent.ctx.tools.restrictions.at(-1), { allow: [] })
+
+  // Reverse dispose order and zero leaked registrations.
+  const disposeOrder = []
+  const channelDispose = boot.channelManager.dispose.bind(boot.channelManager)
+  boot.channelManager.dispose = () => { disposeOrder.push('channel'); channelDispose() }
+  const chatDispose = boot.chatController.dispose.bind(boot.chatController)
+  boot.chatController.dispose = () => { disposeOrder.push('chat'); chatDispose() }
+  const driverDispose = boot.driver.dispose.bind(boot.driver)
+  boot.driver.dispose = () => { disposeOrder.push('driver'); driverDispose() }
+  const coreDispose = boot.core.dispose.bind(boot.core)
+  boot.core.dispose = () => { disposeOrder.push('core'); coreDispose() }
+  await boot.dispose()
+  assert.deepEqual(disposeOrder, ['channel', 'chat', 'driver', 'core'])
+  assert.equal(routes.length, 0)
+  assert.equal(chatAgent.ctx.tools.registeredTools.length, 0)
+  assert.equal(chatAgent.promptSections.length, 0)
+  assert.equal(normalAgent.ctx.tools.registeredTools.length, 0)
+  assert.equal(degradedAgent.ctx.tools.registeredTools.length, 0)
+  await boot.dispose()
+
+  // A second apply on the same clean host must not conflict with the first.
+  const second = applyRiaPlugin(fake, { stateDir: riaRoot, chatPreset: 'standard' })
+  await second.start()
+  assert.equal(second.stateConfig.read().chatSessionId, chatSessionId)
+  await second.dispose()
+  assert.equal(routes.length, 0)
+
+  // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.
+  const relayRoot = freshRoot('dsh-ria-relay-')
+  const relayHost = makeHostContext()
+  const relay = applyRiaPlugin(relayHost.fake, { stateDir: relayRoot, role: 'relay' })
+  await relay.start()
+  assert.equal(relay.role, 'relay')
+  assert.equal(relay.storage, undefined)
+  assert.equal(relay.chatController, undefined)
+  assert.equal(relay.supervisor, undefined)
+  assert.equal(relay.channelManager, undefined)
+  assert.equal(existsSync(join(relayRoot, 'state.sqlite')), false)
+  await relay.dispose()
+  assert.equal(relayHost.routes.length, 0)
+  void effects
+
+  console.log('33-bootstrap-plugin-e2e ok')
+} finally {
+  for (const root of roots) rmSync(root, { recursive: true, force: true })
+}

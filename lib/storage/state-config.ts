@@ -231,7 +231,11 @@ export function cleanupStateTmp(riaRoot: string): string[] {
     return removed
   }
   for (const name of entries) {
-    if (name.startsWith('state.json.tmp-') || name.startsWith('state.json.zstd.tmp-')) {
+    if (
+      name.startsWith('state.json.tmp-')
+      || name.startsWith('state.json.zstd.tmp-')
+      || name.startsWith('AGENTS.md.tmp-')
+    ) {
       try {
         unlinkSync(join(riaRoot, name))
         removed.push(name)
@@ -300,6 +304,7 @@ export function updateStateConfig(
 export class StateConfigStore {
   readonly riaRoot: string
   readonly path: string
+  private readonly listeners = new Set<(config: StateConfig) => void>()
 
   constructor(riaRoot: string) {
     this.riaRoot = riaRoot
@@ -312,12 +317,27 @@ export class StateConfigStore {
   }
 
   updateStateConfig(mutator: (current: StateConfig) => StateConfig | void): StateConfig {
-    return mutateStateConfig(this.riaRoot, mutator)
+    const next = mutateStateConfig(this.riaRoot, mutator)
+    this.notify(next)
+    return next
   }
 
   write(config: StateConfig): StateConfig {
     const next = normalizeStateConfig(config)
     writeAtomic(this.path, JSON.stringify(next, null, 2) + '\n', 0o600)
+    this.notify(next)
     return next
+  }
+
+  /** Subscribe to state writes; listeners run synchronously after the atomic write with failures isolated. */
+  subscribe(listener: (config: StateConfig) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private notify(config: StateConfig): void {
+    for (const listener of [...this.listeners]) {
+      try { listener(config) } catch { /* observers must not fail a committed state write */ }
+    }
   }
 }

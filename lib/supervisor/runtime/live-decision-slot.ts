@@ -1,4 +1,11 @@
-import type { ExecutorDriver, ExecutorInteractionRequest, InteractionDecision, InteractionResolution, NativeInteractionOutcome } from '../../executor/types.ts'
+import type {
+  ExecutorDriver,
+  ExecutorInteractionRequest,
+  InteractionDecision,
+  InteractionQuestion,
+  InteractionResolution,
+  NativeInteractionOutcome,
+} from '../../executor/types.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
@@ -8,6 +15,31 @@ import { allowedCognitionsFor, formatReferenceAnswer, selectReferenceDeliveries 
 
 export type SlotState = 'assessing' | 'waiting_human' | 'settled'
 export type SlotWinner = 'assessing' | 'chat' | 'board' | 'native_ui' | 'signal' | 'stop' | 'unfollow' | 'timeout'
+export type InteractionCardIntent = 'approval' | 'question' | 'plan_review'
+
+/** Complete card snapshot for channel mirrors and Step 4 board projections. */
+export interface PendingInteractionCard {
+  requestId: string
+  kind: 'approval' | 'question'
+  intent: InteractionCardIntent
+  executorId: string
+  executorTitle: string
+  ticketId: string | null
+  toolName?: string
+  detail?: unknown
+  questions?: InteractionQuestion[]
+  timeoutMode?: 'continue_in_background' | 'fail_closed'
+  remainingMs?: number
+  callId?: string
+  createdAt: number
+  hint?: string
+}
+
+export type InteractionSlotChangeEvent =
+  | { kind: 'opened'; card: PendingInteractionCard }
+  | { kind: 'settled'; requestId: string; executorId: string; ticketId: string | null; winner: SlotWinner }
+
+export type InteractionSlotListener = (event: InteractionSlotChangeEvent) => void
 
 /** Narrow storage for turn-delivered reference keys, normally owned by ExecutorActor. */
 export interface TurnRefKeyStore {
@@ -73,6 +105,7 @@ export class LiveDecisionSlotManager {
   private readonly active = new Map<string, Slot>()
   private readonly settled = new Map<string, SettledRecord>()
   private readonly fallbackTurnRefKeys = new Map<string, Set<string>>()
+  private readonly slotListeners = new Set<InteractionSlotListener>()
   private readonly settledLimit = 256
 
   constructor(deps: LiveDecisionSlotDeps) {
@@ -145,6 +178,50 @@ export class LiveDecisionSlotManager {
         })),
       }
     })
+  }
+
+  /** Read-only complete cards for currently waiting-human slots. */
+  activeInteractionCards(): PendingInteractionCard[] {
+    return [...this.active.values()]
+      .filter(slot => slot.state === 'waiting_human')
+      .map(slot => this.cardFor(slot))
+  }
+
+  /** Subscribe to waiting-human card opening and CAS settlement. */
+  onSlotChanged(listener: InteractionSlotListener): () => void {
+    this.slotListeners.add(listener)
+    return () => { this.slotListeners.delete(listener) }
+  }
+
+  private cardFor(slot: Slot): PendingInteractionCard {
+    const request = slot.request
+    const base = {
+      requestId: request.requestId,
+      kind: request.kind,
+      intent: request.kind === 'approval' ? 'approval' as const : request.intent,
+      executorId: request.executorId,
+      executorTitle: slot.executor.title,
+      ticketId: slot.ticketId,
+      createdAt: slot.createdAt,
+      ...(request.timeout?.mode !== undefined ? { timeoutMode: request.timeout.mode } : {}),
+      ...(request.timeout?.remainingMs !== undefined ? { remainingMs: request.timeout.remainingMs } : {}),
+      ...(request.timeout?.callId !== undefined ? { callId: request.timeout.callId } : {}),
+      ...(slot.hint !== undefined ? { hint: slot.hint } : {}),
+    } satisfies Omit<PendingInteractionCard, 'toolName' | 'detail' | 'questions'>
+    if (request.kind === 'approval') {
+      return {
+        ...base,
+        toolName: request.toolName,
+        ...(request.detail !== undefined ? { detail: request.detail } : {}),
+      }
+    }
+    return { ...base, questions: request.questions }
+  }
+
+  private emitSlotChange(event: InteractionSlotChangeEvent): void {
+    for (const listener of [...this.slotListeners]) {
+      try { listener(event) } catch { /* observers must not break interaction settlement */ }
+    }
   }
 
   getTurnDeliveredRefKeys(executorId: string): Set<string> {
@@ -417,6 +494,7 @@ export class LiveDecisionSlotManager {
     } else {
       return
     }
+    this.emitSlotChange({ kind: 'opened', card: this.cardFor(slot) })
     if (!slot.cardNotified) {
       slot.cardNotified = true
       const request = slot.request
@@ -470,6 +548,16 @@ export class LiveDecisionSlotManager {
       const first = this.settled.keys().next()
       if (first.done) break
       this.settled.delete(first.value)
+    }
+    // Automatic assessment outcomes (allow once / reference answer) never created a card.
+    if (winner !== 'assessing') {
+      this.emitSlotChange({
+        kind: 'settled',
+        requestId: slot.request.requestId,
+        executorId: slot.request.executorId,
+        ticketId: slot.ticketId,
+        winner,
+      })
     }
     slot.resolve(decision)
   }

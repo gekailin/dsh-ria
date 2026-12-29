@@ -78,6 +78,58 @@ for (const file of files) {
   }
 }
 
+// Stage 3 layering: each new layer may only see its explicitly whitelisted surface.
+const chatAllowed = new Set([
+  'storage/types.ts',
+  'storage/rules.ts',
+  'storage/storage.ts',
+  'supervisor/ports.ts',
+  'supervisor/judge/gate-types.ts',
+  'supervisor/runtime/supervisor-service.ts',
+  'supervisor/runtime/plan-coordinator.ts',
+  'supervisor/runtime/query-service.ts',
+  'executor/dsh/host-types.ts',
+  'channels/types.ts',
+])
+const channelsAllowed = new Set([
+  'storage/types.ts',
+  'storage/state-config.ts',
+  'storage/daily-logs.ts',
+])
+const channelPackages = new Set(['qrcode', '@tencent-connect/qqbot-nodejs'])
+
+for (const file of files) {
+  const shown = relative(libDir, file).split(sep).join('/')
+  const specs = importsOf(file)
+  for (const spec of specs) {
+    if (spec.startsWith('node:')) continue
+    const target = relative(libDir, resolve(dirname(file), spec)).split(sep).join('/')
+    if (shown.startsWith('chat/')) {
+      assert.ok(
+        target.startsWith('chat/') || chatAllowed.has(target),
+        `chat module ${shown} imports forbidden ${spec} -> ${target}`,
+      )
+    }
+    if (shown.startsWith('channels/')) {
+      if (channelPackages.has(spec)) continue
+      assert.ok(
+        target.startsWith('channels/') || channelsAllowed.has(target),
+        `channels module ${shown} imports forbidden ${spec} -> ${target}`,
+      )
+    }
+    if (shown.startsWith('supervisor/inspector/session-review/')) {
+      assert.ok(
+        target.startsWith('supervisor/inspector/session-review/') || target === 'storage/storage.ts',
+        `session-review module ${shown} imports forbidden ${spec} -> ${target}`,
+      )
+    }
+    if (shown === 'control-http.ts') {
+      assert.equal(target.startsWith('executor/'), false, `control-http must not import executor internals: ${target}`)
+      assert.equal(target.startsWith('storage/sqlite/'), false, `control-http must not import sqlite internals: ${target}`)
+    }
+  }
+}
+
 // Import graph must stay acyclic across lib/.
 const graph = new Map()
 for (const file of files) {

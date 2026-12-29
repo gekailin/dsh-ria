@@ -347,6 +347,11 @@ export class CoreRuntime {
     return () => { this.ticketSettledListeners.delete(fn) }
   }
 
+  /** Subscribe to committed cognition writes (all memory mutation paths funnel through one storage entry). */
+  onCognitionsChanged(listener: () => void): () => void {
+    return this.runtimeStorage.onCognitionsChanged(listener)
+  }
+
   tryReserveContextAssist(ticketId: string): boolean {
     return this.engine.state.turnContextAssistQuota.reserve(ticketId)
   }

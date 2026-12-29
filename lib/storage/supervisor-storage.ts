@@ -80,7 +80,10 @@ export type SupervisorStorage = Pick<
   | 'updateWorkspace'
   | 'upsertExecutor'
   | 'verifyLogProjections'
->
+> & {
+  /** Subscribe to committed cognition writes; listeners run synchronously after COMMIT and isolated from failures. */
+  onCognitionsChanged(listener: () => void): () => void
+}
 
 /**
  * Runtime-facing SupervisorStorage adapter over a pure RiaStorage instance.
@@ -92,6 +95,12 @@ export function createSupervisorStorage(
   inner: RiaStorage,
   onCommitted: (events: readonly CommittedDomainEvent[]) => void,
 ): SupervisorStorage {
+  const cognitionListeners = new Set<() => void>()
+  const notifyCognitionsChanged = (): void => {
+    for (const listener of [...cognitionListeners]) {
+      try { listener() } catch { /* projection observers never break a committed write */ }
+    }
+  }
   const runWrite = <T>(fn: () => T): T => {
     const { result, events } = inner.transactionWithEvents(fn)
     if (events.length > 0) {
@@ -111,7 +120,11 @@ export function createSupervisorStorage(
     settleTicket: (ticketId, status, payload, actor, at, expectedVersion, advanceCursor, notificationReason) =>
       runWrite(() => inner.settleTicket(ticketId, status, payload, actor, at, expectedVersion, advanceCursor, notificationReason)),
     completeDispatch: input => runWrite(() => inner.completeDispatch(input)),
-    commitCognitionBatch: input => inner.commitCognitionBatch(input),
+    commitCognitionBatch: input => {
+      const result = inner.commitCognitionBatch(input)
+      notifyCognitionsChanged()
+      return result
+    },
     commitTicketBatch: input => runWrite(() => inner.commitTicketBatch(input)),
     applyExecutorMetaPatch: (executorId, patch, at) => inner.applyExecutorMetaPatch(executorId, patch, at),
     backfillContinuedTicketId: (executorId, ticketId) => inner.backfillContinuedTicketId(executorId, ticketId),
@@ -176,5 +189,9 @@ export function createSupervisorStorage(
     updateWorkspace: workspace => inner.updateWorkspace(workspace),
     upsertExecutor: executor => inner.upsertExecutor(executor),
     verifyLogProjections: () => inner.verifyLogProjections(),
+    onCognitionsChanged: listener => {
+      cognitionListeners.add(listener)
+      return () => { cognitionListeners.delete(listener) }
+    },
   }
 }

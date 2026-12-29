@@ -1,9 +1,10 @@
 import type { ExecutorEvent } from '../../executor/types.ts'
-import { blockerOwner, hasAppliedFollower, normalizeCwd, ticketExecutorId } from '../../storage/rules.ts'
+import { blockerOwner, hasAppliedFollower, ticketExecutorId } from '../../storage/rules.ts'
+import { executorCompatibilityIssue } from './executor-compat.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
 import type { Executor, Ticket } from '../../storage/types.ts'
 import type { TurnEndSnapshot, TurnVerdict } from '../ports.ts'
-import { invalidTurnVerdictReason } from './ticket-transitions.ts'
+import { invalidTurnVerdictReason } from '../judge/validators.ts'
 import type { TicketEngineHost } from './ticket-engine-host.ts'
 import type { AnswerContinuedResult } from './ticket-engine.ts'
 
@@ -15,13 +16,8 @@ export class TicketPostHocController {
   }
 
   private executorCanResumeTicket(ticket: Ticket, executor: Executor): boolean {
-    if (executor.archived) return false
-    if (executor.driverId !== ticket.driverId) return false
-    if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) return false
-    if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') return false
     const driver = this.host.deps.registry.getDriver(executor.driverId)
-    if (ticket.attachments.some(item => item.mime.startsWith('image/')) && driver?.capabilities.supportsImages === false) return false
-    return true
+    return executorCompatibilityIssue(ticket, executor, driver?.capabilities) === null
   }
 
 

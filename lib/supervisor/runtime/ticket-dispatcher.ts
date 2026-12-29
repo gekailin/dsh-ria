@@ -1,6 +1,8 @@
 import type { ExecutorCapabilities, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
+import { executorIdentityIssue, executorWorkspaceIssue } from '../../storage/executor-binding.ts'
+import { executorImageIssue } from './executor-compat.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type {
@@ -347,12 +349,9 @@ export class TicketDispatcher {
         settleBlock('environment_lost', '目标执行者不存在')
         return
       }
-      if (executor.driverId !== ticket.driverId) {
-        settleBlock('choose_executor', `执行者驱动 (${executor.driverId}) 与工单驱动 (${ticket.driverId}) 不一致`)
-        return
-      }
-      if (executor.archived) {
-        settleBlock('environment_lost', '目标执行者已归档')
+      const identityIssue = executorIdentityIssue(ticket, executor)
+      if (identityIssue) {
+        settleBlock(identityIssue.blockerCode, identityIssue.message)
         return
       }
 
@@ -390,17 +389,15 @@ export class TicketDispatcher {
         settleBlock('environment_lost', '目标执行者已归档')
         return
       }
-      if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) {
-        settleBlock('environment_lost', '执行者工作目录与工单不一致')
-        return
-      }
-      if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') {
-        settleBlock('choose_executor', '只读执行者不能承接写工单')
+      const workspaceIssue = executorWorkspaceIssue(ticket, executor)
+      if (workspaceIssue) {
+        settleBlock(workspaceIssue.blockerCode, workspaceIssue.message)
         return
       }
       const driver = this.deps.registry.getDriver(executor.driverId)
-      if (ticket.attachments.some(item => item.mime.startsWith('image/')) && driver?.capabilities.supportsImages === false) {
-        settleBlock('choose_executor', '执行者驱动不支持图片附件')
+      const imageIssue = executorImageIssue(ticket, driver?.capabilities)
+      if (imageIssue) {
+        settleBlock(imageIssue.blockerCode, imageIssue.message)
         return
       }
 

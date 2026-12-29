@@ -18,6 +18,7 @@ import type { PlanTriggerReconcileResult } from './plan-trigger-engine.ts'
 import { WorkspaceProfileSyncer } from './workspace-syncer.ts'
 import { InspectorLifecycle } from './inspector-lifecycle.ts'
 import { TicketBatchCoordinator } from './ticket-batch-coordinator.ts'
+import { GuardedJudgePort } from '../judge/guarded-judge.ts'
 import type {
   ChatOutboundPort,
   ClockPort,
@@ -71,6 +72,7 @@ export class CoreRuntime {
   readonly bootId: string
   readonly liveDecision: LiveDecisionSlotManager
   readonly inspectorLifecycle: InspectorLifecycle
+  readonly judge: JudgePort
   readonly engine: TicketEngine
   readonly observed: ObservedSlotManager
   readonly planTrigger: PlanTriggerEngine
@@ -96,6 +98,9 @@ export class CoreRuntime {
     const writeAudit = (entry: Record<string, unknown>): void => {
       appendDailyLog(this.storage.riaRoot, 'audit', entry, this.clock.now(), this.getSettings().logRetentionDays)
     }
+    this.judge = new GuardedJudgePort(options.judge, {
+      onInvalid: info => writeAudit({ event: 'judge.invalid_output', ...info }),
+    })
 
     this.inspectorLifecycle = new InspectorLifecycle({
       storage: this.storage,
@@ -120,7 +125,7 @@ export class CoreRuntime {
 
     this.liveDecision = new LiveDecisionSlotManager({
       storage: this.storage,
-      judge: options.judge,
+      judge: this.judge,
       clock: this.clock,
       chat: options.chat,
       getSettings: this.getSettings,
@@ -156,7 +161,7 @@ export class CoreRuntime {
       registry: this.registry,
       locks: this.locks,
       tasks: this.tasks,
-      judge: options.judge,
+      judge: this.judge,
       clock: this.clock,
       ids: this.ids,
       chat: options.chat,
@@ -182,7 +187,7 @@ export class CoreRuntime {
       storage: this.storage,
       locks: this.locks,
       tasks: this.tasks,
-      judge: options.judge,
+      judge: this.judge,
       clock: this.clock,
       ids: this.ids,
       chat: options.chat,

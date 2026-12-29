@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { ExecutorCapabilities, ExecutorEvent } from '../../executor/types.ts'
-import { blockerOwner, normalizeCwd, ticketExecutorId } from '../../storage/rules.ts'
+import { blockerOwner, ticketExecutorId } from '../../storage/rules.ts'
+import { executorCompatibilityIssue } from './executor-compat.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
@@ -89,15 +90,12 @@ export class ObservedSlotManager {
   }
 
   private executorCanResume(ticket: Ticket, executor: Executor): boolean {
-    if (executor.archived || executor.mode === 'unfollowed') return false
-    if (executor.driverId !== ticket.driverId) return false
-    if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) return false
-    if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') return false
-    if (
-      ticket.attachments.some(item => item.mime.startsWith('image/'))
-      && this.deps.capabilitiesFor?.(executor.driverId)?.supportsImages === false
-    ) return false
-    return true
+    return executorCompatibilityIssue(
+      ticket,
+      executor,
+      this.deps.capabilitiesFor?.(executor.driverId),
+      { requireEnrolled: true },
+    ) === null
   }
 
   private blockedUserTickets(executorId: string): Ticket[] {

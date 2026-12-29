@@ -4,6 +4,7 @@ import { isClaimed } from '../../storage/rules.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, Ticket, TicketBatchAction } from '../../storage/types.ts'
 import type { ClockPort } from '../ports.ts'
 import type { TicketEngine } from './ticket-engine.ts'
+import { executorImageIssue } from './executor-compat.ts'
 
 interface BatchCancelPrep {
   ticket: Ticket
@@ -89,7 +90,7 @@ export class TicketBatchCoordinator {
           const hasImage = action.patch.attachments.some(item => item.mime.startsWith('image/'))
           const executor = this.deps.storage.getExecutor(current.executorId)
           const driver = executor ? this.deps.registry.getDriver(executor.driverId) : undefined
-          if (hasImage && driver?.capabilities.supportsImages === false) {
+          if (hasImage && executorImageIssue({ attachments: action.patch.attachments }, driver?.capabilities) !== null) {
             return { ...action, patch: { ...action.patch, executorId: null }, at: actionAt }
           }
         }

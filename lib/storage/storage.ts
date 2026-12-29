@@ -1,6 +1,8 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { RiaInvariantError, assertInvariant, canReopen, firstLinePreview, hasAppliedFollower, normalizeCwd, validatePlanItem } from './rules.ts'
+import { executorBindingIssue } from './executor-binding.ts'
+import type { ExecutorBindingSubject } from './executor-binding.ts'
 import type {
   Cognition,
   CognitionEvent,
@@ -425,6 +427,33 @@ export class RiaStorage implements ReadonlyRiaStorage {
     return cancelledUpstreams
   }
 
+
+  private assertExecutorBindingForSubject(
+    subject: ExecutorBindingSubject,
+    executorId: string | null,
+    context: string,
+  ): void {
+    if (executorId === null) return
+    const executor = this.executors.get(executorId)
+    const issue = executorBindingIssue(subject, executor)
+    assertInvariant(issue === null, `${context}: ${issue?.message ?? '执行者绑定不合法'}`)
+  }
+
+  private assertEventExecutorBinding(draft: TicketEventDraft): void {
+    if (draft.type === 'ticket.dispatched') {
+      const ticket = this.tickets.get(draft.ticketId)
+      if (ticket) this.assertExecutorBindingForSubject(ticket, draft.payload.executorId, `ticket ${draft.ticketId}`)
+      return
+    }
+    if (draft.type === 'ticket.created' && draft.payload.status === 'running') {
+      this.assertExecutorBindingForSubject({
+        driverId: draft.payload.driverId,
+        workspaceCwd: draft.payload.workspaceCwd,
+        accessMode: draft.payload.accessMode ?? 'read',
+      }, draft.payload.executorId ?? null, `ticket ${draft.ticketId}`)
+    }
+  }
+
   private assertFollowsAcyclic(ticketId: string, follows: readonly string[]): void {
     assertInvariant(new Set(follows).size === follows.length, `ticket ${ticketId}: follows must not contain duplicates`)
     const visited = new Set<string>()
@@ -453,6 +482,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
     followCancelledOut?: Ticket[],
   ): Ticket {
     return this.transaction(() => {
+      this.assertEventExecutorBinding(draft)
       const before = draft.type === 'ticket.dispatched' ? this.tickets.get(draft.ticketId) : null
       const applyFollow = draft.type === 'ticket.dispatched'
         && before !== null
@@ -499,6 +529,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
   completeDispatch(input: CompleteDispatchInput): Ticket {
     return this.transaction(() => {
       const before = this.tickets.require(input.ticketId)
+      this.assertExecutorBindingForSubject(before, input.payload.executorId, `ticket ${input.ticketId}`)
       const applyFollow = before.follows.length > 0 && before.followAppliedAt === null
       const dispatched = this.tickets.appendEvent(
         {
@@ -664,6 +695,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
       planNotes = plan.notes
     }
     const topicId = this.resolveTopicForNewTicket(ticketInput, at, follows, planId, createdTopics)
+    if ((ticketInput.status ?? 'open') === 'running') {
+      this.assertExecutorBindingForSubject({
+        driverId: ticketInput.driverId,
+        workspaceCwd: normalizeCwd(ticketInput.driverId, ticketInput.workspaceCwd),
+        accessMode: ticketInput.accessMode ?? 'read',
+      }, ticketInput.executorId ?? null, `ticket ${ticketInput.ticketId}`)
+    }
     return this.tickets.appendEvent(
       {
         ticketId: ticketInput.ticketId,

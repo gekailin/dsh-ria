@@ -1,5 +1,6 @@
 import type { ExecutorCapabilities } from '../../executor/types.ts'
 import { normalizeCwd } from '../../storage/rules.ts'
+import { executorBindingIssue } from '../../storage/executor-binding.ts'
 import type { AttachmentRef, AttemptRecord, DispatchSpec, Executor } from '../../storage/types.ts'
 import type { P6Selection, P6SelectionInput, P6ProbeState } from '../ports.ts'
 
@@ -61,9 +62,8 @@ function explicitCompatible(
   excluded: ReadonlySet<string>,
 ): boolean {
   if (excluded.has(executor.executorId)) return false
-  if (executor.mode === 'unfollowed' || executor.archived) return false
-  if (!exactLocator(ticket, executor)) return false
-  if (ticket.accessMode === 'write' && executor.sandboxMode === 'read-only') return false
+  if (executor.mode === 'unfollowed') return false
+  if (executorBindingIssue(ticket, executor) !== null) return false
   if (hasImageAttachment(ticket) && !imagesSupported(snapshot, executor)) return false
   return true
 }

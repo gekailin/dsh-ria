@@ -463,6 +463,11 @@ try {
   }, 703)
   assert.equal(clearedSched.trigger.scheduleId, null)
 
+  // Seed the executors referenced by the direct running-ticket fixtures below.
+  storage.commitTicketBatch({
+    observeExecutors: [executor('exec-big'), executor('exec-uniq')],
+  })
+
   // latestReply truncation over 64 KiB preserves pointer and verifyLogProjections remains true.
   storage.commitTicketBatch({
     tickets: [{

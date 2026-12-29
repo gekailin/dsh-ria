@@ -5,6 +5,7 @@ import type { ReflectionAuditSettings, ReflectionRun, ReflectionSettings, RiaSet
 import type { ClockPort, HostScheduleCreateRequest, HostSchedulePort, HostScheduleView, IdGeneratorPort } from '../ports.ts'
 import type { CoreRuntime } from '../runtime/core-runtime.ts'
 import { isValidDateString } from './report-json.ts'
+import { INSPECTOR_SESSION_REVIEW_WORKFLOW } from './onboard-prompt.ts'
 
 export const REFLECTION_TICKET_MARKER = '[RIA_REFLECTION_AUDIT]'
 export const REFLECTION_SCHEDULE_MARKER = '[RIA_REFLECTION]'
@@ -23,6 +24,7 @@ export function buildReflectionAuditPrompt(input: { forDate: string; runId: stri
   lines.push(`${REFLECTION_TICKET_MARKER} forDate=${forDate} runId=${runId}`)
   lines.push('你是阿汐的只读定期反思 Inspector。整个任务必须严格只读：不得修改任何文件、不得写入状态库、不得创建/取消/更新工单、不得调用 bash / write / edit 等写工具；不得调用 rebuildProjectionsFromLog 或其他自愈/热修逻辑。')
   lines.push('可用只读工具：ria_session_list（列会话）、ria_session_events（分页回查会话历史）、ria_inspector_storage_read（只读查询 ticket_events / cognition_events / plans / verify_log_projections / supervisor-events / judge-context / audit）以及只读 read / glob / grep。')
+  lines.push(INSPECTOR_SESSION_REVIEW_WORKFLOW)
   lines.push('')
   lines.push('反思目标：')
   lines.push('- 回看近期失败、卡住、返工或反复出现的工单，提炼可复用的避坑经验（global 或 project:<workspaceId> scope）。')

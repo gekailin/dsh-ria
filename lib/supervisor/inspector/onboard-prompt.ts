@@ -16,6 +16,8 @@ export interface OnboardPromptInput {
 
 export const ONBOARD_TICKET_MARKER = '[RIA_ONBOARD]'
 
+export const INSPECTOR_SESSION_REVIEW_WORKFLOW = '渐进式会话复盘工作流（仅使用已挂载的 ria_inspector_* 只读工具）：1) ria_inspector_list_sessions 浏览/筛选会话并查看 Ria 纳管画像；2) ria_inspector_session_summary 查看规模、耗时、Token/缓存、工具画像、异常结局与父子谱系；3) ria_inspector_diagnose 做工具失败聚类、/tmp 缺失、异常中断、文件热点、后台等待、重试 6 类确定性诊断；4) ria_inspector_turn_outline（长会话可传 compact: true，每页至多 200 轮）或 ria_inspector_search_events 定位关键轮次；5) ria_inspector_read_turns 以 messages / tools / full 粒度下钻 1–10 轮。'
+
 export function onboardModeLabel(mode: OnboardMode): string {
   if (mode === 'full') return '完整摸底（仓库 + 会话）'
   if (mode === 'sessions_only') return '增量会话画像（保持既有仓库画像）'
@@ -30,6 +32,9 @@ export function buildOnboardPrompt(input: OnboardPromptInput): string {
   lines.push(`你是阿汐的只读工作区摸底 Inspector，本次模式：${mode}（${onboardModeLabel(mode)}）。`)
   lines.push('整个任务必须严格只读：不得修改任何文件、不得写入状态库、不得创建/取消/更新工单、不得调用 bash / write / edit / apply_patch 等任何写工具。')
   lines.push('可用只读工具：ria_session_list（列会话元数据）、ria_session_events（分页只读回查会话历史）、ria_inspector_storage_read（只读查询 ticket_events / cognition_events / plans / verify_log_projections 与日志）。')
+  if (mode !== 'degraded_transcript') {
+    lines.push(INSPECTOR_SESSION_REVIEW_WORKFLOW)
+  }
   if (input.reason !== undefined && input.reason.trim().length > 0) {
     lines.push(`触发原因：${input.reason.trim()}`)
   }

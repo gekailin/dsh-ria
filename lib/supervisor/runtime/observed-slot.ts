@@ -33,7 +33,7 @@ export interface ObservedSlotDeps {
   capabilitiesFor?: (driverId: string) => ExecutorCapabilities | undefined
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
-  onFollowCancelled?: (ticket: Ticket) => Promise<void> | void
+  onWindowChange?: (executorId: string, active: boolean) => void
 }
 
 export interface AcceptObservedResult {
@@ -152,6 +152,7 @@ export class ObservedSlotManager {
       message,
     }
     this.slots.set(executor.executorId, slot)
+    this.deps.onWindowChange?.(executor.executorId, true)
     this.deps.tasks.track(
       this.deps.locks.outside(() => this.classify(executor.executorId, slot, slot.epoch, peekEndedSnapshot)),
     )
@@ -165,8 +166,14 @@ export class ObservedSlotManager {
     if (!slot) return false
     slot.epoch += 1
     try { slot.abort.abort() } catch { /* ignore */ }
-    this.slots.delete(executorId)
+    this.dropSlot(executorId)
     return true
+  }
+
+  private dropSlot(executorId: string): boolean {
+    const deleted = this.slots.delete(executorId)
+    if (deleted) this.deps.onWindowChange?.(executorId, false)
+    return deleted
   }
 
   private isCurrent(executorId: string, slot: ObservedSlot, epoch: number): boolean {
@@ -184,7 +191,7 @@ export class ObservedSlotManager {
       const executor = this.deps.storage.getExecutor(executorId)
       if (!executor) {
         await this.deps.locks.withExecutorLock(executorId, () => {
-          if (this.isCurrent(executorId, slot, epoch)) this.slots.delete(executorId)
+          if (this.isCurrent(executorId, slot, epoch)) this.dropSlot(executorId)
         })
         released = true
         await this.deps.onSlotReleased(executorId, { landed: false })
@@ -250,7 +257,7 @@ export class ObservedSlotManager {
           await this.landIgnore(executorId, slot, epoch, executor).catch(() => {})
         } else {
           await this.deps.locks.withExecutorLock(executorId, () => {
-            if (this.isCurrent(executorId, slot, epoch)) this.slots.delete(executorId)
+            if (this.isCurrent(executorId, slot, epoch)) this.dropSlot(executorId)
           }).catch(() => {})
         }
       }
@@ -317,7 +324,7 @@ export class ObservedSlotManager {
       })
       if (created) {
         slot.epoch += 1
-        this.slots.delete(executorId)
+        this.dropSlot(executorId)
         this.deps.onTicketLanded?.(executorId, created.ticketId)
       }
       return created
@@ -331,7 +338,6 @@ export class ObservedSlotManager {
     ticketId: string,
     expectedVersion: number,
   ): Promise<Ticket | null> {
-    const followCancelled: Ticket[] = []
     const resumed = await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, () => {
       if (!this.isCurrent(executorId, slot, epoch)) return null
       if (!this.isEnrolled(executorId)) return null
@@ -361,21 +367,15 @@ export class ObservedSlotManager {
           },
           expectedVersion,
           { executorId, seq: slot.message.seq, at: now },
-          followCancelled,
         )
         this.deps.storage.backfillContinuedTicketId(executorId, ticketId)
         return next
       })
       slot.epoch += 1
-      this.slots.delete(executorId)
+      this.dropSlot(executorId)
       this.deps.onTicketLanded?.(executorId, nextTicket.ticketId)
       return nextTicket
     }))
-    for (const upstream of followCancelled) {
-      if (this.deps.onFollowCancelled) {
-        this.deps.tasks.track(this.deps.locks.outside(() => Promise.resolve(this.deps.onFollowCancelled!(upstream))))
-      }
-    }
     return resumed
   }
 
@@ -392,7 +392,7 @@ export class ObservedSlotManager {
       this.deps.storage.updateExecutorObservedSeq(executorId, slot.message.seq, now)
       if (enrolled) this.ignoringCurrentTurn.add(executorId)
       slot.epoch += 1
-      this.slots.delete(executorId)
+      this.dropSlot(executorId)
       return { enrolled }
     })
     if (!committed) return

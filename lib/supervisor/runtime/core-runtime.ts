@@ -197,6 +197,7 @@ export class CoreRuntime {
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
       },
+      onWindowChange: (executorId, active) => this.engine.state.setObservedWindow(executorId, active),
     })
     this.engine.attachObserved(this.observed)
     this.storage.setCommittedEventSink(events => this.engine.handleCommittedDomainEvents(events))

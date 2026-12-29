@@ -46,10 +46,6 @@ export class TicketNotifier {
     await Promise.allSettled(tasks)
   }
 
-  async emitFollowCancelled(ticket: Ticket): Promise<void> {
-    await this.emitSettled(ticket, 'superseded_by_follow')
-  }
-
   async notifyAlert(
     message: string,
     kind: SystemAlert['kind'],

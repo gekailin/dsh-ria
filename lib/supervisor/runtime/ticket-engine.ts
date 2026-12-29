@@ -245,23 +245,16 @@ export class TicketEngine implements TicketEngineHost {
 
   hasOccupancy(executorId: string): boolean {
     return this.hasRunningTicket(executorId)
-      || (this.observed?.hasSlot(executorId) ?? false)
-      || this.state.postHocBusy.has(executorId)
-      || this.state.continuedResumeBusy.has(executorId)
+      || this.state.actor(executorId).windowState.kind !== 'idle'
   }
 
   activeVerdictForExecutor(executorId: string): ActiveVerdictEntry | undefined {
-    for (const entry of this.state.activeVerdicts.values()) {
-      if (entry.executorId === executorId) return entry
-    }
-    return undefined
+    const window = this.state.actor(executorId).windowState
+    return window.kind === 'verdict' ? window.entry : undefined
   }
 
   isExecutorPaused(executorId: string): boolean {
-    return (this.observed?.hasSlot(executorId) ?? false)
-      || this.state.postHocBusy.has(executorId)
-      || this.state.continuedResumeBusy.has(executorId)
-      || this.activeVerdictForExecutor(executorId) !== undefined
+    return this.state.actor(executorId).windowState.kind !== 'idle'
   }
 
   hasDeferredTurnEnd(executorId: string): boolean {
@@ -358,11 +351,6 @@ export class TicketEngine implements TicketEngineHost {
     await this.deps.registry.syncManagedExecutors(this.deps.liveDecision.managedExecutorIds(), driverId)
   }
 
-  async emitFollowCancelled(ticket: Ticket): Promise<void> {
-    await this.notifier.emitFollowCancelled(ticket)
-  }
-
-
   recordTurnInput(event: Extract<ExecutorEvent, { type: 'input_committed' }>, contextAssist: boolean): void {
     const list = this.state.turnInputs.get(event.executorId) ?? []
     list.push({ seq: event.seq, text: event.text, origin: event.origin, messageId: event.messageId, contextAssist })
@@ -443,7 +431,7 @@ export class TicketEngine implements TicketEngineHost {
 
 
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
-    await this.ingress.onExecutorEvent(event)
+    await this.state.enqueue(event.executorId, () => this.ingress.onExecutorEvent(event))
   }
 
   async completeBatchCancellations(

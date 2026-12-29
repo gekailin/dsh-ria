@@ -48,7 +48,7 @@ export class TicketSteerController {
           const messageId = this.host.deps.ids.next('S')
           this.host.state.usedContextAssistTicketIds.add(ticketId)
           // Register before calling driver.steer so synchronous input_committed sees contextAssist=true.
-          this.host.state.contextAssistMessageIds.add(messageId)
+          this.host.state.contextAssistMessageIds.add(messageId, executorId)
           const text = `[阿汐补充参考（非强制指令，以用户原话为准）]\n${opts.message}`
           const attempt = currentAttempt(ticket)
           let delivery: { delivered: boolean; reason?: string }

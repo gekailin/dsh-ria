@@ -1,53 +1,175 @@
-import type { ExecutorEvent, InputOrigin } from '../../executor/types.ts'
-import type { TurnEndSnapshot } from '../ports.ts'
+import type { ExecutorEvent } from '../../executor/types.ts'
+import { ExecutorActor } from './executor-actor.ts'
+import type { ActiveVerdictEntry, TurnInput } from './executor-actor.ts'
 
-export interface ActiveVerdictEntry {
-  ticketId: string
-  executorId: string
-  attemptNo: number
-  claimedSeq: number
-  endSeq: number
-  commitSeq: number | null
-  baseVersion: number
-  snapshot: TurnEndSnapshot
-  transientRetry: boolean
-  transientError: string | null
-  allowWaitingBackground: boolean
-}
+export type { ActiveVerdictEntry, TurnInput } from './executor-actor.ts'
 
-export interface TurnInput {
-  seq: number
-  text: string
-  origin: InputOrigin
-  messageId?: string
-  contextAssist: boolean
-}
+type TurnEndEvent = Extract<ExecutorEvent, { type: 'turn_end' }>
 
 /**
- * In-memory coordination state owned by the ticket engine. Keeping it explicit
- * makes the lifecycle of turn windows, deferred executor events and cancellation
- * cleanup reviewable without reading the whole engine implementation.
+ * The ticket runtime's per-executor state. Every actor owns its window union
+ * (verdict/posthoc/continued/observed), deferred-event mailbox and turn data;
+ * the old Map/Set fields below are compatibility facades over those actors.
  */
 export class TicketRuntimeState {
-  readonly activeVerdicts = new Map<string, ActiveVerdictEntry>()
-  readonly postHocBusy = new Set<string>()
-  readonly continuedResumeBusy = new Set<string>()
-  readonly deferredEvents = new Map<string, ExecutorEvent[]>()
-  readonly overflowNeedsReplay = new Set<string>()
-  readonly drainingExecutors = new Set<string>()
-  readonly deferredSteeringTurnEnd = new Map<string, Extract<ExecutorEvent, { type: 'turn_end' }>>()
-  readonly expectStoppedAbort = new Set<string>()
-  readonly turnInputs = new Map<string, TurnInput[]>()
+  private readonly actors = new Map<string, ExecutorActor>()
+  private readonly verdictExecutors = new Map<string, string>()
+
   readonly usedContextAssistTicketIds = new Set<string>()
-  readonly contextAssistMessageIds = new Set<string>()
+
+  readonly activeVerdicts = {
+    has: (ticketId: string): boolean => {
+      const executorId = this.verdictExecutors.get(ticketId)
+      if (executorId === undefined) return false
+      return this.actors.get(executorId)?.verdictEntry()?.ticketId === ticketId
+    },
+    get: (ticketId: string): ActiveVerdictEntry | undefined => {
+      const executorId = this.verdictExecutors.get(ticketId)
+      if (executorId === undefined) return undefined
+      const entry = this.actors.get(executorId)?.verdictEntry()
+      return entry?.ticketId === ticketId ? entry : undefined
+    },
+    set: (ticketId: string, entry: ActiveVerdictEntry): void => {
+      const actor = this.actor(entry.executorId)
+      const previous = actor.verdictEntry()
+      if (previous && previous.ticketId !== ticketId) this.verdictExecutors.delete(previous.ticketId)
+      actor.setVerdict(entry)
+      this.verdictExecutors.set(ticketId, entry.executorId)
+    },
+    delete: (ticketId: string): boolean => {
+      const executorId = this.verdictExecutors.get(ticketId)
+      if (executorId === undefined) return false
+      const cleared = this.actors.get(executorId)?.clearVerdict(ticketId) ?? false
+      if (cleared) this.verdictExecutors.delete(ticketId)
+      return cleared
+    },
+    values: (): IterableIterator<ActiveVerdictEntry> => {
+      const entries: ActiveVerdictEntry[] = []
+      for (const [ticketId, executorId] of this.verdictExecutors) {
+        const entry = this.actors.get(executorId)?.verdictEntry()
+        if (entry?.ticketId === ticketId) entries.push(entry)
+      }
+      return entries[Symbol.iterator]()
+    },
+  }
+
+  readonly postHocBusy = {
+    has: (executorId: string): boolean => this.actor(executorId).isPostHoc(),
+    add: (executorId: string): void => { this.actor(executorId).setPostHoc() },
+    delete: (executorId: string): boolean => this.actor(executorId).clearPostHoc(),
+  }
+
+  readonly continuedResumeBusy = {
+    has: (executorId: string): boolean => this.actor(executorId).isContinued(),
+    add: (executorId: string): void => { this.actor(executorId).setContinued(null) },
+    delete: (executorId: string): boolean => this.actor(executorId).clearContinued(),
+  }
+
+  readonly deferredEvents = {
+    get: (executorId: string): ExecutorEvent[] | undefined => {
+      const actor = this.actors.get(executorId)
+      return actor && actor.deferredEvents.length > 0 ? actor.deferredEvents : undefined
+    },
+    set: (executorId: string, events: ExecutorEvent[]): void => {
+      this.actor(executorId).deferredEvents = events
+    },
+    delete: (executorId: string): void => {
+      const actor = this.actors.get(executorId)
+      if (actor) actor.deferredEvents = []
+    },
+  }
+
+  readonly overflowNeedsReplay = {
+    has: (executorId: string): boolean => this.actors.get(executorId)?.overflowNeedsReplay ?? false,
+    add: (executorId: string): void => { this.actor(executorId).overflowNeedsReplay = true },
+    delete: (executorId: string): void => {
+      const actor = this.actors.get(executorId)
+      if (actor) actor.overflowNeedsReplay = false
+    },
+  }
+
+  readonly drainingExecutors = {
+    has: (executorId: string): boolean => this.actors.get(executorId)?.draining ?? false,
+    add: (executorId: string): void => { this.actor(executorId).draining = true },
+    delete: (executorId: string): void => {
+      const actor = this.actors.get(executorId)
+      if (actor) actor.draining = false
+    },
+  }
+
+  readonly deferredSteeringTurnEnd = {
+    get: (executorId: string): TurnEndEvent | undefined => this.actors.get(executorId)?.heldTurnEnd ?? undefined,
+    set: (executorId: string, event: TurnEndEvent): void => { this.actor(executorId).heldTurnEnd = event },
+    delete: (executorId: string): void => {
+      const actor = this.actors.get(executorId)
+      if (actor) actor.heldTurnEnd = null
+    },
+  }
+
+  readonly expectStoppedAbort = {
+    has: (executorId: string): boolean => this.actors.get(executorId)?.expectStoppedAbort ?? false,
+    add: (executorId: string): void => { this.actor(executorId).expectStoppedAbort = true },
+    delete: (executorId: string): boolean => {
+      const actor = this.actors.get(executorId)
+      if (!actor || !actor.expectStoppedAbort) return false
+      actor.expectStoppedAbort = false
+      return true
+    },
+  }
+
+  readonly turnInputs = {
+    get: (executorId: string): TurnInput[] | undefined => {
+      const actor = this.actors.get(executorId)
+      return actor && actor.turnInputs.length > 0 ? actor.turnInputs : undefined
+    },
+    set: (executorId: string, inputs: TurnInput[]): void => {
+      this.actor(executorId).turnInputs = inputs
+    },
+  }
+
+  readonly contextAssistMessageIds = {
+    has: (messageId: string): boolean => {
+      for (const actor of this.actors.values()) {
+        if (actor.contextAssistMessageIds.has(messageId)) return true
+      }
+      return false
+    },
+    add: (messageId: string, executorId = 'unknown'): void => {
+      this.actor(executorId).contextAssistMessageIds.add(messageId)
+    },
+    delete: (messageId: string): boolean => {
+      let deleted = false
+      for (const actor of this.actors.values()) deleted = actor.contextAssistMessageIds.delete(messageId) || deleted
+      return deleted
+    },
+  }
+
+  actor(executorId: string): ExecutorActor {
+    let actor = this.actors.get(executorId)
+    if (!actor) {
+      actor = new ExecutorActor()
+      this.actors.set(executorId, actor)
+    }
+    return actor
+  }
+
+  enqueue<T>(executorId: string, task: () => Promise<T> | T): Promise<T> {
+    return this.actor(executorId).enqueue(task)
+  }
+
+  setObservedWindow(executorId: string, active: boolean): void {
+    this.actor(executorId).setObserved(active)
+  }
 
   deferredEventCount(executorId: string): number {
-    return this.deferredEvents.get(executorId)?.length ?? 0
+    return this.actors.get(executorId)?.deferredEvents.length ?? 0
   }
 
   clearDeferred(executorId: string): void {
-    this.deferredEvents.delete(executorId)
-    this.overflowNeedsReplay.delete(executorId)
+    const actor = this.actors.get(executorId)
+    if (!actor) return
+    actor.deferredEvents = []
+    actor.overflowNeedsReplay = false
   }
 
   clearTurnScopedSets(): void {

@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict'
+import {
+  classifyChatMessage,
+  RecentUserBuffer,
+} from '../../lib/chat/recent-user-buffer.ts'
+import { ChatSessionController } from '../../lib/chat/chat-controller.ts'
+import { makeHarness } from '../support/harness.ts'
+
+const harnesses = []
+function fresh() {
+  const h = makeHarness()
+  harnesses.push(h)
+  h.runtime.stateConfig.updateStateConfig(state => { state.chatSessionId = 'S-chat' })
+  return h
+}
+
+try {
+  // 1. rpcId / schedule classification.
+  assert.deepEqual(
+    classifyChatMessage({ source: { kind: 'user' }, content: 'hello' }),
+    { kind: 'human', channel: 'web', text: 'hello' },
+  )
+  for (const [channel, rpcId] of [
+    ['board', 'ria:board:b1'],
+    ['wechat', 'ria:wechat:w1'],
+    ['qq', 'ria:qq:q1'],
+  ]) {
+    const classified = classifyChatMessage({ source: { kind: 'user', rpcId }, content: [{ type: 'text', text: channel }] })
+    assert.equal(classified.kind, 'human')
+    assert.equal(classified.channel, channel)
+  }
+  assert.equal(classifyChatMessage({
+    source: { kind: 'user', rpcId: 'ria:sys:ticket:m-1' },
+    content: [{ type: 'text', text: 'notice' }],
+  }).kind, 'system')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'user', rpcId: 'ria:sys:user_msg:m-2' },
+    content: 'notice',
+  }).messageId, 'm-2')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'schedule' },
+    content: '[RIA_REFLECTION] 定期反思已到',
+  }).marker, 'reflection')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'schedule' },
+    content: '[RIA_PLAN_SCHEDULE planId=P1 triggerVersion=2] 定时触发',
+  }).marker, 'plan_schedule')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'schedule' },
+    content: '[RIA_PLAN_CONTEXT planId=P9 status=active]',
+  }).planId, 'P9')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'schedule' },
+    content: '[SCHEDULE CHANGE] changed',
+  }).marker, 'schedule_change')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'schedule' },
+    content: '[SCHEDULE REMINDER] tick',
+  }).marker, 'schedule')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'agent-instructions' },
+    content: 'AGENTS.md baseline',
+  }).kind, 'ignore')
+  assert.equal(classifyChatMessage({
+    source: { kind: 'user' },
+    content: 'replacement',
+    surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 },
+  }).kind, 'ignore')
+
+  // 2. Ring buffer bounds and 1-based seq dedupe; hydration reads the log at most once.
+  {
+    const h = fresh()
+    let reads = 0
+    const hydrated = []
+    for (let seq = 0; seq < 12; seq += 1) {
+      hydrated.push({ type: 'turn/start', seq: seq * 2, time: 100 + seq, data: { turn: seq + 1 } })
+      hydrated.push({
+        type: 'user/message',
+        seq: seq * 2 + 1,
+        time: 101 + seq,
+        data: { source: { kind: 'user' }, content: 'h' + seq },
+        surfaceOp: 'append',
+      })
+    }
+    const host = {
+      async readSessionEvents(sessionId, options, signal) {
+        assert.equal(sessionId, 'S-chat')
+        assert.equal(options.maxMessages, 40)
+        assert.ok(signal instanceof AbortSignal)
+        reads += 1
+        return hydrated
+      },
+    }
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+      host,
+      clock: h.clock,
+    })
+    await buffer.ensureHydrated()
+    assert.equal(reads, 1)
+    assert.equal(buffer.snapshot().messages.length, 10)
+    assert.equal(buffer.snapshot().messages[0].seq, 6)
+    assert.equal(buffer.snapshot().messages[0].text, 'h2')
+    await buffer.ensureHydrated()
+    assert.equal(reads, 1, 'already hydrated must not reread the log')
+
+    // Live duplicate seq (raw seq 9 -> 1-based 10) must not be added twice.
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 9,
+      time: 999,
+      data: { source: { kind: 'user' }, content: 'h4' },
+      surfaceOp: 'append',
+    })
+    assert.equal(buffer.snapshot().messages.filter(item => item.seq === 10).length, 1)
+    await buffer.ensureHydrated()
+    assert.equal(reads, 1)
+
+    // Chat rebuild resets the buffer and permits exactly one new hydration read.
+    buffer.reset()
+    await buffer.ensureHydrated()
+    assert.equal(reads, 2)
+    assert.equal(buffer.isHydrated(), true)
+
+    // Character budget.
+    const small = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+      maxChars: 50,
+      maxMessages: 10,
+    })
+    for (let index = 0; index < 5; index += 1) {
+      small.onSessionEvent('S-chat', {
+        type: 'user/message',
+        seq: index,
+        time: index,
+        data: { source: { kind: 'user' }, content: 'x'.repeat(20) + index },
+        surfaceOp: 'append',
+      })
+    }
+    const total = small.snapshot().messages.reduce((sum, message) => sum + message.text.length, 0)
+    assert.ok(total <= 50, 'total chars must stay within maxChars: ' + total)
+  }
+
+  // 3. Same-turn monotonic union across steps, turn/end reset, wake-map FIFO bound.
+  {
+    const h = fresh()
+    let cleared = 0
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+      clearTurnScopedSets: () => { cleared += 1 },
+    })
+    buffer.registerOutboundWake('m-plan', { planIds: ['P1'], ticketIds: ['T1'] })
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 0,
+      time: 100,
+      data: { source: { kind: 'user' }, content: 'do it' },
+      surfaceOp: 'append',
+    })
+    buffer.onPreStepClaimed(7, [
+      { id: 'human-1', source: { kind: 'user' }, content: 'do it' },
+      { id: 'sys-1', source: { kind: 'user', rpcId: 'ria:sys:ticket:m-plan' }, content: 'notice' },
+    ])
+    let snapshot = buffer.snapshot()
+    assert.equal(snapshot.activeTurn, 7)
+    assert.equal(snapshot.isHumanTurn, true)
+    assert.deepEqual([...snapshot.currentTurnHumanMessages].map(item => item.text), ['do it'])
+    assert.deepEqual([...snapshot.activeTurnWakePlanIds], ['P1'])
+    assert.deepEqual([...snapshot.activeTurnWakeTicketIds], ['T1'])
+
+    // A later tool step with no claimed messages must not wipe the turn state.
+    buffer.onPreStepClaimed(7, [])
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.isHumanTurn, true)
+    assert.deepEqual([...snapshot.activeTurnWakePlanIds], ['P1'])
+    assert.deepEqual([...snapshot.activeTurnWakeTicketIds], ['T1'])
+
+    // turn/end resets flags and calls core.clearTurnScopedSets(), leaving executor turn ref keys alone.
+    const actor = h.runtime.engine.state.actor('E-guard')
+    actor.addDeliveredRefKeys(['ref-key'])
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 9, time: 200, data: { turn: 7, reason: 'completed' } })
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.isHumanTurn, false)
+    assert.equal(snapshot.currentTurnHumanMessages.length, 0)
+    assert.deepEqual([...snapshot.activeTurnWakePlanIds], [])
+    assert.deepEqual([...snapshot.activeTurnWakeTicketIds], [])
+    assert.equal(cleared, 1)
+    assert.deepEqual([...actor.getDeliveredRefKeys()], ['ref-key'])
+
+    // Schedule flags.
+    buffer.onPreStepClaimed(8, [
+      { id: 's1', source: { kind: 'schedule' }, content: '[SCHEDULE REMINDER] tick' },
+      { id: 's2', source: { kind: 'schedule' }, content: '[SCHEDULE CHANGE] changed' },
+    ])
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.isScheduleTurn, true)
+    assert.equal(snapshot.isScheduleChange, true)
+    buffer.onPreStepClaimed(9, [
+      { id: 's3', source: { kind: 'schedule' }, content: '[RIA_PLAN_CONTEXT planId=P9 status=active]' },
+    ])
+    assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P9'])
+
+    // Bounded outbound wake maps: after >500 registrations only the newest survives.
+    for (let index = 0; index < 505; index += 1) {
+      buffer.registerOutboundWake('wake-' + index, { planIds: ['P-' + index] })
+    }
+    buffer.onPreStepClaimed(10, [
+      { id: 'old', source: { kind: 'user', rpcId: 'ria:sys:ticket:wake-0' }, content: 'old' },
+      { id: 'new', source: { kind: 'user', rpcId: 'ria:sys:ticket:wake-504' }, content: 'new' },
+    ])
+    assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-504'])
+  }
+
+  // 4. [RIA_REFLECTION] interception in agent/pre-step and queue wake on an otherwise empty step.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+      clock: h.clock,
+      clearTurnScopedSets: () => { h.runtime.clearTurnScopedSets() },
+    })
+    let reflectionCalls = 0
+    const supervisor = {
+      core: h.runtime,
+      runReflection: async () => {
+        reflectionCalls += 1
+        return { ok: true }
+      },
+      submit: async () => ({ ok: true }),
+    }
+    const controller = new ChatSessionController({
+      host: {},
+      supervisor,
+      buffer,
+      hostQuery: {
+        readTranscript: async () => null,
+        listModels: async () => [],
+        listPresets: async () => [],
+      },
+      riaRoot: h.root,
+    })
+    let wakes = 0
+    const agent = {
+      id: 'S-chat',
+      status: 'running',
+      inbox: { nextTurn: [{ id: 'queued' }], nextStep: [] },
+      wake() { wakes += 1 },
+    }
+    const reflection = {
+      id: 'refl-1',
+      source: { kind: 'schedule' },
+      content: [{ type: 'text', text: '[RIA_REFLECTION] 定期反思已到' }],
+    }
+    const runtimeContext = {
+      id: 'ctx-1',
+      source: { kind: 'runtime-context' },
+      content: [{ type: 'text', text: 'runtime context' }],
+    }
+    const decision = await controller.handlePreStep(
+      { agent, messages: [], turn: 3, step: 1 },
+      async () => ({ kind: 'enter', messages: [reflection, runtimeContext] }),
+    )
+    assert.equal(reflectionCalls, 1)
+    assert.deepEqual(decision.messages, [])
+    assert.equal(wakes, 1)
+    assert.equal(buffer.snapshot().activeTurn, 3)
+
+    // Non-Chat agents are passed through untouched.
+    const passThrough = await controller.handlePreStep(
+      { agent: { ...agent, id: 'other' }, messages: [], turn: 1, step: 1 },
+      async () => ({ kind: 'enter', messages: [runtimeContext] }),
+    )
+    assert.equal(passThrough.messages.length, 1)
+    controller.dispose()
+  }
+
+  console.log('29-recent-user-buffer-and-prestep ok')
+} finally {
+  for (const h of harnesses) h.cleanup()
+}

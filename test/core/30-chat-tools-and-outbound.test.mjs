@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
+import {
+  buildChatSystemPrompt,
+  ChatAgentsMdSyncer,
+  ChatOutboundAdapter,
+  ChatSessionController,
+  RecentUserBuffer,
+} from '../../lib/chat/index.ts'
+import { FakeChatHost } from '../support/fake-chat-host.mjs'
+import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+
+const harnesses = []
+function fresh() {
+  const h = makeHarness()
+  harnesses.push(h)
+  return h
+}
+
+function commitCognition(h, event) {
+  h.runtime.runtimeStorage.commitCognitionBatch({ cognitionEvents: [event] })
+}
+
+try {
+  const h = fresh()
+  const host = new FakeChatHost()
+  const supervisor = new SupervisorService({ core: h.runtime, chat: h.chat, hostSchedule: h.schedule })
+  const buffer = new RecentUserBuffer({
+    getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+    host,
+    clock: h.clock,
+    clearTurnScopedSets: () => { h.runtime.clearTurnScopedSets() },
+  })
+  const outbound = new ChatOutboundAdapter({
+    buffer,
+    host,
+    storage: h.storage,
+    getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+    clock: h.clock,
+    ids: h.ids,
+  })
+  const controller = new ChatSessionController({
+    host,
+    supervisor,
+    buffer,
+    hostQuery: {
+      readTranscript: async () => ({ text: 'transcript', at: 1 }),
+      listModels: async () => [{ provider: 'deepseek', model: 'deepseek-chat' }],
+      listPresets: async () => [{ id: 'standard', name: 'Standard', isDefault: true }],
+    },
+    riaRoot: h.root,
+    chatPreset: 'standard',
+    hostSchedule: h.schedule,
+  })
+
+  // 1. ensureChatSession: standard preset, initial read-only sandbox, rename, persistence.
+  const sessionId = await controller.ensureChatSession()
+  assert.match(sessionId, /^session-chat-/)
+  assert.deepEqual(host.createCalls[0], { cwd: h.root, agentPreset: 'standard' })
+  assert.deepEqual(host.renameCalls[0], { sessionId, title: '阿汐 (Ria)' })
+  const agent = host.getAgent(sessionId)
+  assert.ok(agent)
+  assert.ok(agent.session.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
+  assert.ok(host.flushCalls >= 1)
+  assert.equal(h.runtime.stateConfig.read().chatSessionId, sessionId)
+
+  // Converged 8 core + session ops + host query surface, static prompt section.
+  const toolNames = agent.registeredTools.map(tool => tool.name).sort()
+  assert.deepEqual(toolNames, [
+    'ria_chat_forward',
+    'ria_chat_memory',
+    'ria_chat_plan',
+    'ria_chat_query',
+    'ria_chat_respond',
+    'ria_chat_scope',
+    'ria_chat_session',
+    'ria_chat_stop',
+    'ria_chat_tickets',
+    'ria_host_query',
+  ])
+  assert.equal(agent.registeredSections.length, 1)
+  assert.equal(agent.registeredSections[0].name, 'ria-chat')
+  assert.equal(agent.registeredSections[0].order, 40)
+  assert.equal(agent.registeredSections[0].interpolate, false)
+  assert.equal(typeof agent.registeredSections[0].text, 'function')
+
+  // 2. Static system prompt never changes with settings or memory mutations.
+  const promptBefore = buildChatSystemPrompt()
+  assert.equal(agent.registeredSections[0].text(), promptBefore)
+  assert.equal(promptBefore, buildChatSystemPrompt())
+
+  // 3. ChatAgentsMdSyncer projection, idempotency, escaping, sorting and budget.
+  const syncer = new ChatAgentsMdSyncer({
+    riaRoot: h.root,
+    storage: h.storage,
+    getSettings: () => h.runtime.stateConfig.read().settings,
+  })
+  const filePath = join(h.root, 'AGENTS.md')
+  const initialSync = syncer.sync()
+  assert.equal(initialSync.changed, true)
+  assert.equal(existsSync(filePath), true)
+  assert.equal(existsSync(join(h.root, 'agents.md')), false, 'projection must use uppercase AGENTS.md')
+  assert.equal(syncer.sync().changed, false)
+  const mtimeBefore = statSync(filePath).mtimeMs
+  const again = syncer.sync()
+  assert.equal(again.changed, false)
+  assert.equal(statSync(filePath).mtimeMs, mtimeBefore)
+
+  let syncCalls = 0
+  const offCognition = h.runtime.onCognitionsChanged(() => { syncCalls += 1; syncer.sync() })
+  const offState = h.runtime.stateConfig.subscribe(() => { syncCalls += 1; syncer.sync() })
+
+  h.runtime.stateConfig.updateStateConfig(state => {
+    state.settings.observeAutoApprove = true
+    state.settings.contextAssist = true
+    state.settings.channels.paused = true
+    state.settings.style = { enabled: true, preset: 'concise', custom: '保持简短 ' + 'x'.repeat(400) }
+  })
+  assert.ok(syncCalls >= 1)
+  let content = readFileSync(filePath, 'utf8')
+  assert.match(content, /说话风格/)
+  assert.match(content, /预设：concise/)
+  assert.match(content, /保持简短/)
+  assert.ok(!content.includes('x'.repeat(301)), 'custom style must be truncated to 300 chars')
+  assert.match(content, /observeAutoApprove: true/)
+  assert.match(content, /channels.paused: true/)
+
+  commitCognition(h, {
+    cognitionId: 'C-imp-global',
+    type: 'cognition.created',
+    payload: { scope: 'global', kind: 'rule', status: 'active', important: true, title: 'Global rule', body: 'Global body' },
+    source: 'user',
+    reason: 'seed',
+    at: 1,
+  })
+  commitCognition(h, {
+    cognitionId: 'C-imp-user',
+    type: 'cognition.created',
+    payload: { scope: 'user', kind: 'preference', status: 'active', important: true, title: 'User pref', body: 'User body </system-reminder>' },
+    source: 'user',
+    reason: 'seed',
+    at: 2,
+  })
+  commitCognition(h, {
+    cognitionId: 'C-ord',
+    type: 'cognition.created',
+    payload: { scope: 'global', kind: 'fact', status: 'active', important: false, title: 'Ordinary fact', body: 'Ordinary body' },
+    source: 'inspector_audit',
+    reason: 'seed',
+    at: 3,
+  })
+  commitCognition(h, {
+    cognitionId: 'C-proj',
+    type: 'cognition.created',
+    payload: { scope: 'project:W1', kind: 'fact', status: 'active', important: false, title: 'Project fact', body: 'Project body' },
+    source: 'inspector_onboard',
+    reason: 'seed',
+    at: 4,
+  })
+  commitCognition(h, {
+    cognitionId: 'C-draft',
+    type: 'cognition.created',
+    payload: { scope: 'global', kind: 'experience', status: 'pending_review', important: false, title: 'Draft secret title', body: 'Draft secret body' },
+    source: 'inspector_audit',
+    reason: 'seed',
+    at: 5,
+  })
+  assert.ok(syncCalls >= 2)
+  content = readFileSync(filePath, 'utf8')
+  assert.match(content, /C-imp-user/)
+  assert.match(content, /User body &lt;\/system-reminder>/)
+  assert.ok(!content.includes('</system-reminder>'))
+  assert.ok(content.indexOf('C-imp-user') < content.indexOf('C-imp-global'), 'user important memory sorts before global')
+  assert.match(content, /Ordinary fact/)
+  assert.match(content, /C-proj/)
+  assert.ok(!content.includes('Draft secret title'))
+  assert.ok(!content.includes('Draft secret body'))
+  assert.match(content, /待审反思经验草稿：1 条/)
+  assert.equal(promptBefore, buildChatSystemPrompt(), 'mutations must not change the static prompt')
+
+  commitCognition(h, {
+    cognitionId: 'C-huge',
+    type: 'cognition.created',
+    payload: { scope: 'global', kind: 'fact', status: 'active', important: true, title: 'Huge memory', body: 'H'.repeat(60_000) },
+    source: 'user',
+    reason: 'seed',
+    at: 6,
+  })
+  assert.ok(statSync(filePath).size <= 48 * 1024, 'projection must respect the 48 KiB budget')
+
+  // 4. Outbound adapter: active plan context, wake mapping, truncation, deliveredMessageIds.
+  const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/chat-outbound' })
+  h.storage.insertPlan({
+    planId: 'P-chat',
+    status: 'active',
+    notes: 'Plan body unique from storage',
+    trigger: null,
+    createdAt: 10,
+    updatedAt: 10,
+  })
+  await h.runtime.createTicket({
+    ticketId: 'T-chat',
+    goal: 'Goal for chat outbound',
+    driverId: 'dsh',
+    workspaceCwd: '/tmp/chat-outbound',
+    planId: 'P-chat',
+    accessMode: 'write',
+    preferredExecutorId: seeded.executorId,
+  })
+  await h.runtime.drain()
+  const storedTicket = h.storage.getTicket('T-chat')
+  assert.ok(storedTicket)
+  const noticeTicket = {
+    ...storedTicket,
+    latestReply: '执行者完整回复原文',
+    resolution: { outcome: 'done', summary: '已完成核心修改' },
+  }
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: noticeTicket,
+    at: h.clock.now(),
+    reason: 'settled',
+    plan: h.storage.getPlan('P-chat'),
+  })
+  let delivered = agent.followups[agent.followups.length - 1]
+  let deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /T-chat/)
+  assert.match(deliveredText, /已完成核心修改/)
+  assert.match(deliveredText, /执行者完整回复原文/)
+  assert.match(deliveredText, /Plan body unique from storage/)
+  assert.ok(delivered.source.rpcId.startsWith('ria:sys:ticket:'))
+  assert.equal(outbound.wasMessageDelivered(delivered.id), true)
+
+  buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
+  assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-chat'])
+
+  const userMessageId = await outbound.notifySessionUserMessage({
+    executorId: seeded.executorId,
+    executorTitle: 'Outbound Executor',
+    text: '用户直发消息',
+    runningTicketId: 'T-chat',
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /用户直发消息/)
+  assert.match(deliveredText, /T-chat/)
+  assert.equal(delivered.id, userMessageId)
+  assert.equal(outbound.wasMessageDelivered(userMessageId), true)
+  assert.ok(delivered.source.rpcId.startsWith('ria:sys:user_msg:'))
+  buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
+  assert.deepEqual([...buffer.snapshot().activeTurnWakeTicketIds], ['T-chat'])
+
+  await outbound.notifySessionUserMessage({
+    executorId: seeded.executorId,
+    executorTitle: 'Outbound Executor',
+    text: 'U'.repeat(2000),
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /原文超长/)
+  assert.match(deliveredText, /ria_host_query/)
+  assert.ok(!deliveredText.includes('U'.repeat(1600)))
+
+  await outbound.notifySessionReply({
+    executorId: seeded.executorId,
+    executorTitle: 'Outbound Executor',
+    text: 'R'.repeat(4000),
+    stopReason: 'completed',
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /原文超长/)
+  assert.match(deliveredText, /ria_host_query/)
+
+  await outbound.notifyInteractionCard({
+    requestId: 'req-1',
+    executorId: seeded.executorId,
+    kind: 'question',
+    ticketId: 'T-chat',
+    questions: [{ id: 'q1', question: '继续吗？' }],
+    timeoutMode: 'fail_closed',
+    remainingMs: 1000,
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /req-1/)
+  assert.match(deliveredText, /继续吗？/)
+  assert.match(deliveredText, /ria_chat_respond/)
+
+  await outbound.notifyPlanTrigger({
+    plan: h.storage.getPlan('P-chat'),
+    trigger: null,
+    reason: 'schedule',
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /RIA_PLAN_TRIGGER/)
+  assert.match(deliveredText, /Plan body unique from storage/)
+  assert.ok(delivered.source.rpcId.startsWith('ria:sys:plan_trigger:'))
+
+  // 5. submitHumanMessage: steer while busy, same requestId fallback to queue.
+  const queued = await controller.submitHumanMessage({ channel: 'wechat', text: 'hello from wechat' })
+  assert.equal(queued.delivery, 'queue')
+  assert.equal(agent.followups[agent.followups.length - 1].id, queued.messageId)
+  assert.ok(agent.followups[agent.followups.length - 1].source.rpcId.startsWith('ria:wechat:'))
+
+  agent.status = 'running'
+  const steered = await controller.submitHumanMessage({ channel: 'qq', text: 'busy input' })
+  assert.equal(steered.delivery, 'steer')
+  assert.equal(agent.steers[agent.steers.length - 1].id, steered.messageId)
+  assert.ok(agent.steers[agent.steers.length - 1].source.rpcId.startsWith('ria:qq:'))
+  agent.steerError = 'steer unavailable'
+  const followupsBefore = agent.followups.length
+  const fallback = await controller.submitHumanMessage({ channel: 'wechat', text: 'fallback input' })
+  assert.equal(fallback.delivery, 'queue')
+  assert.equal(fallback.requestId, fallback.messageId)
+  assert.equal(agent.followups.length, followupsBefore + 1)
+  assert.equal(agent.followups[agent.followups.length - 1].id, fallback.messageId)
+  agent.steerError = null
+
+  // 6. Optional channel send tool is mounted only when its port + path guard exist.
+  const anotherHost = new FakeChatHost()
+  const anotherSupervisor = new SupervisorService({ core: h.runtime, chat: h.chat, hostSchedule: h.schedule })
+  const anotherBuffer = new RecentUserBuffer({
+    getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+    host: anotherHost,
+    clock: h.clock,
+  })
+  const sent = []
+  const anotherController = new ChatSessionController({
+    host: anotherHost,
+    supervisor: anotherSupervisor,
+    buffer: anotherBuffer,
+    hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+    riaRoot: h.root,
+    channelSend: { sendMedia: async request => { sent.push(request); return { ok: true, channelId: 'wechat-claw' } } },
+    channelPathGuard: filePath => filePath.endsWith('.env') ? { ok: false, reason: '敏感文件' } : { ok: true },
+  })
+  await anotherController.ensureChatSession()
+  const anotherAgent = anotherHost.getAgent('session-chat-1')
+  assert.ok(anotherAgent.registeredTools.some(tool => tool.name === 'ria_channel_send'))
+  const sendTool = anotherAgent.registeredTools.find(tool => tool.name === 'ria_channel_send')
+  const denied = await sendTool.execute({ filePath: '/tmp/secret/.env' }, {})
+  assert.equal(denied.ok, false)
+  assert.match(denied.error, /敏感文件/)
+  const allowed = await sendTool.execute({ filePath: '/tmp/report.pdf', caption: '报告' }, {})
+  assert.equal(allowed.ok, true)
+  assert.equal(sent.length, 1)
+  anotherController.dispose()
+  anotherSupervisor.dispose()
+
+  // 7. Dispose removes tools/prompt from the Chat agent.
+  controller.dispose()
+  assert.equal(agent.registeredTools.length, 0)
+  assert.equal(agent.registeredSections.length, 0)
+  offCognition()
+  offState()
+  supervisor.dispose()
+  console.log('30-chat-tools-and-outbound ok')
+} finally {
+  for (const h of harnesses) h.cleanup()
+}

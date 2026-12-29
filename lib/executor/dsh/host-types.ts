@@ -142,8 +142,22 @@ export interface DshToolsService {
   register?(tool: unknown): () => void
 }
 
+export interface DshSystemPromptSectionSpec {
+  readonly name: string
+  readonly order: number
+  readonly text: string | ((context?: unknown) => string)
+  readonly interpolate?: boolean
+}
+
+export interface DshSystemPromptService {
+  section(spec: DshSystemPromptSectionSpec): () => void
+}
+
 export interface DshAgentContext {
   readonly tools: DshToolsService
+  readonly systemPrompt?: DshSystemPromptService
+  /** Scoped Cordis effect; extensions registered on an agent must be disposed with it. */
+  effect?<T>(callback: () => T, label?: string): T
 }
 
 export interface DshAgentCancelCause {

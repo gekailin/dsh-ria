@@ -1,0 +1,268 @@
+import { randomBytes } from 'node:crypto'
+import type { ReadonlyRiaStorage } from '../storage/storage.ts'
+import type { PlanItem, Ticket } from '../storage/types.ts'
+import type {
+  ChatOutboundPort,
+  ClockPort,
+  IdGeneratorPort,
+  InteractionCardNotice,
+  PlanTriggerNotice,
+  PlanWatchDegradedNotice,
+  SessionReplyMessage,
+  SessionUserMessage,
+  SystemAlert,
+  TicketNotification,
+} from '../supervisor/ports.ts'
+import type { ChatHostPort, ChatUserMessage } from './types.ts'
+import { encodeSysRpcId } from './types.ts'
+import type { RecentUserBuffer } from './recent-user-buffer.ts'
+
+export interface ChatOutboundAdapterOptions {
+  buffer: RecentUserBuffer
+  host: ChatHostPort
+  storage: ReadonlyRiaStorage
+  getChatSessionId: () => string | null
+  clock?: ClockPort
+  ids?: IdGeneratorPort
+  writeAudit?: (entry: Record<string, unknown>) => void
+  deliveredLimit?: number
+}
+
+function truncateMiddle(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const head = Math.max(1, Math.ceil(maxChars * 0.6))
+  const tail = Math.max(0, maxChars - head)
+  return text.slice(0, head) + ' ...[omitted]... ' + (tail > 0 ? text.slice(text.length - tail) : '')
+}
+
+function firstLine(text: string, limit = 80): string {
+  const line = text.split(/\r?\n/).map(item => item.trim()).find(item => item.length > 0) ?? ''
+  return line.length > limit ? line.slice(0, limit) : line
+}
+
+function ticketLine(ticket: Ticket): string {
+  return `- ${ticket.ticketId} [${ticket.status}] ${firstLine(ticket.goal)} (executor=${ticket.executorId ?? '-'})`
+}
+
+/**
+ * Formats Supervisor notifications as durable user-role Chat messages and
+ * records the bounded messageId -> causal wake mapping consumed at pre-step.
+ */
+export class ChatOutboundAdapter implements ChatOutboundPort {
+  private readonly buffer: RecentUserBuffer
+  private readonly host: ChatHostPort
+  private readonly storage: ReadonlyRiaStorage
+  private readonly getChatSessionId: () => string | null
+  private readonly clock: ClockPort
+  private readonly ids: IdGeneratorPort
+  private readonly writeAudit: (entry: Record<string, unknown>) => void
+  private readonly deliveredLimit: number
+  private readonly delivered = new Set<string>()
+  private readonly deliveredOrder: string[] = []
+  private readonly runToken = randomBytes(4).toString('hex')
+  private counter = 0
+
+  constructor(options: ChatOutboundAdapterOptions) {
+    this.buffer = options.buffer
+    this.host = options.host
+    this.storage = options.storage
+    this.getChatSessionId = options.getChatSessionId
+    this.clock = options.clock ?? { now: () => Date.now() }
+    this.ids = options.ids ?? { next: prefix => `${prefix}-${this.runToken}-${++this.counter}` }
+    this.writeAudit = options.writeAudit ?? (() => {})
+    this.deliveredLimit = options.deliveredLimit ?? 500
+  }
+
+  wasMessageDelivered(messageId: string): boolean {
+    return this.delivered.has(messageId)
+  }
+
+  private nextMessageId(prefix: string): string {
+    return this.ids.next(prefix)
+  }
+
+  private rememberDelivered(messageId: string): void {
+    this.delivered.add(messageId)
+    this.deliveredOrder.push(messageId)
+    while (this.deliveredOrder.length > this.deliveredLimit) {
+      const oldest = this.deliveredOrder.shift()
+      if (oldest !== undefined) this.delivered.delete(oldest)
+    }
+  }
+
+  private async deliver(
+    sysKind: string,
+    text: string,
+    wake: { planIds?: readonly string[]; ticketIds?: readonly string[] } = {},
+  ): Promise<string> {
+    const messageId = this.nextMessageId('msg')
+    const sessionId = this.getChatSessionId()
+    if (sessionId === null) throw new Error('Chat session is not ready')
+    const agent = this.host.getAgent(sessionId) ?? await this.host.resolveAgent(sessionId)
+    if (agent === undefined) throw new Error(`Chat agent ${sessionId} is unavailable`)
+    const message: ChatUserMessage = {
+      id: messageId,
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'user', rpcId: encodeSysRpcId(sysKind, messageId) },
+    }
+    this.buffer.registerOutboundWake(messageId, wake)
+    agent.followup(message)
+    this.rememberDelivered(messageId)
+    return messageId
+  }
+
+  private planDisplayTitle(plan: PlanItem): string {
+    const topicId = this.storage.findLastTopicIdForPlan(plan.planId)
+    if (topicId !== null) {
+      const topic = this.storage.getTopic(topicId)
+      if (topic) return topic.title
+    }
+    return firstLine(plan.notes) || '未命名计划'
+  }
+
+  private renderPlan(plan: PlanItem): string {
+    const tickets = this.storage.listTicketsByPlan(plan.planId)
+    const lines = [
+      `[RIA_PLAN_CONTEXT planId=${plan.planId} status=${plan.status}]`,
+      `displayTitle: ${this.planDisplayTitle(plan)}`,
+      `trigger: ${plan.trigger ? JSON.stringify(plan.trigger) : '无'}`,
+      'notes（实时全文）:',
+      plan.notes,
+      '关联工单:',
+    ]
+    if (tickets.length === 0) lines.push('- 暂无')
+    else for (const ticket of tickets) lines.push(ticketLine(ticket))
+    return lines.join('\n')
+  }
+
+  async notifyTicketEvent(notice: TicketNotification): Promise<void> {
+    const ticket = notice.ticket
+    const plan = notice.plan
+      ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
+    const lines = [
+      '[RIA_TICKET_NOTICE]',
+      `event: ${notice.event}`,
+      `ticketId: ${ticket.ticketId}`,
+      `status: ${ticket.status}`,
+      `executorId: ${ticket.executorId ?? '未派发'}`,
+      `executorTitle: ${ticket.executorId === null ? '-' : (this.storage.getExecutor(ticket.executorId)?.title ?? '-')}`,
+      `resolution.summary: ${ticket.resolution?.summary ?? '（无）'}`,
+    ]
+    if (notice.reason !== undefined) lines.push(`reason: ${notice.reason}`)
+    const reply = ticket.latestReply ?? ''
+    if (reply.length > 0) {
+      if (reply.length <= 3000) {
+        lines.push('latestReply（完整）:', reply)
+      } else {
+        lines.push(
+          'latestReply（已截断，共 ' + reply.length + ' 字）:',
+          truncateMiddle(reply, 3000),
+          '完整原文请调用 ria_chat_query({ queries: [{ view: \'tickets\', filter: { ticketId: \'' + ticket.ticketId + '\' }, includeReply: true }] })。',
+        )
+      }
+    }
+    if (plan !== null && (plan.status === 'active' || plan.status === 'paused')) {
+      lines.push('', this.renderPlan(plan))
+    }
+    const wakePlanIds = plan !== null && plan.status === 'active' ? [plan.planId] : []
+    const wakeTicketIds = notice.reason === 'observed' || notice.reason === 'observed_resume'
+      ? [ticket.ticketId]
+      : []
+    await this.deliver('ticket', lines.join('\n'), { planIds: wakePlanIds, ticketIds: wakeTicketIds })
+  }
+
+  async notifySessionUserMessage(message: SessionUserMessage): Promise<string> {
+    const body = {
+      executorId: message.executorId,
+      executorTitle: message.executorTitle,
+      ...(message.runningTicketId === undefined ? {} : { runningTicketId: message.runningTicketId }),
+      text: message.text.length > 1500 ? truncateMiddle(message.text, 1500) : message.text,
+    }
+    const lines = [
+      '[RIA_SESSION_USER_MESSAGE]',
+      JSON.stringify(body, null, 2),
+    ]
+    if (message.text.length > 1500) {
+      lines.push('原文超长，请调用 ria_host_query({ kind: \'transcript\', target: \'' + message.executorId + '\' }) 查看完整内容。')
+    }
+    return await this.deliver(
+      'user_msg',
+      lines.join('\n'),
+      message.runningTicketId === undefined ? {} : { ticketIds: [message.runningTicketId] },
+    )
+  }
+
+  async notifySessionReply(message: SessionReplyMessage): Promise<void> {
+    const body = {
+      executorId: message.executorId,
+      executorTitle: message.executorTitle,
+      stopReason: message.stopReason ?? null,
+      ...(message.error === undefined ? {} : { error: message.error }),
+      text: message.text.length > 3000 ? truncateMiddle(message.text, 3000) : message.text,
+    }
+    const lines = ['[RIA_SESSION_REPLY]', JSON.stringify(body, null, 2)]
+    if (message.text.length > 3000) {
+      lines.push('原文超长，请调用 ria_host_query({ kind: \'transcript\', target: \'' + message.executorId + '\' }) 查看完整内容。')
+    }
+    await this.deliver('reply', lines.join('\n'))
+  }
+
+  async notifyInteractionCard(card: InteractionCardNotice): Promise<void> {
+    const lines = [
+      '[RIA_INTERACTION_CARD]',
+      `requestId: ${card.requestId}`,
+      `kind: ${card.kind}`,
+      `executorId: ${card.executorId}`,
+      ...(card.ticketId === undefined ? [] : [`ticketId: ${card.ticketId}`]),
+      ...(card.toolName === undefined ? [] : [`toolName: ${card.toolName}`]),
+      ...(card.questions === undefined ? [] : ['questions:', JSON.stringify(card.questions, null, 2)]),
+      ...(card.timeoutMode === undefined ? [] : [`timeoutMode: ${card.timeoutMode}`]),
+      ...(card.remainingMs === undefined ? [] : [`remainingMs: ${card.remainingMs}`]),
+      ...(card.hint === undefined ? [] : [`hint: ${card.hint}`]),
+      '请向用户呈现上述审批或提问细节，等待人类明示后通过 ria_chat_respond 作答。',
+    ]
+    await this.deliver('card', lines.join('\n'))
+  }
+
+  async notifyPlanTrigger(notice: PlanTriggerNotice): Promise<string> {
+    const lines = [
+      '[RIA_PLAN_TRIGGER]',
+      `planId: ${notice.plan.planId}`,
+      `reason: ${notice.reason ?? 'trigger'}`,
+      '',
+      this.renderPlan(notice.plan),
+    ]
+    const ticketId = notice.ticketId
+    if (ticketId !== undefined) {
+      const ticket = this.storage.getTicket(ticketId)
+      if (ticket?.latestReply) {
+        lines.push('触发源工单 latestReply:', truncateMiddle(ticket.latestReply, 3000))
+      }
+    }
+    return await this.deliver('plan_trigger', lines.join('\n'), { planIds: [notice.plan.planId] })
+  }
+
+  async notifyPlanWatchDegraded(notice: PlanWatchDegradedNotice): Promise<void> {
+    const lines = [
+      '[RIA_PLAN_WATCH_DEGRADED]',
+      `planId: ${notice.plan.planId}`,
+      `reason: ${notice.reason}`,
+      `ticketId: ${notice.ticket.ticketId}`,
+      `ticketStatus: ${notice.ticket.status}`,
+      '',
+      this.renderPlan(notice.plan),
+    ]
+    await this.deliver('plan_degraded', lines.join('\n'), { planIds: [notice.plan.planId] })
+  }
+
+  async notifySystemAlert(alert: SystemAlert): Promise<void> {
+    const lines = [
+      `[系统告警 · ${alert.kind}]`,
+      alert.message,
+      ...(alert.executorId === undefined ? [] : [`executorId: ${alert.executorId}`]),
+      ...(alert.ticketId === undefined ? [] : [`ticketId: ${alert.ticketId}`]),
+    ]
+    await this.deliver('alert', lines.join('\n'))
+  }
+}

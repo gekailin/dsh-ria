@@ -7,6 +7,7 @@ import type { ClockPort, IdGeneratorPort } from '../ports.ts'
 import { verifyResolvedPreconditions } from '../judge/gate-types.ts'
 import type { GateRejectDetails, ResolvedScopeCreateExecutor, ResolvedScopePlan, ResolvedScopeRule, ResolvedScopeSessionChange } from '../judge/gate-types.ts'
 import { reject } from '../judge/gate-types.ts'
+import { CoordinatorReject } from './coordinator-reject.ts'
 
 export interface ScopeReconRequest {
   locator: { driverId: string; cwd: string }
@@ -39,15 +40,6 @@ export interface ScopeApplySuccess {
 }
 
 export type ScopeApplyResult = ScopeApplySuccess | GateRejectDetails
-
-class CoordinatorReject extends Error {
-  readonly details: GateRejectDetails
-  constructor(details: GateRejectDetails) {
-    super(details.reason)
-    this.name = 'CoordinatorReject'
-    this.details = details
-  }
-}
 
 function snapshotExecutor(
   snapshot: SessionSnapshot,

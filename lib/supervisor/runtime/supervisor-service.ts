@@ -51,6 +51,7 @@ import type {
 } from '../judge/gate-types.ts'
 import type { ChatOutboundPort, HostSchedulePort } from '../ports.ts'
 import type { SteerTicketOptions, SteerTicketResult, StopTicketsOptions } from './ticket-engine.ts'
+import { CoordinatorReject } from './coordinator-reject.ts'
 
 export interface SupervisorServiceDeps {
   core: CoreRuntime
@@ -76,15 +77,6 @@ export type SupervisorOutcome = SupervisorSuccess | GateRejectDetails
 
 export interface SupervisorBootReconcileResult extends BootReconcileResult {
   reflectionSchedule: ReflectionScheduleSyncResult
-}
-
-class ServiceRejection extends Error {
-  readonly details: GateRejectDetails
-  constructor(details: GateRejectDetails) {
-    super(details.reason)
-    this.name = 'ServiceRejection'
-    this.details = details
-  }
 }
 
 interface TicketApplyOutcome {
@@ -493,7 +485,7 @@ export class SupervisorService {
         committed = await this.core.submitTicketBatch(input, {
           beforeCommit: () => {
             const pre = verifyResolvedPreconditions(this.core.storage, plan)
-            if (pre) throw new ServiceRejection(pre)
+            if (pre) throw new CoordinatorReject(pre)
           },
         })
       } else {
@@ -501,7 +493,7 @@ export class SupervisorService {
         if (pre) return { outcome: pre, consumed: new Set() }
       }
     } catch (error) {
-      if (error instanceof ServiceRejection) return { outcome: error.details, consumed: new Set() }
+      if (error instanceof CoordinatorReject) return { outcome: error.details, consumed: new Set() }
       return {
         outcome: reject({
           code: 'need_user_confirm',
@@ -512,6 +504,7 @@ export class SupervisorService {
     }
     const consumed = new Set<string>()
     const steered: Array<{ ticketId: string; kind: string; messageId: string | null }> = []
+    const failedSteers: Array<{ ticketId: string; kind: 'user' | 'context_assist'; code: string; reason?: string }> = []
     for (const action of steerActions) {
       const options: SteerTicketOptions = {
         ticketId: action.ticketId,
@@ -526,17 +519,23 @@ export class SupervisorService {
         result = await this.core.steerTicket(options)
       } catch (error) {
         if (action.kind === 'context_assist') this.core.releaseContextAssist(action.ticketId)
-        return {
-          outcome: reject({
-            code: 'need_user_confirm',
-            reason: `工单 ${action.ticketId} steer 执行失败：${error instanceof Error ? error.message : String(error)}`,
-          }),
-          consumed,
+        const reason = `工单 ${action.ticketId} steer 执行失败：${error instanceof Error ? error.message : String(error)}`
+        if (!hasBatchWork) {
+          return { outcome: reject({ code: 'need_user_confirm', reason }), consumed }
         }
+        failedSteers.push({ ticketId: action.ticketId, kind: action.kind, code: 'exception', reason })
+        continue
       }
       if (!result.ok) {
         if (action.kind === 'context_assist') this.core.releaseContextAssist(action.ticketId)
-        return { outcome: this.steerRejection(action.ticketId, result), consumed }
+        if (!hasBatchWork) return { outcome: this.steerRejection(action.ticketId, result), consumed }
+        failedSteers.push({
+          ticketId: action.ticketId,
+          kind: action.kind,
+          code: result.code ?? 'unknown',
+          ...(result.reason !== undefined ? { reason: result.reason } : {}),
+        })
+        continue
       }
       steered.push({ ticketId: action.ticketId, kind: action.kind, messageId: result.messageId ?? null })
       if (action.kind === 'context_assist') consumed.add(action.ticketId)
@@ -552,6 +551,7 @@ export class SupervisorService {
           topics: committed.topics,
           steers: steered,
           reserved: [...reserved],
+          ...(failedSteers.length > 0 ? { failedSteers, partialFailure: true } : {}),
         },
         resolvedPlan: plan,
       },
@@ -647,11 +647,11 @@ export class SupervisorService {
       try {
         this.storage.transaction(() => {
           const preInside = verifyResolvedPreconditions(this.core.storage, plan)
-          if (preInside) throw new ServiceRejection(preInside)
+          if (preInside) throw new CoordinatorReject(preInside)
           this.storage.upsertExecutor(plan.observeExecutor as Executor)
         })
       } catch (error) {
-        if (error instanceof ServiceRejection) return error.details
+        if (error instanceof CoordinatorReject) return error.details
         return reject({
           code: 'need_user_confirm',
           reason: `登记关注会话失败：${error instanceof Error ? error.message : String(error)}`,

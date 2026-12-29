@@ -8,7 +8,7 @@ function fresh(options = {}) {
   const h = makeHarness(options)
   harnesses.push(h)
   const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-steer' })
-  return { h, executorId: seeded.executorId, driverId: h.driver.driverId }
+  return { h, executorId: seeded.executorId, workspaceId: seeded.workspaceId, driverId: h.driver.driverId }
 }
 
 function deferred() {
@@ -505,6 +505,57 @@ try {
     assert.equal(retried.ok, true, JSON.stringify(retried))
     await h.runtime.drain()
     assert.ok(h.runtime.contextAssistUsedTickets().includes('T-super-retry'))
+  }
+
+  // A committed ticket batch is not swallowed when a later steer returns ticket_busy.
+  {
+    const { h, executorId, workspaceId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-busy-steer')
+    const gate = deferred()
+    const started = deferred()
+    h.judge.verdictHandler = async () => {
+      started.resolve()
+      await gate.promise
+      return { kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'busy' }
+    }
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'in verdict', at: h.clock.now() })
+    await started.promise
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+      phaseA: async () => ({
+        workspace: { kind: 'existing', workspaceId },
+        accessMode: 'write',
+        preferredExecutorId: executorId,
+        concurrentWriteConflict: false,
+      }),
+    })
+    const message = { seq: 1, turn: 1, at: 1000, channel: 'web', text: 'create and steer' }
+    const snapshot = {
+      messages: [message],
+      activeTurn: 1,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: ['T-busy-steer'],
+      usedContextAssistTicketIds: [],
+      currentTurnHumanMessages: [message],
+    }
+    const outcome = await service.submit({
+      tool: 'ria_chat_tickets',
+      create: [{ goal: 'new ticket created with a partial steer failure' }],
+      actions: [{ action: 'steer', kind: 'user', ticketId: 'T-busy-steer', message: 'late steer' }],
+    }, snapshot)
+    assert.equal(outcome.ok, true, JSON.stringify(outcome))
+    assert.equal(outcome.result.partialFailure, true)
+    assert.equal(outcome.result.ticketIds.length, 1)
+    assert.ok(h.storage.getTicket(outcome.result.ticketIds[0]), 'the committed batch ticket must survive')
+    assert.equal(outcome.result.failedSteers.length, 1)
+    assert.equal(outcome.result.failedSteers[0].ticketId, 'T-busy-steer')
+    assert.equal(outcome.result.failedSteers[0].code, 'ticket_busy')
+    gate.resolve()
+    await h.runtime.drain()
   }
 
   console.log('steer, context assist and ACP interrupt tests passed')

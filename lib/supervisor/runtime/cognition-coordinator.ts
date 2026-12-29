@@ -2,6 +2,7 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Cognition, ExecutorTagUpdate } from '../../storage/types.ts'
 import { reject, verifyResolvedPreconditions } from '../judge/gate-types.ts'
 import type { GateRejectDetails, ResolvedCognitionPlan } from '../judge/gate-types.ts'
+import { CoordinatorReject } from './coordinator-reject.ts'
 
 export interface CognitionApplySuccess {
   ok: true
@@ -10,15 +11,6 @@ export interface CognitionApplySuccess {
 }
 
 export type CognitionApplyResult = CognitionApplySuccess | GateRejectDetails
-
-class CoordinatorReject extends Error {
-  readonly details: GateRejectDetails
-  constructor(details: GateRejectDetails) {
-    super(details.reason)
-    this.name = 'CoordinatorReject'
-    this.details = details
-  }
-}
 
 /** Applies one approved memory batch atomically with optimistic versions. */
 export class CognitionCoordinator {

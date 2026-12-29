@@ -34,15 +34,6 @@ export interface SessionOpsApplySuccess {
 
 export type SessionOpsApplyResult = SessionOpsApplySuccess | GateRejectDetails
 
-class CoordinatorReject extends Error {
-  readonly details: GateRejectDetails
-  constructor(details: GateRejectDetails) {
-    super(details.reason)
-    this.name = 'CoordinatorReject'
-    this.details = details
-  }
-}
-
 function modelLabel(model: { provider?: string; model?: string; reasoningEffort?: string } | null): string | null {
   if (!model) return null
   if (model.provider && model.model) return `${model.provider}/${model.model}${model.reasoningEffort ? '#' + model.reasoningEffort : ''}`

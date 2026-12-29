@@ -6,6 +6,7 @@ import { reject, verifyResolvedPreconditions } from '../judge/gate-types.ts'
 import type { GateRejectDetails, ResolvedPlanBatch, ResolvedPlanOp, ResolvedPlanTrigger } from '../judge/gate-types.ts'
 import type { ClockPort, HostSchedulePort } from '../ports.ts'
 import type { LockManager } from './locks.ts'
+import { CoordinatorReject } from './coordinator-reject.ts'
 
 export interface PlanCoordinatorDeps {
   storage: SupervisorStorage
@@ -32,15 +33,6 @@ export interface PlanApplySuccess {
 }
 
 export type PlanApplyResult = PlanApplySuccess | GateRejectDetails
-
-class CoordinatorReject extends Error {
-  readonly details: GateRejectDetails
-  constructor(details: GateRejectDetails) {
-    super(details.reason)
-    this.name = 'CoordinatorReject'
-    this.details = details
-  }
-}
 
 function toPlanTrigger(trigger: ResolvedPlanTrigger | null, createdScheduleId: string | null): PlanTrigger | null {
   if (!trigger) return null

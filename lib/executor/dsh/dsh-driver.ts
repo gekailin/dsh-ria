@@ -528,10 +528,24 @@ export class DshSessionDriver implements ExecutorDriver {
         return
       }
       case 'job/settled': {
+        const jobId = asString(data?.jobId)
         if (state.jobSettledSeq) {
-          const jobId = asString(data?.jobId)
           if (jobId !== undefined) state.jobSettledSeq.set(jobId, event.seq)
+          return
         }
+        if (jobId === undefined) return
+        const owner = asString(data?.owner) ?? executorId
+        const label = asString(data?.label) ?? jobId
+        const detail = asString(data?.detail)
+        sink({
+          seq: event.seq,
+          type: 'background_settled',
+          executorId: owner,
+          settledIds: [jobId],
+          summary: detail !== undefined && detail.length > 0 ? `${label} (${detail})` : label,
+          wokeNextTurn: false,
+          at: event.time,
+        })
         return
       }
       default:

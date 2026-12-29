@@ -208,6 +208,13 @@ export class FakeHostSchedulePort implements HostSchedulePort {
     return view ? { ...view, lastDelivery: view.lastDelivery ? { ...view.lastDelivery } : view.lastDelivery } : null
   }
 
+  async list(): Promise<HostScheduleView[]> {
+    return [...this.views.values()].map(view => ({
+      ...view,
+      lastDelivery: view.lastDelivery ? { ...view.lastDelivery } : view.lastDelivery,
+    }))
+  }
+
   async edit(req: HostScheduleEditRequest, actorSessionId: string): Promise<void> {
     this.edits.push({ req, actorSessionId })
     const view = this.views.get(req.id)
@@ -219,6 +226,8 @@ export class FakeHostSchedulePort implements HostSchedulePort {
     if (req.patch?.active === false && view.status === 'active') view.status = 'paused'
     if (req.patch?.active === true && view.status === 'paused') view.status = 'active'
     if (req.patch?.title !== undefined) view.title = req.patch.title
+    if (req.patch?.timing !== undefined) view.timing = req.patch.timing
+    if (req.patch?.prompt !== undefined) view.prompt = req.patch.prompt
   }
 
   async delete(id: string, actorSessionId: string): Promise<void> {
@@ -229,7 +238,7 @@ export class FakeHostSchedulePort implements HostSchedulePort {
   async create(req: HostScheduleCreateRequest, actorSessionId: string): Promise<{ id: string }> {
     this.counter += 1
     const id = req.id ?? `schedule-${this.counter}`
-    this.views.set(id, { id, status: 'active', title: req.name })
+    this.views.set(id, { id, status: 'active', title: req.title ?? req.name, timing: req.timing, prompt: req.prompt })
     this.creates.push({ req, actorSessionId, id })
     return { id }
   }

@@ -204,6 +204,9 @@ export interface HostScheduleView {
   status: 'active' | 'paused' | 'ended'
   lastDelivery?: { messageId: string; scheduledAt?: number; deliveredAt?: number } | null
   title?: string
+  /** Optional normalized timing/prompt details used by idempotent host-schedule sync. */
+  timing?: unknown
+  prompt?: string
 }
 
 export interface HostScheduleEditRequest {

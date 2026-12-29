@@ -262,7 +262,9 @@ export class ScopeCoordinator {
           ruleKeys.add(key)
           ruleWork.push({ executorId, scope, rule })
         }
-        for (const rule of plan.userRules) pushRule(rule.executorId, rule)
+        for (const rule of plan.userRules) {
+          if (rule.executorId !== null) pushRule(rule.executorId, rule)
+        }
         for (const item of createdSnapshots) {
           if (item.create.ruleTitle && item.create.ruleBody) {
             pushRule(item.snapshot.executorId, {

@@ -432,7 +432,7 @@ export class SupervisorService {
             ticketId: action.ticketId,
             patch: action.patch,
             ...(action.restore ? { restore: true } : {}),
-            ...(action.retryNote !== null ? { retryNote: action.retryNote } : {}),
+            ...(action.retryNote != null ? { retryNote: action.retryNote } : {}),
             expectedVersion: action.expectedVersion,
             at: now,
           })
@@ -442,7 +442,7 @@ export class SupervisorService {
             type: 'reopen',
             ticketId: action.ticketId,
             preferredExecutorId: action.preferredExecutorId,
-            ...(action.retryNote !== null ? { retryNote: action.retryNote } : {}),
+            ...(action.retryNote != null ? { retryNote: action.retryNote } : {}),
             expectedVersion: action.expectedVersion,
             at: now,
           })

@@ -354,7 +354,6 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
         const guard = deps.channelPathGuard?.(filePath)
         if (guard === undefined || !guard.ok) {
           const reason = guard?.reason ?? '敏感路径校验未配置'
-          try { deps.writeAudit?.({ event: 'channel.send_denied', filePath, reason }) } catch { /* ignore */ }
           return { ok: false, error: reason }
         }
         const channel = args.channel === 'wechat-claw' || args.channel === 'qq-bot' || args.channel === 'auto'

@@ -289,7 +289,7 @@ export class WechatClawAdapter implements ExternalChannelAdapter {
   async startFromSavedCredentials(): Promise<void> {
     const creds = this.readCreds()
     if (creds === null) {
-      this.updateStatus({ phase: 'error', connected: false, loggedIn: false, lastError: '未找到微信 Claw 凭据' })
+      this.updateStatus({ phase: 'stopped', connected: false, loggedIn: false, lastError: undefined })
       return
     }
     this.startSession(creds, this.autoMonitor)

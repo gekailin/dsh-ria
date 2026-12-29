@@ -55,7 +55,7 @@ function splitText(text: string, maxChars: number): string[] {
 export class ChannelOutboundQueue {
   private readonly send: (text: string) => Promise<void>
   private readonly maxQueue: number
-  private readonly maxChars: number
+  private maxChars: number
   private readonly onError: ((error: unknown, text: string) => void) | undefined
   private readonly pending: QueuedItem[] = []
   private running: Promise<void> | null = null
@@ -92,6 +92,10 @@ export class ChannelOutboundQueue {
 
   pendingCount(): number {
     return this.pending.length
+  }
+
+  setMaxChars(maxChars: number): void {
+    if (Number.isFinite(maxChars) && maxChars >= 1) this.maxChars = Math.floor(maxChars)
   }
 
   private kick(): void {

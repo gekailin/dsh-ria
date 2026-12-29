@@ -472,12 +472,19 @@ export interface DshApprovalRequestEvent {
 
 export interface DshWorkspace {
   readonly id?: string
+  readonly title?: string
+  readonly defaultEnvironmentId?: string
   readonly sessionIds: readonly string[]
   attachSession(sessionId: string): Promise<void>
 }
 
+export interface DshEnvironmentStore {
+  mainDirectory(id: string): string
+}
+
 export interface DshWorkspaceRegistry {
   readonly archivedSessionIds: readonly string[]
+  readonly environments?: DshEnvironmentStore
   resolveByPath?(path: string): Promise<DshWorkspace | undefined>
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
 }
@@ -628,6 +635,7 @@ export interface DshHostEventMap {
     readonly source?: unknown
     readonly signal?: AbortSignal
   }) => undefined | Promise<undefined>
+  'agent/disposed': (payload: { readonly agent: DshAgent }) => void
   'agent/pre-step': (
     payload: DshPreStepPayload,
     next: () => Promise<DshPreStepDecision>,

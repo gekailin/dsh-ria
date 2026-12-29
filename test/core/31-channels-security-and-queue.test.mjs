@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { validateOutboundPath } from '../../lib/channels/path-guard.ts'
 import { ChannelOutboundQueue } from '../../lib/channels/outbound-queue.ts'
+import { createChatTools } from '../../lib/chat/tools.ts'
 import { readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
 
 function deferred() {
@@ -140,6 +141,49 @@ try {
     assert.equal(sent.length, 51)
     assert.equal(sent[1], 'n10')
     assert.equal(sent[50], 'n59')
+  }
+
+  // maxChars hot update applies to the existing queue.
+  {
+    const sent = []
+    const queue = new ChannelOutboundQueue({ maxChars: 100, send: async text => { sent.push(text) } })
+    queue.setMaxChars(4)
+    queue.enqueue({ text: 'abcdefgh' })
+    await queue.drain()
+    assert.ok(sent.length >= 2)
+    assert.ok(sent.every(chunk => chunk.length <= 4))
+    assert.equal(sent.join(''), 'abcdefgh')
+  }
+
+  // ria_channel_send relies on the path guard's single audit write.
+  {
+    const before = readDailyLogsSync(riaRoot, 'audit', utcDate(now))
+      .filter(entry => entry.event === 'channel.send_denied').length
+    let writeAuditCalls = 0
+    const tools = createChatTools({
+      supervisor: {},
+      buffer: { ensureHydrated: async () => {}, snapshot: () => ({}) },
+      hostQuery: {
+        readTranscript: async () => null,
+        listModels: async () => [],
+        listPresets: async () => [],
+      },
+      getSettings: () => ({ channels: { maxChars: 2000, paused: false } }),
+      channelSend: { sendMedia: async () => ({ ok: true, channelId: 'wechat-claw' }) },
+      channelPathGuard: filePath => {
+        const result = validateOutboundPath(filePath, { riaRoot, channelId: 'wechat-claw', now: () => now })
+        return result.ok ? { ok: true } : { ok: false, reason: result.reason }
+      },
+      writeAudit: () => { writeAuditCalls += 1 },
+    })
+    const sendTool = tools.find(tool => tool.name === 'ria_channel_send')
+    assert.ok(sendTool)
+    const denied = await sendTool.execute({ filePath: envFile }, {})
+    assert.equal(denied.ok, false)
+    assert.equal(writeAuditCalls, 0, 'tool must not write a second audit record')
+    const after = readDailyLogsSync(riaRoot, 'audit', utcDate(now))
+      .filter(entry => entry.event === 'channel.send_denied').length
+    assert.equal(after, before + 1)
   }
 
   console.log('31-channels-security-and-queue ok')

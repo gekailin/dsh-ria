@@ -12,6 +12,9 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 - **数据结构**：固定上限环形缓冲（默认保留最近 **10 条**真实人类用户消息，总字符上限 **12,000**），每条 `{ seq, turn, at, channel: 'web' | 'wechat' | 'qq' | 'board', text, attachments }`，并记录当前 `activeTurn`、`isHumanTurn: boolean`（所有 DSH `source.kind === 'schedule'` 消息——含 `[SCHEDULE REMINDER]` 与原生 UI 改动产生的 `[SCHEDULE CHANGE]`——恒过滤且保持 `isHumanTurn = false`，仅当本回合真实领取了人类消息时才为 `true`），以及两个同构因果唤醒集合 **`activeTurnWakePlanIds: Set<string>`** 与 **`activeTurnWakeTicketIds: Set<string>`** 及本回合 `usedContextAssistTicketIds: Set<string>`（**严禁在通知入队时写入，仅在顶层 Cordis waterfall `agent/pre-step` 依据本回合实际 `claimed` 到的 `UserMessage[]`——`[RIA_PLAN_SCHEDULE]`、Supervisor 出站 `messageId → wakePlanIds[]` 与 `messageId → wakeTicketIds[]`（覆盖全部 `observedSlot` 建单/续跑通知——不限原单 `origin='observed' | 'ria'`——及 `session_user_message(..., runningTicketId)`）有界映射表，各自固定 FIFO/LRU 上界 500 条防内存泄漏——按 `turn` 精确派生**；**同一 `turn` 内跨多次 `agent/pre-step` 时对 `isHumanTurn`（逻辑或）与两套因果唤醒集合（集合并集）做单调累积，仅在订阅 `session/event` 捕获 `event.type === 'turn/end'` 时统一清零并回收映射项**，杜绝多 Step 工具调用被后续空消息步覆盖误拒及并发回合串台）。
 - **运行期内存自动更新（0 次日志读）**：
   - 实时订阅 Chat 会话 `session/event`，仅采集人类 `user/message`（过滤系统/宿主通知注入）；
+  - 真实 DSH Web 人类消息可能携带宿主 `rpcId=UUID`（重试为 `source.kind === 'retry'`）：`source.kind ∈ {'user', 'retry'}` 且排除 `ria:sys: / ria:board: / ria:wechat: / ria:qq:` 前缀后，无论有无宿主 `rpcId` 一律归 `channel: 'web'`；
+  - 同回合人类消息只按 `message.id` 去重，不再按 `(channel, text)` 二次去重；`turn/start` 不提前覆写 `activeTurn`，由下一次 `agent/pre-step` 显式切回合，避免漏发 `turn/end` 时上一回合状态泄漏；
+  - `RecentUserSnapshot` 除 `usedContextAssistTicketIds`（来自 `TurnContextAssistQuota`）外，还注入 `activeVerdictTicketIds`（来自运行时 `activeVerdicts`），供 `context_assist` Level 1 硬门禁使用；
   - 即使 Chat 会话发生 context compaction，内存缓冲仍保留完整近期原话；仅在 Chat `sessionId` 重建时重置缓冲。
 - **重启冷启动回填一次**：
   - 维护 `hydrated: boolean` 与单例 `hydrationPromise`；

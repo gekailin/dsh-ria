@@ -380,6 +380,15 @@ export class FakeDshHost implements DshHostContext {
     return this.agentMap.get(id)
   }
 
+  /** Test control: run scoped effects, emit agent/disposed, then keep the session cold. */
+  disposeAgent(id: string): void {
+    const agent = this.agentMap.get(id)
+    if (agent === undefined) return
+    agent.disposeEffects()
+    this.emitHostEvent('agent/disposed', { agent })
+    this.coldSessionIds.add(id)
+  }
+
   /** Test control: keep the persisted session but remove it from live sessions/agents. */
   markSessionCold(executorId: string): void {
     if (!this.sessionMap.has(executorId)) throw new Error(`unknown session: ${executorId}`)
@@ -778,6 +787,7 @@ class FakeAgent implements DshAgent {
   readonly inbox: FakeInbox
   readonly model: FakeAgentModel
   readonly promptSections: unknown[]
+  readonly effectDisposers: Array<() => void>
   wakeCalls = 0
   private statusValue: 'idle' | 'running' = 'idle'
   private maintenanceController: AbortController | undefined
@@ -789,6 +799,7 @@ class FakeAgent implements DshAgent {
     this.inbox = new FakeInbox(host, session, host.inboxState(session.id))
     this.model = new FakeAgentModel(host, session.id)
     this.promptSections = []
+    this.effectDisposers = []
     this.ctx = {
       tools: new FakeToolsService(),
       systemPrompt: {
@@ -800,7 +811,17 @@ class FakeAgent implements DshAgent {
           }
         },
       },
-      effect: callback => callback(),
+      effect: callback => {
+        const result = callback()
+        if (typeof result === 'function') this.effectDisposers.push(result)
+        return result
+      },
+    }
+  }
+
+  disposeEffects(): void {
+    for (const dispose of this.effectDisposers.splice(0).reverse()) {
+      try { dispose() } catch { /* ignore */ }
     }
   }
 

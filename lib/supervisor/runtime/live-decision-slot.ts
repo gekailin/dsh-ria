@@ -494,26 +494,24 @@ export class LiveDecisionSlotManager {
     } else {
       return
     }
+    slot.cardNotified = true
     this.emitSlotChange({ kind: 'opened', card: this.cardFor(slot) })
-    if (!slot.cardNotified) {
-      slot.cardNotified = true
-      const request = slot.request
-      try {
-        await this.deps.chat.notifyInteractionCard({
-          requestId: request.requestId,
-          executorId: request.executorId,
-          kind: request.kind,
-          ticketId: slot.ticketId ?? undefined,
-          toolName: request.kind === 'approval' ? request.toolName : undefined,
-          questions: request.kind === 'question' ? request.questions : undefined,
-          timeoutMode: request.timeout?.mode,
-          remainingMs: request.timeout?.remainingMs,
-          callId: request.timeout?.callId,
-          ...(slot.hint ? { hint: slot.hint } : {}),
-        })
-      } catch {
-        // A missing notification channel must not prevent the slot from accepting a later answer.
-      }
+    const request = slot.request
+    try {
+      await this.deps.chat.notifyInteractionCard({
+        requestId: request.requestId,
+        executorId: request.executorId,
+        kind: request.kind,
+        ticketId: slot.ticketId ?? undefined,
+        toolName: request.kind === 'approval' ? request.toolName : undefined,
+        questions: request.kind === 'question' ? request.questions : undefined,
+        timeoutMode: request.timeout?.mode,
+        remainingMs: request.timeout?.remainingMs,
+        callId: request.timeout?.callId,
+        ...(slot.hint ? { hint: slot.hint } : {}),
+      })
+    } catch {
+      // A missing notification channel must not prevent the slot from accepting a later answer.
     }
     if (this.isSettled(slot)) return
     if (!slot.request.fallbackToNativeUi) return
@@ -549,8 +547,8 @@ export class LiveDecisionSlotManager {
       if (first.done) break
       this.settled.delete(first.value)
     }
-    // Automatic assessment outcomes (allow once / reference answer) never created a card.
-    if (winner !== 'assessing') {
+    // Only slots that actually emitted an opened card may emit a paired settlement.
+    if (winner !== 'assessing' && slot.cardNotified) {
       this.emitSlotChange({
         kind: 'settled',
         requestId: slot.request.requestId,

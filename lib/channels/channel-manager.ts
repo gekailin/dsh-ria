@@ -12,6 +12,7 @@ import type {
   OutboundChannelNotice,
 } from './types.ts'
 import { ChannelOutboundQueue } from './outbound-queue.ts'
+import { validateOutboundPath } from './path-guard.ts'
 import { WechatClawAdapter } from './wechat-claw/adapter.ts'
 import { QqBotAdapter } from './qq-bot/adapter.ts'
 import type { QqBotLike } from './qq-bot/adapter.ts'
@@ -157,6 +158,8 @@ export class ChannelManager {
   /** Reconcile global settings with per-channel pause state. */
   syncFromSettings(): boolean {
     const paused = this.globalPaused()
+    const maxChars = this.options.getSettings().channels.maxChars
+    for (const queue of this.queues.values()) queue.setMaxChars(maxChars)
     for (const [channelId, adapter] of this.adapters) {
       adapter.setPaused?.(paused || this.manualPaused.get(channelId) === true)
     }
@@ -248,6 +251,13 @@ export class ChannelManager {
 
   async sendMedia(request: ChannelSendRequest): Promise<ChannelSendResult> {
     if (this.globalPaused()) return { ok: false, error: '外部通道全局暂停' }
+    const explicitChannel = request.channel === undefined || request.channel === 'auto' ? undefined : request.channel
+    const guarded = validateOutboundPath(request.filePath, {
+      riaRoot: this.options.riaRoot,
+      ...(explicitChannel === undefined ? {} : { channelId: explicitChannel }),
+    })
+    if (!guarded.ok) return { ok: false, error: guarded.reason }
+    const filePath = guarded.realPath
     const targets: ExternalChannelId[] = request.channel === undefined || request.channel === 'auto'
       ? ['wechat-claw', 'qq-bot']
       : [request.channel]
@@ -262,7 +272,7 @@ export class ChannelManager {
       const notice: OutboundChannelNotice = {
         channelId,
         kind: 'file',
-        filePath: request.filePath,
+        filePath,
         ...(request.caption === undefined ? {} : { caption: request.caption }),
       }
       const result = await adapter.sendNotice(notice)

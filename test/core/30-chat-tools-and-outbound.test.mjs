@@ -190,6 +190,28 @@ try {
   })
   assert.ok(statSync(filePath).size <= 48 * 1024, 'projection must respect the 48 KiB budget')
 
+  // UTF-8 byte budget must hold when the projection is mostly multi-byte Chinese text.
+  const chineseStorage = {
+    listCognitions: () => [{
+      cognitionId: 'C-cn',
+      scope: 'global',
+      kind: 'fact',
+      status: 'active',
+      important: true,
+      title: '中文重要记忆',
+      body: '中'.repeat(600),
+      updatedAt: 1,
+    }],
+    listWorkspaces: () => [],
+  }
+  const chineseSyncer = new ChatAgentsMdSyncer({
+    riaRoot: h.root,
+    storage: chineseStorage,
+    getSettings: () => h.runtime.stateConfig.read().settings,
+    maxBytes: 1024,
+  })
+  assert.ok(Buffer.byteLength(chineseSyncer.render(), 'utf8') <= 1024, 'UTF-8 byte budget must not overflow on Chinese text')
+
   // 4. Outbound adapter: active plan context, wake mapping, truncation, deliveredMessageIds.
   const seeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/chat-outbound' })
   h.storage.insertPlan({
@@ -351,13 +373,60 @@ try {
   anotherController.dispose()
   anotherSupervisor.dispose()
 
-  // 7. Dispose removes tools/prompt from the Chat agent.
+  // 7. A host-reclaimed agent can remount its 10 tools and prompt on resume.
+  agent.disposeEffects()
+  assert.equal(agent.registeredTools.length, 0)
+  assert.equal(agent.registeredSections.length, 0)
+  controller.onAgentDisposed(agent.id)
+  controller.onAgentCreated(agent)
+  assert.equal(agent.registeredTools.length, 10)
+  assert.equal(agent.registeredSections.length, 1)
+
+  // 8. Dispose removes tools/prompt from the Chat agent.
   controller.dispose()
   assert.equal(agent.registeredTools.length, 0)
   assert.equal(agent.registeredSections.length, 0)
   offCognition()
   offState()
   supervisor.dispose()
+
+  // 9. Concurrent ensureChatSession calls share one in-flight creation.
+  {
+    const h2 = fresh()
+    const host2 = new FakeChatHost()
+    const supervisor2 = new SupervisorService({ core: h2.runtime, chat: h2.chat, hostSchedule: h2.schedule })
+    const buffer2 = new RecentUserBuffer({
+      getChatSessionId: () => h2.runtime.stateConfig.read().chatSessionId,
+      host: host2,
+      clock: h2.clock,
+    })
+    let releaseCreate
+    const createGate = new Promise(resolve => { releaseCreate = resolve })
+    const originalCreate = host2.createSession.bind(host2)
+    let createCalls = 0
+    host2.createSession = async request => {
+      createCalls += 1
+      await createGate
+      return await originalCreate(request)
+    }
+    const controller2 = new ChatSessionController({
+      host: host2,
+      supervisor: supervisor2,
+      buffer: buffer2,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h2.root,
+    })
+    const first = controller2.ensureChatSession()
+    const second = controller2.ensureChatSession()
+    assert.equal(createCalls, 1, 'only one session creation may be in flight')
+    releaseCreate()
+    const [firstId, secondId] = await Promise.all([first, second])
+    assert.equal(firstId, secondId)
+    await controller2.ensureChatSession()
+    assert.equal(createCalls, 1)
+    controller2.dispose()
+    supervisor2.dispose()
+  }
   console.log('30-chat-tools-and-outbound ok')
 } finally {
   for (const h of harnesses) h.cleanup()

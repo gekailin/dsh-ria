@@ -53,12 +53,14 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 
 外部消息通道作为 Chat 会话的多端延伸接入，完全独立于 Ticket / Executor 核心状态机（阶段 3 实施）：
 
-- **入站桥接**：将微信 / QQ 文本与媒体消息转发至 Chat 会话，标记 `channel: 'wechat' | 'qq'` 进入 `RecentUserBuffer`；支持多图连续发送的入站聚合。
+- **入站桥接**：将微信 / QQ 文本与媒体消息转发至 Chat 会话，标记 `channel: 'wechat' | 'qq'` 进入 `RecentUserBuffer`；支持多图连续发送的入站聚合；QQ 纯附件消息（空 `content`）也转交附件 URL 而不丢弃；QQ `replyTarget` 持久化到 `creds.json`，重启优先恢复 `replyTarget`，缺失时回退 `creds.userOpenid` 作为 c2c 目标。
 - **出站与审批保活**：
   - 将 Chat 回复与 `ask_human` 待批/提问卡片镜像推送到活跃通道；
+  - QQ 图片文件优先走 SDK `sendImage`，其他文件走 `sendFile`；`channels.maxChars` 修改会热更新既有出站队列；
   - 配合 `LiveDecisionSlot` 的 `'unavailable'` 保活机制（[Supervisor 控制面 §5](../core/supervisor-control.md#5-审批与带超时提问机制统一归属-supervisorruntime零定时器--多端竞速)），即使关闭全部浏览器标签页，仍可在手机微信/QQ 从容远程批复。
 - **弱耦合外围能力（阶段 3 按需装配）**：
-  - 本地图片/文件主动外发（强制过滤 `.env`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/**`、`credentials*` 等敏感路径）；
+  - 本地图片/文件主动外发（`ChannelManager.sendMedia` 自身再做 `realpath` 敏感路径校验和大小/扩展名白名单并向适配器透传 `realPath`；`.env`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/**`、`credentials*` 等一律拒绝且仅由路径门禁写一次 `audit.jsonl`）；
+  - 全新未配对凭据时两通道启动保持 `phase: 'stopped'`、`lastError: undefined`，不把未配对误报为错误；
   - 通道级暂停/恢复推送开关（不牵动工单 `pause / cancel` 状态机）；
   - 高并发完成通知的轻量合并防刷屏（仅限同一同步事件批或通道发送背压队列合并，**严禁使用 `setTimeout` 防抖定时器**，严守零定时器红线）。
 

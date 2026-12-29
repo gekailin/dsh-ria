@@ -3,7 +3,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { applyRiaPlugin, resolveChatModelRoute } from '../../lib/bootstrap.ts'
+import {
+  applyRiaPlugin,
+  createRiaBootstrap,
+  resolveChatModelRoute,
+  resolveHostWorkspaceCandidate,
+} from '../../lib/bootstrap.ts'
 import { readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
 import { FakeDshHost } from '../support/fake-dsh-host.ts'
 
@@ -114,6 +119,28 @@ try {
   assert.ok(chatToolNames.includes('ria_channel_send'))
   assert.equal(chatToolNames.length, 11)
   assert.equal(chatAgent.promptSections.length, 1)
+
+  // Bootstrap injects both turn-scoped runtime sets into RecentUserSnapshot.
+  boot.core.engine.state.turnContextAssistQuota.reserve('T-assist-boot')
+  assert.equal(boot.core.engine.state.turnContextAssistQuota.commit('T-assist-boot'), true)
+  boot.core.engine.state.activeVerdicts.set('T-verdict-boot', {
+    ticketId: 'T-verdict-boot',
+    executorId: 'E-verdict-boot',
+    attemptNo: 1,
+    claimedSeq: 1,
+    endSeq: 2,
+    commitSeq: 2,
+    baseVersion: 1,
+    snapshot: {},
+    transientRetry: false,
+    transientError: null,
+    allowWaitingBackground: true,
+  })
+  const injectedSnapshot = boot.recentUserBuffer.snapshot()
+  assert.deepEqual([...injectedSnapshot.usedContextAssistTicketIds], ['T-assist-boot'])
+  assert.deepEqual([...injectedSnapshot.activeVerdictTicketIds], ['T-verdict-boot'])
+  boot.core.engine.state.activeVerdicts.delete('T-verdict-boot')
+  boot.core.engine.state.turnContextAssistQuota.resetForNewTurn()
   assert.equal(chatAgent.promptSections[0].name, 'ria-chat')
   assert.equal(chatAgent.promptSections[0].order, 40)
   assert.equal(chatAgent.promptSections[0].interpolate, false)
@@ -121,6 +148,16 @@ try {
   const agentsPath = join(riaRoot, 'AGENTS.md')
   assert.equal(existsSync(agentsPath), true)
   assert.match(readFileSync(agentsPath, 'utf8'), /当前运行时协作策略/)
+
+  // A host-reclaimed Chat agent must get its tools and prompt back on resume.
+  const chatToolCount = chatToolNames.length
+  fake.disposeAgent(chatSessionId)
+  assert.equal(chatAgent.ctx.tools.registeredTools.length, 0)
+  assert.equal(chatAgent.promptSections.length, 0)
+  fake.markSessionLive(chatSessionId)
+  fake.emitHostEvent('agent/created', { agent: chatAgent, source: 'resume' })
+  assert.equal(chatAgent.ctx.tools.registeredTools.length, chatToolCount)
+  assert.equal(chatAgent.promptSections.length, 1)
 
   // HTTP meta/chat/settings/reflection/channels routes.
   const apiRoute = routes.find(route => route.path === '/plugins/dsh-ria/api')
@@ -143,6 +180,12 @@ try {
     reflectionSyncCalls += 1
     return { ok: true, scheduled: false, scheduleId: null }
   }
+  let projectionSyncCalls = 0
+  const originalSyncerSync = boot.agentsMdSyncer.sync.bind(boot.agentsMdSyncer)
+  boot.agentsMdSyncer.sync = () => {
+    projectionSyncCalls += 1
+    return originalSyncerSync()
+  }
   const patched = await invoke(apiRoute, 'PATCH', '/settings', {
     style: { enabled: true, preset: 'formal', custom: '稳重克制' },
     observeAutoApprove: true,
@@ -152,6 +195,7 @@ try {
   assert.equal(patched.body.style.preset, 'formal')
   assert.equal(patched.body.observeAutoApprove, true)
   assert.equal(reflectionSyncCalls, 1)
+  assert.equal(projectionSyncCalls, 1, 'PATCH settings must not double-sync the AGENTS.md projection')
   const projection = readFileSync(agentsPath, 'utf8')
   assert.match(projection, /正式克制/)
   assert.match(projection, /稳重克制/)
@@ -203,6 +247,7 @@ try {
   const channels = await invoke(apiRoute, 'GET', '/channels')
   assert.equal(channels.status, 200)
   assert.equal(channels.body.channels.length, 2)
+  assert.ok(channels.body.channels.every(channel => channel.phase === 'stopped' && channel.lastError === undefined))
   const login = await invoke(apiRoute, 'POST', '/channels/wechat-claw/login', {}, { 'x-dsh-ria': '1' })
   assert.equal(login.status, 200)
   assert.equal(login.body.phase, 'pending')
@@ -245,6 +290,32 @@ try {
   )
   assert.equal(await resolveChatModelRoute({ agents: { get: () => undefined }, sessions: { get: () => undefined }, sessionController: {} }, () => 'S-blank', new AbortController().signal), null)
 
+  const workspaceCtx = {
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      environments: {
+        mainDirectory(id) { return id === 'env-1' ? '/canonical/workspace' : '/other' },
+      },
+      async resolveByPath(path) {
+        if (path !== '/hint') return undefined
+        return {
+          id: 'W-ws',
+          title: 'Workspace Title',
+          defaultEnvironmentId: 'env-1',
+          sessionIds: [],
+          async attachSession() {},
+        }
+      },
+    },
+  }
+  assert.deepEqual(await resolveHostWorkspaceCandidate(workspaceCtx, '/hint'), {
+    workspaceId: 'W-ws',
+    name: 'Workspace Title',
+    driverId: 'dsh',
+    cwd: '/canonical/workspace',
+  })
+  assert.equal(await resolveHostWorkspaceCandidate(workspaceCtx, '/missing'), null)
+
   // Inspector normal and degraded tool mounting.
   const normalInspector = await boot.driver.create({ cwd: '/tmp/inspector-normal', title: 'Normal inspector', inspector: true })
   const normalAgent = fake.getAgent(normalInspector.executorId)
@@ -259,6 +330,10 @@ try {
   assert.ok(normalTools.includes('ria_session_list'))
   assert.ok(normalTools.includes('ria_session_events'))
   assert.ok(normalTools.includes('ria_inspector_storage_read'))
+  assert.equal(boot.inspectorDisposers.has(normalInspector.executorId), true)
+  fake.disposeAgent(normalInspector.executorId)
+  assert.equal(boot.inspectorDisposers.has(normalInspector.executorId), false)
+  assert.equal(normalAgent.ctx.tools.registeredTools.length, 0)
 
   const degradedInspector = await boot.driver.create({
     cwd: '/tmp/inspector-degraded',
@@ -300,6 +375,28 @@ try {
   assert.equal(second.stateConfig.read().chatSessionId, chatSessionId)
   await second.dispose()
   assert.equal(routes.length, 0)
+
+  // start() stops between awaits as soon as dispose() wins the race.
+  {
+    const raceRoot = freshRoot('dsh-ria-start-race-')
+    const raceHost = makeHostContext()
+    const raceBoot = createRiaBootstrap(raceHost.fake, { stateDir: raceRoot })
+    let releaseEnsure
+    const ensureGate = new Promise(resolve => { releaseEnsure = resolve })
+    raceBoot.chatController.ensureChatSession = () => ensureGate
+    let reconcileCalls = 0
+    const originalReconcile = raceBoot.supervisor.reconcileOnBoot.bind(raceBoot.supervisor)
+    raceBoot.supervisor.reconcileOnBoot = async () => {
+      reconcileCalls += 1
+      return await originalReconcile()
+    }
+    const startPromise = raceBoot.start()
+    const disposePromise = raceBoot.dispose()
+    releaseEnsure('S-start-disposed')
+    await Promise.all([startPromise, disposePromise])
+    assert.equal(reconcileCalls, 0, 'start must not reconcile after dispose')
+    assert.equal(raceHost.routes.length, 0)
+  }
 
   // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.
   const relayRoot = freshRoot('dsh-ria-relay-')

@@ -5,8 +5,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -24,6 +26,7 @@ import {
   parseAesKey,
 } from '../../lib/channels/wechat-claw/crypto.ts'
 import { ChatSessionController, RecentUserBuffer } from '../../lib/chat/index.ts'
+import { readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
 import { FakeChatHost } from '../support/fake-chat-host.mjs'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
@@ -267,6 +270,7 @@ try {
       constructor() {
         this.handlers = new Map()
         this.sentTexts = []
+        this.sentImages = []
         this.sentFiles = []
         this.stopped = 0
       }
@@ -279,9 +283,11 @@ try {
       async start() {}
       stop() { this.stopped += 1 }
       async sendText(target, content) { this.sentTexts.push({ target, content }); return {} }
+      async sendImage(target, source, options) { this.sentImages.push({ target, source, options }); return {} }
       async sendFile(target, source, options) { this.sentFiles.push({ target, source, options }); return {} }
     }
     const bot = new FakeBot()
+    let currentBot = bot
     const createdCreds = []
     const inbound = []
     let capturedBindKey = ''
@@ -311,7 +317,7 @@ try {
       autoStartGateway: false,
       createBot: creds => {
         createdCreds.push(creds)
-        return bot
+        return currentBot
       },
       onInbound: message => { inbound.push(message) },
     })
@@ -344,6 +350,22 @@ try {
     await flushMicrotasks(20)
     assert.equal(inbound.length, 1, 'duplicate QQ messageId must be deduped')
 
+    const attachmentMessage = {
+      senderIsBot: false,
+      replyTarget: { scope: 'c2c', targetId: 'qq-user' },
+      messageId: 'qq-m2',
+      content: '',
+      attachments: [{ content_type: 'image/png', url: 'https://qq.test/a.png', filename: 'a.png' }],
+    }
+    bot.emit('message', {}, attachmentMessage)
+    await flushMicrotasks(20)
+    assert.equal(inbound.length, 2, 'pure-attachment QQ message must not be dropped')
+    assert.equal(inbound[1].text, '')
+    assert.deepEqual(inbound[1].attachments, [{ path: 'https://qq.test/a.png', mime: 'image/png', name: 'a.png' }])
+    bot.emit('message', {}, attachmentMessage)
+    await flushMicrotasks(20)
+    assert.equal(inbound.length, 2)
+
     const sent = await adapter.sendNotice({ kind: 'text', text: 'QQ 回复' })
     assert.equal(sent.ok, true)
     assert.equal(bot.sentTexts.length, 1)
@@ -354,8 +376,71 @@ try {
     assert.equal(fileSent.ok, true)
     assert.equal(bot.sentFiles.length, 1)
     assert.equal(bot.sentFiles[0].options.fileName, 'qq-report.txt')
+    const image = join(riaRoot, 'qq-image.png')
+    writeFileSync(image, 'qq-image')
+    const imageSent = await adapter.sendNotice({ kind: 'file', filePath: image, caption: 'QQ 图片' })
+    assert.equal(imageSent.ok, true)
+    assert.equal(bot.sentImages.length, 1)
+    assert.equal(bot.sentImages[0].options.content, 'QQ 图片')
+    assert.equal(bot.sentFiles.length, 1)
     adapter.dispose()
     assert.ok(bot.stopped >= 1)
+
+    // Restart restores the persistent replyTarget from creds.
+    currentBot = new FakeBot()
+    const restarted = new QqBotAdapter({
+      riaRoot,
+      fetchImpl,
+      autoStartGateway: false,
+      createBot: () => currentBot,
+      onInbound: message => { inbound.push(message) },
+    })
+    await restarted.startFromSavedCredentials()
+    const restartedSent = await restarted.sendNotice({ kind: 'text', text: '重启后回复' })
+    assert.equal(restartedSent.ok, true)
+    assert.equal(currentBot.sentTexts[0].target.targetId, 'qq-user')
+    restarted.dispose()
+
+    // Without replyTarget, creds.userOpenid seeds the c2c peer.
+    const strippedCreds = JSON.parse(readFileSync(credsPath, 'utf8'))
+    delete strippedCreds.replyTarget
+    writeFileSync(credsPath, JSON.stringify(strippedCreds, null, 2) + '\n', { mode: 0o600 })
+    currentBot = new FakeBot()
+    const openidRestart = new QqBotAdapter({
+      riaRoot,
+      fetchImpl,
+      autoStartGateway: false,
+      createBot: () => currentBot,
+      onInbound: message => { inbound.push(message) },
+    })
+    await openidRestart.startFromSavedCredentials()
+    const openidSent = await openidRestart.sendNotice({ kind: 'text', text: 'openid 回复' })
+    assert.equal(openidSent.ok, true)
+    assert.equal(currentBot.sentTexts[0].target.targetId, 'qq-open-1')
+    openidRestart.dispose()
+  }
+
+  // 4b. Fresh unpaired channels stay stopped instead of reporting a startup error.
+  {
+    const wechat = new WechatClawAdapter({
+      riaRoot: freshRoot('dsh-ria-unpaired-wechat-'),
+      autoPollLogin: false,
+      autoMonitor: false,
+      fetchImpl: async () => { throw new Error('network should not be called') },
+    })
+    await wechat.start()
+    assert.equal(wechat.status().phase, 'stopped')
+    assert.equal(wechat.status().lastError, undefined)
+    wechat.dispose()
+
+    const qq = new QqBotAdapter({
+      riaRoot: freshRoot('dsh-ria-unpaired-qq-'),
+      autoStartGateway: false,
+    })
+    await qq.start()
+    assert.equal(qq.status().phase, 'stopped')
+    assert.equal(qq.status().lastError, undefined)
+    qq.dispose()
   }
 
   // 5. ChannelManager: card mirroring, pause, global pause, media, inbound routing.
@@ -387,8 +472,9 @@ try {
     const qq = new FakeAdapter('qq-bot')
     let settings = { channels: { maxChars: 2000, paused: false } }
     const submissions = []
+    const managerRoot = freshRoot('dsh-ria-manager-')
     const manager = new ChannelManager({
-      riaRoot: freshRoot('dsh-ria-manager-'),
+      riaRoot: managerRoot,
       getSettings: () => settings,
       adapters: { 'wechat-claw': wechat, 'qq-bot': qq },
       submitHumanMessage: async input => { submissions.push(input) },
@@ -463,10 +549,39 @@ try {
 
     settings = { channels: { maxChars: 2000, paused: false } }
     manager.syncFromSettings()
-    const media = await manager.sendMedia({ channel: 'qq-bot', filePath: '/tmp/x.pdf', caption: '说明' })
+    const mediaFile = join(managerRoot, 'doc.pdf')
+    writeFileSync(mediaFile, 'pdf-content')
+    const media = await manager.sendMedia({ channel: 'qq-bot', filePath: mediaFile, caption: '说明' })
     assert.equal(media.ok, true)
     assert.equal(qq.sent.at(-1).kind, 'file')
-    assert.equal(qq.sent.at(-1).filePath, '/tmp/x.pdf')
+    assert.equal(qq.sent.at(-1).filePath, realpathSync(mediaFile))
+
+    // sendMedia resolves symlinks and validates the final target.
+    const mediaLink = join(managerRoot, 'link.pdf')
+    symlinkSync(mediaFile, mediaLink)
+    const linked = await manager.sendMedia({ channel: 'qq-bot', filePath: mediaLink })
+    assert.equal(linked.ok, true)
+    assert.equal(qq.sent.at(-1).filePath, realpathSync(mediaFile))
+    const sensitive = join(managerRoot, '.env')
+    writeFileSync(sensitive, 'SECRET=1')
+    const denied = await manager.sendMedia({ channel: 'qq-bot', filePath: sensitive })
+    assert.equal(denied.ok, false)
+    const deniedAudit = readDailyLogsSync(managerRoot, 'audit', utcDate(Date.now()))
+    assert.ok(deniedAudit.some(entry => entry.event === 'channel.send_denied'))
+
+    // maxChars changes take effect on the existing queues.
+    settings = { channels: { maxChars: 4, paused: false } }
+    manager.syncFromSettings()
+    wechat.sent.length = 0
+    qq.sent.length = 0
+    manager.handleChatEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'abcdefgh' }] } },
+    })
+    await manager.drain()
+    assert.ok(qq.sent.length >= 2)
+    assert.ok(qq.sent.every(item => item.text.length <= 4))
+    assert.equal(qq.sent.map(item => item.text).join(''), 'abcdefgh')
 
     await manager.ingestInbound({ channelId: 'wechat-claw', senderId: 'u', text: '微信来消息', messageId: 'wm', receivedAt: 1 })
     await manager.ingestInbound({ channelId: 'qq-bot', senderId: 'q', text: 'QQ来消息', messageId: 'qm', receivedAt: 2 })

@@ -28,6 +28,7 @@ export class FakeChatAgent {
     this.steerError = null
     this.registeredTools = []
     this.registeredSections = []
+    this.effectDisposers = []
     this.inbox = { nextTurn: [], nextStep: [] }
     this.model = { current: () => undefined, select: () => {} }
     const tools = {
@@ -52,7 +53,17 @@ export class FakeChatAgent {
     this.ctx = {
       tools,
       systemPrompt,
-      effect: callback => callback(),
+      effect: callback => {
+        const result = callback()
+        if (typeof result === 'function') this.effectDisposers.push(result)
+        return result
+      },
+    }
+  }
+
+  disposeEffects() {
+    for (const disposer of this.effectDisposers.splice(0).reverse()) {
+      try { disposer() } catch { /* ignore */ }
     }
   }
 

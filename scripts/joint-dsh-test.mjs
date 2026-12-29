@@ -161,6 +161,7 @@ function main() {
       assert(bootstrap.baselineInjected === true, 'Chat pre-step must inject an agent-instructions baseline')
       assert(bootstrap.baselineContainsMarker === true, 'Injected baseline must contain the AGENTS.md marker')
       assert(bootstrap.baselineSourceKind === 'agent-instructions', 'Baseline source kind must be agent-instructions')
+      assert(bootstrap.webUuidMessageCaptured === true, 'A real Web message with a host UUID rpcId must enter RecentUserBuffer as human')
       assert(Array.isArray(bootstrap.mountedTools) && bootstrap.mountedTools.length === 11, 'Expected 11 mounted Chat tools, got ' + JSON.stringify(bootstrap.mountedTools))
       assert(bootstrap.modelRoute?.provider === 'fake' && bootstrap.modelRoute?.model === 'fake-model', 'resolveChatModelRoute must read the live Chat model: ' + JSON.stringify(bootstrap.modelRoute))
       assert(bootstrap.metaStatus === 200, 'GET /plugins/dsh-ria/api/meta must return 200, got ' + bootstrap.metaStatus)

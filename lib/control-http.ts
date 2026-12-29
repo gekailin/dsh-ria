@@ -51,7 +51,6 @@ export interface ControlHttpDeps {
   stateConfig: ControlHttpSettingsStore
   channelManager: ControlHttpChannelPort
   writeAudit(entry: Record<string, unknown>): void
-  onSettingsChanged?(): void
 }
 
 class HttpError extends Error {
@@ -366,7 +365,6 @@ export class ControlHttpRouter {
           try { await this.deps.supervisor.syncReflectionSchedule() } catch { /* schedule sync is best effort */ }
         }
         this.deps.channelManager.syncFromSettings?.()
-        try { this.deps.onSettingsChanged?.() } catch { /* observers must not fail the response */ }
         writeJson(res, 200, updated.settings)
         return
       }

@@ -82,6 +82,7 @@ export class ChatSessionController {
   private readonly planHandler: PlanSchedulePreStepHandler
   private readonly agentDisposers = new Map<string, () => void>()
   private readonly tools: ChatToolDefinition[]
+  private ensurePromise: Promise<string> | null = null
   private disposed = false
 
   constructor(deps: ChatSessionControllerDeps) {
@@ -119,6 +120,16 @@ export class ChatSessionController {
   }
 
   async ensureChatSession(): Promise<string> {
+    if (this.ensurePromise !== null) return this.ensurePromise
+    let tracked: Promise<string>
+    tracked = this.ensureChatSessionInternal().finally(() => {
+      if (this.ensurePromise === tracked) this.ensurePromise = null
+    })
+    this.ensurePromise = tracked
+    return tracked
+  }
+
+  private async ensureChatSessionInternal(): Promise<string> {
     const config = this.deps.supervisor.core.stateConfig.read()
     const existing = config.chatSessionId
     if (existing !== null && await this.sessionExists(existing)) {
@@ -181,6 +192,15 @@ export class ChatSessionController {
     this.agentDisposers.set(agent.id, disposeAll)
   }
 
+  /** The host reclaimed the agent; drop its stale registration so a later resume can remount. */
+  onAgentDisposed(agentId: string): void {
+    const dispose = this.agentDisposers.get(agentId)
+    this.agentDisposers.delete(agentId)
+    if (dispose !== undefined) {
+      try { dispose() } catch { /* host disposal already ran the effect */ }
+    }
+  }
+
   async handlePreStep(
     payload: PlanPreStepPayload,
     next: () => Promise<PlanPreStepDecision>,
@@ -190,7 +210,7 @@ export class ChatSessionController {
     const turn = payload.turn ?? 0
     const planPayload: PlanPreStepPayload = {
       ...payload,
-      activeTurnWakePlanIds: this.deps.buffer.turnWakePlanIds(),
+      activeTurnWakePlanIds: this.deps.buffer.beginTurn(turn),
     }
     const decision = await this.planHandler.handle(planPayload, async () => {
       const downstream = await next()
@@ -231,7 +251,28 @@ export class ChatSessionController {
 
   private wakeQueueIfNeeded(agent: PlanPreStepAgent): void {
     if (agent.inbox.nextTurn.length === 0 && agent.inbox.nextStep.length === 0) return
-    try { agent.wake?.() } catch { /* host wake failure must not break pre-step */ }
+    const wakeNow = (): void => {
+      try { agent.wake?.() } catch { /* host wake failure must not break pre-step */ }
+    }
+    if (agent.status === 'idle') {
+      wakeNow()
+      return
+    }
+    const ctx = agent.ctx
+    if (ctx?.on === undefined) return
+    let disposed = false
+    let off: (() => void) | void
+    const listener = (event: { agent?: { id?: string }; status?: string }): void => {
+      if (disposed || event.status !== 'idle') return
+      if (event.agent?.id !== undefined && agent.id !== undefined && event.agent.id !== agent.id) return
+      disposed = true
+      if (typeof off === 'function') {
+        try { off() } catch { /* ignore */ }
+      }
+      wakeNow()
+    }
+    const maybeOff = ctx.on('agent/status', listener)
+    off = typeof maybeOff === 'function' ? maybeOff : undefined
   }
 
   async submitHumanMessage(input: SubmitHumanMessageInput): Promise<SubmitHumanMessageResult> {

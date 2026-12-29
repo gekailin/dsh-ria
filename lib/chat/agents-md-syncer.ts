@@ -11,6 +11,7 @@ import {
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ReadonlyRiaStorage } from '../storage/storage.ts'
+import { truncateUtf8 } from '../storage/rules.ts'
 import type { Cognition, CognitionKind, CognitionScope, RiaSettings } from '../storage/types.ts'
 
 const STYLE_DESCRIPTIONS: Record<RiaSettings['style']['preset'], string> = {
@@ -212,7 +213,7 @@ export class ChatAgentsMdSyncer {
 
     let content = sections.filter(section => section.length > 0).join('\n') + '\n'
     if (byteLength(content) > this.maxBytes) {
-      content = content.slice(0, this.maxBytes)
+      content = truncateUtf8(content, this.maxBytes)
     }
     return content
   }

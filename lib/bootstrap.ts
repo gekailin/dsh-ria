@@ -185,6 +185,31 @@ export async function resolveChatModelRoute(
   return null
 }
 
+/** Resolve a host workspace hint using its title and default environment directory. */
+export async function resolveHostWorkspaceCandidate(
+  ctx: RiaPluginContext,
+  hint: string,
+): Promise<{ workspaceId?: string; name?: string; driverId: string; cwd: string } | null> {
+  const registry = optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry')
+  const workspace = await registry?.resolveByPath?.(hint)
+  if (workspace === undefined) return null
+  let cwd = hint
+  const environmentId = workspace.defaultEnvironmentId
+  if (environmentId !== undefined && registry?.environments !== undefined) {
+    try {
+      cwd = registry.environments.mainDirectory(environmentId)
+    } catch {
+      cwd = hint
+    }
+  }
+  return {
+    ...(workspace.id === undefined ? {} : { workspaceId: workspace.id }),
+    ...(workspace.title === undefined ? {} : { name: workspace.title }),
+    driverId: 'dsh',
+    cwd,
+  }
+}
+
 function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
   const persistence = optionalService<RiaPluginContext['sessionPersistence']>(ctx, 'sessionPersistence')
   const attachments = optionalService<ChatHostPort['attachments']>(ctx, 'attachments')
@@ -368,13 +393,17 @@ export class RiaBootstrap {
     this.driver = driver
     registry.registerDriver(driver)
     const hostSchedule = new DshHostSchedulePort(host)
-    const workspaceRegistry = optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry')
-
     const chatHost = createChatHostPort(ctx)
     const buffer = new RecentUserBuffer({
       getChatSessionId,
       host: chatHost,
       clearTurnScopedSets: () => { this.core?.clearTurnScopedSets() },
+      getUsedContextAssistTickets: () => this.core?.contextAssistUsedTickets() ?? [],
+      getActiveVerdictTicketIds: () => {
+        const core = this.core
+        if (core === undefined) return []
+        return [...core.engine.state.activeVerdicts.values()].map(entry => entry.ticketId)
+      },
     })
     this.recentUserBuffer = buffer
     const outbound = new ChatOutboundAdapter({
@@ -411,15 +440,7 @@ export class RiaBootstrap {
       hostSchedule,
       semanticGate: createLlmSemanticGatePort(judgeClient),
       phaseA: createLlmPhaseAPort(judgeClient),
-      resolveHostWorkspace: async hint => {
-        const workspace = await workspaceRegistry?.resolveByPath?.(hint)
-        if (workspace === undefined) return null
-        return {
-          ...(workspace.id === undefined ? {} : { workspaceId: workspace.id }),
-          driverId: 'dsh',
-          cwd: hint,
-        }
-      },
+      resolveHostWorkspace: hint => resolveHostWorkspaceCandidate(ctx, hint),
       writeAudit: entry => this.writeAudit(entry),
     })
     this.supervisor = supervisor
@@ -474,10 +495,6 @@ export class RiaBootstrap {
       stateConfig: this.stateConfig,
       channelManager,
       writeAudit: entry => this.writeAudit(entry),
-      onSettingsChanged: () => {
-        syncer.sync()
-        channelManager.syncFromSettings()
-      },
     })
     this.controlHttp = controlHttp
 
@@ -486,6 +503,9 @@ export class RiaBootstrap {
       listeners.push(ctx.on('agent/created', payload => {
         this.chatController?.onAgentCreated(payload.agent)
         return undefined
+      }))
+      listeners.push(ctx.on('agent/disposed', payload => {
+        this.handleAgentDisposed(payload.agent.id)
       }))
       listeners.push(ctx.on('agent/pre-step', (payload, next) => {
         const controller = this.chatController
@@ -608,6 +628,16 @@ export class RiaBootstrap {
     return degraded ? { allowInheritedTools: [] } : undefined
   }
 
+  /** Drop per-agent registrations when the host reclaims an agent so resume can remount. */
+  handleAgentDisposed(agentId: string): void {
+    this.chatController?.onAgentDisposed(agentId)
+    const dispose = this.inspectorDisposers.get(agentId)
+    this.inspectorDisposers.delete(agentId)
+    if (dispose !== undefined) {
+      try { dispose() } catch { /* the host already disposed the agent effect */ }
+    }
+  }
+
   start(): Promise<void> {
     if (this.startPromise !== null) return this.startPromise
     if (this.role === 'relay') {
@@ -615,10 +645,15 @@ export class RiaBootstrap {
       return this.startPromise
     }
     const promise = (async () => {
+      if (this.disposed) return
       this.agentsMdSyncer?.sync()
+      if (this.disposed) return
       await this.chatController?.ensureChatSession()
+      if (this.disposed) return
       await this.supervisor?.reconcileOnBoot()
+      if (this.disposed) return
       this.agentsMdSyncer?.sync()
+      if (this.disposed) return
       await this.channelManager?.startFromSavedCredentials()
     })()
     this.startPromise = promise

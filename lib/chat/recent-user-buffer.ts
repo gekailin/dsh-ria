@@ -121,7 +121,7 @@ export function classifyChatMessage(input: {
   if (rpcId !== undefined && rpcId.startsWith(CHAT_RPC_PREFIX.board)) channel = 'board'
   else if (rpcId !== undefined && rpcId.startsWith(CHAT_RPC_PREFIX.wechat)) channel = 'wechat'
   else if (rpcId !== undefined && rpcId.startsWith(CHAT_RPC_PREFIX.qq)) channel = 'qq'
-  else if (rpcId === undefined && sourceKind === 'user') channel = 'web'
+  else if (sourceKind === 'user' || sourceKind === 'retry') channel = 'web'
   if (channel === undefined) return { kind: 'ignore' }
   const attachments = extractAttachments(input.content)
   return {
@@ -138,6 +138,7 @@ export interface RecentUserBufferOptions {
   clock?: ClockPort
   clearTurnScopedSets?: () => void
   getUsedContextAssistTickets?: () => readonly string[]
+  getActiveVerdictTicketIds?: () => readonly string[]
   maxMessages?: number
   maxChars?: number
   wakeMapLimit?: number
@@ -163,11 +164,13 @@ export class RecentUserBuffer {
   private readonly clock: ClockPort
   private readonly clearTurnScopedSets: (() => void) | undefined
   private readonly getUsedContextAssistTickets: (() => readonly string[]) | undefined
+  private readonly getActiveVerdictTicketIds: (() => readonly string[]) | undefined
   private readonly maxMessages: number
   private readonly maxChars: number
   private readonly wakeMapLimit: number
   private messages: RecentUserMessage[] = []
   private activeTurn = 0
+  private sessionTurn = 0
   private isHumanTurn = false
   private isScheduleTurn = false
   private isScheduleChange = false
@@ -190,6 +193,7 @@ export class RecentUserBuffer {
     this.clock = options.clock ?? { now: () => Date.now() }
     this.clearTurnScopedSets = options.clearTurnScopedSets
     this.getUsedContextAssistTickets = options.getUsedContextAssistTickets
+    this.getActiveVerdictTicketIds = options.getActiveVerdictTicketIds
     this.maxMessages = options.maxMessages ?? 10
     this.maxChars = options.maxChars ?? 12_000
     this.wakeMapLimit = options.wakeMapLimit ?? 500
@@ -262,7 +266,10 @@ export class RecentUserBuffer {
         ...(attachments === undefined ? {} : { attachments }),
       })
     }
-    if (turn > 0) this.activeTurn = Math.max(this.activeTurn, turn)
+    if (turn > 0) {
+      this.activeTurn = Math.max(this.activeTurn, turn)
+      this.sessionTurn = Math.max(this.sessionTurn, turn)
+    }
     for (const message of hydrated) {
       if (this.messages.some(existing => existing.seq === message.seq)) continue
       this.messages.push(message)
@@ -275,7 +282,7 @@ export class RecentUserBuffer {
     if (sessionId !== this.getChatSessionId()) return
     const data = isRecord(event.data) ? event.data : {}
     if (event.type === 'turn/start') {
-      if (typeof data.turn === 'number') this.activeTurn = data.turn
+      if (typeof data.turn === 'number') this.sessionTurn = data.turn
       return
     }
     if (event.type === 'turn/end') {
@@ -294,7 +301,7 @@ export class RecentUserBuffer {
     const attachments = toAttachmentRefs(classified.attachments)
     this.messages.push({
       seq,
-      turn: this.activeTurn,
+      turn: this.sessionTurn,
       at: typeof event.time === 'number' ? event.time : this.clock.now(),
       channel: classified.channel,
       text: classified.text,
@@ -303,11 +310,17 @@ export class RecentUserBuffer {
     this.trimMessages()
   }
 
-  onPreStepClaimed(turn: number, messages: readonly { id?: string; source?: unknown; content?: unknown }[]): void {
+  /** Start a new Chat turn before a plan handler may add to the fresh wake set. */
+  beginTurn(turn: number): Set<string> {
     if (turn !== this.activeTurn) {
       this.clearTurnState({ releaseWake: false, notifyCore: false })
       this.activeTurn = turn
     }
+    return this.activeTurnWakePlanIds
+  }
+
+  onPreStepClaimed(turn: number, messages: readonly { id?: string; source?: unknown; content?: unknown }[]): void {
+    this.beginTurn(turn)
     for (const message of messages) {
       const classified = classifyChatMessage({ source: message.source, content: message.content })
       if (classified.kind === 'ignore') continue
@@ -337,10 +350,7 @@ export class RecentUserBuffer {
         text: classified.text,
         ...(attachments === undefined ? {} : { attachments }),
       }
-      const duplicate = this.currentTurnHumanMessages.some(item =>
-        item.channel === entry.channel && item.text === entry.text,
-      )
-      if (!duplicate) this.currentTurnHumanMessages.push(entry)
+      this.currentTurnHumanMessages.push(entry)
     }
   }
 
@@ -431,6 +441,7 @@ export class RecentUserBuffer {
       activeTurnWakePlanIds: new Set(this.activeTurnWakePlanIds),
       activeTurnWakeTicketIds: new Set(this.activeTurnWakeTicketIds),
       usedContextAssistTicketIds: used,
+      activeVerdictTicketIds: new Set(this.getActiveVerdictTicketIds?.() ?? []),
       currentTurnHumanMessages: [...this.currentTurnHumanMessages],
       isScheduleTurn: this.isScheduleTurn,
       isScheduleChange: this.isScheduleChange,
@@ -442,6 +453,7 @@ export class RecentUserBuffer {
     this.generation += 1
     this.messages = []
     this.activeTurn = 0
+    this.sessionTurn = 0
     this.hydrated = false
     this.hydratedSessionId = null
     this.hydrationPromise = null

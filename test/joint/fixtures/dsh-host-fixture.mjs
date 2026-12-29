@@ -102,7 +102,7 @@ export function apply(ctx) {
           id: 'joint-chat-user-1',
           role: 'user',
           content: [{ type: 'text', text: 'hello from joint chat' }],
-          source: { kind: 'user' },
+          source: { kind: 'user', rpcId: '9b2a6c4e-1f2d-4a8b-9c7e-3d5f6a7b8c90' },
         })
         if (typeof chatAgent.whenIdle === 'function') await chatAgent.whenIdle()
         const events = ctx.sessions.get(chatSessionId).snapshotEvents()
@@ -116,6 +116,8 @@ export function apply(ctx) {
         const baselineText = baseline
           ? (baseline.data.content ?? []).filter(block => block && block.type === 'text').map(block => block.text).join('\n')
           : ''
+        const webUuidMessageCaptured = boot.recentUserBuffer.snapshot().messages
+          .some(message => message.text === 'hello from joint chat' && message.channel === 'web')
         const expectedTools = [
           'ria_chat_query', 'ria_chat_scope', 'ria_chat_plan', 'ria_chat_tickets',
           'ria_chat_stop', 'ria_chat_forward', 'ria_chat_respond', 'ria_chat_memory',
@@ -157,6 +159,7 @@ export function apply(ctx) {
           baselineInjected: baseline !== undefined,
           baselineContainsMarker: baselineText.includes('UNIQUE_JOINT_AGENTS_MARKER'),
           baselineSourceKind: baseline?.data?.source?.kind ?? null,
+          webUuidMessageCaptured,
           mountedTools,
           metaStatus,
           metaBody,

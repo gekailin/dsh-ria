@@ -91,6 +91,39 @@ try {
     assert.ok(logs.some(entry => entry.event === 'approval.auto_allow'))
   }
 
+  // An assessing slot cancelled before opening emits neither event; opened/settled stay paired.
+  {
+    const { h, executorId } = fresh()
+    const events = []
+    const off = h.runtime.liveDecision.onSlotChanged(event => events.push(event))
+    const abort = new AbortController()
+    abort.abort()
+    const aborted = await h.runtime.liveDecision.handleInteraction({
+      requestId: 'slot-aborted-before-open',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: abort.signal,
+    })
+    assert.equal(aborted.kind, 'cancelled')
+    assert.deepEqual(events, [], 'unopened assessing slot cancellation must not emit settled')
+
+    const req = {
+      requestId: 'slot-paired-1',
+      executorId,
+      kind: 'approval',
+      toolName: 'bash',
+      signal: new AbortController().signal,
+    }
+    const pending = h.runtime.liveDecision.handleInteraction(req)
+    await waitUntil(() => events.some(event => event.kind === 'opened' && event.card.requestId === req.requestId))
+    const settled = h.runtime.liveDecision.trySettle(req.requestId, { kind: 'allow_once' }, 'chat')
+    assert.equal(settled.ok, true)
+    await pending
+    assert.deepEqual(events.map(event => event.kind), ['opened', 'settled'])
+    off()
+  }
+
   // Strict approval policy skips the risk judge and waits for a human.
   {
     const { h, executorId } = fresh({ settings: { approvalPolicy: 'strict' } })

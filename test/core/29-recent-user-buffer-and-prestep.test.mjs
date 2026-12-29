@@ -20,6 +20,14 @@ try {
     classifyChatMessage({ source: { kind: 'user' }, content: 'hello' }),
     { kind: 'human', channel: 'web', text: 'hello' },
   )
+  assert.deepEqual(
+    classifyChatMessage({ source: { kind: 'user', rpcId: '3f1c0f7a-6c9a-4a5e-8af2-0a3d4c9c1e77' }, content: 'web uuid' }),
+    { kind: 'human', channel: 'web', text: 'web uuid' },
+  )
+  assert.deepEqual(
+    classifyChatMessage({ source: { kind: 'retry', rpcId: '5d6e7f80-1111-2222-3333-444455556666' }, content: 'web retry' }),
+    { kind: 'human', channel: 'web', text: 'web retry' },
+  )
   for (const [channel, rpcId] of [
     ['board', 'ria:board:b1'],
     ['wechat', 'ria:wechat:w1'],
@@ -213,6 +221,86 @@ try {
     assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-504'])
   }
 
+  // 3b. Snapshot extras, duplicate short messages, and turn/start isolation.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+      getUsedContextAssistTickets: () => ['T-assist'],
+      getActiveVerdictTicketIds: () => ['T-verdict'],
+    })
+    let snapshot = buffer.snapshot()
+    assert.deepEqual([...snapshot.usedContextAssistTicketIds], ['T-assist'])
+    assert.deepEqual([...snapshot.activeVerdictTicketIds], ['T-verdict'])
+    buffer.onPreStepClaimed(1, [
+      { id: 'm-same-1', source: { kind: 'user' }, content: '好的' },
+      { id: 'm-same-2', source: { kind: 'user' }, content: '好的' },
+    ])
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.currentTurnHumanMessages.length, 2, 'same text with different message ids must both be kept')
+    buffer.onPreStepClaimed(2, [
+      {
+        id: 'img-1',
+        source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'a1', mediaType: 'image/png' } }],
+      },
+      {
+        id: 'img-2',
+        source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'a2', mediaType: 'image/png' } }],
+      },
+    ])
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.currentTurnHumanMessages.length, 2, 'consecutive pure-image messages must both be kept')
+    assert.ok(snapshot.currentTurnHumanMessages.every(message => message.text === ''))
+
+    // turn/start must not overwrite activeTurn before the next pre-step decides the turn boundary.
+    buffer.onPreStepClaimed(7, [
+      { id: 'human-7', source: { kind: 'user' }, content: 'turn seven' },
+    ])
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 99, time: 999, data: { turn: 8 } })
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.activeTurn, 7)
+    assert.equal(snapshot.isHumanTurn, true)
+    const freshWakeSet = buffer.beginTurn(8)
+    assert.equal(freshWakeSet.size, 0)
+    assert.equal(buffer.snapshot().activeTurn, 8)
+    assert.equal(buffer.snapshot().isHumanTurn, false)
+
+    // Controller hands a fresh turn wake set to the plan handler before switching.
+    const originalBegin = buffer.beginTurn.bind(buffer)
+    const seenPlanSets = []
+    buffer.beginTurn = turn => {
+      const set = originalBegin(turn)
+      seenPlanSets.push({ turn, ids: [...set] })
+      return set
+    }
+    const controller = new ChatSessionController({
+      host: {},
+      supervisor: {
+        core: h.runtime,
+        runReflection: async () => ({ ok: true }),
+        submit: async () => ({ ok: true }),
+      },
+      buffer,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h.root,
+    })
+    await controller.handlePreStep(
+      {
+        agent: { id: 'S-chat', status: 'running', inbox: { nextTurn: [], nextStep: [] } },
+        messages: [],
+        turn: 9,
+        step: 1,
+      },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+    assert.ok(seenPlanSets.length > 0)
+    assert.deepEqual(seenPlanSets[0], { turn: 9, ids: [] })
+    controller.dispose()
+  }
+
   // 4. [RIA_REFLECTION] interception in agent/pre-step and queue wake on an otherwise empty step.
   {
     const h = fresh()
@@ -242,11 +330,19 @@ try {
       riaRoot: h.root,
     })
     let wakes = 0
+    let statusListener
     const agent = {
       id: 'S-chat',
       status: 'running',
       inbox: { nextTurn: [{ id: 'queued' }], nextStep: [] },
       wake() { wakes += 1 },
+      ctx: {
+        on(event, listener) {
+          assert.equal(event, 'agent/status')
+          statusListener = listener
+          return () => {}
+        },
+      },
     }
     const reflection = {
       id: 'refl-1',
@@ -264,6 +360,11 @@ try {
     )
     assert.equal(reflectionCalls, 1)
     assert.deepEqual(decision.messages, [])
+    assert.equal(wakes, 0, 'wake during pre-step must wait for the agent to become idle')
+    assert.equal(typeof statusListener, 'function')
+    statusListener({ agent: { id: 'S-chat' }, status: 'running' })
+    assert.equal(wakes, 0)
+    statusListener({ agent: { id: 'S-chat' }, status: 'idle' })
     assert.equal(wakes, 1)
     assert.equal(buffer.snapshot().activeTurn, 3)
 

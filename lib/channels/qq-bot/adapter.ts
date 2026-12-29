@@ -1,6 +1,6 @@
 import { createDecipheriv, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, extname, join } from 'node:path'
 import QRCode from 'qrcode'
 import { writeAtomic } from '../../storage/state-config.ts'
 import type {
@@ -41,6 +41,11 @@ export interface QqBotLike {
   start(signal?: AbortSignal): Promise<void>
   stop(): void
   sendText(target: QqPeerTarget, content: string): Promise<unknown>
+  sendImage?(
+    target: QqPeerTarget,
+    source: { buffer?: Buffer; localPath?: string },
+    options?: { content?: string },
+  ): Promise<unknown>
   sendFile(
     target: QqPeerTarget,
     source: { buffer?: Buffer; localPath?: string },
@@ -53,6 +58,7 @@ interface QqCreds {
   appId: string
   appSecret: string
   userOpenid?: string
+  replyTarget?: QqPeerTarget
   savedAt?: string
 }
 
@@ -178,6 +184,18 @@ export class QqBotAdapter implements ExternalChannelAdapter {
         appId: raw.appId,
         appSecret: raw.appSecret,
         ...(typeof raw.userOpenid === 'string' ? { userOpenid: raw.userOpenid } : {}),
+        ...(isRecord(raw.replyTarget)
+          && (raw.replyTarget.scope === 'c2c' || raw.replyTarget.scope === 'group')
+          && typeof raw.replyTarget.targetId === 'string'
+          && raw.replyTarget.targetId.length > 0
+          ? {
+              replyTarget: {
+                scope: raw.replyTarget.scope,
+                targetId: raw.replyTarget.targetId,
+                ...(typeof raw.replyTarget.msgId === 'string' ? { msgId: raw.replyTarget.msgId } : {}),
+              } as QqPeerTarget,
+            }
+          : {}),
         ...(typeof raw.savedAt === 'string' ? { savedAt: raw.savedAt } : {}),
         ...(typeof raw.version === 'number' ? { version: raw.version } : {}),
       }
@@ -188,6 +206,15 @@ export class QqBotAdapter implements ExternalChannelAdapter {
 
   private writeCreds(creds: QqCreds): void {
     writeAtomic(this.credsFile, JSON.stringify(creds, null, 2) + '\n', 0o600)
+  }
+
+  private persistPeer(): void {
+    const peer = this.peer
+    if (peer === undefined) return
+    const creds = this.readCreds()
+    if (creds === null) return
+    creds.replyTarget = { ...peer }
+    this.writeCreds(creds)
   }
 
   private async requestJson(
@@ -228,7 +255,7 @@ export class QqBotAdapter implements ExternalChannelAdapter {
   async startFromSavedCredentials(): Promise<void> {
     const creds = this.readCreds()
     if (creds === null) {
-      this.updateStatus({ phase: 'error', connected: false, loggedIn: false, lastError: '未找到 QQ 机器人凭据' })
+      this.updateStatus({ phase: 'stopped', connected: false, loggedIn: false, lastError: undefined })
       return
     }
     await this.startSession(creds)
@@ -236,6 +263,11 @@ export class QqBotAdapter implements ExternalChannelAdapter {
 
   private async startSession(creds: QqCreds): Promise<void> {
     this.stopSession()
+    this.peer = creds.replyTarget !== undefined
+      ? { ...creds.replyTarget }
+      : (creds.userOpenid !== undefined && creds.userOpenid.length > 0
+          ? { scope: 'c2c', targetId: creds.userOpenid }
+          : undefined)
     this.updateStatus({ phase: 'starting', loggedIn: true, connected: false, accountId: creds.appId, lastError: undefined })
     let bot: QqBotLike
     try {
@@ -310,12 +342,25 @@ export class QqBotAdapter implements ExternalChannelAdapter {
       targetId,
       ...(id.length === 0 ? {} : { msgId: id }),
     }
+    this.persistPeer()
     const text = typeof raw.content === 'string' ? raw.content.trim() : ''
-    if (text.length === 0) return
+    const attachments: NonNullable<InboundChannelMessage['attachments']> = []
+    if (Array.isArray(raw.attachments)) {
+      for (const item of raw.attachments) {
+        if (!isRecord(item)) continue
+        const url = asString(item.url) ?? ''
+        if (url.length === 0) continue
+        const mime = asString(item.content_type) ?? 'application/octet-stream'
+        const name = asString(item.filename)
+        attachments.push({ path: url, mime, ...(name === undefined ? {} : { name }) })
+      }
+    }
+    if (text.length === 0 && attachments.length === 0) return
     const message: InboundChannelMessage = {
       channelId: 'qq-bot',
       senderId: targetId,
       text,
+      ...(attachments.length === 0 ? {} : { attachments }),
       ...(id.length === 0 ? {} : { messageId: id }),
       receivedAt: this.now(),
     }
@@ -333,14 +378,21 @@ export class QqBotAdapter implements ExternalChannelAdapter {
         const filePath = notice.filePath ?? ''
         if (filePath.length === 0) return { ok: false, channelId: 'qq-bot', error: '缺少文件路径' }
         const buffer = readFileSync(filePath)
-        await session.bot.sendFile(
-          peer,
-          { buffer },
-          {
-            fileName: basename(filePath),
+        const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(extname(filePath).toLowerCase())
+        if (isImage && typeof session.bot.sendImage === 'function') {
+          await session.bot.sendImage(peer, { buffer }, {
             ...(notice.caption === undefined ? {} : { content: notice.caption }),
-          },
-        )
+          })
+        } else {
+          await session.bot.sendFile(
+            peer,
+            { buffer },
+            {
+              fileName: basename(filePath),
+              ...(notice.caption === undefined ? {} : { content: notice.caption }),
+            },
+          )
+        }
         return { ok: true, channelId: 'qq-bot' }
       }
       const text = notice.text ?? ''

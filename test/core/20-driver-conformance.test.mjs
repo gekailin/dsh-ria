@@ -356,6 +356,54 @@ async function interactionSetup() {
   assert.equal(events.some(event => event.type === 'input_discarded' && event.messageId === 'S-live'), false)
 }
 
+// 6g. DSH-specific: archiving a Session drops every per-session cache.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-cache-cleanup', title: 'Cache', inspector: true, sandboxMode: 'read-only' })
+  const id = session.executorId
+  await driver.dispatch(id, { messageId: 'D-cache', text: 'populate caches' })
+  fake.getSession(id).append('assistant/message', {
+    message: { content: [{ type: 'text', text: 'cached reply' }] },
+  }, { surfaceOp: 'append' })
+  fake.subagents.start({ runId: 'run-cache', provider: 'in-process', parentSessionId: id, id: 'sub-cache', local: true })
+  driver.setInteractionBridge({ isManaged: executorId => executorId === id, onInteraction: async () => ({ kind: 'allow_once' }) })
+  await fake.preExecuteTool(id, { callId: 'call-cache', name: 'bash', arguments: { cmd: 'ls' } })
+  assert.equal(driver.inspectorSessionIds.has(id), true)
+  assert.equal(driver.inboxMirrors.has(id), true)
+  assert.equal(driver.turnCaches.has(id), true)
+  assert.equal(driver.subagentRuns.has(id), true)
+  assert.ok([...driver.toolArgsCache.keys()].some(key => key.startsWith(`${id}:`)))
+  await driver.archive(id)
+  assert.equal(driver.inspectorSessionIds.has(id), false)
+  assert.equal(driver.inboxMirrors.has(id), false)
+  assert.equal(driver.turnCaches.has(id), false)
+  assert.equal(driver.subagentRuns.has(id), false)
+  assert.equal([...driver.toolArgsCache.keys()].some(key => key.startsWith(`${id}:`)), false)
+}
+
+// 6h. DSH-specific: jobSettledSeq stays bounded under a long stream of job/settled events.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-job-bound', title: 'Bound' })
+  const raw = fake.getSession(session.executorId)
+  for (let index = 0; index < 1_200; index += 1) {
+    raw.append('job/settled', {
+      jobId: `bounded-job-${index}`,
+      owner: session.executorId,
+      kind: 'bash',
+      label: `job ${index}`,
+      startedAt: 1,
+      finishedAt: 2,
+      status: 'completed',
+      cause: 'producer',
+    })
+  }
+  assert.ok(driver.jobSettledSeq.size <= 1_000, 'jobSettledSeq must remain bounded')
+  assert.equal(driver.jobSettledSeq.size, 1_000)
+}
+
 // 7. DSH-specific: replaySince ignores teardown job settlements.
 {
   const fake = new FakeDshHost()

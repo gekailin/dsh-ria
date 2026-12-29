@@ -83,6 +83,7 @@ interface NormalizeState {
 const IMAGE_MEDIA_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const TERMINAL_TURN_REASONS = new Set(['aborted', 'error', 'blocked', 'interrupted', 'forked'])
 const INHERITED_INSPECTOR_TOOLS: readonly string[] = ['read', 'glob', 'grep']
+const MAX_JOB_SETTLED_SEQ = 1000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -257,6 +258,7 @@ export class DshSessionDriver implements ExecutorDriver {
     this.driverId = options.driverId ?? 'dsh'
     this.unsubscribe.push(ctx.on('session/event', (session, event) => this.handleLiveSessionEvent(session, event)))
     this.unsubscribe.push(ctx.on('workspace/session-archived', payload => {
+      this.cleanupSession(payload.sessionId)
       this.emit({ type: 'meta_changed', executorId: payload.sessionId, patch: { archived: true }, at: this.now() })
     }))
     this.unsubscribe.push(ctx.on('agent/status', payload => {
@@ -540,7 +542,14 @@ export class DshSessionDriver implements ExecutorDriver {
         if (asString(data?.cause) === 'teardown') return
         const jobId = asString(data?.jobId)
         if (state.jobSettledSeq) {
-          if (jobId !== undefined) state.jobSettledSeq.set(jobId, seq)
+          if (jobId !== undefined) {
+            state.jobSettledSeq.set(jobId, seq)
+            while (state.jobSettledSeq.size > MAX_JOB_SETTLED_SEQ) {
+              const oldest = state.jobSettledSeq.keys().next()
+              if (oldest.done) break
+              state.jobSettledSeq.delete(oldest.value)
+            }
+          }
           return
         }
         if (jobId === undefined) return
@@ -573,6 +582,18 @@ export class DshSessionDriver implements ExecutorDriver {
         executorId: agent.id,
         messageId: decoded.messageId,
       })
+    }
+  }
+
+  /** Drop every per-session cache entry once the Session is archived or disposed. */
+  private cleanupSession(sessionId: string): void {
+    this.inspectorSessionIds.delete(sessionId)
+    this.inboxMirrors.delete(sessionId)
+    this.turnCaches.delete(sessionId)
+    this.subagentRuns.delete(sessionId)
+    const prefix = `${sessionId}:`
+    for (const key of [...this.toolArgsCache.keys()]) {
+      if (key.startsWith(prefix)) this.toolArgsCache.delete(key)
     }
   }
 
@@ -1066,6 +1087,7 @@ export class DshSessionDriver implements ExecutorDriver {
   async archive(executorId: string, opts?: ArchiveOptions): Promise<void> {
     void opts
     await this.ctx.workspaceRegistry?.archiveSession(executorId)
+    this.cleanupSession(executorId)
   }
 
   async updateSession(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: SandboxMode; permission?: string }): Promise<void> {

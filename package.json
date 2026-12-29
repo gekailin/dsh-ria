@@ -20,6 +20,7 @@
     "router": "node dist/router/cli.js",
     "router:test": "node test/router.mjs",
     "test": "npm run typecheck && npm run build && node scripts/run-tests.mjs",
+    "test:joint": "node scripts/joint-dsh-test.mjs",
     "prepare": "npm run build"
   },
   "exports": {

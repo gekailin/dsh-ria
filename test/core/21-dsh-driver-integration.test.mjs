@@ -356,4 +356,59 @@ try {
   }
 }
 
+// A host that emits session events synchronously inside dispatch/steer must not poison the lock context.
+{
+  const root = makeRoot('dsh-sync-events-')
+  const fake = new FakeDshHost({ autoRun: true })
+  const env = createRuntime(root, fake, 'boot-sync', 5500)
+  try {
+    const snapshot = await env.driver.create({ cwd: '/tmp/dsh-sync-events', title: 'Sync', sandboxMode: 'workspace-write' })
+    const id = snapshot.executorId
+    seedExecutor(env.runtime, snapshot, '/tmp/dsh-sync-events', 'W-sync')
+    await env.runtime.drain()
+    await env.runtime.createTicket({ ticketId: 'T-sync-1', goal: 'sync events inside dispatch', driverId: 'dsh', workspaceCwd: '/tmp/dsh-sync-events', accessMode: 'write', preferredExecutorId: id, at: env.clock.now() })
+    await env.runtime.drain()
+    const claimed = env.storage.getTicket('T-sync-1')
+    assert.equal(claimed.status, 'running')
+    assert.notEqual(claimed.attempts.at(-1)?.claimedSeq, null)
+    fake.finishTurn(id, { finalText: 'sync turn completed' })
+    await env.runtime.drain()
+    const settled = env.storage.getTicket('T-sync-1')
+    assert.equal(settled.status, 'done')
+    assert.equal(settled.latestReply, 'sync turn completed')
+  } finally {
+    env.runtime.dispose()
+    try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+// Reconcile aligns the observed cursor to the last emitted seq, so the next event is not dropped.
+{
+  const root = makeRoot('dsh-cursor-')
+  const fake = new FakeDshHost({ autoRun: false })
+  const env = createRuntime(root, fake, 'boot-cursor', 5000)
+  try {
+    const snapshot = await env.driver.create({ cwd: '/tmp/dsh-cursor', title: 'Cursor', sandboxMode: 'workspace-write' })
+    const id = snapshot.executorId
+    seedExecutor(env.runtime, snapshot, '/tmp/dsh-cursor', 'W-cursor')
+    await env.runtime.drain()
+    const probe = await env.driver.probe(id)
+    assert.equal(probe.lastSeq, fake.getSession(id).seq)
+    await env.runtime.reconcileOnBoot()
+    const aligned = env.storage.getExecutor(id).lastObservedSeq
+    assert.equal(aligned, fake.getSession(id).seq)
+    fake.getSession(id).append('user/message', {
+      id: 'post-reconcile',
+      role: 'user',
+      content: [{ type: 'text', text: 'after reconcile' }],
+      source: { kind: 'user', rpcId: 'ria:dispatch:post-reconcile' },
+    }, { surfaceOp: 'append' })
+    await env.runtime.drain()
+    assert.equal(env.storage.getExecutor(id).lastObservedSeq, aligned + 1)
+  } finally {
+    env.runtime.dispose()
+    try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
 console.log('dsh driver integration tests passed')

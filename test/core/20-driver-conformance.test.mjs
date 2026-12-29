@@ -264,6 +264,57 @@ async function interactionSetup() {
   fake.workingDirectory.set(agent.session, '/tmp/dsh-cwd-moved')
   const listed = await driver.listSessions()
   assert.equal(listed.find(item => item.executorId === session.executorId)?.cwd, '/tmp/dsh-cwd-moved')
+  // A cold Session reads the persisted workingDirectory projection, not the original header cwd.
+  fake.markSessionCold(session.executorId)
+  const coldListed = await driver.listSessions()
+  assert.equal(coldListed.find(item => item.executorId === session.executorId)?.cwd, '/tmp/dsh-cwd-moved')
+  fake.markSessionLive(session.executorId)
+}
+
+// 6b. DSH-specific: seq is surfaced 1-based so raw 0 is observable and lastSeq is the last emitted seq.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-seq', title: 'Seq', sandboxMode: 'workspace-write' })
+  const events = []
+  driver.subscribe(event => events.push(event))
+  await fake.sessionController.rename({ sessionId: session.executorId, title: 'Renamed' })
+  const raw = fake.getSession(session.executorId).events
+  const lastRawSeq = raw[raw.length - 1]?.seq ?? 0
+  assert.equal(lastRawSeq, 2)
+  assert.equal(events.find(event => event.type === 'meta_changed' && event.patch.title === 'Renamed')?.seq, lastRawSeq + 1)
+  assert.equal((await driver.probe(session.executorId)).lastSeq, lastRawSeq + 1)
+}
+
+// 6c. DSH-specific: unowned jobs never count as this session's background work.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-unowned-job', title: 'Jobs', sandboxMode: 'workspace-write' })
+  const unowned = fake.jobs.startJob({ label: 'shared-job' })
+  const probe = await driver.probe(session.executorId)
+  assert.equal(probe.status, 'idle')
+  assert.equal(probe.activeBackground?.some(item => item.id === unowned.id) ?? false, false)
+}
+
+// 6d. DSH-specific: a cold Session recovers durable pending inbox ids from its log.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-cold-pending', title: 'Cold', sandboxMode: 'workspace-write' })
+  const agent = fake.getAgent(session.executorId)
+  assert.ok(agent)
+  agent.inbox.append('next-turn', {
+    id: 'cold-pending-msg',
+    role: 'user',
+    content: [{ type: 'text', text: 'queued before shutdown' }],
+    source: { kind: 'user', rpcId: 'ria:dispatch:cold-pending-msg' },
+  })
+  fake.markSessionCold(session.executorId)
+  const probe = await driver.probe(session.executorId)
+  assert.equal(probe.status, 'busy')
+  assert.deepEqual(probe.pendingInputIds, ['cold-pending-msg'])
+  assert.equal(probe.lastSeq, fake.getSession(session.executorId).seq)
 }
 
 // 7. DSH-specific: replaySince ignores teardown job settlements.

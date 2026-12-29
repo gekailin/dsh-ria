@@ -120,6 +120,17 @@ function decodeRpcId(rpcId: unknown): { origin: InputOrigin; messageId: string }
   return null
 }
 
+/**
+ * DSH SessionSeq is zero-based (the next event seq is always the log length),
+ * while the Supervisor's committed cursor starts at 0 for "nothing observed"
+ * and treats every event seq <= lastObservedSeq as already consumed. Emitting
+ * DSH events as seq + 1 keeps the first event (raw 0) observable and makes
+ * probe().lastSeq (session.seq, the log length) the last emitted seq.
+ */
+function publicEventSeq(rawSeq: number): number {
+  return rawSeq + 1
+}
+
 function textOfContent(content: unknown): string {
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
@@ -349,6 +360,7 @@ export class DshSessionDriver implements ExecutorDriver {
     sink: (event: ExecutorEvent) => void,
   ): void {
     const data = asRecord(event.data)
+    const seq = publicEventSeq(event.seq)
     switch (event.type) {
       case 'user/message': {
         if (!data) return
@@ -378,7 +390,7 @@ export class DshSessionDriver implements ExecutorDriver {
           }
         }
         sink({
-          seq: event.seq,
+          seq,
           type: 'input_committed',
           executorId,
           origin,
@@ -424,7 +436,7 @@ export class DshSessionDriver implements ExecutorDriver {
             const messageId = decoded.messageId
             if (decoded.origin !== 'ria_dispatch' && decoded.origin !== 'ria_steer' && decoded.origin !== 'ria_forward') continue
             sink({
-              seq: event.seq,
+              seq,
               type: 'input_discarded',
               executorId,
               messageId,
@@ -462,7 +474,7 @@ export class DshSessionDriver implements ExecutorDriver {
         const error = stopReason === 'error' ? turnEndErrorMessage(reasonRecord.error) : undefined
         const activeBackground = live ? this.probeActiveBackground(executorId) : []
         sink({
-          seq: event.seq,
+          seq,
           type: 'turn_end',
           executorId,
           stopReason,
@@ -481,19 +493,19 @@ export class DshSessionDriver implements ExecutorDriver {
       case 'sandbox/mode': {
         const mode = asString(data?.mode)
         if (mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'danger-full-access') return
-        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { sandboxMode: mode }, at: event.time })
+        sink({ seq, type: 'meta_changed', executorId, patch: { sandboxMode: mode }, at: event.time })
         return
       }
       case 'permission/preset': {
         const preset = asString(data?.preset)
         if (preset === undefined) return
-        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { permissionPreset: preset }, at: event.time })
+        sink({ seq, type: 'meta_changed', executorId, patch: { permissionPreset: preset }, at: event.time })
         return
       }
       case 'session/title': {
         const title = asString(data?.title)
         if (title === undefined) return
-        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { title }, at: event.time })
+        sink({ seq, type: 'meta_changed', executorId, patch: { title }, at: event.time })
         return
       }
       case 'model/selection': {
@@ -502,7 +514,7 @@ export class DshSessionDriver implements ExecutorDriver {
         if (provider === undefined || model === undefined) return
         const reasoningEffort = asString(data?.reasoningEffort)
         sink({
-          seq: event.seq,
+          seq,
           type: 'meta_changed',
           executorId,
           patch: { model: { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } },
@@ -513,14 +525,14 @@ export class DshSessionDriver implements ExecutorDriver {
       case 'workspace-root/change': {
         const cwd = asString(data?.cwd)
         if (cwd === undefined) return
-        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { cwd }, at: event.time })
+        sink({ seq, type: 'meta_changed', executorId, patch: { cwd }, at: event.time })
         return
       }
       case 'job/settled': {
         if (asString(data?.cause) === 'teardown') return
         const jobId = asString(data?.jobId)
         if (state.jobSettledSeq) {
-          if (jobId !== undefined) state.jobSettledSeq.set(jobId, event.seq)
+          if (jobId !== undefined) state.jobSettledSeq.set(jobId, seq)
           return
         }
         if (jobId === undefined) return
@@ -528,7 +540,7 @@ export class DshSessionDriver implements ExecutorDriver {
         const label = asString(data?.label) ?? jobId
         const detail = asString(data?.detail)
         sink({
-          seq: event.seq,
+          seq,
           type: 'background_settled',
           executorId: owner,
           settledIds: [jobId],
@@ -594,6 +606,9 @@ export class DshSessionDriver implements ExecutorDriver {
     const result: BackgroundWorkRef[] = []
     const jobs = this.ctx.jobs?.list(executorId) ?? []
     for (const job of jobs) {
+      // jobs.list(caller) also returns every unowned job; only work owned by
+      // this session belongs to its background set.
+      if (job.owner !== executorId) continue
       if (job.status !== 'running' && job.status !== 'stopping') continue
       result.push({ id: job.id, kind: 'job', label: job.label })
     }
@@ -668,7 +683,7 @@ export class DshSessionDriver implements ExecutorDriver {
     const executorId = header.id
     const session = liveSession ?? this.ctx.sessions.get(executorId)
     const agent = this.ctx.agents.get(executorId)
-    const projectionKeys = ['title', 'agentPreset', 'permissions', 'modelSelection', 'sandboxMode']
+    const projectionKeys = ['title', 'agentPreset', 'permissions', 'modelSelection', 'sandboxMode', 'workingDirectory']
     let projectionValues: Readonly<Record<string, unknown>> | undefined
     try {
       const snapshot = session && this.ctx.sessionProjections
@@ -711,6 +726,10 @@ export class DshSessionDriver implements ExecutorDriver {
             if (typeof current === 'string' && current.length > 0) return current
           } catch { /* fall back to header */ }
         }
+        // Cold Sessions expose no live service; their projection is the current directory
+        // while header.cwd only records the original project directory.
+        const projected = asString(values.workingDirectory) ?? asString(summaryValues?.workingDirectory)
+        if (projected !== undefined && projected.length > 0) return projected
         return session?.header.cwd ?? header.cwd ?? summary?.cwd ?? ''
       })(),
       archived,
@@ -844,7 +863,7 @@ export class DshSessionDriver implements ExecutorDriver {
       const activeBackground = this.probeActiveBackground(executorId)
       const continuedQuestions = await this.readContinuedQuestions(executorId)
       return {
-        status: 'idle',
+        status: persisted.pendingInputIds.length > 0 || activeBackground.length > 0 ? 'busy' : 'idle',
         lastSeq: persisted.lastSeq,
         pendingInputIds: persisted.pendingInputIds,
         activeBackground,
@@ -880,15 +899,21 @@ export class DshSessionDriver implements ExecutorDriver {
   private async probeColdSession(executorId: string): Promise<{ lastSeq: number; pendingInputIds: string[] } | null> {
     const signal = new AbortController().signal
     const controller = this.ctx.sessionController
+    let stateLastSeq: number | null = null
     if (typeof controller.state === 'function') {
       try {
         const state = await controller.state({ sessionId: executorId }, signal)
-        const pendingInputIds: string[] = []
-        for (const item of state.queue ?? []) {
-          const decoded = decodeRpcId(item.rpcId)
-          pendingInputIds.push(decoded?.messageId ?? item.id)
+        stateLastSeq = Number.isFinite(state.cursor) ? Math.max(0, state.cursor + 1) : 0
+        // A live Agent reports its durable queue; a cold Session reports null because
+        // the Host has no readable queue until the Session is activated again.
+        if (Array.isArray(state.queue)) {
+          const pendingInputIds: string[] = []
+          for (const item of state.queue) {
+            const decoded = decodeRpcId(item.rpcId)
+            pendingInputIds.push(decoded?.messageId ?? item.id)
+          }
+          return { lastSeq: stateLastSeq, pendingInputIds }
         }
-        return { lastSeq: Number.isFinite(state.cursor) ? state.cursor : 0, pendingInputIds }
       } catch { /* fall through to persisted log */ }
     }
     if (this.ctx.sessionQuery) {
@@ -902,7 +927,7 @@ export class DshSessionDriver implements ExecutorDriver {
         }
         let lastSeq = 0
         for (const event of log.events) {
-          if (event.seq > lastSeq) lastSeq = event.seq
+          lastSeq = Math.max(lastSeq, publicEventSeq(event.seq))
           this.normalizeSessionEvent(executorId, event, state, false, () => {})
         }
         const mirror = state.inboxMirrors.get(executorId)
@@ -911,9 +936,10 @@ export class DshSessionDriver implements ExecutorDriver {
           const decoded = decodeRpcId(entry.rpcId)
           pendingInputIds.push(decoded?.messageId ?? entry.id)
         }
-        return { lastSeq, pendingInputIds }
+        return { lastSeq: stateLastSeq ?? lastSeq, pendingInputIds }
       } catch { /* fall through to controller list */ }
     }
+    if (stateLastSeq !== null) return { lastSeq: stateLastSeq, pendingInputIds: [] }
     try {
       const listed = await controller.list({}, signal)
       if (listed.items.some(item => item.sessionId === executorId)) return { lastSeq: 0, pendingInputIds: [] }
@@ -1128,7 +1154,8 @@ export class DshSessionDriver implements ExecutorDriver {
     const lines: string[] = []
     let at: number | undefined
     for (const event of events) {
-      if (event.seq < fromSeq || event.seq > toSeq) continue
+      const seq = publicEventSeq(event.seq)
+      if (seq < fromSeq || seq > toSeq) continue
       const data = asRecord(event.data)
       if (event.type === 'user/message') {
         lines.push(`[user] ${textOfContent(data?.content)}`)

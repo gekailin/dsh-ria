@@ -597,6 +597,7 @@ export class FakeDshHost implements DshHostContext {
       permissions: { currentValue: this.permissionPresets.current(session) },
       modelSelection,
       sandboxMode: this.sandboxPolicy.overrideOf(session) ?? this.sandboxPolicy.defaultMode,
+      workingDirectory: this.workingDirectory.get(session),
       userQuestions: this.userQuestions.viewFor(sessionId),
     }
   }
@@ -936,10 +937,12 @@ class FakeSessionController implements DshSessionController {
       })),
     ]
     return {
-      cursor: session.seq,
+      // Real DSH reports the last committed seq (session.seq - 1) and no queue
+      // for a cold Session whose Agent is not live.
+      cursor: session.seq - 1,
       active: agent?.status === 'running',
       running: agent?.status === 'running',
-      queue,
+      queue: cold ? null : queue,
       pendingInput: [],
     }
   }

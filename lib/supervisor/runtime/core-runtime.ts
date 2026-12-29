@@ -226,10 +226,14 @@ export class CoreRuntime {
       onInteraction: req => this.liveDecision.handleInteraction(req),
     })
     this.registryUnsub = this.registry.subscribe(event => {
-      this.tasks.track(this.onExecutorEvent(event))
+      // A real host (DSH emits session/event synchronously inside dispatch/steer)
+      // invokes this listener while the caller still holds the ticket/executor lock.
+      // Start event processing outside that inherited lock context so the actor
+      // mailbox can re-acquire the executor lock without a LockOrderError.
+      this.tasks.track(this.locks.outside(() => this.onExecutorEvent(event)))
     })
     this.readyUnsub = this.registry.onDriverReady(driverId => {
-      this.tasks.track(this.handleDriverReady(driverId))
+      this.tasks.track(this.locks.outside(() => this.handleDriverReady(driverId)))
     })
   }
 

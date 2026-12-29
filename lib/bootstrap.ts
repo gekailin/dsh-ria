@@ -66,15 +66,55 @@ function resolveDshHome(): string {
 }
 
 function optionalService<T>(ctx: RiaPluginContext, name: string): T | undefined {
-  const getter = ctx.get
+  let getter: RiaPluginContext['get']
+  try {
+    getter = ctx.get
+  } catch {
+    getter = undefined
+  }
   if (typeof getter === 'function') {
     try {
       const viaGetter = getter.call(ctx, name) as T | undefined
       if (viaGetter !== undefined) return viaGetter
     } catch { /* fall back to direct property access */ }
   }
-  const direct = (ctx as unknown as Record<string, unknown>)[name]
-  return direct as T | undefined
+  try {
+    const direct = (ctx as unknown as Record<string, unknown>)[name]
+    return direct as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Builds a structural host slice for Step 2 helpers whose direct property
+ * reads would otherwise require every optional service in the plugin's inject
+ * list. Optional services still resolve through ctx.get() as designed.
+ */
+function createSafeHostContext(ctx: RiaPluginContext): DshHostContext {
+  return {
+    on: ((event, listener, options) => ctx.on(event, listener, options)) as DshHostContext['on'],
+    sessionController: ctx.sessionController,
+    sessions: ctx.sessions,
+    agents: ctx.agents,
+    llm: ctx.llm,
+    get sessionQuery() { return optionalService<DshHostContext['sessionQuery']>(ctx, 'sessionQuery') },
+    get sessionProjections() { return optionalService<DshHostContext['sessionProjections']>(ctx, 'sessionProjections') },
+    get modelController() { return optionalService<DshHostContext['modelController']>(ctx, 'modelController') },
+    get agentPresets() { return optionalService<DshHostContext['agentPresets']>(ctx, 'agentPresets') },
+    get agentDefaultModel() { return optionalService<DshHostContext['agentDefaultModel']>(ctx, 'agentDefaultModel') },
+    get sandboxPolicy() { return optionalService<DshHostContext['sandboxPolicy']>(ctx, 'sandboxPolicy') },
+    get permissionPresets() { return optionalService<DshHostContext['permissionPresets']>(ctx, 'permissionPresets') },
+    get approval() { return optionalService<DshHostContext['approval']>(ctx, 'approval') },
+    get userQuestions() { return optionalService<DshHostContext['userQuestions']>(ctx, 'userQuestions') },
+    get jobs() { return optionalService<DshHostContext['jobs']>(ctx, 'jobs') },
+    get subagents() { return optionalService<DshHostContext['subagents']>(ctx, 'subagents') },
+    get attachments() { return optionalService<DshHostContext['attachments']>(ctx, 'attachments') },
+    get compaction() { return optionalService<DshHostContext['compaction']>(ctx, 'compaction') },
+    get workspaceRegistry() { return optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry') },
+    get schedule() { return optionalService<DshHostContext['schedule']>(ctx, 'schedule') },
+    get workingDirectory() { return optionalService<DshHostContext['workingDirectory']>(ctx, 'workingDirectory') },
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -147,8 +187,10 @@ export async function resolveChatModelRoute(
 
 function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
   const persistence = optionalService<RiaPluginContext['sessionPersistence']>(ctx, 'sessionPersistence')
+  const attachments = optionalService<ChatHostPort['attachments']>(ctx, 'attachments')
+  const workspaceRegistry = optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry')
   return {
-    attachments: ctx.attachments,
+    ...(attachments === undefined ? {} : { attachments }),
     async createSession(request) {
       const created = await ctx.sessionController.create({
         cwd: request.cwd,
@@ -166,7 +208,7 @@ function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
     async listSessions(signal) {
       const listed = await ctx.sessionController.list({}, signal)
       const archived = new Set(
-        (ctx.workspaceRegistry?.archivedSessionIds ?? []).map(item => String(item)),
+        (workspaceRegistry?.archivedSessionIds ?? []).map(item => String(item)),
       )
       return listed.items.map(item => ({
         sessionId: item.sessionId,
@@ -235,13 +277,12 @@ function renderSessionReviewHost(ctx: RiaPluginContext): SessionReviewHost | nul
   const persistence = optionalService<RiaPluginContext['sessionPersistence']>(ctx, 'sessionPersistence')
   if (persistence === undefined) return null
   const projectionCache = optionalService<RiaPluginContext['sessionProjectionCache']>(ctx, 'sessionProjectionCache')
+  const workspaceRegistry = optionalService<SessionReviewHost['workspaceRegistry']>(ctx, 'workspaceRegistry')
   return {
     sessions: ctx.sessions as unknown as SessionReviewHost['sessions'],
     sessionPersistence: persistence,
     ...(projectionCache === undefined ? {} : { sessionProjectionCache: projectionCache }),
-    ...(ctx.workspaceRegistry === undefined
-      ? {}
-      : { workspaceRegistry: ctx.workspaceRegistry as unknown as SessionReviewHost['workspaceRegistry'] }),
+    ...(workspaceRegistry === undefined ? {} : { workspaceRegistry }),
   }
 }
 
@@ -288,7 +329,7 @@ export class RiaBootstrap {
   }
 
   private log(level: 'info' | 'warn' | 'error', message: string): void {
-    const logger = this.ctx.logger
+    const logger = optionalService<RiaPluginContext['logger']>(this.ctx, 'logger')
     const target = logger?.[level]
     if (typeof target === 'function') {
       try { target.call(logger, message) } catch { /* logging is best effort */ }
@@ -313,19 +354,21 @@ export class RiaBootstrap {
 
   private setupMaster(): void {
     const ctx = this.ctx
+    const host = createSafeHostContext(ctx)
     const storage = new RiaStorage(this.riaRoot)
     this.storage = storage
     const registry = new ExecutorRegistry()
     this.registry = registry
     const getChatSessionId = (): string | null => this.stateConfig.read().chatSessionId
     const getSettings = (): ReturnType<StateConfigStore['read']>['settings'] => this.stateConfig.read().settings
-    const driver = new DshSessionDriver(ctx as DshHostContext, {
+    const driver = new DshSessionDriver(host, {
       onInspectorCreated: (agent, spec) => this.mountInspectorTools(agent, spec),
       onAudit: entry => this.writeAudit(entry),
     })
     this.driver = driver
     registry.registerDriver(driver)
-    const hostSchedule = new DshHostSchedulePort(ctx as DshHostContext)
+    const hostSchedule = new DshHostSchedulePort(host)
+    const workspaceRegistry = optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry')
 
     const chatHost = createChatHostPort(ctx)
     const buffer = new RecentUserBuffer({
@@ -345,7 +388,7 @@ export class RiaBootstrap {
 
     const judgeClient = new DshJudgeLlmClient({
       riaRoot: this.riaRoot,
-      host: ctx as unknown as DshJudgeLlmHost,
+      host: host as unknown as DshJudgeLlmHost,
       resolveRoute: signal => resolveChatModelRoute(ctx, getChatSessionId, signal),
       logRetentionDays: () => getSettings().logRetentionDays,
     })
@@ -369,7 +412,7 @@ export class RiaBootstrap {
       semanticGate: createLlmSemanticGatePort(judgeClient),
       phaseA: createLlmPhaseAPort(judgeClient),
       resolveHostWorkspace: async hint => {
-        const workspace = await ctx.workspaceRegistry?.resolveByPath?.(hint)
+        const workspace = await workspaceRegistry?.resolveByPath?.(hint)
         if (workspace === undefined) return null
         return {
           ...(workspace.id === undefined ? {} : { workspaceId: workspace.id }),
@@ -468,8 +511,9 @@ export class RiaBootstrap {
         this.agentsMdSyncer?.sync()
         this.channelManager?.syncFromSettings()
       }))
-      if (ctx.webServer !== undefined) {
-        listeners.push(controlHttp.attach(ctx.webServer))
+      const webServer = optionalService<ControlHttpServer>(ctx, 'webServer')
+      if (webServer !== undefined) {
+        listeners.push(controlHttp.attach(webServer))
       }
       return () => {
         for (const dispose of listeners.splice(0).reverse()) {
@@ -587,11 +631,11 @@ export class RiaBootstrap {
     try { await this.startPromise?.catch(() => undefined) } catch { /* ignore */ }
     try { this.channelManager?.dispose() } catch { /* ignore */ }
     for (const dispose of this.disposers.splice(0).reverse()) {
-      try { dispose() } catch { /* ignore */ }
+      try { await dispose() } catch { /* ignore */ }
     }
     try { this.chatController?.dispose() } catch { /* ignore */ }
     for (const dispose of this.inspectorDisposers.values()) {
-      try { dispose() } catch { /* ignore */ }
+      try { await dispose() } catch { /* ignore */ }
     }
     this.inspectorDisposers.clear()
     try { this.supervisor?.dispose() } catch { /* ignore */ }
@@ -607,7 +651,7 @@ export function createRiaBootstrap(ctx: RiaPluginContext, config: RiaPluginConfi
 export function applyRiaPlugin(ctx: RiaPluginContext, config: RiaPluginConfig = {}): RiaBootstrap {
   const bootstrap = new RiaBootstrap(ctx, config)
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => { void bootstrap.dispose() }, 'dsh-ria plugin')
+    ctx.effect(() => () => bootstrap.dispose(), 'dsh-ria plugin')
   }
   void bootstrap.start().catch(error => { bootstrap.reportError(error) })
   return bootstrap

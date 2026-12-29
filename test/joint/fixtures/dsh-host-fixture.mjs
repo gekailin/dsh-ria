@@ -3,13 +3,14 @@
 // Cordis services with the built dsh-ria driver/runtime and a deterministic
 // fake LLM adapter so no model credentials are needed.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const REPO = process.env.RIA_JOINT_REPO
 const MODE = process.env.RIA_JOINT_MODE ?? 'runtime'
 const dist = (path) => pathToFileURL(join(REPO, 'dist', path)).href
-const { CoreRuntime, ExecutorRegistry, RiaStorage } = await import(dist('index.js'))
+const { CoreRuntime, ExecutorRegistry, RiaStorage, applyRiaPlugin, resolveChatModelRoute } = await import(dist('index.js'))
 const { DshSessionDriver, DshHostSchedulePort } = await import(dist('executor/dsh/index.js'))
 const { FakeJudgePort, RecordingChatOutboundPort, SequentialIds } = await import(pathToFileURL(join(REPO, 'test/support/fake-ports.ts')).href)
 const { LlmAdapter } = await import(pathToFileURL(process.env.RIA_JOINT_DSH_LLM).href)
@@ -27,7 +28,7 @@ class FakeAdapter extends LlmAdapter {
 }
 
 export const name = 'ria-joint-fixture'
-export const inject = ['sessionController', 'sessionQuery', 'agents', 'sessions', 'workspaceRegistry', 'sessionProjections', 'workingDirectory', 'llm', 'agentDefaultModel', 'sandboxPolicy', 'permissionPresets', 'approval', 'userQuestions', 'jobs', 'subagents', 'compaction', 'attachments', 'schedule']
+export const inject = ['sessionController', 'sessionQuery', 'agents', 'sessions', 'workspaceRegistry', 'sessionProjections', 'workingDirectory', 'llm', 'agentDefaultModel', 'sandboxPolicy', 'permissionPresets', 'approval', 'userQuestions', 'jobs', 'subagents', 'attachments', 'schedule', 'sessionPersistence']
 
 export function apply(ctx) {
   queueMicrotask(async () => {
@@ -52,6 +53,115 @@ export function apply(ctx) {
         const listed = await driver.listSessions()
         const state = await ctx.sessionController.state({ sessionId: seed.sessionId }, new AbortController().signal)
         Object.assign(out, { probe, state, listedCwd: listed.find(item => item.executorId === seed.sessionId)?.cwd ?? null })
+      } else if (MODE === 'bootstrap') {
+        ctx.llm.registerAdapter(['fake'], new FakeAdapter())
+        const riaRoot = process.env.RIA_JOINT_BOOTSTRAP_ROOT
+        mkdirSync(riaRoot, { recursive: true })
+        const originalCreate = ctx.sessionController.create.bind(ctx.sessionController)
+        let createResult = null
+        ctx.sessionController.create = async request => {
+          const result = await originalCreate(request)
+          createResult = result
+          return result
+        }
+        let agentPresetsAvailable = false
+        try {
+          agentPresetsAvailable = typeof ctx.get === 'function' && ctx.get('agentPresets') !== undefined
+        } catch { /* optional service not injected */ }
+        const boot = applyRiaPlugin(ctx, { stateDir: riaRoot, chatPreset: 'standard' })
+        await boot.start()
+        const chatSessionId = boot.stateConfig.read().chatSessionId
+        const session = ctx.sessions.get(chatSessionId)
+        const chatAgent = ctx.agents.get(chatSessionId)
+        if (!session || !chatAgent) throw new Error('Chat session/agent missing after bootstrap')
+        const agentPreset = session.header.agentPreset ?? null
+        const sandboxMode = ctx.sandboxPolicy?.overrideOf(session) ?? null
+        chatAgent.model.select({ provider: 'fake', model: 'fake-model' })
+        const modelRoute = await resolveChatModelRoute(ctx, () => boot.stateConfig.read().chatSessionId, new AbortController().signal)
+        boot.core.runtimeStorage.commitCognitionBatch({
+          cognitionEvents: [{
+            cognitionId: 'C-joint-bootstrap',
+            type: 'cognition.created',
+            payload: {
+              scope: 'global',
+              kind: 'rule',
+              status: 'active',
+              important: true,
+              title: 'Joint bootstrap marker',
+              body: 'UNIQUE_JOINT_AGENTS_MARKER',
+            },
+            source: 'user',
+            reason: 'joint bootstrap',
+            at: Date.now(),
+          }],
+        })
+        const agentsMdPath = join(riaRoot, 'AGENTS.md')
+        const agentsMd = readFileSync(agentsMdPath, 'utf8')
+        const agentsMdContainsMarker = agentsMd.includes('UNIQUE_JOINT_AGENTS_MARKER')
+        chatAgent.followup({
+          id: 'joint-chat-user-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'hello from joint chat' }],
+          source: { kind: 'user' },
+        })
+        if (typeof chatAgent.whenIdle === 'function') await chatAgent.whenIdle()
+        const events = ctx.sessions.get(chatSessionId).snapshotEvents()
+        const baseline = events.find(event =>
+          event.type === 'user/message'
+          && event.data
+          && event.data.source
+          && event.data.source.kind === 'agent-instructions'
+          && event.data.source.baseline === true,
+        )
+        const baselineText = baseline
+          ? (baseline.data.content ?? []).filter(block => block && block.type === 'text').map(block => block.text).join('\n')
+          : ''
+        const expectedTools = [
+          'ria_chat_query', 'ria_chat_scope', 'ria_chat_plan', 'ria_chat_tickets',
+          'ria_chat_stop', 'ria_chat_forward', 'ria_chat_respond', 'ria_chat_memory',
+          'ria_chat_session', 'ria_host_query', 'ria_channel_send',
+        ]
+        let mountedToolNames = []
+        try {
+          mountedToolNames = chatAgent.ctx.tools.getAll(chatAgent).map(tool => tool.name)
+        } catch { /* tool list unavailable */ }
+        const mountedTools = expectedTools.filter(name => mountedToolNames.includes(name))
+        const server = createServer((req, res) => { void boot.controlHttp.handle(req, res) })
+        await new Promise((resolveListen, rejectListen) => {
+          server.once('error', rejectListen)
+          server.listen(0, '127.0.0.1', resolveListen)
+        })
+        const address = server.address()
+        const port = address && typeof address === 'object' ? address.port : 0
+        const response = await fetch('http://127.0.0.1:' + port + '/plugins/dsh-ria/api/meta')
+        const metaStatus = response.status
+        const metaBody = await response.json()
+        await new Promise(resolveClose => server.close(() => resolveClose()))
+        await boot.dispose()
+        let remainingTools = []
+        try {
+          remainingTools = chatAgent.ctx.tools.getAll(chatAgent).map(tool => tool.name)
+        } catch { /* tool list unavailable */ }
+        const toolsRemovedAfterDispose = !remainingTools.includes('ria_chat_query')
+          && !remainingTools.includes('ria_host_query')
+        Object.assign(out, {
+          chatSessionId,
+          createResult,
+          sessionHeader: session.header,
+          agentPresetsAvailable,
+          agentPreset,
+          sandboxMode,
+          modelRoute,
+          agentsMdPath,
+          agentsMdContainsMarker,
+          baselineInjected: baseline !== undefined,
+          baselineContainsMarker: baselineText.includes('UNIQUE_JOINT_AGENTS_MARKER'),
+          baselineSourceKind: baseline?.data?.source?.kind ?? null,
+          mountedTools,
+          metaStatus,
+          metaBody,
+          toolsRemovedAfterDispose,
+        })
       } else {
         ctx.llm.registerAdapter(['fake'], new FakeAdapter())
         const root = process.env.RIA_JOINT_ROOT

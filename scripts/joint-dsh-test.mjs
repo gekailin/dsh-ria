@@ -46,7 +46,7 @@ function findDsh() {
 
 function runDsh(dsh, options) {
   const args = ['--profile', options.profile]
-  if (options.freshProfile === true) args.push('--from-default-profile', 'sdk')
+  if (options.freshProfile === true) args.push('--from-default-profile', options.defaultProfile ?? 'sdk')
   args.push('--patch', options.overlay)
   const child = spawn(dsh.bin, args, {
     cwd: repoRoot,
@@ -140,9 +140,37 @@ function main() {
       assert(cold.probe?.pendingInputIds?.includes('cold-pending-msg') === true, 'cold probe must recover the durable pending inbox id')
       assert(cold.probe?.lastSeq === seed.seq, 'cold probe lastSeq should equal the last public seq')
 
+      // 3. Real host: Step 3 plugin bootstrap (Chat session, AGENTS.md injection, tools, model route, HTTP meta, dispose).
+      const bootstrapOut = join(temp, 'bootstrap.json')
+      const bootstrapRun = await runDsh(dsh, {
+        profile: 'ria-joint-bootstrap', freshProfile: true, defaultProfile: 'sdk-preset', home, overlay,
+        env: {
+          ...baseEnv,
+          RIA_JOINT_MODE: 'bootstrap',
+          RIA_JOINT_ROOT: join(temp, 'bootstrap-root'),
+          RIA_JOINT_BOOTSTRAP_ROOT: join(temp, 'bootstrap-root'),
+          RIA_JOINT_OUT: bootstrapOut,
+        },
+      })
+      const bootstrap = readResult(bootstrapOut, 'bootstrap', bootstrapRun.stderr)
+      assert(bootstrap.agentPreset === 'standard', 'Chat session must use the standard preset, got ' + bootstrap.agentPreset)
+      assert(bootstrap.createResult?.agentPreset === 'standard', 'sessionController.create must report the standard preset')
+      assert(bootstrap.sessionHeader?.agentPreset === 'standard', 'Session header must record the standard preset')
+      assert(bootstrap.sandboxMode === 'read-only', 'Chat session must start read-only, got ' + bootstrap.sandboxMode)
+      assert(bootstrap.agentsMdContainsMarker === true, 'AGENTS.md must contain the synced memory marker')
+      assert(bootstrap.baselineInjected === true, 'Chat pre-step must inject an agent-instructions baseline')
+      assert(bootstrap.baselineContainsMarker === true, 'Injected baseline must contain the AGENTS.md marker')
+      assert(bootstrap.baselineSourceKind === 'agent-instructions', 'Baseline source kind must be agent-instructions')
+      assert(Array.isArray(bootstrap.mountedTools) && bootstrap.mountedTools.length === 11, 'Expected 11 mounted Chat tools, got ' + JSON.stringify(bootstrap.mountedTools))
+      assert(bootstrap.modelRoute?.provider === 'fake' && bootstrap.modelRoute?.model === 'fake-model', 'resolveChatModelRoute must read the live Chat model: ' + JSON.stringify(bootstrap.modelRoute))
+      assert(bootstrap.metaStatus === 200, 'GET /plugins/dsh-ria/api/meta must return 200, got ' + bootstrap.metaStatus)
+      assert(bootstrap.metaBody?.chatSessionId === bootstrap.chatSessionId, 'meta must report the Chat session id')
+      assert(bootstrap.toolsRemovedAfterDispose === true, 'dispose must remove Chat tools from the agent scope')
+
       console.log('joint-test: real DSH host end-to-end passed')
       console.log('  runtime: T-real-1 done → reconcile cursor ' + runtime.observedAfterReconcile + ' → T-real-2 done; final seq ' + runtime.probeFinal?.lastSeq)
       console.log('  cold: pending inbox recovered (' + cold.probe.pendingInputIds.join(',') + '), cursor ' + cold.state.cursor + ', lastSeq ' + cold.probe.lastSeq)
+      console.log('  bootstrap: standard + read-only Chat, AGENTS.md baseline injected, 11 tools, live model route, HTTP meta 200, clean dispose')
       process.exitCode = 0
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error))

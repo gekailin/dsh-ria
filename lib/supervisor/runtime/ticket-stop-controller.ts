@@ -34,12 +34,10 @@ export class TicketStopController {
     await this.host.effects.flush()
     for (const effect of effects) {
       if (effect.previousStatus === 'running' && effect.executorId !== null) {
-        await this.host.drainDeferred(effect.executorId)
-        await this.host.applyRelease(effect.executorId, effect.wasClaimed ? 'block_queued' : 'wake', excludeQueuedIds)
-        const exec = this.host.deps.storage.getExecutor(effect.executorId)
-        if (exec && exec.mode === 'unfollowed' && !this.host.deps.liveDecision.isBridgeActive(effect.executorId)) {
-          await this.host.syncManagedForDriver(exec.driverId)
-        }
+        await this.host.effects.finishExecutorExit(effect.executorId, {
+          release: effect.wasClaimed ? 'block_queued' : 'wake',
+          ...(excludeQueuedIds !== undefined ? { excludeTicketIds: excludeQueuedIds } : {}),
+        })
       } else if (effect.previousStatus === 'open' && effect.executorId !== null) {
         const executorId = effect.executorId
         if (!this.host.hasOccupancy(executorId)) await this.host.dispatcher.wakeExecutorQueue(executorId)
@@ -81,6 +79,7 @@ export class TicketStopController {
 
     // Phase B: stop each running ticket (and any open ticket that had an in-flight WAL dispatch) under ticketLock.
     const stoppedRunningExecutors = new Set<string>()
+    const runningExits: Array<{ executorId: string; release: 'block_queued' | 'wake' }> = []
     const phaseBTargets = [...targetTickets.filter(ticket => ticket.status === 'running'), ...deferredToPhaseB]
     for (const target of phaseBTargets) {
       const result = await this.stopRunningTicket(target, opts, at, pauseReason, cancelReason)
@@ -88,12 +87,7 @@ export class TicketStopController {
       stopped.push(result.ticket.ticketId)
       if (result.executorId) {
         stoppedRunningExecutors.add(result.executorId)
-        this.host.postSettlement(result.ticket, {
-          claimed: result.wasClaimed,
-          executorId: result.executorId,
-          release: result.wasClaimed ? 'block_queued' : 'wake',
-          reason: opts.mode === 'pause' ? pauseReason : cancelReason,
-        })
+        runningExits.push({ executorId: result.executorId, release: result.wasClaimed ? 'block_queued' : 'wake' })
       } else if (result.releasedOpenExecutorId) {
         releasedOpenExecutors.add(result.releasedOpenExecutorId)
       }
@@ -103,11 +97,15 @@ export class TicketStopController {
     const abortedSessionIds = await this.abortTicketlessSessions(opts.abortSessions ?? [], stoppedRunningExecutors)
     await this.host.effects.flush()
 
+    // Await every running-ticket exit so queued blocks and notices are persisted before stopTickets resolves.
+    for (const exit of runningExits) {
+      await this.host.effects.finishExecutorExit(exit.executorId, { release: exit.release })
+    }
+
     // Drain any executors whose observedSlot was cleared without a running ticket settlement.
     for (const executorId of clearedObservedExecutors) {
       if (stoppedRunningExecutors.has(executorId)) continue
-      await this.host.drainDeferred(executorId)
-      if (!this.host.hasOccupancy(executorId)) await this.host.dispatcher.wakeExecutorQueue(executorId)
+      await this.host.effects.finishExecutorExit(executorId, { release: 'wake' })
     }
 
     // Wake queues for executors where an open ticket was cancelled (in case head shifted on an idle executor).
@@ -297,7 +295,6 @@ export class TicketStopController {
             abortTurn,
           })
         } catch { /* executor may already be gone; settle fail-closed below */ }
-        this.host.deps.liveDecision.settleAllForStop(executorId, 'reject')
         const current = this.host.deps.storage.getTicket(ticket.ticketId)
         if (!current || current.status !== 'running') return
         const effectiveAt = Math.max(at, current.updatedAt)
@@ -389,8 +386,7 @@ export class TicketStopController {
     await this.host.syncManagedForDriver(driverId)
     if (remainingIds.length > 0) {
       if (clearedObserved) {
-        await this.host.drainDeferred(executorId)
-        if (!this.host.hasOccupancy(executorId)) await this.host.dispatcher.wakeExecutorQueue(executorId)
+        await this.host.effects.finishExecutorExit(executorId, { release: 'wake' })
       }
       await this.host.notifier.notifyAlert(
         `已取关执行者 ${executorId}，其上仍有 ${remainingIds.length} 张在途/排队工单（${remainingIds.join('、')}）将继续跟完，如需取消或改派请明确告知`,

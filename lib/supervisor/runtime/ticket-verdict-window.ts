@@ -260,7 +260,7 @@ export class TicketVerdictWindow {
     if (!ticket || !executor) {
       this.host.state.activeVerdicts.delete(ticketId)
       this.host.deps.liveDecision.clearTurnDeliveredRefKeys(entry.executorId)
-      await this.host.drainDeferred(entry.executorId)
+      await this.host.effects.finishExecutorExit(entry.executorId, { release: 'none' })
       return
     }
     if (entry.transientRetry) {
@@ -334,7 +334,7 @@ export class TicketVerdictWindow {
     }))
 
     if (!outcome) {
-      await this.host.drainDeferred(entry.executorId)
+      await this.host.effects.finishExecutorExit(entry.executorId, { release: 'none' })
       return
     }
     const resolved = outcome as { ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }
@@ -342,12 +342,7 @@ export class TicketVerdictWindow {
     if (resolved.ticket && resolved.event !== 'ticket.settled') {
       await this.host.notifier.notifyTicket(resolved.event, resolved.ticket, resolved.reason)
     }
-    await this.host.drainDeferred(entry.executorId)
-    await this.host.applyRelease(entry.executorId, resolved.release)
-    const exec = this.host.deps.storage.getExecutor(entry.executorId)
-    if (exec && exec.mode === 'unfollowed' && !this.host.deps.liveDecision.isBridgeActive(entry.executorId)) {
-      await this.host.syncManagedForDriver(exec.driverId)
-    }
+    await this.host.effects.finishExecutorExit(entry.executorId, { release: resolved.release })
   }
 
 

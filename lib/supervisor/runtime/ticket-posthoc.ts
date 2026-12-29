@@ -169,10 +169,7 @@ export class TicketPostHocController {
     } else if (resumed) {
       await this.host.notifier.notifyTicket('ticket.dispatched', resumed, 'continued_reply')
     }
-    await this.host.drainDeferred(event.executorId)
-    if (!resumed && !this.host.hasOccupancy(event.executorId)) {
-      await this.host.dispatcher.wakeExecutorQueue(event.executorId)
-    }
+    await this.host.effects.finishExecutorExit(event.executorId, { release: resumed ? 'none' : 'wake' })
   }
 
   // ---------- post-hoc attribution ----------
@@ -225,14 +222,10 @@ export class TicketPostHocController {
     } else {
       await this.host.notifier.replyToSession(executorId, snapshot.finalText, snapshot.stopReason, error)
     }
-    await this.host.drainDeferred(executorId)
-    if (!this.host.hasOccupancy(executorId)) {
-      if (outcome.status === 'settled' && (outcome.ticket.status === 'blocked' || outcome.ticket.status === 'failed')) {
-        await this.host.applyRelease(executorId, 'block_queued')
-      } else {
-        await this.host.dispatcher.wakeExecutorQueue(executorId)
-      }
-    }
+    const blockQueued = outcome.status === 'settled' && (outcome.ticket.status === 'blocked' || outcome.ticket.status === 'failed')
+    await this.host.effects.finishExecutorExit(executorId, {
+      release: () => this.host.hasOccupancy(executorId) ? 'none' : (blockQueued ? 'block_queued' : 'wake'),
+    })
   }
 
 

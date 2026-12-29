@@ -563,6 +563,21 @@ try {
     assert.deepEqual(h.driver.syncCalls.at(-1), [], 'syncManagedExecutors must propagate empty list after last extended-monitoring ticket settles')
   }
 
+  // stopTickets awaits every running exit: the queued ticket is already blocked when it resolves.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-await-run')
+    await createTicket(h, executorId, 'T-await-queued')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-await-queued').status, 'open')
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-await-run'] })
+    const queued = h.storage.getTicket('T-await-queued')
+    assert.equal(queued.status, 'blocked', 'queued ticket must be blocked before stopTickets resolves')
+    assert.equal(queued.blockerCode, 'executor_interrupted')
+    await h.runtime.drain()
+  }
+
   console.log('queue, follow, stop and unfollow tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

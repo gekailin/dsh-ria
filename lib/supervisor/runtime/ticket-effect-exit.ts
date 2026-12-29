@@ -9,6 +9,14 @@ import type { ReleaseMode } from './ticket-transitions.ts'
 import type { TicketDispatcher } from './ticket-dispatcher.ts'
 import type { TicketNotifier } from './ticket-notifier.ts'
 
+export type ExecutorExitRelease = ReleaseMode | ((executorId: string) => ReleaseMode)
+
+export interface FinishExecutorExitOptions {
+  release: ExecutorExitRelease
+  excludeTicketIds?: ReadonlySet<string>
+  drain?: boolean
+}
+
 export interface TicketEffectExitDeps {
   notifier: TicketNotifier
   dispatcher: TicketDispatcher
@@ -73,16 +81,13 @@ export class TicketEffectExit {
     _ticket: Ticket,
     opts: { claimed: boolean; executorId: string | null; release: ReleaseMode; reason?: string },
   ): void {
+    if (opts.executorId === null) {
+      this.deps.tasks.track(this.deps.locks.outside(() => this.flush()))
+      return
+    }
+    const executorId = opts.executorId
     this.deps.tasks.track(this.deps.locks.outside(async () => {
-      await this.flush()
-      if (opts.executorId) {
-        await this.deps.drainDeferred(opts.executorId)
-        await this.applyRelease(opts.executorId, opts.release)
-        const exec = this.deps.storage.getExecutor(opts.executorId)
-        if (exec && exec.mode === 'unfollowed' && !this.deps.liveDecision.isBridgeActive(opts.executorId)) {
-          await this.deps.syncManagedForDriver(exec.driverId)
-        }
-      }
+      await this.finishExecutorExit(executorId, { release: opts.release })
     }))
   }
 
@@ -111,6 +116,22 @@ export class TicketEffectExit {
         excludeTicketIds,
       )
       await this.flush()
+    }
+  }
+
+  /**
+   * Single awaitable exit tail for every path that releases an executor slot:
+   * flush committed notices, drain paused events, apply the slot-release
+   * invariant, then finish unfollow cleanup. Caller must not hold any lock.
+   */
+  async finishExecutorExit(executorId: string, opts: FinishExecutorExitOptions): Promise<void> {
+    await this.flush()
+    if (opts.drain !== false) await this.deps.drainDeferred(executorId)
+    const release = typeof opts.release === 'function' ? opts.release(executorId) : opts.release
+    await this.applyRelease(executorId, release, opts.excludeTicketIds)
+    const exec = this.deps.storage.getExecutor(executorId)
+    if (exec && exec.mode === 'unfollowed' && !this.deps.liveDecision.isBridgeActive(executorId)) {
+      await this.deps.syncManagedForDriver(exec.driverId)
     }
   }
 }

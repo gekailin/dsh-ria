@@ -40,7 +40,6 @@ export interface TicketEngineHost {
   hasDeferredBacklog(executorId: string): boolean
   peekDeferredTurnEnd(executorId: string): TurnEndSnapshot | null
   enqueueDeferred(executorId: string, event: ExecutorEvent, front?: boolean): void
-  clearDeferredState(executorId: string): void
   drainDeferred(executorId: string): Promise<void>
   syncManagedForDriver(driverId?: string): Promise<void>
   recordTurnInput(event: Extract<ExecutorEvent, { type: 'input_committed' }>, contextAssist: boolean): void

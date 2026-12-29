@@ -32,7 +32,6 @@ export interface TicketReconcilerDeps {
   hasObservedSlot: (executorId: string) => boolean
   clearActiveVerdict: (ticketId: string) => number | null
   clearTurnDeliveredRefKeys: (executorId: string) => void
-  clearDeferredEvents: (executorId: string) => void
   resetExecutorRuntime: (executorId: string, reason: ExecutorResetReason, options?: ExecutorResetOptions) => ExecutorResetResult
   replayExecutorSince: (executorId: string, afterSeq: number) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>

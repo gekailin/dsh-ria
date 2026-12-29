@@ -178,7 +178,6 @@ export class TicketEngine implements TicketEngineHost {
         return entry.commitSeq
       },
       clearTurnDeliveredRefKeys: executorId => this.deps.liveDecision.clearTurnDeliveredRefKeys(executorId),
-      clearDeferredEvents: executorId => this.clearDeferredState(executorId),
       resetExecutorRuntime: (executorId, reason, options) => this.resetExecutorRuntime(executorId, reason, options),
       replayExecutorSince: (executorId, afterSeq) => this.replayExecutorSince(executorId, afterSeq),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),
@@ -316,18 +315,8 @@ export class TicketEngine implements TicketEngineHost {
     this.state.deferredEvents.set(executorId, queue)
   }
 
-  clearDeferredState(executorId: string): void {
-    this.state.clearDeferred(executorId)
-    this.state.postHocBusy.delete(executorId)
-    this.state.continuedResumeBusy.delete(executorId)
-    this.state.deferredSteeringTurnEnd.delete(executorId)
-  }
-
   async onObservedSlotReleased(executorId: string, opts: { landed: boolean }): Promise<void> {
-    await this.drainDeferred(executorId)
-    if (!opts.landed && !this.hasOccupancy(executorId)) {
-      await this.dispatcher.wakeExecutorQueue(executorId)
-    }
+    await this.effects.finishExecutorExit(executorId, { release: opts.landed ? 'none' : 'wake' })
   }
 
   async drainDeferred(executorId: string): Promise<void> {

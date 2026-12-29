@@ -10,16 +10,18 @@ export interface ChannelStatusSnapshot {
   connected: boolean
   loggedIn: boolean
   paused: boolean
+  accountId?: string
   lastError?: string
   updatedAt: number
 }
 
 export interface ChannelLoginView {
   channelId: ExternalChannelId
-  phase: 'idle' | 'pending' | 'expired' | 'confirmed' | 'error'
+  phase: 'idle' | 'pending' | 'scanned' | 'expired' | 'confirmed' | 'error'
   qrDataUrl?: string
   expiresAt?: number
   error?: string
+  message?: string
 }
 
 export interface ChannelInboundAttachment {
@@ -64,6 +66,32 @@ export interface ChannelSendPort {
   sendMedia(request: ChannelSendRequest): Promise<ChannelSendResult>
 }
 
+export interface ChannelInteractionCard {
+  requestId: string
+  kind: 'approval' | 'question'
+  intent: string
+  executorId: string
+  executorTitle: string
+  ticketId: string | null
+  toolName?: string
+  detail?: unknown
+  questions?: ReadonlyArray<{
+    id?: string
+    question: string
+    options?: ReadonlyArray<{ id: string; kind?: string; label: string }>
+    multiSelect?: boolean
+  }>
+  timeoutMode?: 'continue_in_background' | 'fail_closed'
+  remainingMs?: number
+  callId?: string
+  createdAt?: number
+  hint?: string
+}
+
+export type ChannelSlotChange =
+  | { kind: 'opened'; card: ChannelInteractionCard }
+  | { kind: 'settled'; requestId: string; executorId: string; ticketId: string | null; winner: string }
+
 export interface ExternalChannelAdapter {
   readonly channelId: ExternalChannelId
   status(): ChannelStatusSnapshot
@@ -74,6 +102,7 @@ export interface ExternalChannelAdapter {
   logout?(): Promise<void>
   reconnect?(): Promise<void>
   setPaused?(paused: boolean): void
+  withdrawCard?(requestId: string): Promise<void>
   sendNotice(notice: OutboundChannelNotice): Promise<ChannelSendResult>
   dispose(): void
 }

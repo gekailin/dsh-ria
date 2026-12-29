@@ -20,6 +20,7 @@ import type { PlanTriggerReconcileResult } from './plan-trigger-engine.ts'
 import { WorkspaceProfileSyncer } from './workspace-syncer.ts'
 import { InspectorLifecycle } from './inspector-lifecycle.ts'
 import { TicketBatchCoordinator } from './ticket-batch-coordinator.ts'
+import type { TicketBatchSubmitOptions } from './ticket-batch-coordinator.ts'
 import { GuardedJudgePort } from '../judge/guarded-judge.ts'
 import type {
   ChatOutboundPort,
@@ -236,6 +237,11 @@ export class CoreRuntime {
     await this.engine.drain()
   }
 
+  /** Effective settings used by this runtime (injected settings or state.json). */
+  currentSettings(): RiaSettings {
+    return this.getSettings()
+  }
+
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
     await this.engine.onExecutorEvent(event)
   }
@@ -248,8 +254,8 @@ export class CoreRuntime {
     await this.planTrigger.onDriverReady(driverId)
   }
 
-  async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
-    return this.batch.submit(input)
+  async submitTicketBatch(input: CommitTicketBatchInput, options?: TicketBatchSubmitOptions): Promise<CommitTicketBatchResult> {
+    return this.batch.submit(input, options)
   }
 
   async createTicket(input: NewTicketInput): Promise<Ticket | null> {

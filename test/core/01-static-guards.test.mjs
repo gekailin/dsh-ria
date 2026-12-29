@@ -64,6 +64,12 @@ for (const file of files) {
       assert.ok(target.startsWith('storage/'), `storage module ${shown} imports outside storage: ${spec} -> ${target}`)
     } else if (shown.startsWith('executor/')) {
       assert.ok(target.startsWith('executor/'), `executor module ${shown} imports outside executor: ${spec} -> ${target}`)
+      if (shown.startsWith('executor/dsh/')) {
+        assert.ok(
+          spec.startsWith('node:') || spec.startsWith('.'),
+          `executor/dsh module ${shown} must not import external packages: ${spec}`,
+        )
+      }
     } else if (shown.startsWith('supervisor/')) {
       assert.equal(target.startsWith('storage/sqlite/'), false, `supervisor module ${shown} must not import SQLite internals: ${target}`)
       const allowed = target.startsWith('supervisor/') || target.startsWith('storage/') || target.startsWith('executor/')

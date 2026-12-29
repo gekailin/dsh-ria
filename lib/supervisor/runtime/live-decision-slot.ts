@@ -3,6 +3,7 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { ChatOutboundPort, ClockPort, JudgePort } from '../ports.ts'
+import type { PendingInteractionSummary } from '../judge/gate-types.ts'
 import { allowedCognitionsFor, formatReferenceAnswer, selectReferenceDeliveries } from './question-reference-policy.ts'
 
 export type SlotState = 'assessing' | 'waiting_human' | 'settled'
@@ -108,6 +109,33 @@ export class LiveDecisionSlotManager {
         state: slot.state,
         ticketId: slot.ticketId,
       }))
+  }
+
+  /** Read-only summaries for Resolve/Gate evidence; never mutates slots. */
+  activeInteractionSummaries(): PendingInteractionSummary[] {
+    return [...this.active.values()].map(slot => {
+      const request = slot.request
+      const base = {
+        requestId: request.requestId,
+        kind: request.kind,
+        executorId: request.executorId,
+        executorTitle: slot.executor.title,
+        ticketId: slot.ticketId,
+        createdAt: slot.createdAt,
+      } satisfies Omit<PendingInteractionSummary, 'toolName' | 'callId' | 'question' | 'questions'>
+      if (request.kind === 'approval') {
+        return { ...base, toolName: request.toolName }
+      }
+      return {
+        ...base,
+        ...(request.timeout?.callId ? { callId: request.timeout.callId } : {}),
+        ...(request.questions[0]?.question ? { question: request.questions[0].question } : {}),
+        questions: request.questions.map(item => ({
+          ...(item.id !== undefined ? { id: item.id } : {}),
+          question: item.question,
+        })),
+      }
+    })
   }
 
   getTurnDeliveredRefKeys(executorId: string): Set<string> {

@@ -30,6 +30,11 @@ export interface TicketBatchCoordinatorDeps {
   locks?: LockManager
 }
 
+export interface TicketBatchSubmitOptions {
+  /** Runs inside the synchronous commit transaction before any write; throw to abort. */
+  beforeCommit?: () => void
+}
+
 /**
  * Owns the ticket-batch use case: pre-reading cancellation state, adjusting
  * actions, committing the single storage transaction and running post-commit
@@ -42,7 +47,7 @@ export class TicketBatchCoordinator {
     this.deps = deps
   }
 
-  async submit(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
+  async submit(input: CommitTicketBatchInput, options?: TicketBatchSubmitOptions): Promise<CommitTicketBatchResult> {
     if (this.deps.locks && input.ticketActions && input.ticketActions.length > 0) {
       // Wait for any in-flight WAL dispatch on target tickets to finish before mutating them.
       const seen = new Set<string>()
@@ -56,7 +61,7 @@ export class TicketBatchCoordinator {
     }
     const at = this.deps.clock.now()
     const prepared = this.prepare(input, at)
-    const result = this.commit(input, at, prepared)
+    const result = this.commit(input, at, prepared, options)
     await this.applyEffects(result, prepared)
     return {
       ...result,
@@ -113,7 +118,12 @@ export class TicketBatchCoordinator {
     return { adjustedActions, cancelPreps, cursorUpdates }
   }
 
-  private commit(input: CommitTicketBatchInput, at: number, prepared: PreparedBatch): CommitTicketBatchResult {
+  private commit(
+    input: CommitTicketBatchInput,
+    at: number,
+    prepared: PreparedBatch,
+    options?: TicketBatchSubmitOptions,
+  ): CommitTicketBatchResult {
     const hasRemainingWork = (input.newTopics?.length ?? 0) > 0
       || (input.topicTitleUpdates?.length ?? 0) > 0
       || (input.newWorkspaces?.length ?? 0) > 0
@@ -128,6 +138,7 @@ export class TicketBatchCoordinator {
       topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
     }
     return this.deps.storage.transaction(() => {
+      options?.beforeCommit?.()
       const committed = this.deps.storage.commitTicketBatch(normalized)
       for (const cursor of prepared.cursorUpdates) {
         this.deps.storage.updateExecutorObservedSeq(cursor.executorId, cursor.seq, cursor.at)

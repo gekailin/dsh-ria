@@ -109,6 +109,42 @@ export class PlanTriggerEngine {
     }
   }
 
+  /**
+   * Re-evaluate a newly active (or restored) armed plan immediately so a
+   * condition that became true while the plan was paused/pending is not lost.
+   * Only on_tickets and on_driver_ready can be checked synchronously here.
+   */
+  async recheckPlan(planId: string): Promise<PlanItem | null> {
+    const plan = this.deps.storage.getPlan(planId)
+    if (!plan || plan.status !== 'active' || !plan.trigger || plan.trigger.firedAt !== null) return null
+    const trigger = plan.trigger
+    if (trigger.kind === 'on_tickets') {
+      const tickets = trigger.ticketIds
+        .map(ticketId => this.deps.storage.getTicket(ticketId))
+        .filter((item): item is Ticket => item !== null)
+      if (this.statusSatisfied(trigger, tickets)) {
+        return this.firePlan(plan.planId, 'on_tickets_recheck')
+      }
+      if (this.statusDegraded(trigger, tickets)) {
+        const degraded = tickets.find(ticket => ticket.status === 'blocked' || ticket.status === 'failed' || ticket.status === 'cancelled')
+        if (degraded) {
+          try {
+            await this.deps.chat.notifyPlanWatchDegraded({
+              plan,
+              ticket: degraded,
+              reason: `计划 ${plan.planId} 激活时监听工单 ${degraded.ticketId} 已进入 ${degraded.status}`,
+            })
+          } catch { /* ignore */ }
+        }
+      }
+      return null
+    }
+    if (trigger.kind === 'on_driver_ready' && (this.deps.isDriverReady?.(trigger.driverId) ?? false)) {
+      return this.firePlan(plan.planId, 'on_driver_ready_recheck')
+    }
+    return null
+  }
+
   async syncPausedPlanSchedule(planId: string): Promise<void> {
     await this.deps.locks.withPlanLock(planId, async () => {
       const plan = this.deps.storage.getPlan(planId)

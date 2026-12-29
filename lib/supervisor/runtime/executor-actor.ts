@@ -1,6 +1,6 @@
 import type { ExecutorEvent, InputOrigin } from '../../executor/types.ts'
 import { RiaInvariantError } from '../../storage/rules.ts'
-import type { TurnEndSnapshot } from '../ports.ts'
+import type { ObservedTurnMessage, TurnEndSnapshot } from '../ports.ts'
 
 export interface ActiveVerdictEntry {
   ticketId: string
@@ -35,12 +35,18 @@ export interface ExecutorTurnContext {
   deliveredRefKeys: Set<string>
 }
 
+/** Payload owned by the active observed window, including its cancellation handle. */
+export interface ObservedWindowPayload {
+  abort: AbortController
+  message: ObservedTurnMessage
+}
+
 export type ExecutorWindow =
   | { kind: 'idle'; generation: number }
   | { kind: 'verdict'; ticketId: string; entry: ActiveVerdictEntry; generation: number }
   | { kind: 'posthoc'; seq?: number; generation: number }
   | { kind: 'continued'; ticketId: string | null; seq?: number; generation: number }
-  | { kind: 'observed'; seq?: number; generation: number }
+  | { kind: 'observed'; seq?: number; slot?: ObservedWindowPayload; generation: number }
 
 /**
  * One serialized runtime state for a single executor. Windows are a strict
@@ -60,6 +66,7 @@ export class ExecutorActor {
     deliveredRefKeys: new Set(),
   }
   readonly contextAssistMessageIds = new Set<string>()
+  private ignoringCurrentTurn = false
   private mailbox: Promise<void> = Promise.resolve()
 
   // Compatibility accessors: older facades still read these names, but the
@@ -119,6 +126,18 @@ export class ExecutorActor {
     this.turn.deliveredRefKeys.clear()
   }
 
+  isIgnoringCurrentTurn(): boolean {
+    return this.ignoringCurrentTurn
+  }
+
+  setIgnoringCurrentTurn(value: boolean): void {
+    this.ignoringCurrentTurn = value
+  }
+
+  clearIgnoringCurrentTurn(): void {
+    this.ignoringCurrentTurn = false
+  }
+
   get windowState(): ExecutorWindow {
     return this.window
   }
@@ -158,7 +177,9 @@ export class ExecutorActor {
 
   clearAnyWindow(): ExecutorWindow['kind'] {
     const previous = this.window.kind
+    if (previous === 'observed') this.abortObservedSlot()
     if (previous !== 'idle') this.setIdle()
+    this.ignoringCurrentTurn = false
     return previous
   }
 
@@ -217,16 +238,33 @@ export class ExecutorActor {
     return true
   }
 
-  tryEnterObserved(seq?: number): number | null {
+  tryEnterObserved(seq?: number, slot?: ObservedWindowPayload): number | null {
     if (this.window.kind !== 'idle') return null
     const generation = this.advance()
-    this.window = { kind: 'observed', ...(seq !== undefined ? { seq } : {}), generation }
+    this.window = {
+      kind: 'observed',
+      ...(seq !== undefined ? { seq } : {}),
+      ...(slot !== undefined ? { slot } : {}),
+      generation,
+    }
     return generation
+  }
+
+  observedSlot(): ObservedWindowPayload | null {
+    return this.window.kind === 'observed' ? this.window.slot ?? null : null
+  }
+
+  private abortObservedSlot(): void {
+    if (this.window.kind !== 'observed') return
+    const slot = this.window.slot
+    if (!slot) return
+    try { slot.abort.abort() } catch { /* abort observers must not break window cleanup */ }
   }
 
   clearObserved(expectedGeneration?: number): boolean {
     if (this.window.kind !== 'observed') return false
     if (expectedGeneration !== undefined && this.window.generation !== expectedGeneration) return false
+    this.abortObservedSlot()
     this.setIdle()
     return true
   }

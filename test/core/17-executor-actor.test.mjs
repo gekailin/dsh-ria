@@ -223,4 +223,24 @@ import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
   }
 }
 
+// 10. Observed window payload is owned by the actor; clearing aborts it and resets ignoring.
+{
+  const actor = new ExecutorActor()
+  const abort = new AbortController()
+  const slot = { abort, message: { seq: 1, text: 'hi', origin: 'human', msgId: 'M-1' } }
+  const generation = actor.tryEnterObserved(1, slot)
+  assert.ok(generation !== null)
+  assert.equal(actor.observedSlot(), slot)
+  actor.setIgnoringCurrentTurn(true)
+  assert.equal(actor.clearObserved(generation + 99), false)
+  assert.equal(abort.signal.aborted, false)
+  assert.equal(actor.clearAnyWindow(), 'observed')
+  assert.equal(abort.signal.aborted, true)
+  assert.equal(actor.isIgnoringCurrentTurn(), false)
+  const secondAbort = new AbortController()
+  actor.tryEnterObserved(2, { abort: secondAbort, message: { seq: 2, text: 'again', origin: 'human', msgId: 'M-2' } })
+  assert.equal(actor.clearObserved(), true)
+  assert.equal(secondAbort.signal.aborted, true)
+}
+
 console.log('executor actor tests passed')

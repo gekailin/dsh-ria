@@ -1,4 +1,5 @@
 import type { ExecutorEvent } from '../../executor/types.ts'
+import { RiaInvariantError } from '../../storage/rules.ts'
 import { ExecutorActor } from './executor-actor.ts'
 import type { ActiveVerdictEntry, TurnInput } from './executor-actor.ts'
 
@@ -13,44 +14,40 @@ type TurnEndEvent = Extract<ExecutorEvent, { type: 'turn_end' }>
  */
 export class TicketRuntimeState {
   private readonly actors = new Map<string, ExecutorActor>()
-  private readonly verdictExecutors = new Map<string, string>()
 
   readonly usedContextAssistTicketIds = new Set<string>()
 
   readonly activeVerdicts = {
     has: (ticketId: string): boolean => {
-      const executorId = this.verdictExecutors.get(ticketId)
-      if (executorId === undefined) return false
-      return this.actors.get(executorId)?.verdictEntry()?.ticketId === ticketId
+      return this.verdictActor(ticketId) !== null
     },
     get: (ticketId: string): ActiveVerdictEntry | undefined => {
-      const executorId = this.verdictExecutors.get(ticketId)
-      if (executorId === undefined) return undefined
-      const entry = this.actors.get(executorId)?.verdictEntry()
-      return entry?.ticketId === ticketId ? entry : undefined
+      return this.verdictActor(ticketId)?.verdictEntry() ?? undefined
     },
     set: (ticketId: string, entry: ActiveVerdictEntry): void => {
-      const actor = this.actor(entry.executorId)
-      const previous = actor.verdictEntry()
-      if (previous && previous.ticketId !== ticketId) this.verdictExecutors.delete(previous.ticketId)
-      actor.setVerdict(entry)
-      this.verdictExecutors.set(ticketId, entry.executorId)
+      if (entry.ticketId !== ticketId) throw new RiaInvariantError(`active verdict key ${ticketId} does not match entry ${entry.ticketId}`)
+      this.actor(entry.executorId).setVerdict(entry)
     },
     delete: (ticketId: string): boolean => {
-      const executorId = this.verdictExecutors.get(ticketId)
-      if (executorId === undefined) return false
-      const cleared = this.actors.get(executorId)?.clearVerdict(ticketId) ?? false
-      if (cleared) this.verdictExecutors.delete(ticketId)
-      return cleared
+      const actor = this.verdictActor(ticketId)
+      return actor ? actor.clearVerdict(ticketId) : false
     },
     values: (): IterableIterator<ActiveVerdictEntry> => {
       const entries: ActiveVerdictEntry[] = []
-      for (const [ticketId, executorId] of this.verdictExecutors) {
-        const entry = this.actors.get(executorId)?.verdictEntry()
-        if (entry?.ticketId === ticketId) entries.push(entry)
+      for (const actor of this.actors.values()) {
+        const entry = actor.verdictEntry()
+        if (entry) entries.push(entry)
       }
       return entries[Symbol.iterator]()
     },
+  }
+
+  /** Single-truth lookup over actor windows; no secondary ticketId -> executorId index to drift. */
+  private verdictActor(ticketId: string): ExecutorActor | null {
+    for (const actor of this.actors.values()) {
+      if (actor.verdictEntry()?.ticketId === ticketId) return actor
+    }
+    return null
   }
 
   readonly postHocBusy = {
@@ -195,8 +192,6 @@ export class TicketRuntimeState {
   clearAnyWindow(executorId: string): void {
     const actor = this.actors.get(executorId)
     if (!actor) return
-    const verdict = actor.verdictEntry()
-    if (verdict) this.verdictExecutors.delete(verdict.ticketId)
     actor.clearAnyWindow()
   }
 

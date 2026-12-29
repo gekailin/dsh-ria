@@ -170,6 +170,12 @@ export function assertSystemInvariants(runtime, storage, options = {}) {
       window.kind === 'observed',
       `executor ${executor.executorId} ObservedSlot (${hasObserved}) and ExecutorActor.window (${window.kind}) diverged`,
     )
+    if (window.kind === 'observed') {
+      // The actor window is the single truth; an active observed window must own its
+      // abort/message payload and a stale classifier must never share that generation.
+      assert.ok(window.slot, `observed window for ${executor.executorId} must carry its payload`)
+      assert.equal(window.slot.abort.signal.aborted, false, `active observed window for ${executor.executorId} must not be aborted`)
+    }
     if (running.length > 0) {
       assert.equal(hasObserved, false, `executor ${executor.executorId} cannot hold both a running ticket and an active observedSlot`)
       if (isClaimed(running[0])) {

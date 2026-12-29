@@ -5,6 +5,7 @@ import { executorCompatibilityIssue } from './executor-compat.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
+import type { ExecutorActor, ObservedWindowPayload } from './executor-actor.ts'
 import type {
   ChatOutboundPort,
   ClockPort,
@@ -14,13 +15,6 @@ import type {
   ObservedTurnMessage,
   TurnEndSnapshot,
 } from '../ports.ts'
-
-export interface ObservedSlot {
-  epoch: number
-  windowGeneration: number
-  abort: AbortController
-  message: ObservedTurnMessage
-}
 
 export interface ObservedSlotDeps {
   storage: SupervisorStorage
@@ -32,12 +26,10 @@ export interface ObservedSlotDeps {
   chat: ChatOutboundPort
   getSettings: () => RiaSettings
   capabilitiesFor?: (driverId: string) => ExecutorCapabilities | undefined
+  /** Single window store; the manager never keeps its own slot map. */
+  actorFor: (executorId: string) => ExecutorActor
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
-  onWindowChange?: (executorId: string, active: boolean) => void
-  enterWindow?: (executorId: string, seq?: number) => number | null
-  exitWindow?: (executorId: string, generation: number) => void
-  isCurrentWindow?: (executorId: string, generation: number) => boolean
   flushEffects?: () => Promise<void>
 }
 
@@ -69,24 +61,21 @@ function shortConfirmation(text: string): boolean {
  */
 export class ObservedSlotManager {
   private readonly deps: ObservedSlotDeps
-  private readonly slots = new Map<string, ObservedSlot>()
-  private readonly ignoringCurrentTurn = new Set<string>()
-  private epochCounter = 0
 
   constructor(deps: ObservedSlotDeps) {
     this.deps = deps
   }
 
   hasSlot(executorId: string): boolean {
-    return this.slots.has(executorId)
+    return this.deps.actorFor(executorId).windowState.kind === 'observed'
   }
 
   isIgnoringCurrentTurn(executorId: string): boolean {
-    return this.ignoringCurrentTurn.has(executorId)
+    return this.deps.actorFor(executorId).isIgnoringCurrentTurn()
   }
 
   clearIgnoringCurrentTurn(executorId: string): void {
-    this.ignoringCurrentTurn.delete(executorId)
+    this.deps.actorFor(executorId).clearIgnoringCurrentTurn()
   }
 
   isEnrolled(executorId: string): boolean {
@@ -145,7 +134,7 @@ export class ObservedSlotManager {
       ? { executorId: executor.executorId, executorTitle: executor.title, text: event.text }
       : undefined
 
-    if (this.ignoringCurrentTurn.has(executor.executorId)) {
+    if (this.deps.actorFor(executor.executorId).isIgnoringCurrentTurn()) {
       return { started: false, notifyUserMessage: userNotice }
     }
     if (shortConfirmation(event.text) && this.blockedUserTickets(executor.executorId).length === 0) {
@@ -158,58 +147,38 @@ export class ObservedSlotManager {
       origin: event.origin,
       msgId: event.messageId,
     }
-    let windowGeneration = 0
-    if (this.deps.enterWindow) {
-      const entered = this.deps.enterWindow(executor.executorId, event.seq)
-      if (entered === null) return { started: false, notifyUserMessage: userNotice }
-      windowGeneration = entered
-    } else {
-      this.deps.onWindowChange?.(executor.executorId, true)
-    }
-    const slot: ObservedSlot = {
-      epoch: ++this.epochCounter,
-      windowGeneration,
+    const slot: ObservedWindowPayload = {
       abort: new AbortController(),
       message,
     }
-    this.slots.set(executor.executorId, slot)
+    const generation = this.deps.actorFor(executor.executorId).tryEnterObserved(event.seq, slot)
+    if (generation === null) return { started: false, notifyUserMessage: userNotice }
     this.deps.tasks.track(
-      this.deps.locks.outside(() => this.classify(executor.executorId, slot, slot.epoch, peekEndedSnapshot)),
+      this.deps.locks.outside(() => this.classify(executor.executorId, slot, generation, peekEndedSnapshot)),
     )
     return { started: true }
   }
 
   /** Invalidate and remove any in-flight slot (unfollow / stop / closed / archived). */
   clearSlot(executorId: string): boolean {
-    this.ignoringCurrentTurn.delete(executorId)
-    const slot = this.slots.get(executorId)
-    if (!slot) return false
-    slot.epoch += 1
-    try { slot.abort.abort() } catch { /* ignore */ }
-    this.dropSlot(executorId)
-    return true
+    const actor = this.deps.actorFor(executorId)
+    actor.clearIgnoringCurrentTurn()
+    return actor.clearObserved()
   }
 
-  private dropSlot(executorId: string): boolean {
-    const existing = this.slots.get(executorId)
-    const deleted = this.slots.delete(executorId)
-    if (deleted && existing) {
-      if (this.deps.exitWindow) this.deps.exitWindow(executorId, existing.windowGeneration)
-      else this.deps.onWindowChange?.(executorId, false)
-    }
-    return deleted
-  }
-
-  private isCurrent(executorId: string, slot: ObservedSlot, epoch: number): boolean {
-    if (this.slots.get(executorId) !== slot || slot.epoch !== epoch || slot.abort.signal.aborted) return false
-    if (this.deps.isCurrentWindow && !this.deps.isCurrentWindow(executorId, slot.windowGeneration)) return false
-    return true
+  private isCurrent(executorId: string, slot: ObservedWindowPayload, generation: number): boolean {
+    const actor = this.deps.actorFor(executorId)
+    const window = actor.windowState
+    return window.kind === 'observed'
+      && window.generation === generation
+      && window.slot === slot
+      && !slot.abort.signal.aborted
   }
 
   private async classify(
     executorId: string,
-    slot: ObservedSlot,
-    epoch: number,
+    slot: ObservedWindowPayload,
+    generation: number,
     peekEndedSnapshot: TurnEndSnapshot | null,
   ): Promise<void> {
     let released = false
@@ -217,7 +186,7 @@ export class ObservedSlotManager {
       const executor = this.deps.storage.getExecutor(executorId)
       if (!executor) {
         await this.deps.locks.withExecutorLock(executorId, () => {
-          if (this.isCurrent(executorId, slot, epoch)) this.dropSlot(executorId)
+          if (this.isCurrent(executorId, slot, generation)) this.deps.actorFor(executorId).clearObserved(generation)
         })
         released = true
         await this.deps.onSlotReleased(executorId, { landed: false })
@@ -238,13 +207,13 @@ export class ObservedSlotManager {
       } catch {
         classification = { kind: 'ignore' }
       }
-      if (!this.isCurrent(executorId, slot, epoch)) {
+      if (!this.isCurrent(executorId, slot, generation)) {
         released = true
         return
       }
 
       if (classification.kind === 'new_task') {
-        const created = await this.landNewTask(executorId, slot, epoch, executor, classification)
+        const created = await this.landNewTask(executorId, slot, generation, executor, classification)
         if (created) {
           released = true
           await this.deps.chat.notifyTicketEvent({
@@ -259,7 +228,7 @@ export class ObservedSlotManager {
       } else if (classification.kind === 'resume_existing') {
         const expectedVersion = blockedVersions.get(classification.ticketId)
         if (expectedVersion !== undefined) {
-          const resumed = await this.landResumeExisting(executorId, slot, epoch, classification.ticketId, expectedVersion)
+          const resumed = await this.landResumeExisting(executorId, slot, generation, classification.ticketId, expectedVersion)
           if (resumed) {
             released = true
             await this.deps.chat.notifyTicketEvent({
@@ -275,15 +244,15 @@ export class ObservedSlotManager {
       }
 
       released = true
-      await this.landIgnore(executorId, slot, epoch, executor)
+      await this.landIgnore(executorId, slot, generation, executor)
     } finally {
       if (!released) {
         const executor = this.deps.storage.getExecutor(executorId)
         if (executor) {
-          await this.landIgnore(executorId, slot, epoch, executor).catch(() => {})
+          await this.landIgnore(executorId, slot, generation, executor).catch(() => {})
         } else {
           await this.deps.locks.withExecutorLock(executorId, () => {
-            if (this.isCurrent(executorId, slot, epoch)) this.dropSlot(executorId)
+            if (this.isCurrent(executorId, slot, generation)) this.deps.actorFor(executorId).clearObserved(generation)
           }).catch(() => {})
         }
       }
@@ -292,13 +261,13 @@ export class ObservedSlotManager {
 
   private async landNewTask(
     executorId: string,
-    slot: ObservedSlot,
-    epoch: number,
+    slot: ObservedWindowPayload,
+    generation: number,
     _executor: Executor,
     classification: Extract<ObservedTurnClassification, { kind: 'new_task' }>,
   ): Promise<Ticket | null> {
     return this.deps.locks.withExecutorLock(executorId, () => {
-      if (!this.isCurrent(executorId, slot, epoch)) return null
+      if (!this.isCurrent(executorId, slot, generation)) return null
       if (!this.isEnrolled(executorId)) return null
       const currentExecutor = this.deps.storage.getExecutor(executorId)
       if (!currentExecutor || currentExecutor.archived) return null
@@ -349,8 +318,7 @@ export class ObservedSlotManager {
         return committed.tickets[0] ?? null
       })
       if (created) {
-        slot.epoch += 1
-        this.dropSlot(executorId)
+        this.deps.actorFor(executorId).clearObserved(generation)
         this.deps.onTicketLanded?.(executorId, created.ticketId)
       }
       return created
@@ -359,13 +327,13 @@ export class ObservedSlotManager {
 
   private async landResumeExisting(
     executorId: string,
-    slot: ObservedSlot,
-    epoch: number,
+    slot: ObservedWindowPayload,
+    generation: number,
     ticketId: string,
     expectedVersion: number,
   ): Promise<Ticket | null> {
     const resumed = await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, () => {
-      if (!this.isCurrent(executorId, slot, epoch)) return null
+      if (!this.isCurrent(executorId, slot, generation)) return null
       if (!this.isEnrolled(executorId)) return null
       if (this.deps.storage.listRunningTicketsForExecutor(executorId).length > 0) return null
       const ticket = this.deps.storage.getTicket(ticketId)
@@ -397,8 +365,7 @@ export class ObservedSlotManager {
         this.deps.storage.backfillContinuedTicketId(executorId, ticketId)
         return next
       })
-      slot.epoch += 1
-      this.dropSlot(executorId)
+      this.deps.actorFor(executorId).clearObserved(generation)
       this.deps.onTicketLanded?.(executorId, nextTicket.ticketId)
       return nextTicket
     }))
@@ -408,18 +375,18 @@ export class ObservedSlotManager {
 
   private async landIgnore(
     executorId: string,
-    slot: ObservedSlot,
-    epoch: number,
+    slot: ObservedWindowPayload,
+    generation: number,
     executor: Executor,
   ): Promise<void> {
     const committed = await this.deps.locks.withExecutorLock(executorId, () => {
-      if (!this.isCurrent(executorId, slot, epoch)) return null
+      if (!this.isCurrent(executorId, slot, generation)) return null
       const enrolled = this.isEnrolled(executorId)
       const now = this.deps.clock.now()
       this.deps.storage.updateExecutorObservedSeq(executorId, slot.message.seq, now)
-      if (enrolled) this.ignoringCurrentTurn.add(executorId)
-      slot.epoch += 1
-      this.dropSlot(executorId)
+      const actor = this.deps.actorFor(executorId)
+      if (enrolled) actor.setIgnoringCurrentTurn(true)
+      actor.clearObserved(generation)
       return { enrolled }
     })
     if (!committed) return

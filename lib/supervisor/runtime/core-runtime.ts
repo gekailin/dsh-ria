@@ -225,13 +225,11 @@ export class CoreRuntime {
       chat: options.chat,
       getSettings: this.getSettings,
       capabilitiesFor: driverId => this.registry.getDriver(driverId)?.capabilities,
+      actorFor: executorId => this.engine.state.actor(executorId),
       onSlotReleased: (executorId, opts) => this.engine.onObservedSlotReleased(executorId, opts),
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
       },
-      enterWindow: (executorId, seq) => this.engine.state.tryEnterObservedWindow(executorId, seq),
-      exitWindow: (executorId, generation) => { this.engine.state.exitObservedWindow(executorId, generation) },
-      isCurrentWindow: (executorId, generation) => this.engine.state.isCurrentGeneration(executorId, generation),
       flushEffects: () => this.engine.effects.flush(),
     })
     this.engine.attachObserved(this.observed)

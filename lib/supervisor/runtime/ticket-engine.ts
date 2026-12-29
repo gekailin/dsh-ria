@@ -248,7 +248,6 @@ export class TicketEngine implements TicketEngineHost {
   hasOccupancy(executorId: string): boolean {
     return this.hasRunningTicket(executorId)
       || this.state.actor(executorId).windowState.kind !== 'idle'
-      || (this.observed?.hasSlot(executorId) ?? false)
   }
 
   activeVerdictForExecutor(executorId: string): ActiveVerdictEntry | undefined {
@@ -258,7 +257,6 @@ export class TicketEngine implements TicketEngineHost {
 
   isExecutorPaused(executorId: string): boolean {
     return this.state.actor(executorId).windowState.kind !== 'idle'
-      || (this.observed?.hasSlot(executorId) ?? false)
   }
 
   hasDeferredTurnEnd(executorId: string): boolean {

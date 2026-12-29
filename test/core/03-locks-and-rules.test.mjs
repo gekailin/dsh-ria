@@ -20,8 +20,10 @@ import {
   isThenable,
   needsReview,
   normalizeCwd,
+  pendingSteerMessageIds,
   runningPhase,
   truncateUtf8,
+  unclaimedDispatchMessageId,
   validateCognitionInvariants,
   validatePlanItem,
   validateTicketInvariants,
@@ -284,6 +286,21 @@ assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'] }, fa
 // Steering takes precedence over waiting_background so pending steer is never skipped at turn_end.
 assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'], pendingMessageIds: ['S-1'] }, false), 'steering')
 assert.equal(runningPhase({ ...claimedRunning, backgroundWorkIds: ['bg-1'] }, true), 'verdict')
+
+// Orthogonal projections: the initial dispatch message is not a steer, even before it is claimed.
+const unclaimedWithSteer = makeTicket({
+  status: 'running',
+  executorId: 'exec-1',
+  attempts: [makeAttempt(1, 'ria', { claimedSeq: null })],
+  pendingMessageIds: ['M-1', 'S-1'],
+})
+assert.equal(unclaimedDispatchMessageId(unclaimedWithSteer), 'M-1')
+assert.deepEqual(pendingSteerMessageIds(unclaimedWithSteer), ['S-1'])
+assert.equal(unclaimedDispatchMessageId(claimedRunning), null)
+assert.deepEqual(pendingSteerMessageIds({ ...claimedRunning, pendingMessageIds: ['S-1'] }), ['S-1'])
+assert.deepEqual(pendingSteerMessageIds({ ...unclaimedWithSteer, pendingMessageIds: ['M-1'] }), [])
+assert.equal(unclaimedDispatchMessageId(validOpen), null)
+assert.deepEqual(pendingSteerMessageIds(validOpen), [])
 
 // autoRetryCount penetrates reference_delivery so mid-turn reference delivery does not reset retry budget.
 const retryAcrossRef = makeTicket({

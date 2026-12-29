@@ -187,4 +187,40 @@ import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
   }
 }
 
+// 9. Turn-scoped context lives on the actor; delivery ref keys are shared with LiveDecisionSlot.
+{
+  const actor = new ExecutorActor()
+  actor.turnInputs.push({ seq: 1, text: 'hi', origin: 'human', contextAssist: false })
+  actor.heldTurnEnd = { type: 'turn_end', executorId: 'exec-1', seq: 2, stopReason: 'completed', finalText: '', activeBackground: [], at: 2 }
+  actor.expectStoppedAbort = true
+  actor.addDeliveredRefKey('C-1@2')
+  actor.resetTurnContext({ keepExpectStoppedAbort: true })
+  assert.deepEqual(actor.turnInputs, [])
+  assert.equal(actor.heldTurnEnd, null)
+  assert.equal(actor.expectStoppedAbort, true)
+  assert.equal(actor.getDeliveredRefKeys().size, 0)
+  actor.addDeliveredRefKeys(['C-2@1', 'C-1@1'])
+  assert.deepEqual(actor.consumeDeliveredRefKeys(), ['C-1@1', 'C-2@1'])
+  assert.equal(actor.getDeliveredRefKeys().size, 0)
+  actor.resetTurnContext()
+  assert.equal(actor.expectStoppedAbort, false)
+}
+{
+  const h = makeHarness()
+  try {
+    const { executorId } = seedWorkspaceAndExecutor(h, { cwd: '/tmp/actor-turn-refs', executorId: 'exec-turn-refs' })
+    const actor = h.runtime.engine.state.actor(executorId)
+    actor.addDeliveredRefKey('C-2@1')
+    actor.addDeliveredRefKey('C-1@1')
+    assert.equal(h.runtime.liveDecision.getTurnDeliveredRefKeys(executorId).has('C-1@1'), true)
+    assert.deepEqual(h.runtime.liveDecision.consumeTurnDeliveredRefKeys(executorId), ['C-1@1', 'C-2@1'])
+    assert.equal(actor.getDeliveredRefKeys().size, 0)
+    actor.addDeliveredRefKey('C-3@1')
+    h.runtime.liveDecision.clearTurnDeliveredRefKeys(executorId)
+    assert.equal(actor.getDeliveredRefKeys().size, 0)
+  } finally {
+    h.cleanup()
+  }
+}
+
 console.log('executor actor tests passed')

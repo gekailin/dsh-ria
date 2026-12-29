@@ -27,6 +27,14 @@ export interface TurnInput {
 
 type TurnEndEvent = Extract<ExecutorEvent, { type: 'turn_end' }>
 
+/** All state whose lifetime is exactly the current executor turn. */
+export interface ExecutorTurnContext {
+  inputs: TurnInput[]
+  heldTurnEnd: TurnEndEvent | null
+  expectStoppedAbort: boolean
+  deliveredRefKeys: Set<string>
+}
+
 export type ExecutorWindow =
   | { kind: 'idle'; generation: number }
   | { kind: 'verdict'; ticketId: string; entry: ActiveVerdictEntry; generation: number }
@@ -45,11 +53,71 @@ export class ExecutorActor {
   deferredEvents: ExecutorEvent[] = []
   overflowNeedsReplay = false
   draining = false
-  heldTurnEnd: TurnEndEvent | null = null
-  expectStoppedAbort = false
-  turnInputs: TurnInput[] = []
+  readonly turn: ExecutorTurnContext = {
+    inputs: [],
+    heldTurnEnd: null,
+    expectStoppedAbort: false,
+    deliveredRefKeys: new Set(),
+  }
   readonly contextAssistMessageIds = new Set<string>()
   private mailbox: Promise<void> = Promise.resolve()
+
+  // Compatibility accessors: older facades still read these names, but the
+  // structured ExecutorTurnContext above is the single owner of the data.
+  get heldTurnEnd(): TurnEndEvent | null {
+    return this.turn.heldTurnEnd
+  }
+
+  set heldTurnEnd(event: TurnEndEvent | null) {
+    this.turn.heldTurnEnd = event
+  }
+
+  get expectStoppedAbort(): boolean {
+    return this.turn.expectStoppedAbort
+  }
+
+  set expectStoppedAbort(value: boolean) {
+    this.turn.expectStoppedAbort = value
+  }
+
+  get turnInputs(): TurnInput[] {
+    return this.turn.inputs
+  }
+
+  set turnInputs(inputs: TurnInput[]) {
+    this.turn.inputs = inputs
+  }
+
+  /** Atomically clear every field scoped to the current executor turn. */
+  resetTurnContext(options: { keepExpectStoppedAbort?: boolean } = {}): void {
+    this.turn.inputs = []
+    this.turn.heldTurnEnd = null
+    this.turn.deliveredRefKeys.clear()
+    if (options.keepExpectStoppedAbort !== true) this.turn.expectStoppedAbort = false
+  }
+
+  getDeliveredRefKeys(): Set<string> {
+    return new Set(this.turn.deliveredRefKeys)
+  }
+
+  addDeliveredRefKey(key: string): void {
+    this.turn.deliveredRefKeys.add(key)
+  }
+
+  addDeliveredRefKeys(keys: Iterable<string>): void {
+    for (const key of keys) this.turn.deliveredRefKeys.add(key)
+  }
+
+  /** Return the delivered keys in sorted order and clear them in the same step. */
+  consumeDeliveredRefKeys(): string[] {
+    const keys = [...this.turn.deliveredRefKeys].sort()
+    this.turn.deliveredRefKeys.clear()
+    return keys
+  }
+
+  clearDeliveredRefKeys(): void {
+    this.turn.deliveredRefKeys.clear()
+  }
 
   get windowState(): ExecutorWindow {
     return this.window

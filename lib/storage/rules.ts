@@ -120,6 +120,20 @@ export function runningPhase(ticket: Ticket, isVerdictActive = false): RunningPh
   return 'executing'
 }
 
+/** The current attempt's initial dispatch message while it is still unclaimed. */
+export function unclaimedDispatchMessageId(ticket: Ticket): string | null {
+  if (ticket.status !== 'running') return null
+  const attempt = currentAttempt(ticket)
+  if (!attempt || attempt.claimedSeq != null) return null
+  return attempt.dispatchMessageId ?? null
+}
+
+/** pendingMessageIds that are mid-turn steers, excluding an unclaimed dispatch message. */
+export function pendingSteerMessageIds(ticket: Ticket): string[] {
+  const dispatchMessageId = unclaimedDispatchMessageId(ticket)
+  return ticket.pendingMessageIds.filter(id => id !== dispatchMessageId)
+}
+
 /** The executor that owns or last owned this ticket, including blocked/failed terminal records. */
 export function ticketExecutorId(ticket: Ticket): string | null {
   return ticket.executorId ?? ticket.attempts[ticket.attempts.length - 1]?.executorId ?? null

@@ -175,6 +175,13 @@ export class CoreRuntime {
         )
       },
       isActiveVerdict: ticketId => this.engine?.hasActiveVerdict(ticketId) ?? false,
+      // ExecutorActor owns the turn-scoped delivery keys; the interaction slot only borrows them.
+      turnRefKeys: {
+        get: executorId => this.engine.state.actor(executorId).getDeliveredRefKeys(),
+        add: (executorId, keys) => this.engine.state.actor(executorId).addDeliveredRefKeys(keys),
+        clear: executorId => this.engine.state.actor(executorId).clearDeliveredRefKeys(),
+        consume: executorId => this.engine.state.actor(executorId).consumeDeliveredRefKeys(),
+      },
     })
 
     this.engine = new TicketEngine({

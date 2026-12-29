@@ -1,7 +1,7 @@
 import type { ExecutorEvent, ProbeResult } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { executorBindingIssue } from '../../storage/executor-binding.ts'
-import { autoRetryCount, currentAttempt, driverKindOf, isClaimed, runningPhase } from '../../storage/rules.ts'
+import { autoRetryCount, currentAttempt, driverKindOf, isClaimed, pendingSteerMessageIds, runningPhase, unclaimedDispatchMessageId } from '../../storage/rules.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, Ticket, TicketDispatchedPayload } from '../../storage/types.ts'
 import type { InspectorLifecycle } from './inspector-lifecycle.ts'
@@ -353,11 +353,10 @@ export class TicketReconciler {
       const freshProbe = await this.probeFresh(executor.executorId)
       const runningAfter = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
       for (const ticket of runningAfter) {
-        const phase = runningPhase(ticket, this.deps.hasActiveVerdict(ticket.ticketId))
-        if (phase === null || phase === 'verdict') continue
-        const attempt = currentAttempt(ticket)
-        if (phase === 'unclaimed') {
-          if (attempt?.dispatchMessageId && freshProbe.pendingInputIds && !freshProbe.pendingInputIds.includes(attempt.dispatchMessageId)) {
+        if (this.deps.hasActiveVerdict(ticket.ticketId)) continue
+        if (!isClaimed(ticket)) {
+          const dispatchMessageId = unclaimedDispatchMessageId(ticket)
+          if (dispatchMessageId && freshProbe.pendingInputIds && !freshProbe.pendingInputIds.includes(dispatchMessageId)) {
             const blocked = await this.settleBlockedLocked(
               ticket.ticketId,
               executor.executorId,
@@ -369,25 +368,28 @@ export class TicketReconciler {
           }
           continue
         }
-        if (phase === 'waiting_background') {
-          if (freshProbe.activeBackground) {
-            const active = new Set(freshProbe.activeBackground.map(item => item.id))
-            if (ticket.backgroundWorkIds.some(id => !active.has(id))) {
-              const blocked = await this.settleBlockedLocked(
-                ticket.ticketId,
-                executor.executorId,
-                '重启对账时后台工作已丢失',
-                at,
-                'block_queued',
-              )
-              if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+        // A claimed ticket can wait on background work and carry mid-turn steers at the
+        // same time; inspect every orthogonal dimension instead of one exclusive phase.
+        if (ticket.backgroundWorkIds.length > 0 && freshProbe.activeBackground) {
+          const active = new Set(freshProbe.activeBackground.map(item => item.id))
+          if (ticket.backgroundWorkIds.some(id => !active.has(id))) {
+            const blocked = await this.settleBlockedLocked(
+              ticket.ticketId,
+              executor.executorId,
+              '重启对账时后台工作已丢失',
+              at,
+              'block_queued',
+            )
+            if (blocked) {
+              report.blockedTicketIds.push(blocked.ticketId)
+              continue
             }
           }
-          continue
         }
-        if (phase === 'steering') {
+        const pendingSteers = pendingSteerMessageIds(ticket)
+        if (pendingSteers.length > 0) {
           const allSteersGone = freshProbe.pendingInputIds !== undefined
-            && ticket.pendingMessageIds.every(id => !freshProbe.pendingInputIds!.includes(id))
+            && pendingSteers.every(id => !freshProbe.pendingInputIds!.includes(id))
           if (freshProbe.status === 'idle' && allSteersGone) {
             const blocked = await this.settleBlockedLocked(
               ticket.ticketId,
@@ -400,7 +402,7 @@ export class TicketReconciler {
           }
           continue
         }
-        if (phase === 'executing' && freshProbe.status === 'idle') {
+        if (ticket.backgroundWorkIds.length === 0 && freshProbe.status === 'idle') {
           const blocked = await this.settleBlockedLocked(
             ticket.ticketId,
             executor.executorId,

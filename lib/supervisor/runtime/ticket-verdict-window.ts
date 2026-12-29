@@ -1,6 +1,6 @@
 import type { ExecutorEvent } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
-import { autoRetryCount, currentAttempt, deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
+import { autoRetryCount, currentAttempt, deliveredRefKeys, pendingSteerMessageIds, runningPhase } from '../../storage/rules.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
 import type { BlockerCode, Cognition, Executor, Ticket } from '../../storage/types.ts'
 import type { TurnEndSnapshot, TurnVerdict, TurnVerdictInput } from '../ports.ts'
@@ -93,7 +93,7 @@ export class TicketVerdictWindow {
     const decision = decideRunningTurnEnd({
       phase,
       stopReason: event.stopReason,
-      pendingMessageIds: running.pendingMessageIds,
+      pendingSteerMessageIds: pendingSteerMessageIds(running),
     })
     if (decision.kind === 'settle_blocked') {
       this.host.state.deferredSteeringTurnEnd.delete(event.executorId)

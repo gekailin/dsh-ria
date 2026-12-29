@@ -9,6 +9,14 @@ import { allowedCognitionsFor, formatReferenceAnswer, selectReferenceDeliveries 
 export type SlotState = 'assessing' | 'waiting_human' | 'settled'
 export type SlotWinner = 'assessing' | 'chat' | 'board' | 'native_ui' | 'signal' | 'stop' | 'unfollow' | 'timeout'
 
+/** Narrow storage for turn-delivered reference keys, normally owned by ExecutorActor. */
+export interface TurnRefKeyStore {
+  get(executorId: string): ReadonlySet<string>
+  add(executorId: string, keys: Iterable<string>): void
+  clear(executorId: string): void
+  consume(executorId: string): string[]
+}
+
 export interface LiveDecisionSlotDeps {
   storage: SupervisorStorage
   judge: JudgePort
@@ -20,6 +28,7 @@ export interface LiveDecisionSlotDeps {
   isInspectorSession?: (executorId: string) => boolean
   onRejectNote?: (executorId: string, note: string) => void | Promise<void>
   isActiveVerdict?: (ticketId: string) => boolean
+  turnRefKeys?: TurnRefKeyStore
 }
 
 interface Slot {
@@ -63,7 +72,7 @@ export class LiveDecisionSlotManager {
   private readonly deps: LiveDecisionSlotDeps
   private readonly active = new Map<string, Slot>()
   private readonly settled = new Map<string, SettledRecord>()
-  private readonly turnDeliveredRefKeys = new Map<string, Set<string>>()
+  private readonly fallbackTurnRefKeys = new Map<string, Set<string>>()
   private readonly settledLimit = 256
 
   constructor(deps: LiveDecisionSlotDeps) {
@@ -139,17 +148,37 @@ export class LiveDecisionSlotManager {
   }
 
   getTurnDeliveredRefKeys(executorId: string): Set<string> {
-    return new Set(this.turnDeliveredRefKeys.get(executorId) ?? [])
+    return new Set(this.readTurnRefKeys(executorId))
   }
 
   consumeTurnDeliveredRefKeys(executorId: string): string[] {
-    const keys = [...(this.turnDeliveredRefKeys.get(executorId) ?? [])].sort()
-    this.turnDeliveredRefKeys.delete(executorId)
+    if (this.deps.turnRefKeys) return this.deps.turnRefKeys.consume(executorId)
+    const keys = [...(this.fallbackTurnRefKeys.get(executorId) ?? [])].sort()
+    this.fallbackTurnRefKeys.delete(executorId)
     return keys
   }
 
   clearTurnDeliveredRefKeys(executorId: string): void {
-    this.turnDeliveredRefKeys.delete(executorId)
+    if (this.deps.turnRefKeys) {
+      this.deps.turnRefKeys.clear(executorId)
+      return
+    }
+    this.fallbackTurnRefKeys.delete(executorId)
+  }
+
+  private readTurnRefKeys(executorId: string): ReadonlySet<string> {
+    if (this.deps.turnRefKeys) return this.deps.turnRefKeys.get(executorId)
+    return this.fallbackTurnRefKeys.get(executorId) ?? new Set<string>()
+  }
+
+  private addTurnRefKeys(executorId: string, keys: Iterable<string>): void {
+    if (this.deps.turnRefKeys) {
+      this.deps.turnRefKeys.add(executorId, keys)
+      return
+    }
+    const current = this.fallbackTurnRefKeys.get(executorId) ?? new Set<string>()
+    for (const key of keys) current.add(key)
+    this.fallbackTurnRefKeys.set(executorId, current)
   }
 
   managedExecutorIds(): string[] {
@@ -327,7 +356,7 @@ export class LiveDecisionSlotManager {
     const settings = this.deps.getSettings()
     const { allowed } = allowedCognitionsFor(this.deps.storage, executor)
     const delivered = new Set<string>(ticket ? [...deliveredRefKeys(ticket)] : [])
-    for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) delivered.add(key)
+    for (const key of this.readTurnRefKeys(executor.executorId)) delivered.add(key)
     let assessment
     try {
       assessment = await this.deps.judge.assessQuestion({
@@ -352,7 +381,7 @@ export class LiveDecisionSlotManager {
     const allowedById = new Map(currentAllowed.map(cognition => [cognition.cognitionId, cognition]))
     const currentTicket = slot.ticketId !== null ? this.deps.storage.getTicket(slot.ticketId) : null
     const currentDelivered = new Set<string>(currentTicket ? [...deliveredRefKeys(currentTicket)] : [])
-    for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) currentDelivered.add(key)
+    for (const key of this.readTurnRefKeys(executor.executorId)) currentDelivered.add(key)
     const selection = selectReferenceDeliveries({
       cognitionIds: assessment.cognitionIds,
       allowedById,
@@ -375,11 +404,7 @@ export class LiveDecisionSlotManager {
     }
     if (selection.kind !== 'ok') return null
     const chosen = selection.chosen
-    const turnKeys = this.turnDeliveredRefKeys.get(executor.executorId) ?? new Set<string>()
-    for (const cognition of chosen) {
-      turnKeys.add(`${cognition.cognitionId}@${cognition.version}`)
-    }
-    this.turnDeliveredRefKeys.set(executor.executorId, turnKeys)
+    this.addTurnRefKeys(executor.executorId, chosen.map(cognition => `${cognition.cognitionId}@${cognition.version}`))
     const text = formatReferenceAnswer(chosen)
     this.audit({ event: 'question.reference_delivery', requestId: request.requestId, executorId: executor.executorId, cognitionIds: chosen.map(cognition => cognition.cognitionId) })
     return { kind: 'answer', answers: text }

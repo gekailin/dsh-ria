@@ -1,5 +1,5 @@
 import type { ExecutorEvent } from '../../executor/types.ts'
-import { currentAttempt, isClaimed, normalizeCwd } from '../../storage/rules.ts'
+import { currentAttempt, isClaimed, normalizeCwd, pendingSteerMessageIds, unclaimedDispatchMessageId } from '../../storage/rules.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
 import type { Executor } from '../../storage/types.ts'
 import type { TicketEngineHost } from './ticket-engine-host.ts'
@@ -287,9 +287,7 @@ export class TicketIngress {
       if (
         event.origin === 'ria_dispatch'
         && event.messageId
-        && attempt
-        && attempt.claimedSeq == null
-        && attempt.dispatchMessageId === event.messageId
+        && unclaimedDispatchMessageId(running) === event.messageId
       ) {
         const updated = this.host.deps.storage.appendTicketEvent(
           {
@@ -305,7 +303,7 @@ export class TicketIngress {
         effects.push(() => this.host.notifier.notifyTicket('ticket.claimed', updated))
         return
       }
-      if (event.messageId && running.pendingMessageIds.includes(event.messageId)) {
+      if (event.messageId && pendingSteerMessageIds(running).includes(event.messageId)) {
         // A steer was actually committed and opened its follow-up turn; drop any held prior turn_end.
         this.host.state.deferredSteeringTurnEnd.delete(event.executorId)
         const updated = this.host.deps.storage.appendTicketEvent(
@@ -364,8 +362,7 @@ export class TicketIngress {
       return
     }
     const cursor: CursorAdvance = { executorId: event.executorId, seq: event.seq, at: event.at }
-    const attempt = currentAttempt(running)
-    if (attempt && attempt.claimedSeq == null && attempt.dispatchMessageId === event.messageId) {
+    if (event.messageId && unclaimedDispatchMessageId(running) === event.messageId) {
       this.host.state.deferredSteeringTurnEnd.delete(event.executorId)
       const staleMessageIds = running.pendingMessageIds.filter(id => id !== event.messageId)
       const blocked = this.host.deps.storage.settleTicket(
@@ -389,7 +386,7 @@ export class TicketIngress {
       effects.push(async () => this.host.postSettlement(blocked, { claimed: false, executorId: event.executorId, release: 'wake' }))
       return
     }
-    if (running.pendingMessageIds.includes(event.messageId)) {
+    if (pendingSteerMessageIds(running).includes(event.messageId)) {
       const heldTurnEnd = this.host.state.deferredSteeringTurnEnd.get(event.executorId)
       const willEmptyPending = running.pendingMessageIds.length === 1
       const updated = this.host.deps.storage.appendTicketEvent(

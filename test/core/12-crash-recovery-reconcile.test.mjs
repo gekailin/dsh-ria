@@ -468,6 +468,33 @@ try {
     assert.equal(h.storage.getContinuedQuestion('remote-running-q').ticketId, 'T-cont-reconcile')
   }
 
+  // Reconcile checks background work even while mid-turn steers keep the probe busy.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-bg-masked')
+    await claimNext(h, executorId)
+    const steered = await h.runtime.steerTicket({ ticketId: 'T-bg-masked', message: 'extra instruction' })
+    assert.equal(steered.ok, true)
+    const current = h.storage.getTicket('T-bg-masked')
+    h.storage.appendTicketEvent({
+      ticketId: 'T-bg-masked',
+      type: 'ticket.background_updated',
+      payload: { backgroundWorkIds: ['bg-lost'] },
+      actor: 'system:executor',
+      at: h.clock.now(),
+    }, current.version)
+    const session = h.driver.getSession(executorId)
+    session.activeBackground = []
+    assert.ok(session.inbox.length > 0, 'the pending steer keeps probe.status busy')
+    const report = await h.runtime.reconcileDriver('dsh')
+    await h.runtime.drain()
+    assert.ok(report.blockedTicketIds.includes('T-bg-masked'))
+    const blocked = h.storage.getTicket('T-bg-masked')
+    assert.equal(blocked.status, 'blocked')
+    assert.equal(blocked.blockerCode, 'environment_lost')
+    assert.match(blocked.blockerMessage, /后台工作已丢失/)
+  }
+
   console.log('crash recovery and reconcile tests passed')
 } finally {
   for (const cleanup of extraCleanups) cleanup()

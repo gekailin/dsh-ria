@@ -38,7 +38,7 @@ export type RunningTurnEndDecision =
 export function decideRunningTurnEnd(input: {
   phase: Exclude<RunningPhase, 'unclaimed'>
   stopReason: TurnStopReason
-  pendingMessageIds: readonly string[]
+  pendingSteerMessageIds: readonly string[]
 }): RunningTurnEndDecision {
   if (input.stopReason === 'interrupted') {
     return { kind: 'settle_blocked', blockerCode: 'environment_lost', message: '执行者回合中断', summary: '执行者回合中断' }
@@ -46,7 +46,7 @@ export function decideRunningTurnEnd(input: {
   if (input.stopReason === 'aborted') {
     return { kind: 'settle_blocked', blockerCode: 'turn_aborted', message: '执行者回合被中止', summary: '执行者回合被中止' }
   }
-  if (input.phase === 'steering' || input.pendingMessageIds.length > 0) {
+  if (input.phase === 'steering' || input.pendingSteerMessageIds.length > 0) {
     return { kind: 'hold_for_steer' }
   }
   return { kind: 'enter_verdict' }

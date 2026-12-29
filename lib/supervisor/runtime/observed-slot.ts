@@ -35,7 +35,7 @@ export interface ObservedSlotDeps {
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
   onWindowChange?: (executorId: string, active: boolean) => void
-  enterWindow?: (executorId: string) => number | null
+  enterWindow?: (executorId: string, seq?: number) => number | null
   exitWindow?: (executorId: string, generation: number) => void
   isCurrentWindow?: (executorId: string, generation: number) => boolean
   flushEffects?: () => Promise<void>
@@ -95,6 +95,13 @@ export class ObservedSlotManager {
   }
 
   private executorCanResume(ticket: Ticket, executor: Executor): boolean {
+    if (ticket.follows.length > 0 && ticket.followAppliedAt === null) {
+      const hasActiveUpstream = ticket.follows.some(upstreamId => {
+        const upstream = this.deps.storage.getTicket(upstreamId)
+        return upstream !== null && (upstream.status === 'open' || upstream.status === 'running')
+      })
+      if (hasActiveUpstream) return false
+    }
     return executorCompatibilityIssue(
       ticket,
       executor,
@@ -153,7 +160,7 @@ export class ObservedSlotManager {
     }
     let windowGeneration = 0
     if (this.deps.enterWindow) {
-      const entered = this.deps.enterWindow(executor.executorId)
+      const entered = this.deps.enterWindow(executor.executorId, event.seq)
       if (entered === null) return { started: false, notifyUserMessage: userNotice }
       windowGeneration = entered
     } else {

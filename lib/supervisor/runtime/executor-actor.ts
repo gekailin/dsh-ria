@@ -30,9 +30,9 @@ type TurnEndEvent = Extract<ExecutorEvent, { type: 'turn_end' }>
 export type ExecutorWindow =
   | { kind: 'idle'; generation: number }
   | { kind: 'verdict'; ticketId: string; entry: ActiveVerdictEntry; generation: number }
-  | { kind: 'posthoc'; generation: number }
-  | { kind: 'continued'; ticketId: string | null; generation: number }
-  | { kind: 'observed'; generation: number }
+  | { kind: 'posthoc'; seq?: number; generation: number }
+  | { kind: 'continued'; ticketId: string | null; seq?: number; generation: number }
+  | { kind: 'observed'; seq?: number; generation: number }
 
 /**
  * One serialized runtime state for a single executor. Windows are a strict
@@ -61,6 +61,15 @@ export class ExecutorActor {
 
   isCurrentGeneration(generation: number): boolean {
     return this.window.generation === generation
+  }
+
+  /** Highest sequence number owned by the currently active judgment window, if any. */
+  activeWindowSeq(): number | null {
+    if (this.window.kind === 'verdict') return this.window.entry.endSeq
+    if (this.window.kind === 'posthoc' || this.window.kind === 'continued' || this.window.kind === 'observed') {
+      return this.window.seq ?? null
+    }
+    return null
   }
 
   private advance(): number {
@@ -104,10 +113,10 @@ export class ExecutorActor {
     return true
   }
 
-  setPostHoc(): number {
+  setPostHoc(seq?: number): number {
     this.assertIdleFor('posthoc')
     const generation = this.advance()
-    this.window = { kind: 'posthoc', generation }
+    this.window = { kind: 'posthoc', ...(seq !== undefined ? { seq } : {}), generation }
     return generation
   }
 
@@ -122,10 +131,10 @@ export class ExecutorActor {
     return true
   }
 
-  setContinued(ticketId: string | null): number {
+  setContinued(ticketId: string | null, seq?: number): number {
     this.assertIdleFor('continued')
     const generation = this.advance()
-    this.window = { kind: 'continued', ticketId, generation }
+    this.window = { kind: 'continued', ticketId, ...(seq !== undefined ? { seq } : {}), generation }
     return generation
   }
 
@@ -140,10 +149,10 @@ export class ExecutorActor {
     return true
   }
 
-  tryEnterObserved(): number | null {
+  tryEnterObserved(seq?: number): number | null {
     if (this.window.kind !== 'idle') return null
     const generation = this.advance()
-    this.window = { kind: 'observed', generation }
+    this.window = { kind: 'observed', ...(seq !== undefined ? { seq } : {}), generation }
     return generation
   }
 

@@ -103,6 +103,10 @@ export class TicketDispatcher {
   async dispatchWithWal(input: WalDispatchInput): Promise<WalDispatchResult> {
     const { ticket, executor, messageId, text, attachments, actor, at } = input
     const commitSeq = input.commitSeq ?? null
+    const freshBeforeWal = this.deps.storage.getTicket(ticket.ticketId)
+    if (!freshBeforeWal || freshBeforeWal.version !== ticket.version || (freshBeforeWal.status !== 'open' && freshBeforeWal.status !== 'running')) {
+      return { ok: false, stage: 'commit', error: 'ticket changed before dispatch WAL write' }
+    }
     const basePayload: TicketDispatchedPayload = {
       ...input.payload,
       executorId: executor.executorId,
@@ -371,40 +375,103 @@ export class TicketDispatcher {
       let probe: Awaited<ReturnType<ExecutorRegistry['probe']>>
       try { probe = await this.deps.registry.probe(executorId) } catch { probe = { status: 'unreachable' } }
 
-      if (probe.status === 'unreachable') {
-        if (ticket.executorId !== executorId) enqueue()
-        else outcome = { kind: 'skipped', ticket }
+      const latestAfterProbe = this.deps.storage.getTicket(ticketId)
+      if (!latestAfterProbe || latestAfterProbe.status !== 'open') {
+        outcome = { kind: 'skipped', ticket: latestAfterProbe }
         return
       }
-      if (probe.status === 'archived' || executor.archived) {
-        this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
-        settleBlock('environment_lost', '目标执行者已归档')
+      const freshExecutor = this.deps.storage.getExecutor(executorId)
+      if (!freshExecutor) {
+        settleBlock('environment_lost', '目标执行者不存在')
+        return
+      }
+      const postProbeIssue = executorCompatibilityIssue(latestAfterProbe, freshExecutor, driver?.capabilities)
+      if (postProbeIssue) {
+        const blocked = this.deps.storage.settleTicket(
+          ticketId,
+          'blocked',
+          { blockerCode: postProbeIssue.blockerCode, blockerMessage: postProbeIssue.message, attemptMode: 'none', summary: postProbeIssue.message },
+          'system:dispatch',
+          Math.max(at, latestAfterProbe.updatedAt),
+          latestAfterProbe.version,
+        )
+        outcome = { kind: 'blocked', ticket: blocked }
         return
       }
 
-      const lastAttempt = ticket.attempts[ticket.attempts.length - 1]
+      if (probe.status === 'unreachable') {
+        if (latestAfterProbe.executorId !== executorId) {
+          const queued = this.deps.storage.appendTicketEvent({
+            ticketId,
+            type: 'ticket.queued',
+            payload: { executorId },
+            actor: 'system:dispatch',
+            at: Math.max(at, latestAfterProbe.updatedAt),
+          }, latestAfterProbe.version)
+          outcome = { kind: 'queued', ticket: queued }
+          effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+        } else {
+          outcome = { kind: 'skipped', ticket: latestAfterProbe }
+        }
+        return
+      }
+      if (probe.status === 'archived' || freshExecutor.archived) {
+        this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
+        const blocked = this.deps.storage.settleTicket(
+          ticketId,
+          'blocked',
+          { blockerCode: 'environment_lost', blockerMessage: '目标执行者已归档', attemptMode: 'none', summary: '目标执行者已归档' },
+          'system:dispatch',
+          Math.max(at, latestAfterProbe.updatedAt),
+          latestAfterProbe.version,
+        )
+        outcome = { kind: 'blocked', ticket: blocked }
+        return
+      }
+
+      const activeTicket = latestAfterProbe
+      if (activeTicket.follows.length > 0 && activeTicket.followAppliedAt === null) {
+        const activeUpstream = activeTicket.follows
+          .map(upstreamId => this.deps.storage.getTicket(upstreamId))
+          .find(upstream => upstream !== null && (upstream.status === 'open' || upstream.status === 'running'))
+        if (activeUpstream) {
+          const message = `前置工单 ${activeUpstream.ticketId} 当前仍处于 ${activeUpstream.status}，请先等待其结束或显式取消后再推进 Follow 工单`
+          const blocked = this.deps.storage.settleTicket(
+            ticketId,
+            'blocked',
+            { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
+            'system:dispatch',
+            Math.max(at, activeTicket.updatedAt),
+            activeTicket.version,
+          )
+          outcome = { kind: 'blocked', ticket: blocked }
+          return
+        }
+      }
+      const effectiveAt = Math.max(at, activeTicket.updatedAt)
+      const lastAttempt = activeTicket.attempts[activeTicket.attempts.length - 1]
       const initialTrigger: AttemptTrigger = lastAttempt && (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled')
         ? 'reopen'
         : 'ria'
-      const text = this.buildFullBrief(ticket, executor)
+      const text = this.buildFullBrief(activeTicket, freshExecutor)
       const preAttempts: AttemptRecord[] = []
-      const canRetryOnce = autoRetryCount(ticket) < 1
+      const canRetryOnce = autoRetryCount(activeTicket) < 1
 
       for (let round = 0; round < 2; round += 1) {
         const trigger: AttemptTrigger = round === 0 ? initialTrigger : 'auto_retry'
         const messageId = this.deps.ids.next('D')
         const wal = await this.dispatchWithWal({
-          ticket,
-          executor,
+          ticket: activeTicket,
+          executor: freshExecutor,
           messageId,
           text,
-          attachments: ticket.attachments,
+          attachments: activeTicket.attachments,
           payload: {
             trigger,
             ...(preAttempts.length > 0 ? { preAttempts } : {}),
           },
           actor: 'system:dispatch',
-          at,
+          at: effectiveAt,
         })
         if (wal.ok) {
           outcome = { kind: 'dispatched', ticket: wal.ticket }
@@ -414,22 +481,27 @@ export class TicketDispatcher {
         }
         if (wal.stage === 'commit' && round === 0) {
           // Commit failed after compensation: keep ticket open so caller/reconcile can inspect cleanly.
-          outcome = { kind: 'skipped', ticket }
+          outcome = { kind: 'skipped', ticket: this.deps.storage.getTicket(ticketId) ?? activeTicket }
           return
         }
         if (wal.stage === 'dispatch' && round === 0 && canRetryOnce && isTransientError(wal.error)) {
           preAttempts.push({
-            attemptNo: ticket.attempts.length + 1,
+            attemptNo: activeTicket.attempts.length + 1,
             executorId,
             dispatchMessageId: messageId,
             trigger,
-            startedAt: at,
-            finishedAt: at,
+            startedAt: effectiveAt,
+            finishedAt: effectiveAt,
             outcome: 'transient_error',
             error: wal.error,
             summary: null,
           })
           continue
+        }
+        const latestBeforeFail = this.deps.storage.getTicket(ticketId)
+        if (!latestBeforeFail || latestBeforeFail.status !== 'open') {
+          outcome = { kind: 'skipped', ticket: latestBeforeFail }
+          return
         }
         const failed = this.deps.storage.settleTicket(
           ticketId,
@@ -441,20 +513,20 @@ export class TicketDispatcher {
             error: wal.error,
             ...(preAttempts.length > 0 ? { preAttempts } : {}),
             attempt: {
-              attemptNo: ticket.attempts.length + preAttempts.length + 1,
+              attemptNo: latestBeforeFail.attempts.length + preAttempts.length + 1,
               executorId,
               dispatchMessageId: messageId,
               trigger,
-              startedAt: at,
-              finishedAt: at,
+              startedAt: effectiveAt,
+              finishedAt: effectiveAt,
               outcome: 'failed',
               error: wal.error,
               summary: null,
             },
           },
           'system:dispatch',
-          at,
-          ticket.version,
+          Math.max(effectiveAt, latestBeforeFail.updatedAt),
+          latestBeforeFail.version,
         )
         outcome = { kind: 'failed', ticket: failed }
         // settlement effects are emitted by the committed domain-event exit

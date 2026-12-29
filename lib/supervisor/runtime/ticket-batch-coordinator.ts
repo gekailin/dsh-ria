@@ -3,6 +3,7 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { isClaimed } from '../../storage/rules.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, Ticket, TicketBatchAction } from '../../storage/types.ts'
 import type { ClockPort } from '../ports.ts'
+import type { LockManager } from './locks.ts'
 import type { TicketEngine } from './ticket-engine.ts'
 import { executorImageIssue } from './executor-compat.ts'
 
@@ -26,6 +27,7 @@ export interface TicketBatchCoordinatorDeps {
   engine: TicketEngine
   registry: ExecutorRegistry
   clock: ClockPort
+  locks?: LockManager
 }
 
 /**
@@ -41,6 +43,17 @@ export class TicketBatchCoordinator {
   }
 
   async submit(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
+    if (this.deps.locks && input.ticketActions && input.ticketActions.length > 0) {
+      // Wait for any in-flight WAL dispatch on target tickets to finish before mutating them.
+      const seen = new Set<string>()
+      for (const action of input.ticketActions) {
+        if (seen.has(action.ticketId)) continue
+        seen.add(action.ticketId)
+        if (this.deps.storage.getPendingDispatch(action.ticketId) !== null) {
+          await this.deps.locks.withTicketLock(action.ticketId, () => {})
+        }
+      }
+    }
     const at = this.deps.clock.now()
     const prepared = this.prepare(input, at)
     const result = this.commit(input, at, prepared)

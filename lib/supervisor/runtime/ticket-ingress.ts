@@ -339,7 +339,7 @@ export class TicketIngress {
         if (row.ticketId !== null && event.callId) {
           const targetTicketId = row.ticketId
           // Pause subsequent events (e.g. fast turn_end) until resumeFromContinued finishes under ticketLock -> executorLock.
-          const generation = this.host.state.enterContinuedWindow(event.executorId, targetTicketId)
+          const generation = this.host.state.enterContinuedWindow(event.executorId, targetTicketId, event.seq)
           effects.push(async () => {
             this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.resumeFromContinued(targetTicketId, event, generation)))
           })

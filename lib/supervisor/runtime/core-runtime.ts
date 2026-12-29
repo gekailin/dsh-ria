@@ -185,6 +185,7 @@ export class CoreRuntime {
       engine: this.engine,
       registry: this.registry,
       clock: this.clock,
+      locks: this.locks,
     })
 
     this.observed = new ObservedSlotManager({
@@ -201,7 +202,7 @@ export class CoreRuntime {
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
       },
-      enterWindow: executorId => this.engine.state.tryEnterObservedWindow(executorId),
+      enterWindow: (executorId, seq) => this.engine.state.tryEnterObservedWindow(executorId, seq),
       exitWindow: (executorId, generation) => { this.engine.state.exitObservedWindow(executorId, generation) },
       isCurrentWindow: (executorId, generation) => this.engine.state.isCurrentGeneration(executorId, generation),
       flushEffects: () => this.engine.effects.flush(),

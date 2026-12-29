@@ -20,6 +20,7 @@ export type SupervisorStorage = Pick<
   | 'getCognition'
   | 'getContinuedQuestion'
   | 'getExecutor'
+  | 'getPendingDispatch'
   | 'getPlan'
   | 'getTicket'
   | 'getTopic'
@@ -96,6 +97,7 @@ export function createSupervisorStorage(
     getCognition: cognitionId => inner.getCognition(cognitionId),
     getContinuedQuestion: callId => inner.getContinuedQuestion(callId),
     getExecutor: executorId => inner.getExecutor(executorId),
+    getPendingDispatch: ticketId => inner.getPendingDispatch(ticketId),
     getPlan: planId => inner.getPlan(planId),
     getTicket: ticketId => inner.getTicket(ticketId),
     getTopic: topicId => inner.getTopic(topicId),

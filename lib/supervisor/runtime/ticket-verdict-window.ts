@@ -74,7 +74,7 @@ export class TicketVerdictWindow {
       const candidates = allowPostHoc ? this.host.postHoc.postHocCandidates(event.executorId) : []
       if (candidates.length === 1) {
         // Hold committed cursor & pause subsequent events until async post-hoc attribution finishes.
-        const generation = this.host.state.enterPostHocWindow(event.executorId)
+        const generation = this.host.state.enterPostHocWindow(event.executorId, event.seq)
         const candidate = candidates[0]!
         effects.push(async () => {
           this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.runPostHocWindow(event.executorId, candidate, snapshot, event.error, generation)))

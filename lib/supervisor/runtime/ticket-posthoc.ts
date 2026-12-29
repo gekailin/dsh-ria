@@ -16,6 +16,13 @@ export class TicketPostHocController {
   }
 
   private executorCanResumeTicket(ticket: Ticket, executor: Executor): boolean {
+    if (ticket.follows.length > 0 && ticket.followAppliedAt === null) {
+      const hasActiveUpstream = ticket.follows.some(upstreamId => {
+        const upstream = this.host.deps.storage.getTicket(upstreamId)
+        return upstream !== null && (upstream.status === 'open' || upstream.status === 'running')
+      })
+      if (hasActiveUpstream) return false
+    }
     const driver = this.host.deps.registry.getDriver(executor.driverId)
     return executorCompatibilityIssue(ticket, executor, driver?.capabilities) === null
   }
@@ -163,6 +170,9 @@ export class TicketPostHocController {
       await this.host.notifier.notifyTicket('ticket.dispatched', resumed, 'continued_reply')
     }
     await this.host.drainDeferred(event.executorId)
+    if (!resumed && !this.host.hasOccupancy(event.executorId)) {
+      await this.host.dispatcher.wakeExecutorQueue(event.executorId)
+    }
   }
 
   // ---------- post-hoc attribution ----------
@@ -216,8 +226,12 @@ export class TicketPostHocController {
       await this.host.notifier.replyToSession(executorId, snapshot.finalText, snapshot.stopReason, error)
     }
     await this.host.drainDeferred(executorId)
-    if (outcome.status === 'settled' && outcome.ticket.status === 'done' && !this.host.hasOccupancy(executorId)) {
-      await this.host.dispatcher.wakeExecutorQueue(executorId)
+    if (!this.host.hasOccupancy(executorId)) {
+      if (outcome.status === 'settled' && (outcome.ticket.status === 'blocked' || outcome.ticket.status === 'failed')) {
+        await this.host.applyRelease(executorId, 'block_queued')
+      } else {
+        await this.host.dispatcher.wakeExecutorQueue(executorId)
+      }
     }
   }
 

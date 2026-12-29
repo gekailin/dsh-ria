@@ -419,6 +419,11 @@ export class RiaStorage implements ReadonlyRiaStorage {
     for (const upstreamId of follows) {
       const upstream = this.tickets.get(upstreamId)
       if (!upstream) throw new RiaInvariantError(`ticket ${ticketId}: follow references missing ticket ${upstreamId}`)
+      if (upstream.status === 'open' || upstream.status === 'running') {
+        throw new RiaInvariantError(
+          `ticket ${ticketId}: cannot apply follow while upstream ${upstreamId} is still ${upstream.status}`,
+        )
+      }
       if (upstream.status === 'blocked') {
         const cancelled = this.tickets.appendEvent(
           {
@@ -1010,7 +1015,14 @@ export class RiaStorage implements ReadonlyRiaStorage {
   // ---------- control table writes ----------
 
   putPendingDispatch(pending: PendingDispatch): void {
-    this.transaction(() => this.control.putPendingDispatch(pending))
+    this.transaction(() => {
+      const ticket = this.tickets.get(pending.ticketId)
+      assertInvariant(
+        ticket !== null && (ticket.status === 'open' || ticket.status === 'running'),
+        `pending dispatch ${pending.ticketId}: target ticket must be open or running (got ${ticket?.status ?? 'missing'})`,
+      )
+      this.control.putPendingDispatch(pending)
+    })
   }
 
   deletePendingDispatch(ticketId: string): void {

@@ -81,7 +81,7 @@ export class TicketStopController {
 
     const stopped: string[] = []
     const phaseA = this.freezeStopTargets(targetTickets, opts, at, pauseReason, cancelReason, includeQueued)
-    const { pausedPlanIds, releasedOpenExecutors } = phaseA
+    const { pausedPlanIds, releasedOpenExecutors, deferredToPhaseB } = phaseA
     for (const ticket of phaseA.phaseATickets) {
       stopped.push(ticket.ticketId)
     }
@@ -89,19 +89,24 @@ export class TicketStopController {
     // Clear in-flight observed slots for range stops so late classifications cannot spawn ghost tickets.
     const clearedObservedExecutors = await this.clearObservedSlotsForStop(opts)
 
-    // Phase B: stop each running ticket (read executorId inside ticketLock; commit cursor atomically with settlement).
+    // Phase B: stop each running ticket (and any open ticket that had an in-flight WAL dispatch) under ticketLock.
     const stoppedRunningExecutors = new Set<string>()
-    for (const target of targetTickets.filter(ticket => ticket.status === 'running')) {
+    const phaseBTargets = [...targetTickets.filter(ticket => ticket.status === 'running'), ...deferredToPhaseB]
+    for (const target of phaseBTargets) {
       const result = await this.stopRunningTicket(target, opts, at, pauseReason, cancelReason)
       if (!result) continue
       stopped.push(result.ticket.ticketId)
-      if (result.executorId) stoppedRunningExecutors.add(result.executorId)
-      this.host.postSettlement(result.ticket, {
-        claimed: result.wasClaimed,
-        executorId: result.executorId,
-        release: result.wasClaimed ? 'block_queued' : 'wake',
-        reason: opts.mode === 'pause' ? pauseReason : cancelReason,
-      })
+      if (result.executorId) {
+        stoppedRunningExecutors.add(result.executorId)
+        this.host.postSettlement(result.ticket, {
+          claimed: result.wasClaimed,
+          executorId: result.executorId,
+          release: result.wasClaimed ? 'block_queued' : 'wake',
+          reason: opts.mode === 'pause' ? pauseReason : cancelReason,
+        })
+      } else if (result.releasedOpenExecutorId) {
+        releasedOpenExecutors.add(result.releasedOpenExecutorId)
+      }
     }
 
     // Abort any explicitly requested ticketless busy sessions.
@@ -173,10 +178,11 @@ export class TicketStopController {
     pauseReason: string,
     cancelReason: string,
     includeQueued: boolean,
-  ): { phaseATickets: Ticket[]; pausedPlanIds: string[]; releasedOpenExecutors: Set<string> } {
+  ): { phaseATickets: Ticket[]; pausedPlanIds: string[]; releasedOpenExecutors: Set<string>; deferredToPhaseB: Ticket[] } {
     const pausedPlanIds: string[] = []
     const phaseATickets: Ticket[] = []
     const releasedOpenExecutors = new Set<string>()
+    const deferredToPhaseB: Ticket[] = []
     // Phase A: atomically freeze open (and blocked for cancel) tickets and pause affected/executing active plans.
     this.host.deps.storage.transaction(() => {
       const targetIds = targetTickets.map(ticket => ticket.ticketId)
@@ -191,6 +197,11 @@ export class TicketStopController {
       for (const ticket of targetTickets) {
         if (ticket.status === 'running') continue
         if (ticket.status === 'open' && opts.scope !== 'ticket' && !includeQueued) continue
+        // Never settle an open ticket out from under an in-flight WAL dispatch; defer it to Phase B under ticketLock.
+        if (ticket.status === 'open' && this.host.deps.storage.getPendingDispatch(ticket.ticketId) !== null) {
+          deferredToPhaseB.push(ticket)
+          continue
+        }
         if (opts.mode === 'pause') {
           if (ticket.status !== 'open') continue
           phaseATickets.push(this.host.deps.storage.settleTicket(
@@ -214,7 +225,7 @@ export class TicketStopController {
         }
       }
     })
-    return { phaseATickets, pausedPlanIds, releasedOpenExecutors }
+    return { phaseATickets, pausedPlanIds, releasedOpenExecutors, deferredToPhaseB }
   }
 
 
@@ -245,13 +256,40 @@ export class TicketStopController {
     at: number,
     pauseReason: string,
     cancelReason: string,
-  ): Promise<{ ticket: Ticket; executorId: string | null; wasClaimed: boolean } | null> {
+  ): Promise<{ ticket: Ticket; executorId: string | null; wasClaimed: boolean; releasedOpenExecutorId?: string | null } | null> {
     let settled: Ticket | null = null
     let stoppedExecutorId: string | null = null
+    let releasedOpenExecutorId: string | null = null
     let wasClaimed = false
     await this.host.deps.locks.withTicketLock(target.ticketId, async () => {
       const fresh = this.host.deps.storage.getTicket(target.ticketId)
-      if (!fresh || fresh.status !== 'running' || fresh.executorId === null) return
+      if (!fresh) return
+      if (fresh.status === 'open' || (fresh.status === 'blocked' && opts.mode === 'cancel')) {
+        const effectiveAt = Math.max(at, fresh.updatedAt)
+        if (opts.mode === 'pause') {
+          if (fresh.status !== 'open') return
+          settled = this.host.deps.storage.settleTicket(
+            fresh.ticketId,
+            'blocked',
+            { blockerCode: 'user_paused', blockerMessage: pauseReason, attemptMode: 'none', summary: pauseReason },
+            'system:stop',
+            effectiveAt,
+            fresh.version,
+          )
+        } else {
+          if (fresh.status === 'open' && fresh.executorId !== null) releasedOpenExecutorId = fresh.executorId
+          settled = this.host.deps.storage.settleTicket(
+            fresh.ticketId,
+            'cancelled',
+            { resolution: { outcome: 'cancelled', reason: cancelReason }, attemptMode: 'none', reviewedBy: 'user' },
+            'system:stop',
+            effectiveAt,
+            fresh.version,
+          )
+        }
+        return
+      }
+      if (fresh.status !== 'running' || fresh.executorId === null) return
       const executorId = fresh.executorId
       stoppedExecutorId = executorId
       await this.host.deps.locks.withExecutorLock(executorId, async () => {
@@ -319,7 +357,7 @@ export class TicketStopController {
       })
     })
     if (settled === null) return null
-    return { ticket: settled, executorId: stoppedExecutorId, wasClaimed }
+    return { ticket: settled, executorId: stoppedExecutorId, wasClaimed, releasedOpenExecutorId }
   }
 
 

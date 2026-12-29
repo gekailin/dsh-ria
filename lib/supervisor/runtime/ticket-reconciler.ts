@@ -185,10 +185,12 @@ export class TicketReconciler {
       }
 
       let completed: Ticket | null = null
+      let alreadySettled = false
       let commitError: { message: string; blockerCode: 'environment_lost' | 'choose_executor' } | null = null
       await this.deps.locks.withTicketLock(pending.ticketId, () => this.deps.locks.withExecutorLock(executor.executorId, () => {
         const ticket = this.deps.storage.getTicket(pending.ticketId)
         if (!ticket || (ticket.status !== 'open' && ticket.status !== 'running')) {
+          alreadySettled = true
           this.deps.storage.deletePendingDispatch(pending.ticketId)
           return
         }
@@ -213,6 +215,16 @@ export class TicketReconciler {
           this.deps.storage.deletePendingDispatch(pending.ticketId)
         }
       }))
+      if (alreadySettled) {
+        if (inInbox) {
+          await this.deps.locks.withExecutorLock(executor.executorId, async () => {
+            try {
+              await this.deps.registry.cancel(executor.executorId, { removeMessageIds: [pending.dispatchMessageId], abortTurn: false })
+            } catch { /* best-effort inbox compensation for cancelled/settled ticket */ }
+          })
+        }
+        continue
+      }
       if (commitError !== null) {
         const failure: { message: string; blockerCode: 'environment_lost' | 'choose_executor' } = commitError
         if (inInbox) {

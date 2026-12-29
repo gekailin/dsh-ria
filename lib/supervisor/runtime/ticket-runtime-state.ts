@@ -161,8 +161,8 @@ export class TicketRuntimeState {
     this.actor(executorId).setObserved(active)
   }
 
-  tryEnterObservedWindow(executorId: string): number | null {
-    return this.actor(executorId).tryEnterObserved()
+  tryEnterObservedWindow(executorId: string, seq?: number): number | null {
+    return this.actor(executorId).tryEnterObserved(seq)
   }
 
   exitObservedWindow(executorId: string, expectedGeneration?: number): boolean {
@@ -170,8 +170,8 @@ export class TicketRuntimeState {
     return actor ? actor.clearObserved(expectedGeneration) : false
   }
 
-  enterPostHocWindow(executorId: string): number {
-    return this.actor(executorId).setPostHoc()
+  enterPostHocWindow(executorId: string, seq?: number): number {
+    return this.actor(executorId).setPostHoc(seq)
   }
 
   exitPostHocWindow(executorId: string, expectedGeneration?: number): boolean {
@@ -179,8 +179,8 @@ export class TicketRuntimeState {
     return actor ? actor.clearPostHoc(expectedGeneration) : false
   }
 
-  enterContinuedWindow(executorId: string, ticketId: string | null): number {
-    return this.actor(executorId).setContinued(ticketId)
+  enterContinuedWindow(executorId: string, ticketId: string | null, seq?: number): number {
+    return this.actor(executorId).setContinued(ticketId, seq)
   }
 
   exitContinuedWindow(executorId: string, expectedGeneration?: number): boolean {

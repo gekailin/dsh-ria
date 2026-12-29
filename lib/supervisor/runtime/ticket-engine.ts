@@ -286,13 +286,31 @@ export class TicketEngine implements TicketEngineHost {
 
   enqueueDeferred(executorId: string, event: ExecutorEvent, front = false): void {
     if (this.state.overflowNeedsReplay.has(executorId)) return
+    const eventSeq = 'seq' in event ? event.seq : undefined
     const queue = this.state.deferredEvents.get(executorId) ?? []
+    if (!front && eventSeq != null) {
+      const windowSeq = this.state.actor(executorId).activeWindowSeq()
+      if (windowSeq != null && eventSeq <= windowSeq) return
+      if (queue.some(item => 'seq' in item && item.seq === eventSeq && item.type === event.type)) return
+    }
     if (!front && queue.length >= MAX_DEFERRED_EVENTS) {
       this.state.overflowNeedsReplay.add(executorId)
       return
     }
-    if (front) queue.unshift(event)
-    else queue.push(event)
+    if (front) {
+      queue.unshift(event)
+    } else if (eventSeq != null) {
+      let insertAt = queue.length
+      while (insertAt > 0) {
+        const prev = queue[insertAt - 1]!
+        const prevSeq = 'seq' in prev ? prev.seq : undefined
+        if (prevSeq == null || prevSeq <= eventSeq) break
+        insertAt -= 1
+      }
+      queue.splice(insertAt, 0, event)
+    } else {
+      queue.push(event)
+    }
     this.state.deferredEvents.set(executorId, queue)
   }
 

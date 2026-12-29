@@ -17,12 +17,12 @@
    - **即时工单与动态编排**：多步编排、Review 返工与分支调整统一由 `Plan(status='active')` + Chat 看真实结果动态建单推进；每张 Ticket 只代表当下真正要派发或排队的真实工作单；
    - **字段解耦**：用户/规则静态指定的执行者存 **`preferredExecutorId`**；**`executorId`** 仅在「排入 `E` 的 FIFO 队列（`status='open'`）」或「`running` 占槽」时非空。因此 **`status='open' AND executor_id=E ORDER BY created_at ASC` 100% 纯净等价于 `E` 的就绪 FIFO 队列**！任意时刻 `E` 物理在途**至多 1 张活跃单**（`status='running'`，含内存态 `activeVerdicts` 结算中）；
    - 若 `E` 当前无活跃占位（无 `running` 单且无活跃 `observedSlot`），哪怕此刻正运行人类短闲聊回合，**不检查 `idle`**，直接以 `queue` 模式投递上物理线：**先同锁向 `pending_dispatches` 控制表写入轻量防崩溃意图，再 `driver.dispatch` 投递成功，随即单同步事务清 `pending_dispatches` 落 `running`（`currentAttempt` 记 `dispatchMessageId=M_d, claimedAt=null, claimedSeq=null`）+ 执行期 Follow**。
-4. **解耦「内存锁」与「业务活跃槽」（纯内存 `activeVerdicts` 护栏 + 已落库水位 `lastObservedSeq`，不污染数据库）**：
-   - **`executors.lastObservedSeq` 严格为已落库事务水位（committed cursor）**：`turn_end` 到达且 `pendingMessageIds` 为空时，在 `executorLock(E)` 内冻结区间快照、将 `T.ticketId` 登记入 `Supervisor.runtime` 内存 **`activeVerdicts`**（不写 SQLite、不刷 `Ticket.version`、**且不推进持久化 `lastObservedSeq`**）、**立刻释放 `executorLock(E)`**（不堵任何入站事件或审批），原单保持 `status='running'` 继续占住 `E` 的业务活跃槽；
-   - **统一 Per-Executor 内存暂停队列（`deferredEvents[]`）与 `activeVerdicts` 唯一退场协议**：带外控制事件（`meta_changed / anomaly / closed`）永远直通处理；其余领域事件（`input_committed / input_discarded / turn_end / background_settled`）在 `E` 处于任一异步裁决窗（`observedSlot` 分类、`activeVerdicts` 结算或事后归因）时，统一按序暂存进该执行者的单一有界内存队列 **`deferredEvents[E]`**（上限 256 条；极端溢出时置 `overflowNeedsReplay` 退回 `replaySince`），彻底消除双套暂停机制与交接竞态，同时在 ACP 等无持久化日志驱动上同样保序；**无论 `T` 以何种路径退出 `activeVerdicts`（`TurnVerdict` 正常落库、`request_references`、`verdict_unavailable` Fail-closed、0ms 原槽重试、或窗内遭遇用户 `pause / cancel`）**，均须走唯一 `exitActiveVerdict` 协议，在单向双锁 `withTicketLock(T) → withExecutorLock(E)` 的**同一次同步 SQLite 事务**内提交工单事件并（凡 `entry.commitSeq != null`）**推进 `lastObservedSeq = Math.max(lastObservedSeq, entry.commitSeq)`**、同锁移出 `activeVerdicts` 并按需清理该执行者本回合 `turnDeliveredRefKeys(E)`；锁外按序排空 `deferredEvents[E]`（溢出时改为 `replaySince(lastObservedSeq)`）消化窗内暂停事件，再按槽位释放不变量决定 `wakeExecutorQueue(E)` 或将排队单转 `blocked(executor_interrupted)`（若进程在结算窗崩溃，因 `lastObservedSeq < entry.commitSeq`，重启时 `reconcileDriver` 调 `replaySince(lastObservedSeq)` 必然完整见到该 `turn_end` 自动补跑 `TurnVerdict`）——100% 严守单工单在途不变量、防误归属与零丢单恢复。
-5. **执行者侧极简 `pendingMessageIds` 单调匹配 + 回合归属铁律（驱动层封装传输差异，彻底不依赖 `turn` 编号）**：
+4. **解耦「内存锁」与「业务活跃槽」（`ExecutorActor` 单真源窗口 + `lastObservedSeq` 水位 + 统一退出/重置协议）**：
+   - **单执行者内存真源（`ExecutorActor`）与 `lastObservedSeq` 水位**：每个执行者由唯一 `ExecutorActor` 串行持有其 FIFO 入站邮箱、互斥异步裁决窗联合体（`idle | verdict | posthoc | continued | observed`，严格单调 `generation` 栅栏，从结构上杜绝多窗并存与过期回调回写）、回合级上下文 **`ExecutorTurnContext`**（`inputs / heldTurnEnd / expectStoppedAbort / deliveredRefKeys`，单点 `resetTurnContext()` 清零）及 `ignoringCurrentTurn`；**`executors.lastObservedSeq` 严格为 1-based 已落库事务水位（committed cursor）**，`turn_end` 到达且 `pendingSteerMessageIds(T)` 为空时，在 `executorLock(E)` 内冻结区间快照、进入 `verdict` 窗（不写 SQLite、不刷 `Ticket.version`、**不推进持久化 `lastObservedSeq`**）并立刻释放 `executorLock(E)`，原单保持 `status='running'` 继续占槽；
+   - **统一暂停队列（`deferredEvents[]`）、表驱动重置（`executor-reset.ts`）与单一可等待退出尾声（`TicketEffectExit.finishExecutorExit`）**：带外控制事件（`meta_changed / anomaly / closed`）永远直通处理；其余领域事件在 `actor.windowState.kind !== 'idle'` 或正在排空时，统一按序暂存进该执行者的单一有界内存队列 **`deferredEvents[E]`**（上限 256 条；极端溢出置 `overflowNeedsReplay` 退回 `replaySince`）；所有离场/停止/批取消/取关/对账 fail-closed 均经单一表驱动原语 **`resetExecutorRuntime(E, reason, opts)`** 穷尽清理窗口、队列、回合上下文与 `LiveDecisionSlot`（其中 `reconcile_fail_closed` 在调用 `settleBlockedLocked` / `postSettlement` 前先置重置并透传 `verdict.commitSeq`，防提前排空陈旧 `deferredEvents`）；所有窗口退出、结算通知与停止释放均经唯一可 `await` 尾声管线 **`TicketEffectExit.finishExecutorExit(E, { release, excludeTicketIds })`** 顺序执行 `flush → drainDeferred → applyRelease → unfollow syncManaged`（`stopTickets` 同步等待全部在跑单退出收尾后才返回，`completeBatchCancellations` 在首个 `await` 前同步锁定 `wasInActiveVerdict / abortTurn` 并执行 `resetExecutorRuntime`；崩溃于 `verdict` 窗内时因 `lastObservedSeq < entry.commitSeq`，重启 `reconcileDriver` 回放必然重见该 `turn_end` 补跑 `TurnVerdict`）；后台 fire-and-forget 任务均由 `TaskTracker` 追踪并将未捕获拒绝写入 `audit.jsonl(runtime.task_failed)` 杜绝静默吞错。
+5. **执行者侧极简 `pendingMessageIds` 单调匹配 + 正交投影与回合归属铁律（驱动层封装传输差异，彻底不依赖 `turn` 编号）**：
    - DSH 待领期队列/插队选择、后台 `job / subagent` 唤醒判定与 ACP 无中途 `steer` 的回合后追跑均下沉在 `ExecutorDriver` 内部；
-   - Ticket 核心只消费驱动层 7 个纯控制面正交事件，维护 `pendingMessageIds: string[]` 与 **`currentAttempt(T)`（即 `attempts.at(-1)` 的 `dispatchMessageId / claimedAt / claimedSeq`，顶层不双存）** 回合归属锚点：收到 `input_committed(id)` / `input_discarded(id)` 即按 `seq` 单调移除，命中 `currentAttempt(T).dispatchMessageId` 才置 `claimedAt = now, claimedSeq = seq`；**未领取（`!isClaimed(T)`）时收到的任何 `turn_end`（含 `completed / aborted / error / interrupted`）一律忽略，绝不结算、绝不重试**（免疫前序人类回合及其 `wakingAfterAbort` unwind 误结算）；`isClaimed(T)` 后若 `pendingMessageIds` 非空（且非 `aborted / interrupted`）则暂缓结算保持 `running` 直至清空；DSH 与 ACP 100% 对称。
+   - Ticket 核心只消费驱动层 7 个纯控制面正交事件，维护 `pendingMessageIds: string[]` 与 **`currentAttempt(T)`（即 `attempts.at(-1)` 的 `dispatchMessageId / claimedAt / claimedSeq`，顶层不双存）** 回合归属锚点，并通过正交投影 **`unclaimedDispatchMessageId(T)`** 与 **`pendingSteerMessageIds(T)`** 清晰区分初始未领派发消息与中途 `steer` 消息：收到 `input_committed(id)` / `input_discarded(id)` 命中 `unclaimedDispatchMessageId(T)` 时推进 `ticket.claimed` 或落 `blocked(environment_lost)`，命中 `pendingSteerMessageIds(T)` 时单调移除（`context_assist` 由协议级 `input_committed.contextAssist === true` 直接标识，不入 `pendingMessageIds` 亦不需全局内存反查表）；**未领取（`!isClaimed(T)`）时收到的任何 `turn_end` 一律忽略，绝不结算、绝不重试**；`isClaimed(T)` 后若 `pendingSteerMessageIds(T)` 非空（且非 `aborted / interrupted`）则暂缓结算（记录 `actor.turn.heldTurnEnd`，若全部待领 steer 均被 `input_discarded` 则当场恢复进入 `verdict` 窗防死锁）；启动对账同样按 `backgroundWorkIds / pendingSteerMessageIds / idle` 正交维度逐项核验，绝不因存在待领 steer 而遮蔽后台工作丢失检查；DSH 与 ACP 100% 对称。
 6. **审批 / 提问留驻 `running`，`blocked` 100% 纯粹**：审批与阻塞提问挂起期间工单始终保持 `running`（挂起交互卡片由 `Supervisor.runtime` 的 `LiveDecisionSlot` 内存槽位实时投影并支持并行多请求，不写入 `ticket_events`，跨重启存活的 `continued` 问答存于 `continued_questions` 控制表），避免审批/提问引发 `running ⇄ blocked` 往返；凡是 `blocked` 必不占任何活跃 Turn。
 7. **严禁 Ria 内任何定时器**：不设 `setTimeout / setInterval`；全靠事件驱动、DSH 原生超时与 `AbortSignal`、异常即时 `replaySince` 回补与启动期 `reconcileOnBoot` 一次性对账。
 8. **终态分层与 Follow 收口纯化**：
@@ -178,20 +178,21 @@ Ria 不篡改任何标准工作会话的系统提示词、工具或配置；`Exe
 
 > **产品定型契约**：用户在已纳管原生会话（`dispatch` 与 `observe` 均适用）直接发送实质任务时，从 `input_committed(origin='human' | 'ria_forward')` 阶段即刻自动建 `origin='observed'` 工单（实时进看板、挂审批、追踪并结算）是核心产品体验。系统通过下述 `observedSlot` 6 条防竞态机制保证并发安全与零死槽。
 
-### 5.1 实时监听建单（`input_committed` 阶段）与 `observedSlot` 数据结构
+### 5.1 实时监听建单（`input_committed` 阶段）与 `ExecutorActor` 单真源窗口载荷
 
 ```ts
-interface ObservedMessage {
-  msgId?: string
+interface ObservedTurnMessage {
   seq: number
   text: string
   origin: 'human' | 'ria_forward'    // 区分用户原生直发 vs ria_chat_forward（仅 'human' 在未建单或追加 steer 时推送 session_user_message）
+  msgId?: string
 }
 
-interface ObservedSlot {
-  epoch: number                      // 递增代际号；unfollow/急停递增并 abort，防晚归分类建幽灵单
-  abort: AbortController             // 取消进行中的分类 LLM
-  message: ObservedMessage           // 本回合首条锚定消息；分类未返期间到达的同回合 steer、turn_end 及后续回合统一暂存于 Executor 唯一暂停队列 deferredEvents[E]
+// 直接作为 ExecutorActor.window({ kind: 'observed', seq?, slot, generation }) 的唯一载荷，
+// ObservedSlotManager 不另建本地 slots Map 或 epoch 计数器，统一由 actor.generation 栅栏防竞态
+interface ObservedWindowPayload {
+  abort: AbortController             // 取消进行中的分类 LLM（clearObserved / clearAnyWindow 自动 abort）
+  message: ObservedTurnMessage       // 本回合首条锚定消息；分类未返期间到达的同回合 steer、turn_end 及后续回合统一暂存于 actor.deferredEvents
 }
 ```
 
@@ -208,15 +209,15 @@ interface ObservedSlot {
      - 判 **`new_task / resume_existing`** 成功落地 `T` 时：在提交 `ticket.created / ticket.dispatched` 的**同一次同步事务内推进 `lastObservedSeq = Math.max(lastObservedSeq, slot.message.seq)`**、回填 `continued_questions.ticket_id` 并同锁清空 `observedSlot`；首条 `slot.message` 走 Ticket 通知（不发 `session_user_message`）；解锁后按序排空 `deferredEvents[E]` 喂回标准 `onExecutorEvent`——分类窗内早到的同回合 `origin='human'` 追加 `steer` 自动走正常 `running && isClaimed(T)` 路径补推 `session_user_message(..., runningTicketId: T.ticketId)` 并记入回合快照；早到的本回合 `turn_end` 自动走正常 `running` 路径登记 `activeVerdicts`（再次暂停消费，把后续回合留在 `deferredEvents[E]` 头部等待 `TurnVerdict` 退出后顺次消费），彻底消除跨锁交接竞态与重复状态机；
      - 判 **`ignore`**（含异常降级或 `resume_existing` 双锁版本漂移降级）时：在 `executorLock(E)` 内推进 `lastObservedSeq = Math.max(lastObservedSeq, slot.message.seq)`、标记 **`ignoringCurrentTurn(E) = true`**（直至本回合 `turn_end` 到达前不再对同回合后续消息重复调用分类 LLM）并清空 `observedSlot`；解锁后若仍 `isEnrolled(E)` 且 `slot.message.origin === 'human'` 推送 `session_user_message`，随后排空 `deferredEvents[E]`（同回合后续人类消息照常推送 `session_user_message`，`turn_end` 复位 `ignoringCurrentTurn` 并自动进入标准 §5.3 事后归因或 `session_reply`；存在单一候选老单走异步事后归因时由 `postHocBusy(E)` 暂停后续事件且暂不推进 `lastObservedSeq`，待归因落库或 `unrelated` 后推进并排空）；若排空后无占槽则立刻调 `wakeExecutorQueue(E)`。
 2. **分类期间占槽保护（防 Ria 并发新单冲入）**：
-   - `hasActiveOccupancy(E)` 定义为 **「DB 存在 `E` 的 `running` 单 或 内存存在 `observedSlot(E)`」**；
+   - `hasOccupancy(E)` 单一定义为 **「DB 存在 `E` 的 `running` 单 或 `actor(E).windowState.kind !== 'idle'`」**（`ObservedSlotManager.hasSlot(E)` 为 `actor.windowState.kind === 'observed'` 的纯只读委托视图，与 `ExecutorActor` 结构性永不漂移）；
    - 分类未决期间，新派往 `E` 的 Ria 工单稳态留在 `open(executorId=E)` FIFO 排队；分类判 `new_task / resume_existing` 时工单切入 `running` 无缝接管槽位；分类判 `ignore` 释放 `observedSlot` 并排空 `deferredEvents[E]` 后若无新占槽即**立刻调 `wakeExecutorQueue(E)`** 放行排队单。
 3. **防连发消息覆盖与跨回合保序排队（统一 `deferredEvents[E]` + `ignoringCurrentTurn`）**：
    - `observedSlot` 存活期间到达的一切领域事件（同回合连发 `input_committed`、`turn_end`、以及更后面的快回合事件）统一按到达顺序追加至 `deferredEvents[E]`，**绝不覆盖原槽、绝不重开第 2 个并发分类 LLM**；分类落地（无论 `new_task / resume_existing / ignore`）后统一按 FIFO 排空喂回 `onExecutorEvent`，严格保序、零丢失。
-4. **`slotEpoch` + `AbortController` + 目标工单版本与双锁复核（防幽灵单与并发抢占）**：
-   - `unfollow(E)`、急停 `E` 或会话 `closed` 时，在 `withExecutorLock(E)` 内递增 `epoch`、调 `slot.abort.abort()` 并清除尚未落单的内存 `observedSlot`（防止晚归分类新建旁听单）；对于 `unfollow(E)`，**所有已有在途工单统一处理不分叉**——已建出的 `origin='observed'` 在跑旁听单与已派工单一样继续延长监听直至结算交付，**延长监听期间（`!isEnrolled(E) && hasActiveTickets(E)`）仅处理归属已有活跃工单的事件与交互，与已有工单无关的消息/回复一律不建单、不事后归因、不转发 `session_user_message / session_reply`**；
+4. **单调 `generation` 栅栏 + `AbortController` + 目标工单版本与双锁复核（防幽灵单与并发抢占）**：
+   - `unfollow(E)`、急停 `E`、会话 `closed / archived` 或对账 fail-closed 时，在 `withExecutorLock(E)` 内经 `resetExecutorRuntime` / `actor.clearObserved()` 自动 `abort()` 并推进 `actor.generation` 切回 `idle`（防止晚归分类新建旁听单）；对于 `unfollow(E)`，**所有已有在途工单统一处理不分叉**——已建出的 `origin='observed'` 在跑旁听单与已派工单一样继续延长监听直至结算交付，**延长监听期间（`!isEnrolled(E) && hasActiveTickets(E)`）仅处理归属已有活跃工单的事件与交互，与已有工单无关的消息/回复一律不建单、不事后归因、不转发 `session_user_message / session_reply`**；
    - 晚归分类结果落地时严格遵循防死锁锁序与前置复核：
-     - 若判 `resume_existing(T)`：按铁律获取 **`withTicketLock(T) → withExecutorLock(E)`**，在双锁内同时复核 `slot.epoch === capturedEpoch && isEnrolled(E) && !hasRunningTicket(E)` **以及 `T.status === 'blocked' && blockerOwner(T.blockerCode) === 'user' && T.version === capturedVersion`**（防止分类期间 Chat 已经恢复、取消或暂停 `T`）；任一项漂移则安全降级按 `ignore` 收口；
-     - 若判 `new_task`：在 `withExecutorLock(E)`（含同步写入事务）内复核 `slot.epoch === capturedEpoch && isEnrolled(E) && !hasRunningTicket(E)`，不符则直接丢弃。
+     - 若判 `resume_existing(T)`：按铁律获取 **`withTicketLock(T) → withExecutorLock(E)`**，在双锁内同时复核 `window.kind === 'observed' && window.generation === capturedGeneration && window.slot === slot && !slot.abort.signal.aborted && isEnrolled(E) && !hasRunningTicket(E)` **以及 `T.status === 'blocked' && blockerOwner(T.blockerCode) === 'user' && T.version === capturedVersion`**（防止分类期间 Chat 已经恢复、取消或暂停 `T`）；任一项漂移则安全降级按 `ignore` 收口；
+     - 若判 `new_task`：在 `withExecutorLock(E)`（含同步写入事务）内复核同一 `generation + slot + isEnrolled + !hasRunningTicket` 条件，不符则直接丢弃。
 5. **严格 `try / finally` Fail-safe（绝不泄漏死槽）**：
    - 分类 LLM 报错、超时或输出非法 JSON 时，确定性降级走 `ignore` 路径释放 `observedSlot`（补发 `session_user_message`、排空 `deferredEvents[E]` 并按需 `wakeExecutorQueue(E)`），严禁槽位卡死导致 `E` 永久不可派发。
 6. **审批/问答独立按 `executorId` 桥接（无惧分类未返窗口）**：

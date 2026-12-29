@@ -25,9 +25,12 @@
 
 lib/storage/
 ├─ types.ts              # Ticket / TicketEvent / Topic / PlanItem / PlanTrigger / Workspace / Executor / Cognition / CognitionEvent / ModelRef / StateConfig 等领域类型
+├─ domain-events.ts      # CommittedDomainEvent（ticket.settled / follow.cancelled），供事务提交后统一效果出口按序消费
 ├─ reducers.ts           # 纯确定性事件归约器 applyTicketEvent / replayTicket 与 applyCognitionEvent / replayCognition（零 Date.now / 零 IO）
-├─ rules.ts              # 纯同步不变量与派生函数（6 状态机转移、blockerOwner / workspaceProfileStatus / driverKindOf / isLocalDriver / currentAttempt / runningPhase / autoRetryCount / deliveredRefKeys、follows 校验、PlanItem/PlanTrigger 合法性、Cognition 权限/important/合并/引用约束、needsReview、reopen 护栏；除本机 normalizeCwd('dsh', ...) 调 realpathSync 外零 IO）
+├─ rules.ts              # 纯同步不变量与派生函数（6 状态机转移、blockerOwner / workspaceProfileStatus / driverKindOf / isLocalDriver / currentAttempt / runningPhase / unclaimedDispatchMessageId / pendingSteerMessageIds / autoRetryCount / deliveredRefKeys、follows 校验、PlanItem/PlanTrigger 合法性、Cognition 权限/important/合并/引用约束、needsReview、reopen 护栏；除本机 normalizeCwd('dsh', ...) 调 realpathSync 外零 IO）
+├─ executor-binding.ts   # 执行者绑定兼容不变量单点校验（driver / cwd / sandboxMode / archived），供派发、队列唤醒与对账共用
 ├─ storage.ts            # RiaStorage（可写，含 commitTicketBatch / commitCognitionBatch / rebuildProjectionsFromLog / verifyLogProjections）与 ReadonlyRiaStorage（只读）
+├─ supervisor-storage.ts # SupervisorStorage 包装层：在 RiaStorage.transactionWithEvents() 外层事务提交后向唯一 TicketEffectExit 发射已提交领域事件
 ├─ state-config.ts       # <riaRoot>/state.json 纯低频配置读写（严格同步 updateStateConfig + writeAtomic + 清理残留 tmp + schema normalize 容错；绝不镜像 SQLite）
 ├─ daily-logs.ts         # <riaRoot>/logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd) 按日分目录读写（透明解压 .zstd）、脱敏截断哈希、跨天自动 zstd 压缩与默认 90 天保留清理（设置页可调，零外部依赖、零定时器）
 └─ sqlite/               # 唯一事务库实现：基于 node:sqlite 操作 <riaRoot>/state.sqlite
@@ -84,7 +87,7 @@ lib/storage/
   - `attachments: AttachmentRef[]`（默认 `[]`，持久化 Master 侧可读附件路径与元信息，确保 `open` 排队单延迟派发时附件不丢失）
 - **`running` 持久化细化字段（易失运行态留在内存、绝不入库）**：
   - **活跃尝试指针单一事实源（`currentAttempt(T)` 纯派生，零顶层双存）**：活跃尝试的 `dispatchMessageId`、`claimedAt` 与 `claimedSeq` 唯一存放于 `attempts.at(-1)`，统一经 `rules.ts` 纯函数 **`currentAttempt(T)`**（`T.status === 'running' ? T.attempts.at(-1) ?? null : null`）与 **`isClaimed(T)`**（`currentAttempt(T)?.claimedSeq != null`）读取：`claimedSeq === null` 表示消息已入队待会话领取，非 `null` 表示会话已单调匹配并领取执行（锚定 `TurnEndSnapshot` 起始边界与后台工作归属，严格隔离前序人类/残留回合的 `turn_end`）；
-  - `pendingMessageIds: string[]`（默认 `[]`）：追踪本单尚未领取的派发/中途 `steer` 消息 ID；
+  - `pendingMessageIds: string[]`（默认 `[]`）：追踪本单尚未领取的派发/中途 `steer` 消息 ID；运行期统一经正交派生视图 **`unclaimedDispatchMessageId(T)`**（未领取初始派发消息 ID）与 **`pendingSteerMessageIds(T)`**（剔除未领派发消息后的中途 `steer` 列表）解耦读取，零 schema 变更即消除两类消息生命周期混杂；
   - `backgroundWorkIds: string[]`（默认 `[]`）：`turn_end` 时若 `TurnVerdict` 判定执行者正等待本尝试产生的异步后台工作（统一涵盖 DSH `run_in_background` 任务与异步 `subagent`）完成再续跑，填入待跟踪的 `id[]` 并**留驻 `running` 占槽**（静默等待宿主唤醒新回合，绝不切 `blocked` 误放后单冲入或打扰用户；持久化守护/Viewer 已交付时照常判 `done`、不填本字段）；
   - **两类纯内存易失态（归 `Supervisor.runtime`，严禁入 `tickets / ticket_events`）**：
     - `activeVerdicts`（`turn_end` 后到 `TurnVerdict` 落库间的 1–3 秒占槽标记，与 `observedSlot` 同为进程内内存态；崩溃后重启时 `T` 仍为 `running`，`reconcileDriver` 回放日志见到 `turn_end` 自动补跑 `TurnVerdict`）；
@@ -289,9 +292,9 @@ lib/storage/
    - `workspaceProfileStatus(W)`: `W.activeProfileTicketId !== null ? 'profiling' : W.onboardedAt !== null ? 'ready' : 'unprofiled'`；
    - `driverKindOf(driverId)` / `isLocalDriver(driverId)`: `driverId === 'dsh' || driverId.startsWith('dsh:') ? 'dsh' : 'acp'`；`isLocalDriver(driverId) = (driverId === 'dsh')`；
    - `currentAttempt(T)` / `isClaimed(T)`: `T.status === 'running' ? T.attempts.at(-1) ?? null : null`；`isClaimed(T) = currentAttempt(T)?.claimedSeq != null`（活跃尝试的 `dispatchMessageId / claimedAt / claimedSeq` 均由此派生）；
-   - `runningPhase(T, isVerdictActive)`: 对 `T.status === 'running'` 按严格优先级 `'unclaimed' > 'verdict' > 'steering' > 'waiting_background' > 'executing'` 纯派生内部互斥子阶段（非 `running` 返回 `null`；`pendingMessageIds` 非空优先于 `backgroundWorkIds` 确保后台等待期追加 `steer` 必暂缓 `turn_end` 结算），供状态机与启动对账做穷尽分支判定（对外与数据库仍严格保持 6 状态）；
+   - `runningPhase(T, isVerdictActive)`、`unclaimedDispatchMessageId(T)` 与 `pendingSteerMessageIds(T)`：`runningPhase` 对 `T.status === 'running'` 按 `'unclaimed' > 'verdict' > 'steering' > 'waiting_background' > 'executing'` 纯派生兼容展示子阶段（对外与数据库严格保持 6 状态）；状态机入站匹配与启动对账则按正交投影 `unclaimedDispatchMessageId(T)`、`pendingSteerMessageIds(T)` 与 `backgroundWorkIds` 独立核验（确保后台等待期叠加中途 `steer` 时绝不互相遮蔽）；
    - `autoRetryCount(T)`: 从 `T.attempts` 末尾向前统计本轮内 `trigger === 'auto_retry'` 的条数（穿透 `'reference_delivery'`，遇轮次边界 `'ria' | 'reopen' | 'human_direct'` 终止；`reopen` 开启新尝试时自然归零）；
-   - `deliveredRefKeys(T)`: 从 `T.attempts` 末尾向前汇总直至遇到轮次边界 `trigger ∈ {'ria', 'reopen', 'human_direct'}`（穿过 `'reference_delivery'` 与 `'auto_retry'`，避免瞬态重试意外清零）已交付的 `${cognitionId}@${version}` 集合，并在运行期与 `Supervisor.runtime` 进程内内存集 `turnDeliveredRefKeys(E)`（严格限定为单 Executor 回合生命周期：仅由 `LiveDecisionSlot` 写入、`TicketEngine` 在该执行者回合退出/`closed`/`unfollow` 时清零，`ObservedSlot` 与 Chat 回合结束均不介入）取并集实现零新表、无硬步数上限的确定性同版本防循环保护（资料更新致 `version` 递增或工单开启新轮次时自动允许重取最新版）；
+   - `deliveredRefKeys(T)`: 从 `T.attempts` 末尾向前汇总直至遇到轮次边界 `trigger ∈ {'ria', 'reopen', 'human_direct'}`（穿过 `'reference_delivery'` 与 `'auto_retry'`，避免瞬态重试意外清零）已交付的 `${cognitionId}@${version}` 集合，并在运行期与归属 `ExecutorActor.turn.deliveredRefKeys` 的进程内回合集合（由 `LiveDecisionSlot` 经窄接口 `TurnRefKeyStore` 写入、随 `ExecutorActor.resetTurnContext()` 单点清零，`ObservedSlot` 与 Chat 回合结束均不介入）取并集实现零新表、无硬步数上限的确定性同版本防循环保护（资料更新致 `version` 递增或工单开启新轮次时自动允许重取最新版）；
    - `isTriggerFired(trigger)`: `trigger.firedAt != null`（`null` 即 `armed`，非 `null` 即 `fired`）。
 2. **`follows`、`planId ↔ planNotes` 与 `PlanItem / PlanTrigger` 校验**：
    - `follows` 仅允许指向已存在且不等于自身的真实 `ticketId`（天然无环）；

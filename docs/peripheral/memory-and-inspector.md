@@ -35,7 +35,7 @@
 1. **Workspace 级状态**：`workspaces` 按 `WorkspaceLocator = (driverId, cwd)` 唯一索引，维护 `kind ('project' | 'temp')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（不落冗余 `profileStatus` 列，统一由 `workspaceProfileStatus(W)` 纯函数派生 `'unprofiled' | 'profiling' | 'ready'`）；会话仅记 `profiledAt`。
 2. **业务侧幂等 `syncWorkspaceProfile(locator)`（完整覆盖 6 状态，含 `blocked` 分支）**：
    - Ticket 子系统保持 100% 通用，仅在事务提交**之后**向外发出通用 `onTicketSettled(ticket)` 事件，不嵌入工作区业务逻辑；
-   - 由 `WorkspaceProfileSyncer` 订阅 `onTicketSettled` 在 `T_onb` 落库后即刻自动执行幂等 `syncWorkspaceProfile(locator)`，并在 **`ensureWorkspaceRecon`（Runtime）、Runtime 执行期读画像前、与 `reconcileOnBoot`** 入口先调一次作幂等补齐；**严格禁止在只读的 Resolve / `Supervisor.judge` 阶段调用（严守 Resolve 零写库与 `ReadonlyRiaStorage` 编译隔离）**，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
+   - 由 `WorkspaceProfileSyncer` 订阅 `onTicketSettled` 在 `T_onb` 落库后即刻自动执行幂等 `syncWorkspaceProfile(target)`（按工单定位工作区时优先反查绑定指针 `activeProfileTicketId === T.ticketId`，其次按精确 `(driverId, cwd)` 定位，绝不跨驱动按目录名猜测），并在 **`ensureWorkspaceRecon`（Runtime）、Runtime 执行期读画像前、与 `reconcileOnBoot`** 入口先调一次作幂等补齐；**严格禁止在只读的 Resolve / `Supervisor.judge` 阶段调用（严守 Resolve 零写库与 `ReadonlyRiaStorage` 编译隔离）**，按 `activeProfileTicketId` 指向的工单 `T` 状态分类处理：
      - **`open / running`** → 确实还在跑，直接返回；
      - **`blocked`**：
        - 若 `T.blockerCode === 'user_paused'`（如被紧急全停暂停）→ **保留 `activeProfileTicketId` 不清、绝不对 `blocked` 单调 `steer`**，`ensureWorkspaceRecon` 返回「摸底已暂停，可随时恢复或重新摸底」；
@@ -51,7 +51,7 @@
    - **本机 DSH 工作区（`driverId === 'dsh'`）**：直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与会话画像；
    - **远程 DSH（`driverId = 'dsh:<name>'`）与 ACP（`driverId = 'acp:<name>'`，不分本地/远程，仅连接命令不同）**：**严禁启动带本机 FS 工具的本机 DSH Inspector**（防误读本机同名路径或耦合部署位置），统一按目标驱动能力分档：
      - **支持强只读 Inspector（`capabilities.supportsReadOnlyInspector === true`）**：包括远程 DSH Relay（`driverId = 'dsh:<name>'`，原生支持 `create({ cwd, inspector: true })` 在远端开仅挂只读工具的专用 Inspector 会话）与支持强只读模式的 ACP（如 `mode='plan'`）——直接在目标驱动 `driverId` 上开一次性只读临时会话摸底目标仓库，结单后 `archive({ permanent: true })`（DSH 归档 / ACP `session/close + session/delete`）清理，不留脏历史；
-     - **无强只读模式（`supportsReadOnlyInspector !== true`）**：如仅执行模式的 ACP，安全降级为无本机 FS 工具的轻量会话回查画像（仅读目标会话历史与元信息），绝不静默在后台拉起带写权限的会话。
+     - **无强只读模式（`supportsReadOnlyInspector !== true`）**：如仅执行模式的 ACP，安全降级为 `degraded_transcript`——在本机 `'dsh'` 上锚定 `workspaceCwd = storage.riaRoot` 并传 `allowInheritedTools: []` 彻底屏蔽本机 `read / glob / grep` 工具（仅保留 `ria_session_list / ria_session_events` 读目标会话历史与元信息，绝不将远端路径传给本机 DSH、绝不静默拉起目标驱动带写权限的会话），且借助 `workspaces.active_profile_ticket_id` 的 `DEFERRABLE INITIALLY DEFERRED` 外键在 `submitTicketBatch(..., { beforeCommit })` 建单同事务原子绑定 `activeProfileTicketId`（消除派发同步结算竞态）。
 
 ---
 
@@ -60,8 +60,8 @@
 遵循根目录 [DESIGN.md](../../DESIGN.md) 原则 4 与 [AGENTS.md](../../AGENTS.md) 工程红线：**定期反思借助 DSH 原生 `scheduler` 是全系统唯一的看门狗，Ria 内严禁任何业务定时器**（用户主动预约的定时 `Plan` 同理委托 DSH `ctx.schedule`，绝不用周期任务轮询修补状态漏洞）。
 
 1. **只读承载方式 + 运行时按设置页落地**：
-   - 到点由 `scheduler` 触发 Supervisor 创建一张 `audit` 系统内部一次性只读工单（`inspector: true`，终态由 Runtime 确定性回收该临时只读会话），挂载 `read / glob / grep` 及 Inspector 内部专用只读工具 `ria_session_list / ria_session_events`（不暴露至用户 Chat 工具面，未来可演进为 §4 渐进式回查工具集）与只读存储/日志查询（含 `state.sqlite` 的 `ticket_events / cognition_events` 历史回查与轻量 `plans` 表、`verifyLogProjections()` 物化一致性核验、以及 `logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 日切过程、LLM 裁决上下文与安全审计日志的透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
-   - 工单 `done` 结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled` 并对照 `reflection_runs` 控制表识别反思单，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.audit.*` 行为选择，确定性将结构化 `T.resolution` 经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
+   - 到点由 `scheduler`（`ReflectionScheduler` 经 `HostSchedulePort.view / list` 比对 `prompt + timing` 幂等同步 DSH 原生定时任务）触发 `InspectorAuditController.startAudit` 创建一张 `audit` 系统内部一次性只读工单（`inspector: true`，锚定 `driverId='dsh', workspaceCwd=riaRoot`，借助 `reflection_runs.ticket_id` 的 `DEFERRABLE INITIALLY DEFERRED` 外键在 `submitTicketBatch(..., { beforeCommit })` 建单同事务原子绑定 `reflection_runs`，消除同步失败结算漏收竞态；终态由 `InspectorLifecycle` 确定性回收该临时只读会话），挂载 `read / glob / grep` 及 Inspector 内部专用只读工具 `ria_session_list / ria_session_events / ria_inspector_storage_read`（覆盖 `state.sqlite` 全表与 `ticket_events / cognition_events`、`verifyLogProjections()`、以及 `logs/YYYY-MM-DD/*.jsonl(.zstd)` 透明解压只读查询），严禁 `bash / write / edit`，不占用任何业务 Executor；
+   - 工单终态结算后，由 Supervisor 运行时的 `ReflectionResultApplier`（订阅通用 `onTicketSettled` 并对照 `reflection_runs` 控制表识别反思单，不嵌入 Ticket 核心事务）读取 `<riaRoot>/state.json` 中用户在**设置页**配置的 `settings.reflection.audit.*` 行为选择，确定性将结构化回复经 `commitCognitionBatch` 落盘并执行归档/通知（Inspector 会话本身全程零写库权限）。
 2. **可配置的 `audit` 行为与产出（均在设置页独立选择）**：
    - **① 经验提炼策略（`audit.experiences`，可在设置页选 `'review' | 'auto' | 'off'`，默认 `'review'`）**：
      - 开启（`'review'` 或 `'auto'`）时，从反复失败、卡住或返工的工单中提炼 `global`（跨项目通用避坑，如 Agent 常犯的错误）或 `project:<id>` 避坑 `experience`（在 `cognition_events` 中记录 `source='inspector_audit'`、`source_ref='T-xxx / audit:<runId>'` 与提炼缘由 `reason`）；

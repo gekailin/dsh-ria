@@ -252,9 +252,11 @@ export class ChannelManager {
   async sendMedia(request: ChannelSendRequest): Promise<ChannelSendResult> {
     if (this.globalPaused()) return { ok: false, error: '外部通道全局暂停' }
     const explicitChannel = request.channel === undefined || request.channel === 'auto' ? undefined : request.channel
+    const retentionDays = this.options.getSettings().logRetentionDays
     const guarded = validateOutboundPath(request.filePath, {
       riaRoot: this.options.riaRoot,
       ...(explicitChannel === undefined ? {} : { channelId: explicitChannel }),
+      ...(typeof retentionDays === 'number' ? { retentionDays } : {}),
     })
     if (!guarded.ok) return { ok: false, error: guarded.reason }
     const filePath = guarded.realPath

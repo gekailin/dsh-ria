@@ -3,6 +3,12 @@ import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import QRCode from 'qrcode'
 import { writeAtomic } from '../../storage/state-config.ts'
+import {
+  detectImageMediaType,
+  imageExtension,
+  safeSegment,
+  saveInboundMedia,
+} from '../wechat-claw/crypto.ts'
 import type {
   ChannelLoginView,
   ChannelSendResult,
@@ -15,6 +21,8 @@ import type {
 const DEFAULT_BIND_HOST = 'https://q.qq.com'
 const BIND_PATH = '/qqbot/openclaw/connect.html'
 const SEEN_LIMIT = 500
+const MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 30_000
 
 export function decryptBindSecret(encryptedSecret: string, bindKey: string): string {
   const payload = Buffer.from(encryptedSecret, 'base64')
@@ -58,7 +66,7 @@ interface QqCreds {
   appId: string
   appSecret: string
   userOpenid?: string
-  replyTarget?: QqPeerTarget
+  replyTarget?: Pick<QqPeerTarget, 'scope' | 'targetId'>
   savedAt?: string
 }
 
@@ -189,11 +197,11 @@ export class QqBotAdapter implements ExternalChannelAdapter {
           && typeof raw.replyTarget.targetId === 'string'
           && raw.replyTarget.targetId.length > 0
           ? {
+              // Never restore stale msgId across restarts; QQ passive reply ids expire quickly.
               replyTarget: {
                 scope: raw.replyTarget.scope,
                 targetId: raw.replyTarget.targetId,
-                ...(typeof raw.replyTarget.msgId === 'string' ? { msgId: raw.replyTarget.msgId } : {}),
-              } as QqPeerTarget,
+              },
             }
           : {}),
         ...(typeof raw.savedAt === 'string' ? { savedAt: raw.savedAt } : {}),
@@ -213,7 +221,7 @@ export class QqBotAdapter implements ExternalChannelAdapter {
     if (peer === undefined) return
     const creds = this.readCreds()
     if (creds === null) return
-    creds.replyTarget = { ...peer }
+    creds.replyTarget = { scope: peer.scope, targetId: peer.targetId }
     this.writeCreds(creds)
   }
 
@@ -352,7 +360,8 @@ export class QqBotAdapter implements ExternalChannelAdapter {
         if (url.length === 0) continue
         const mime = asString(item.content_type) ?? 'application/octet-stream'
         const name = asString(item.filename)
-        attachments.push({ path: url, mime, ...(name === undefined ? {} : { name }) })
+        const downloaded = await this.downloadInboundAttachment(session, url, mime, name, id)
+        attachments.push(downloaded ?? { path: url, mime, ...(name === undefined ? {} : { name }) })
       }
     }
     if (text.length === 0 && attachments.length === 0) return
@@ -365,6 +374,61 @@ export class QqBotAdapter implements ExternalChannelAdapter {
       receivedAt: this.now(),
     }
     try { await this.onInbound?.(message) } catch { /* inbound handler failure must not break the gateway */ }
+  }
+
+  private async downloadInboundAttachment(
+    session: QqSession,
+    url: string,
+    declaredMime: string,
+    declaredName: string | undefined,
+    messageId: string,
+  ): Promise<{ path: string; mime: string; name?: string } | undefined> {
+    try {
+      const timeout = AbortSignal.timeout(MEDIA_DOWNLOAD_TIMEOUT_MS)
+      const signal = AbortSignal.any([session.abort.signal, timeout])
+      const response = await this.fetchImpl(url, { method: 'GET', signal })
+      if (!response.ok) return undefined
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (bytes.length === 0 || bytes.length > MAX_INBOUND_MEDIA_BYTES) return undefined
+      const detectedImage = detectImageMediaType(bytes)
+      const mime = detectedImage ?? declaredMime
+      const safeName = declaredName === undefined ? undefined : safeSegment(declaredName, 'file.bin')
+      const declaredExt = safeName === undefined ? '' : extname(safeName).replace(/^\./, '').toLowerCase()
+      const extension = detectedImage !== undefined
+        ? imageExtension(detectedImage)
+        : (declaredExt.length > 0 ? declaredExt : 'bin')
+      const localPath = saveInboundMedia(
+        join(this.riaRoot, 'channels', 'qq-bot', 'inbound'),
+        messageId.length > 0 ? messageId : 'qq',
+        bytes,
+        extension,
+      )
+      return {
+        path: localPath,
+        mime,
+        name: safeName ?? basename(localPath),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async sendMediaWithProactiveFallback(
+    peer: QqPeerTarget,
+    deliver: (target: QqPeerTarget) => Promise<unknown>,
+  ): Promise<void> {
+    const proactive: QqPeerTarget = { scope: peer.scope, targetId: peer.targetId }
+    if (peer.msgId === undefined) {
+      await deliver(proactive)
+      return
+    }
+    try {
+      await deliver({ scope: peer.scope, targetId: peer.targetId, msgId: peer.msgId })
+    } catch {
+      // QQ passive reply msg_id expires quickly; retry once as proactive send and clear the stale id.
+      if (this.peer === peer) this.peer = proactive
+      await deliver(proactive)
+    }
   }
 
   async sendNotice(notice: OutboundChannelNotice): Promise<ChannelSendResult> {
@@ -380,24 +444,29 @@ export class QqBotAdapter implements ExternalChannelAdapter {
         const buffer = readFileSync(filePath)
         const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(extname(filePath).toLowerCase())
         if (isImage && typeof session.bot.sendImage === 'function') {
-          await session.bot.sendImage(peer, { buffer }, {
-            ...(notice.caption === undefined ? {} : { content: notice.caption }),
-          })
-        } else {
-          await session.bot.sendFile(
-            peer,
-            { buffer },
-            {
-              fileName: basename(filePath),
+          await this.sendMediaWithProactiveFallback(peer, target =>
+            session.bot.sendImage!(target, { buffer }, {
               ...(notice.caption === undefined ? {} : { content: notice.caption }),
-            },
+            }),
+          )
+        } else {
+          await this.sendMediaWithProactiveFallback(peer, target =>
+            session.bot.sendFile(
+              target,
+              { buffer },
+              {
+                fileName: basename(filePath),
+                ...(notice.caption === undefined ? {} : { content: notice.caption }),
+              },
+            ),
           )
         }
         return { ok: true, channelId: 'qq-bot' }
       }
       const text = notice.text ?? ''
       if (text.length === 0) return { ok: false, channelId: 'qq-bot', error: '消息内容为空' }
-      await session.bot.sendText(peer, text)
+      // Always use proactive { scope, targetId } for text notices so delayed updates never fail on an expired msg_id.
+      await session.bot.sendText({ scope: peer.scope, targetId: peer.targetId }, text)
       return { ok: true, channelId: 'qq-bot' }
     } catch (error) {
       const message = errorText(error)

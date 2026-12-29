@@ -294,17 +294,32 @@ try {
     workspaceRegistry: {
       archivedSessionIds: [],
       environments: {
-        mainDirectory(id) { return id === 'env-1' ? '/canonical/workspace' : '/other' },
+        mainDirectory(id) {
+          if (id === 'env-1') return '/canonical/workspace'
+          if (id === 'env-2') return '/canonical/by-title'
+          throw new Error('missing env')
+        },
+      },
+      list() {
+        return [
+          { id: 'W-ws', title: 'Workspace Title', defaultEnvironmentId: 'env-1', sessionIds: [], async attachSession() {} },
+          { id: 'W-title', title: 'Alpha Repo', defaultEnvironmentId: 'env-2', sessionIds: [], async attachSession() {} },
+          { id: 'W-dup-1', title: 'Shared Name', defaultEnvironmentId: 'env-1', sessionIds: [], async attachSession() {} },
+          { id: 'W-dup-2', title: 'Shared Name', defaultEnvironmentId: 'env-2', sessionIds: [], async attachSession() {} },
+        ]
       },
       async resolveByPath(path) {
-        if (path !== '/hint') return undefined
-        return {
-          id: 'W-ws',
-          title: 'Workspace Title',
-          defaultEnvironmentId: 'env-1',
-          sessionIds: [],
-          async attachSession() {},
+        if (path === '/hint') {
+          return {
+            id: 'W-ws',
+            title: 'Workspace Title',
+            defaultEnvironmentId: 'env-1',
+            sessionIds: [],
+            async attachSession() {},
+          }
         }
+        if (!path.startsWith('/')) throw new Error('ENOENT: realpath failed for title hint')
+        return undefined
       },
     },
   }
@@ -314,6 +329,19 @@ try {
     driverId: 'dsh',
     cwd: '/canonical/workspace',
   })
+  assert.deepEqual(await resolveHostWorkspaceCandidate(workspaceCtx, 'alpha repo'), {
+    workspaceId: 'W-title',
+    name: 'Alpha Repo',
+    driverId: 'dsh',
+    cwd: '/canonical/by-title',
+  })
+  assert.deepEqual(await resolveHostWorkspaceCandidate(workspaceCtx, 'W-title'), {
+    workspaceId: 'W-title',
+    name: 'Alpha Repo',
+    driverId: 'dsh',
+    cwd: '/canonical/by-title',
+  })
+  assert.equal(await resolveHostWorkspaceCandidate(workspaceCtx, 'Shared Name'), null, 'ambiguous workspace titles must return null')
   assert.equal(await resolveHostWorkspaceCandidate(workspaceCtx, '/missing'), null)
 
   // Inspector normal and degraded tool mounting.
@@ -334,6 +362,20 @@ try {
   fake.disposeAgent(normalInspector.executorId)
   assert.equal(boot.inspectorDisposers.has(normalInspector.executorId), false)
   assert.equal(normalAgent.ctx.tools.registeredTools.length, 0)
+
+  // Direct effect disposal (without agent/disposed) still clears both chat & inspector maps.
+  const directDisposeInspector = await boot.driver.create({ cwd: '/tmp/inspector-direct', title: 'Direct dispose', inspector: true })
+  assert.equal(boot.inspectorDisposers.has(directDisposeInspector.executorId), true)
+  boot.inspectorDisposers.get(directDisposeInspector.executorId)?.()
+  assert.equal(boot.inspectorDisposers.has(directDisposeInspector.executorId), false)
+
+  const originalChatDispose = boot.chatController.agentDisposers.get(chatSessionId)
+  assert.equal(typeof originalChatDispose, 'function')
+  originalChatDispose()
+  assert.equal(boot.chatController.agentDisposers.has(chatSessionId), false)
+  boot.chatController.onAgentCreated(chatAgent)
+  assert.equal(boot.chatController.agentDisposers.has(chatSessionId), true)
+  assert.equal(chatAgent.ctx.tools.registeredTools.length, 11)
 
   const degradedInspector = await boot.driver.create({
     cwd: '/tmp/inspector-degraded',

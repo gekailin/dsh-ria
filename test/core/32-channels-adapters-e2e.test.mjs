@@ -291,6 +291,7 @@ try {
     const createdCreds = []
     const inbound = []
     let capturedBindKey = ''
+    const qqPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x01])
     const fetchImpl = async (url, init = {}) => {
       const href = String(url)
       if (href.endsWith('/lite/create_bind_task')) {
@@ -307,6 +308,12 @@ try {
             user_openid: 'qq-open-1',
           },
         })
+      }
+      if (href === 'https://qq.test/a.png') {
+        return new Response(qqPngBytes, { status: 200, headers: { 'content-type': 'image/png' } })
+      }
+      if (href === 'https://qq.test/missing.png') {
+        return new Response('not found', { status: 404 })
       }
       throw new Error('unexpected fetch ' + href)
     }
@@ -361,15 +368,39 @@ try {
     await flushMicrotasks(20)
     assert.equal(inbound.length, 2, 'pure-attachment QQ message must not be dropped')
     assert.equal(inbound[1].text, '')
-    assert.deepEqual(inbound[1].attachments, [{ path: 'https://qq.test/a.png', mime: 'image/png', name: 'a.png' }])
+    assert.equal(inbound[1].attachments?.length, 1)
+    const downloadedPath = inbound[1].attachments[0].path
+    assert.ok(downloadedPath.startsWith(join(riaRoot, 'channels', 'qq-bot', 'inbound')), 'QQ attachment must download to local inbound dir')
+    assert.equal(existsSync(downloadedPath), true)
+    assert.equal(statSync(downloadedPath).mode & 0o777, 0o600)
+    assert.deepEqual(readFileSync(downloadedPath), qqPngBytes)
+    assert.equal(inbound[1].attachments[0].mime, 'image/png')
+    assert.equal(inbound[1].attachments[0].name, 'a.png')
     bot.emit('message', {}, attachmentMessage)
     await flushMicrotasks(20)
     assert.equal(inbound.length, 2)
+
+    // Failed QQ media downloads degrade gracefully to the remote URL instead of dropping the message.
+    bot.emit('message', {}, {
+      senderIsBot: false,
+      replyTarget: { scope: 'c2c', targetId: 'qq-user' },
+      messageId: 'qq-m3',
+      content: '',
+      attachments: [{ content_type: 'image/png', url: 'https://qq.test/missing.png', filename: 'missing.png' }],
+    })
+    await flushMicrotasks(20)
+    assert.equal(inbound.length, 3)
+    assert.deepEqual(inbound[2].attachments, [{ path: 'https://qq.test/missing.png', mime: 'image/png', name: 'missing.png' }])
+
+    // Persisted replyTarget strips volatile msgId so delayed/post-restart sends never use an expired passive reply id.
+    const savedQqCreds = JSON.parse(readFileSync(credsPath, 'utf8'))
+    assert.deepEqual(savedQqCreds.replyTarget, { scope: 'c2c', targetId: 'qq-user' })
 
     const sent = await adapter.sendNotice({ kind: 'text', text: 'QQ 回复' })
     assert.equal(sent.ok, true)
     assert.equal(bot.sentTexts.length, 1)
     assert.equal(bot.sentTexts[0].target.targetId, 'qq-user')
+    assert.equal(bot.sentTexts[0].target.msgId, undefined, 'QQ text notices must use proactive target without msgId')
     const file = join(riaRoot, 'qq-report.txt')
     writeFileSync(file, 'qq-file')
     const fileSent = await adapter.sendNotice({ kind: 'file', filePath: file, caption: 'QQ 文件' })
@@ -383,6 +414,24 @@ try {
     assert.equal(bot.sentImages.length, 1)
     assert.equal(bot.sentImages[0].options.content, 'QQ 图片')
     assert.equal(bot.sentFiles.length, 1)
+
+    // If a passive reply msgId expires on sendImage/sendFile, retry proactively and clear the stale msgId.
+    let expiredRejects = 0
+    const origSendImage = bot.sendImage.bind(bot)
+    bot.sendImage = async (target, source, options) => {
+      if (target.msgId !== undefined) {
+        expiredRejects += 1
+        throw new Error('msg_id expired')
+      }
+      return await origSendImage(target, source, options)
+    }
+    const retryImage = await adapter.sendNotice({ kind: 'file', filePath: image, caption: '重试主动图' })
+    assert.equal(retryImage.ok, true)
+    assert.equal(expiredRejects, 1)
+    assert.equal(bot.sentImages.at(-1).target.msgId, undefined)
+    const afterClear = await adapter.sendNotice({ kind: 'file', filePath: image, caption: '已清旧 msgId' })
+    assert.equal(afterClear.ok, true)
+    assert.equal(expiredRejects, 1, 'stale msgId must be cleared after fallback')
     adapter.dispose()
     assert.ok(bot.stopped >= 1)
 

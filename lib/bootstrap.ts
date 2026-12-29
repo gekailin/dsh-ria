@@ -191,23 +191,56 @@ export async function resolveHostWorkspaceCandidate(
   hint: string,
 ): Promise<{ workspaceId?: string; name?: string; driverId: string; cwd: string } | null> {
   const registry = optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry')
-  const workspace = await registry?.resolveByPath?.(hint)
-  if (workspace === undefined) return null
-  let cwd = hint
-  const environmentId = workspace.defaultEnvironmentId
-  if (environmentId !== undefined && registry?.environments !== undefined) {
+  if (registry === undefined) return null
+  const trimmed = hint.trim()
+  if (trimmed.length === 0) return null
+  const mainDirectoryOf = (workspace: { readonly defaultEnvironmentId?: string }): string | undefined => {
+    const environmentId = workspace.defaultEnvironmentId
+    if (environmentId === undefined || registry.environments === undefined) return undefined
     try {
-      cwd = registry.environments.mainDirectory(environmentId)
+      const dir = registry.environments.mainDirectory(environmentId)
+      return typeof dir === 'string' && dir.length > 0 ? dir : undefined
     } catch {
-      cwd = hint
+      return undefined
     }
   }
-  return {
-    ...(workspace.id === undefined ? {} : { workspaceId: workspace.id }),
-    ...(workspace.title === undefined ? {} : { name: workspace.title }),
-    driverId: 'dsh',
-    cwd,
+  if (typeof registry.resolveByPath === 'function') {
+    try {
+      const byPath = await registry.resolveByPath(trimmed)
+      if (byPath !== undefined) {
+        const cwd = mainDirectoryOf(byPath) ?? trimmed
+        return {
+          ...(byPath.id === undefined ? {} : { workspaceId: byPath.id }),
+          ...(byPath.title === undefined ? {} : { name: byPath.title }),
+          driverId: 'dsh',
+          cwd,
+        }
+      }
+    } catch {
+      // DSH resolveByPath rejects during realpath when the hint is a title or missing path.
+    }
   }
+  if (typeof registry.list === 'function') {
+    const needle = trimmed.toLowerCase()
+    const all = registry.list()
+    const exactId = all.filter(workspace => workspace.id !== undefined && workspace.id.toLowerCase() === needle)
+    const matches = exactId.length > 0
+      ? exactId
+      : all.filter(workspace => workspace.title !== undefined && workspace.title.trim().toLowerCase() === needle)
+    if (matches.length === 1 && matches[0] !== undefined) {
+      const matched = matches[0]
+      const cwd = mainDirectoryOf(matched)
+      if (cwd !== undefined) {
+        return {
+          ...(matched.id === undefined ? {} : { workspaceId: matched.id }),
+          ...(matched.title === undefined ? {} : { name: matched.title }),
+          driverId: 'dsh',
+          cwd,
+        }
+      }
+    }
+  }
+  return null
 }
 
 function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
@@ -478,7 +511,10 @@ export class RiaBootstrap {
       hostSchedule,
       channelSend: channelManager,
       channelPathGuard: filePath => {
-        const guarded = validateOutboundPath(filePath, { riaRoot: this.riaRoot })
+        const guarded = validateOutboundPath(filePath, {
+          riaRoot: this.riaRoot,
+          retentionDays: getSettings().logRetentionDays,
+        })
         return guarded.ok ? { ok: true } : { ok: false, reason: guarded.reason }
       },
       writeAudit: entry => this.writeAudit(entry),
@@ -608,6 +644,7 @@ export class RiaBootstrap {
     const toolsService = agent.ctx.tools
     const register = toolsService.register
     if (typeof register === 'function') {
+      let registered: (() => void) | undefined
       const apply = (): (() => void) => {
         const disposers: Array<() => void> = []
         for (const definition of definitions) {
@@ -615,6 +652,9 @@ export class RiaBootstrap {
           if (typeof disposer === 'function') disposers.push(disposer)
         }
         return () => {
+          if (registered !== undefined && this.inspectorDisposers.get(agent.id) === registered) {
+            this.inspectorDisposers.delete(agent.id)
+          }
           for (const dispose of disposers.splice(0).reverse()) {
             try { dispose() } catch { /* ignore */ }
           }
@@ -623,6 +663,7 @@ export class RiaBootstrap {
       const dispose = typeof agent.ctx.effect === 'function'
         ? agent.ctx.effect(() => apply(), 'dsh-ria inspector tools')
         : apply()
+      registered = dispose
       this.inspectorDisposers.set(agent.id, dispose)
     }
     return degraded ? { allowInheritedTools: [] } : undefined

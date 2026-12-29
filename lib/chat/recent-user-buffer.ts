@@ -313,7 +313,8 @@ export class RecentUserBuffer {
   /** Start a new Chat turn before a plan handler may add to the fresh wake set. */
   beginTurn(turn: number): Set<string> {
     if (turn !== this.activeTurn) {
-      this.clearTurnState({ releaseWake: false, notifyCore: false })
+      const missedTurnEnd = this.activeTurn !== 0
+      this.clearTurnState({ releaseWake: missedTurnEnd, notifyCore: missedTurnEnd })
       this.activeTurn = turn
     }
     return this.activeTurnWakePlanIds

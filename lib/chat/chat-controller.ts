@@ -161,6 +161,7 @@ export class ChatSessionController {
     if (agent.id !== this.getChatSessionId()) return
     if (this.agentDisposers.has(agent.id)) return
     const disposers: Array<() => void> = []
+    let registered: (() => void) | undefined
     const apply = (): (() => void) => {
       const toolsService = agent.ctx.tools
       if (typeof toolsService.register === 'function') {
@@ -181,6 +182,9 @@ export class ChatSessionController {
         if (typeof disposer === 'function') disposers.push(disposer)
       }
       return () => {
+        if (registered !== undefined && this.agentDisposers.get(agent.id) === registered) {
+          this.agentDisposers.delete(agent.id)
+        }
         for (const disposer of disposers.splice(0).reverse()) {
           try { disposer() } catch { /* ignore */ }
         }
@@ -189,6 +193,7 @@ export class ChatSessionController {
     const disposeAll = typeof agent.ctx.effect === 'function'
       ? agent.ctx.effect(() => apply(), 'dsh-ria chat agent')
       : apply()
+    registered = disposeAll
     this.agentDisposers.set(agent.id, disposeAll)
   }
 

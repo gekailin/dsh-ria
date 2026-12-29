@@ -298,6 +298,27 @@ try {
     )
     assert.ok(seenPlanSets.length > 0)
     assert.deepEqual(seenPlanSets[0], { turn: 9, ids: [] })
+    // A missed turn/end must still reset CoreRuntime's TurnContextAssistQuota on the next turn.
+    let coreClears = 0
+    const quotaBuffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+      clearTurnScopedSets: () => {
+        coreClears += 1
+        h.runtime.clearTurnScopedSets()
+      },
+      getUsedContextAssistTickets: () => h.runtime.contextAssistUsedTickets(),
+    })
+    quotaBuffer.beginTurn(1)
+    assert.equal(coreClears, 0, 'first turn transition from 0 must not spuriously clear core')
+    assert.equal(h.runtime.tryReserveContextAssist('T-missed'), true)
+    h.runtime.engine.state.turnContextAssistQuota.commit('T-missed')
+    assert.equal(quotaBuffer.snapshot().usedContextAssistTicketIds.has('T-missed'), true)
+    quotaBuffer.beginTurn(2)
+    assert.equal(coreClears, 1, 'turn switch after missed turn/end must clear core turn-scoped sets')
+    assert.equal(quotaBuffer.snapshot().usedContextAssistTicketIds.has('T-missed'), false)
+    assert.equal(h.runtime.tryReserveContextAssist('T-missed'), true)
+    h.runtime.clearTurnScopedSets()
     controller.dispose()
   }
 

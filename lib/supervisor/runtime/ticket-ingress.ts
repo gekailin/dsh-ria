@@ -118,8 +118,7 @@ export class TicketIngress {
       if (entry) this.host.state.activeVerdicts.delete(running.ticketId)
       effects.push(async () => this.host.postSettlement(settled, { claimed: isClaimed(running), executorId, release: 'block_environment', reason }))
     }
-    const queued = this.host.dispatcher.blockQueuedTicketsSync(executorId, 'environment_lost', reason, at)
-    for (const ticket of queued) effects.push(() => this.host.notifier.emitSettled(ticket, reason))
+    this.host.dispatcher.blockQueuedTicketsSync(executorId, 'environment_lost', reason, at)
   }
 
 
@@ -142,7 +141,7 @@ export class TicketIngress {
       const open = this.host.deps.storage.listOpenTicketsForExecutor(old.executorId)
         .filter(ticket => normalizeCwd(ticket.driverId, ticket.workspaceCwd) !== updated.cwd)
       for (const ticket of open) {
-        const blocked = this.host.deps.storage.settleTicket(
+        this.host.deps.storage.settleTicket(
           ticket.ticketId,
           'blocked',
           { blockerCode: 'environment_lost', blockerMessage: '执行者工作目录已变更', attemptMode: 'none', summary: '执行者工作目录已变更' },
@@ -150,7 +149,7 @@ export class TicketIngress {
           Math.max(event.at, ticket.updatedAt),
           ticket.version,
         )
-        effects.push(() => this.host.notifier.emitSettled(blocked, '执行者工作目录已变更'))
+        // settlement effects are emitted by the committed domain-event exit
       }
       this.host.deps.storage.removeExecutorSessionMetadata(old.executorId, event.at)
       const workspace = this.host.deps.storage.getWorkspaceByLocator(updated.driverId, updated.cwd)

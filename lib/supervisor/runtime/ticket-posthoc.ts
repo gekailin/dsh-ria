@@ -86,9 +86,6 @@ export class TicketPostHocController {
     const result = row.ticketId !== null
       ? await this.host.deps.locks.withTicketLock(row.ticketId, () => this.host.deps.locks.withExecutorLock(row.executorId, execute))
       : await this.host.deps.locks.withExecutorLock(row.executorId, execute)
-    for (const upstream of followCancelled) {
-      await this.host.notifier.emitSettled(upstream, 'superseded_by_follow')
-    }
     if (result.ok && result.ticket) {
       await this.host.notifier.notifyTicket('ticket.dispatched', result.ticket, 'continued_reply')
     }
@@ -150,9 +147,6 @@ export class TicketPostHocController {
         this.host.state.continuedResumeBusy.delete(event.executorId)
       })
     }
-    for (const upstream of followCancelled) {
-      await this.host.notifier.emitSettled(upstream, 'superseded_by_follow')
-    }
     if (crossTalkRunningId) {
       await this.host.notifier.notifyAlert(
         `续答属于工单 ${ticketId}，但执行者正在运行另一张工单 ${crossTalkRunningId}，拒绝串台`,
@@ -205,7 +199,7 @@ export class TicketPostHocController {
       })
     }
     if (outcome.status === 'settled') {
-      await this.host.notifier.emitSettled(outcome.ticket, 'post_hoc_attribution')
+      // settlement effects are emitted by the committed domain-event exit
     } else {
       await this.host.notifier.replyToSession(executorId, snapshot.finalText, snapshot.stopReason, error)
     }

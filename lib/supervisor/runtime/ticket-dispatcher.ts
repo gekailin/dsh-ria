@@ -69,7 +69,6 @@ export interface TicketDispatcherDeps {
   chat: ChatOutboundPort
   hasOccupancy: (executorId: string) => boolean
   syncManagedForDriver: (driverId: string) => Promise<void>
-  onTicketSettled: (ticket: Ticket, reason?: string) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
 }
 
@@ -144,8 +143,6 @@ export class TicketDispatcher {
     const advanceCursor: CursorAdvance | null = targetSeq != null
       ? { executorId: executor.executorId, seq: targetSeq, at }
       : null
-    const followCancelled: Ticket[] = []
-
     try {
       const updated = this.deps.storage.completeDispatch({
         ticketId: ticket.ticketId,
@@ -154,11 +151,7 @@ export class TicketDispatcher {
         actor,
         at,
         advanceCursor,
-        followCancelledOut: followCancelled,
       })
-      for (const upstream of followCancelled) {
-        this.deps.tasks.track(this.deps.locks.outside(() => this.deps.onTicketSettled(upstream, 'superseded_by_follow')))
-      }
       return { ok: true, ticket: updated, messageId }
     } catch (error) {
       this.deps.storage.deletePendingDispatch(ticket.ticketId)
@@ -302,7 +295,7 @@ export class TicketDispatcher {
   }
 
   private async blockOpenUnassigned(ticketId: string, blockerCode: BlockerCode, blockerMessage: string): Promise<void> {
-    const settled = await this.deps.locks.withTicketLock(ticketId, () => {
+    await this.deps.locks.withTicketLock(ticketId, () => {
       const current = this.deps.storage.getTicket(ticketId)
       if (!current || current.status !== 'open') return null
       const at = this.timeFor(current)
@@ -315,9 +308,6 @@ export class TicketDispatcher {
         current.version,
       )
     })
-    if (settled) {
-      await this.deps.onTicketSettled(settled, blockerMessage)
-    }
   }
 
   async dispatchOpenTicketToExecutor(ticketId: string, executorId: string): Promise<DispatchOutcome> {
@@ -341,7 +331,7 @@ export class TicketDispatcher {
           ticket.version,
         )
         outcome = { kind: 'blocked', ticket: blocked }
-        effects.push(() => this.deps.onTicketSettled(blocked, message))
+        // settlement effects are emitted by the committed domain-event exit
       }
 
       const executor = this.deps.storage.getExecutor(executorId)
@@ -476,7 +466,7 @@ export class TicketDispatcher {
           ticket.version,
         )
         outcome = { kind: 'failed', ticket: failed }
-        effects.push(() => this.deps.onTicketSettled(failed, wal.error))
+        // settlement effects are emitted by the committed domain-event exit
         return
       }
     }))
@@ -533,10 +523,6 @@ export class TicketDispatcher {
     at = this.deps.clock.now(),
     excludeTicketIds?: ReadonlySet<string>,
   ): Promise<Ticket[]> {
-    const blocked = this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at, excludeTicketIds)
-    for (const ticket of blocked) {
-      await this.deps.onTicketSettled(ticket, blockerMessage)
-    }
-    return blocked
+    return this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at, excludeTicketIds)
   }
 }

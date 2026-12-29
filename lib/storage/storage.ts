@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { join } from 'node:path'
 import { RiaInvariantError, assertInvariant, canReopen, firstLinePreview, hasAppliedFollower, normalizeCwd, validatePlanItem } from './rules.ts'
 import { executorBindingIssue } from './executor-binding.ts'
@@ -38,6 +39,7 @@ import type { ExecutorMetaPatch } from './sqlite/executor-repo.ts'
 import { CognitionRepo } from './sqlite/cognition-repo.ts'
 import { ControlRepo } from './sqlite/control-repo.ts'
 import { replayCognition, replayTicket } from './reducers.ts'
+import type { CommittedDomainEvent } from './domain-events.ts'
 
 export interface CursorAdvance {
   executorId: string
@@ -130,6 +132,10 @@ export class RiaStorage implements ReadonlyRiaStorage {
   private readonly executors: ExecutorRepo
   private readonly cognitions: CognitionRepo
   private readonly control: ControlRepo
+  private readonly effectScope = new AsyncLocalStorage<boolean>()
+  private readonly pendingDomainEvents: CommittedDomainEvent[] = []
+  private committedEventSink: ((events: readonly CommittedDomainEvent[]) => void) | null = null
+  private transactionDepth = 0
 
   constructor(riaRoot: string) {
     this.riaRoot = riaRoot
@@ -149,7 +155,33 @@ export class RiaStorage implements ReadonlyRiaStorage {
   }
 
   transaction<T>(fn: () => T): T {
-    return this.db.transaction(fn)
+    const outer = this.transactionDepth === 0
+    const eventStart = this.pendingDomainEvents.length
+    this.transactionDepth += 1
+    try {
+      const result = this.db.transaction(fn)
+      this.transactionDepth -= 1
+      if (outer) {
+        const events = this.effectScope.getStore() === true ? [...this.pendingDomainEvents] : []
+        this.pendingDomainEvents.length = 0
+        if (events.length > 0) {
+          try { this.committedEventSink?.(events) } catch { /* effects never break a committed transaction */ }
+        }
+      }
+      return result
+    } catch (error) {
+      this.transactionDepth -= 1
+      this.pendingDomainEvents.length = eventStart
+      throw error
+    }
+  }
+
+  runWithEffectScope<T>(fn: () => T): T {
+    return this.effectScope.run(true, fn)
+  }
+
+  setCommittedEventSink(sink: ((events: readonly CommittedDomainEvent[]) => void) | null): void {
+    this.committedEventSink = sink
   }
 
   // ---------- reads ----------
@@ -408,6 +440,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
           },
         )
         cancelledUpstreams.push(cancelled)
+        this.recordDomainEvent({ type: 'follow.cancelled', ticket: cancelled })
         this.control.deleteContinuedForTicket(upstreamId)
       } else if (upstream.status === 'done' || upstream.status === 'failed' || upstream.status === 'cancelled') {
         if (upstream.reviewedBy !== 'auto_thread') {
@@ -427,6 +460,18 @@ export class RiaStorage implements ReadonlyRiaStorage {
     return cancelledUpstreams
   }
 
+
+
+  private recordDomainEvent(event: CommittedDomainEvent): void {
+    this.pendingDomainEvents.push(event)
+  }
+
+  private settlementReason(ticket: Ticket): string | undefined {
+    if (ticket.status === 'blocked') return ticket.blockerMessage ?? undefined
+    if (ticket.status === 'failed') return ticket.resolution?.reason ?? ticket.blockerMessage ?? undefined
+    if (ticket.status === 'cancelled') return ticket.resolution?.reason ?? undefined
+    return undefined
+  }
 
   private assertExecutorBindingForSubject(
     subject: ExecutorBindingSubject,
@@ -489,6 +534,9 @@ export class RiaStorage implements ReadonlyRiaStorage {
         && before.follows.length > 0
         && before.followAppliedAt === null
       const next = this.tickets.appendEvent(draft, expectedVersion)
+      if (draft.type === 'ticket.settled') {
+        this.recordDomainEvent({ type: 'ticket.settled', ticket: next, reason: this.settlementReason(next) })
+      }
       if (advanceCursor) {
         this.executors.updateObservedSeq(advanceCursor.executorId, advanceCursor.seq, advanceCursor.at)
       }
@@ -875,6 +923,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
       },
       expected,
     )
+    this.recordDomainEvent({ type: 'ticket.settled', ticket: settled, reason: this.settlementReason(settled) })
     this.control.deleteContinuedForTicket(action.ticketId)
     touched.set(settled.ticketId, settled)
   }

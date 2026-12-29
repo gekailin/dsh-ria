@@ -14,6 +14,8 @@ import type { ReconcileReport } from './ticket-reconciler.ts'
 import { TicketRuntimeState } from './ticket-runtime-state.ts'
 import type { ActiveVerdictEntry } from './ticket-runtime-state.ts'
 import { TicketNotifier } from './ticket-notifier.ts'
+import { TicketEffectExit } from './ticket-effect-exit.ts'
+import type { CommittedDomainEvent } from '../../storage/domain-events.ts'
 import { snapshotFromTurnEnd } from './ticket-transitions.ts'
 import type { ReleaseMode } from './ticket-transitions.ts'
 import { TicketIngress } from './ticket-ingress.ts'
@@ -114,6 +116,7 @@ export class TicketEngine implements TicketEngineHost {
   readonly reconciler: TicketReconciler
   readonly state = new TicketRuntimeState()
   readonly notifier: TicketNotifier
+  readonly effects: TicketEffectExit
   readonly ingress: TicketIngress
   readonly verdict: TicketVerdictWindow
   readonly stop: TicketStopController
@@ -141,8 +144,18 @@ export class TicketEngine implements TicketEngineHost {
       chat: deps.chat,
       hasOccupancy: executorId => this.hasOccupancy(executorId),
       syncManagedForDriver: driverId => this.syncManagedForDriver(driverId),
-      onTicketSettled: (ticket, reason) => this.notifier.emitSettled(ticket, reason),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),
+    })
+    this.effects = new TicketEffectExit({
+      notifier: this.notifier,
+      dispatcher: this.dispatcher,
+      storage: deps.storage,
+      clock: deps.clock,
+      tasks: deps.tasks,
+      locks: deps.locks,
+      liveDecision: deps.liveDecision,
+      drainDeferred: executorId => this.drainDeferred(executorId),
+      syncManagedForDriver: driverId => this.syncManagedForDriver(driverId),
     })
     this.reconciler = new TicketReconciler({
       storage: deps.storage,
@@ -175,6 +188,13 @@ export class TicketEngine implements TicketEngineHost {
 
   attachObserved(observed: ObservedSlotManager): void {
     this.observed = observed
+  }
+
+  handleCommittedDomainEvents(events: readonly CommittedDomainEvent[]): void {
+    if (events.length === 0) return
+    this.deps.tasks.track(this.deps.locks.outside(async () => {
+      await this.effects.emit(events)
+    }))
   }
 
   clearTurnScopedSets(): void {
@@ -354,17 +374,7 @@ export class TicketEngine implements TicketEngineHost {
     ticket: Ticket,
     opts: { claimed: boolean; executorId: string | null; release: ReleaseMode; reason?: string },
   ): void {
-    this.deps.tasks.track(this.deps.locks.outside(async () => {
-      await this.notifier.emitSettled(ticket, opts.reason)
-      if (opts.executorId) {
-        await this.drainDeferred(opts.executorId)
-        await this.applyRelease(opts.executorId, opts.release)
-        const exec = this.deps.storage.getExecutor(opts.executorId)
-        if (exec && exec.mode === 'unfollowed' && !this.deps.liveDecision.isBridgeActive(opts.executorId)) {
-          await this.syncManagedForDriver(exec.driverId)
-        }
-      }
-    }))
+    this.effects.postSettlement(ticket, opts)
   }
 
   async applyRelease(
@@ -372,25 +382,7 @@ export class TicketEngine implements TicketEngineHost {
     release: ReleaseMode,
     excludeTicketIds?: ReadonlySet<string>,
   ): Promise<void> {
-    if (release === 'wake') {
-      await this.dispatcher.wakeExecutorQueue(executorId)
-    } else if (release === 'block_queued') {
-      await this.dispatcher.blockQueuedTickets(
-        executorId,
-        'executor_interrupted',
-        '执行者前续工单已领取后异常离场，请确认现场后恢复',
-        this.deps.clock.now(),
-        excludeTicketIds,
-      )
-    } else if (release === 'block_environment') {
-      await this.dispatcher.blockQueuedTickets(
-        executorId,
-        'environment_lost',
-        '执行者已关闭或失联',
-        this.deps.clock.now(),
-        excludeTicketIds,
-      )
-    }
+    await this.effects.applyRelease(executorId, release, excludeTicketIds)
   }
 
   /**

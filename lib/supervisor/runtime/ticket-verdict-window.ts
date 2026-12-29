@@ -337,12 +337,8 @@ export class TicketVerdictWindow {
       return
     }
     const resolved = outcome as { ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }
-    if (resolved.ticket) {
-      if (resolved.event === 'ticket.settled') {
-        await this.host.notifier.emitSettled(resolved.ticket, resolved.reason)
-      } else {
-        await this.host.notifier.notifyTicket(resolved.event, resolved.ticket, resolved.reason)
-      }
+    if (resolved.ticket && resolved.event !== 'ticket.settled') {
+      await this.host.notifier.notifyTicket(resolved.event, resolved.ticket, resolved.reason)
     }
     await this.host.drainDeferred(entry.executorId)
     await this.host.applyRelease(entry.executorId, resolved.release)

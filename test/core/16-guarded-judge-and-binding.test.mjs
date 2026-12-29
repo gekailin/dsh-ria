@@ -77,5 +77,24 @@ function fresh(options = {}) {
   }, ticket.version), /只读执行者/)
 }
 
+
+// 4. A runtime settlement emits exactly one Chat settled notice through the committed domain-event exit.
+{
+  const h = fresh()
+  const cwd = '/tmp/domain-event-effect'
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-effect' })
+  await h.runtime.createTicket({
+    ticketId: 'T-effect',
+    goal: 'settle through effect exit',
+    driverId: 'dsh',
+    workspaceCwd: cwd,
+    at: 1000,
+  })
+  await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-effect'], reason: 'test cancel' })
+  await h.runtime.drain()
+  const settled = h.chat.ticketEvents.filter(notice => notice.event === 'ticket.settled' && notice.ticket.ticketId === 'T-effect')
+  assert.equal(settled.length, 1, `expected exactly one settled notice, got ${settled.length}`)
+}
+
 for (const h of harnesses) h.cleanup()
 console.log('guarded judge and executor binding tests passed')

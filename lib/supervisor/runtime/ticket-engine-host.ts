@@ -7,6 +7,7 @@ import type { TicketReconciler } from './ticket-reconciler.ts'
 import type { TicketEngineDeps } from './ticket-engine.ts'
 import type { ActiveVerdictEntry, TicketRuntimeState } from './ticket-runtime-state.ts'
 import type { TicketNotifier } from './ticket-notifier.ts'
+import type { TicketEffectExit } from './ticket-effect-exit.ts'
 import type { TicketIngress } from './ticket-ingress.ts'
 import type { TicketVerdictWindow } from './ticket-verdict-window.ts'
 import type { TicketStopController } from './ticket-stop-controller.ts'
@@ -19,6 +20,7 @@ export interface TicketEngineHost {
   readonly deps: TicketEngineDeps
   readonly state: TicketRuntimeState
   readonly notifier: TicketNotifier
+  readonly effects: TicketEffectExit
   readonly dispatcher: TicketDispatcher
   readonly reconciler: TicketReconciler
   observed: ObservedSlotManager | null

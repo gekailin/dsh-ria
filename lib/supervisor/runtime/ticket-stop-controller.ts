@@ -43,7 +43,6 @@ export class TicketStopController {
     }
     for (const effect of effects) {
       if (effect.previousStatus === 'running' && effect.executorId !== null) {
-        await this.host.notifier.emitSettled(effect.ticket, effect.reason)
         await this.host.drainDeferred(effect.executorId)
         await this.host.applyRelease(effect.executorId, effect.wasClaimed ? 'block_queued' : 'wake', excludeQueuedIds)
         const exec = this.host.deps.storage.getExecutor(effect.executorId)
@@ -52,10 +51,9 @@ export class TicketStopController {
         }
       } else if (effect.previousStatus === 'open' && effect.executorId !== null) {
         const executorId = effect.executorId
-        await this.host.notifier.emitSettled(effect.ticket, effect.reason)
         if (!this.host.hasOccupancy(executorId)) await this.host.dispatcher.wakeExecutorQueue(executorId)
       } else {
-        await this.host.notifier.emitSettled(effect.ticket, effect.reason)
+        // settlement effects are emitted by the committed domain-event exit
       }
     }
   }
@@ -85,7 +83,6 @@ export class TicketStopController {
     const { pausedPlanIds, releasedOpenExecutors } = phaseA
     for (const ticket of phaseA.phaseATickets) {
       stopped.push(ticket.ticketId)
-      this.host.deps.tasks.track(this.host.notifier.emitSettled(ticket, opts.mode === 'pause' ? pauseReason : cancelReason))
     }
 
     // Clear in-flight observed slots for range stops so late classifications cannot spawn ghost tickets.

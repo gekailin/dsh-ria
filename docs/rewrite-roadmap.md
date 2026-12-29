@@ -2,7 +2,8 @@
 
 > **临时文件说明**：本文件仅用于记录全新重写期间的阶段排期与验收里程碑，不属于长期架构规范；全部阶段完成并稳定后删除。
 > **设计依据**：[总体架构](architecture.md) · [核心设计](core/storage-and-model.md) · [外围设计](peripheral/chat-and-tools.md) · [案例 01–11](cases/README.md)
-> **当前启动执行蓝图**：[第一步实施方案：核心底座与核心状态机（含全状态及事件交错测试矩阵）](step1-core-sm-plan.md)
+> **已完成第一步蓝图**：[第一步实施方案：核心底座与核心状态机（含全状态及事件交错测试矩阵）](step1-core-sm-plan.md)（`exp@270c0bb` 19/19 通过，含 L1 175 格矩阵与 L2 DST）
+> **当前启动执行蓝图**：[第二步实施方案：核心控制面完善、真实 DSH 宿主驱动与 LLM Judge 接入](step2-control-and-dsh-plan.md)
 
 按模块从核心底座向外围逐层重写，每步独立可测，全程保持 `npm run typecheck` 0 错误与 `npm test` 全部通过（测试通过顶层 `riaRoot` 指向临时目录直接验证真实 `<riaRoot>/state.sqlite`、`state.json` 与 `logs/YYYY-MM-DD/*.jsonl(.zstd)`）；当前先按 [第一步实施方案](step1-core-sm-plan.md) 先行做透核心状态机与 14 套全状态并发测试矩阵，通过后再挂接 LLM Judge 与 DSH 宿主适配：
 

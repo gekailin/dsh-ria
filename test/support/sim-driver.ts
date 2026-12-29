@@ -569,7 +569,7 @@ export class SimExecutorDriver implements ExecutorDriver {
   emitBackgroundSettled(executorId: string, options: { settledIds: string[]; summary?: string; wokeNextTurn?: boolean; seq?: number; at?: number }): ExecutorEvent {
     const session = this.require(executorId)
     const event: ExecutorEvent = {
-      seq: options.seq,
+      ...(options.seq !== undefined ? { seq: options.seq } : {}),
       type: 'background_settled',
       executorId,
       settledIds: [...options.settledIds],

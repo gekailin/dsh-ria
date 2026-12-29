@@ -520,7 +520,7 @@ export class SupervisorService {
       } catch (error) {
         if (action.kind === 'context_assist') this.core.releaseContextAssist(action.ticketId)
         const reason = `工单 ${action.ticketId} steer 执行失败：${error instanceof Error ? error.message : String(error)}`
-        if (!hasBatchWork) {
+        if (!hasBatchWork && steered.length === 0) {
           return { outcome: reject({ code: 'need_user_confirm', reason }), consumed }
         }
         failedSteers.push({ ticketId: action.ticketId, kind: action.kind, code: 'exception', reason })
@@ -528,7 +528,7 @@ export class SupervisorService {
       }
       if (!result.ok) {
         if (action.kind === 'context_assist') this.core.releaseContextAssist(action.ticketId)
-        if (!hasBatchWork) return { outcome: this.steerRejection(action.ticketId, result), consumed }
+        if (!hasBatchWork && steered.length === 0) return { outcome: this.steerRejection(action.ticketId, result), consumed }
         failedSteers.push({
           ticketId: action.ticketId,
           kind: action.kind,

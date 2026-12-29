@@ -1,4 +1,5 @@
 import type { SessionSnapshot } from '../../executor/types.ts'
+import { normalizeCwd } from '../../storage/rules.ts'
 import type { ReadonlyRiaStorage } from '../../storage/storage.ts'
 import type { Cognition, Executor, PlanItem, Ticket, Workspace } from '../../storage/types.ts'
 import type { ExpectedExecutorSnapshot, ExpectedWorkspaceLocator, ResolvedPreconditions } from './gate-types.ts'
@@ -42,14 +43,20 @@ function expectedAbsentExecutorOf(snapshot: SessionSnapshot): ExpectedExecutorSn
 }
 
 function workspaceKey(driverId: string, cwd: string): string {
-  return driverId + '\u0000' + cwd
+  return driverId + '\u0000' + normalizeCwd(driverId, cwd)
+}
+
+/** Return the raw underlying ReadonlyRiaStorage for non-binding probes/display scans. */
+export function untrackedStorage(storage: ReadonlyRiaStorage): ReadonlyRiaStorage {
+  return storage instanceof TrackedReadonlyStorage ? storage.peek : storage
 }
 
 /**
  * Read-only storage wrapper that records TOCTOU preconditions and semantic-gate
  * evidence while resolvers inspect entities. Precise point lookups record
- * automatically; broad list* scans never do (callers explicitly track only the
- * entries they actually selected), so an unrelated row change cannot reject a plan.
+ * existing entities automatically; missing point lookups, peek reads, and broad
+ * list* scans never fabricate preconditions (callers explicitly track selected
+ * or absent entries), so an unrelated row change cannot reject a plan.
  */
 export class TrackedReadonlyStorage implements ReadonlyRiaStorage {
   private readonly inner: ReadonlyRiaStorage
@@ -67,6 +74,11 @@ export class TrackedReadonlyStorage implements ReadonlyRiaStorage {
 
   constructor(inner: ReadonlyRiaStorage) {
     this.inner = inner
+  }
+
+  /** Untracked view for existence probes, ID allocation, and candidate enumeration. */
+  get peek(): ReadonlyRiaStorage {
+    return this.inner
   }
 
   // ---------- auto-recorded point lookups ----------
@@ -98,7 +110,6 @@ export class TrackedReadonlyStorage implements ReadonlyRiaStorage {
   getWorkspaceByLocator(driverId: string, cwd: string) {
     const value = this.inner.getWorkspaceByLocator(driverId, cwd)
     if (value !== null) this.trackWorkspace(value)
-    else this.trackAbsentWorkspace(driverId, cwd)
     return value
   }
 
@@ -150,10 +161,11 @@ export class TrackedReadonlyStorage implements ReadonlyRiaStorage {
   }
 
   trackAbsentWorkspace(driverId: string, cwd: string): void {
-    this.workspaceLocators.set(workspaceKey(driverId, cwd), {
+    const normalized = normalizeCwd(driverId, cwd)
+    this.workspaceLocators.set(workspaceKey(driverId, normalized), {
       workspaceId: null,
       driverId,
-      cwd,
+      cwd: normalized,
       exists: false,
     })
   }

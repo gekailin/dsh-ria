@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { ExecutorActor } from '../../dist/supervisor/runtime/executor-actor.js'
+import { applyExecutorReset } from '../../dist/supervisor/runtime/executor-reset.js'
 import { TicketRuntimeState } from '../../dist/supervisor/runtime/ticket-runtime-state.js'
 import { TurnContextAssistQuota } from '../../dist/supervisor/runtime/turn-quota.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
@@ -264,6 +265,18 @@ import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
   actor.tryEnterObserved(2, { abort: secondAbort, message: { seq: 2, text: 'again', origin: 'human', msgId: 'M-2' } })
   assert.equal(actor.clearObserved(), true)
   assert.equal(secondAbort.signal.aborted, true)
+}
+
+// 11. applyExecutorReset clears stale expectStoppedAbort when abortTurn is false.
+{
+  const actor = new ExecutorActor()
+  actor.expectStoppedAbort = true
+  applyExecutorReset(actor, 'stop_running', { abortTurn: false })
+  assert.equal(actor.expectStoppedAbort, false)
+  applyExecutorReset(actor, 'stop_running', { abortTurn: true })
+  assert.equal(actor.expectStoppedAbort, true)
+  applyExecutorReset(actor, 'unfollow_keep_tickets')
+  assert.equal(actor.expectStoppedAbort, true, 'unfollow_keep_tickets preserves turn context')
 }
 
 console.log('executor actor tests passed')

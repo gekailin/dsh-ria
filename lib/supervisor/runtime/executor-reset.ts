@@ -84,7 +84,7 @@ export function applyExecutorReset(
     actor.overflowNeedsReplay = false
   }
   if (policy.clearTurnContext) {
-    actor.resetTurnContext({ keepExpectStoppedAbort: policy.expectStoppedAbort === 'abortTurn' })
+    actor.resetTurnContext()
   }
   if (policy.expectStoppedAbort === 'abortTurn' && options.abortTurn === true) {
     actor.expectStoppedAbort = true

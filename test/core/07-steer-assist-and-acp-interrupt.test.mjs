@@ -558,6 +558,55 @@ try {
     await h.runtime.drain()
   }
 
+  // A multi-steer call preserves an earlier successful steer if a later steer fails.
+  {
+    const { h, executorId: exec1 } = fresh()
+    const { executorId: exec2 } = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-steer', executorId: 'exec-steer-2' })
+    await dispatchAndClaim(h, exec1, 'T-multi-steer-ok')
+    await dispatchAndClaim(h, exec2, 'T-multi-steer-busy')
+    const gate = deferred()
+    const started = deferred()
+    h.judge.verdictHandler = async () => {
+      started.resolve()
+      await gate.promise
+      return { kind: 'done' }
+    }
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(exec2, { finalText: 'in verdict', at: h.clock.now() })
+    await started.promise
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+    })
+    const message = { seq: 1, turn: 1, at: 1000, channel: 'web', text: 'steer both' }
+    const snapshot = {
+      messages: [message],
+      activeTurn: 1,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: [],
+      usedContextAssistTicketIds: [],
+      currentTurnHumanMessages: [message],
+    }
+    const outcome = await service.submit({
+      tool: 'ria_chat_tickets',
+      actions: [
+        { action: 'steer', kind: 'user', ticketId: 'T-multi-steer-ok', message: 'first steer' },
+        { action: 'steer', kind: 'user', ticketId: 'T-multi-steer-busy', message: 'second steer' },
+      ],
+    }, snapshot)
+    assert.equal(outcome.ok, true, JSON.stringify(outcome))
+    assert.equal(outcome.result.partialFailure, true)
+    assert.equal(outcome.result.steers.length, 1)
+    assert.equal(outcome.result.steers[0].ticketId, 'T-multi-steer-ok')
+    assert.equal(outcome.result.failedSteers.length, 1)
+    assert.equal(outcome.result.failedSteers[0].ticketId, 'T-multi-steer-busy')
+    assert.equal(outcome.result.failedSteers[0].code, 'ticket_busy')
+    gate.resolve()
+    await h.runtime.drain()
+  }
+
   console.log('steer, context assist and ACP interrupt tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

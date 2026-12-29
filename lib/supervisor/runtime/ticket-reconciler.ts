@@ -61,6 +61,7 @@ export class TicketReconciler {
     at: number,
     release: 'wake' | 'block_queued' | 'block_environment' | 'none',
     blockerCode: 'environment_lost' | 'choose_executor' = 'environment_lost',
+    preClearedCommitSeq: number | null = null,
   ): Promise<Ticket | null> {
     let settled: Ticket | null = null
     let wasClaimed = false
@@ -69,7 +70,7 @@ export class TicketReconciler {
       if (!current || (current.status !== 'open' && current.status !== 'running')) return
       wasClaimed = isClaimed(current)
       const attemptMode = current.status === 'running' ? 'finalize_current' : 'none'
-      const commitSeq = this.deps.clearActiveVerdict(ticketId)
+      const commitSeq = preClearedCommitSeq ?? this.deps.clearActiveVerdict(ticketId)
       const effectiveAt = Math.max(at, current.updatedAt)
       settled = this.deps.storage.settleTicket(
         ticketId,
@@ -96,16 +97,33 @@ export class TicketReconciler {
 
   private async failClosedExecutor(executorId: string, message: string, at: number): Promise<string[]> {
     const blockedIds: string[] = []
+    // Reset actor runtime state first so postSettlement's drainDeferred cannot replay
+    // stale deferred events on an archived/unreachable executor; preserve verdict commitSeq.
+    let verdictTicketId: string | null = null
+    let verdictCommitSeq: number | null = null
+    await this.deps.locks.withExecutorLock(executorId, () => {
+      const reset = this.deps.resetExecutorRuntime(executorId, 'reconcile_fail_closed')
+      if (reset.verdict) {
+        verdictTicketId = reset.verdict.ticketId
+        verdictCommitSeq = reset.verdict.commitSeq
+      }
+    })
     const running = this.deps.storage.listRunningTicketsForExecutor(executorId)
     for (const ticket of running) {
-      const blocked = await this.settleBlockedLocked(ticket.ticketId, executorId, message, at, 'block_environment')
+      const preCommitSeq = verdictTicketId === ticket.ticketId ? verdictCommitSeq : null
+      const blocked = await this.settleBlockedLocked(
+        ticket.ticketId,
+        executorId,
+        message,
+        at,
+        'block_environment',
+        'environment_lost',
+        preCommitSeq,
+      )
       if (blocked) blockedIds.push(blocked.ticketId)
     }
     const queued = await this.deps.dispatcher.blockQueuedTickets(executorId, 'environment_lost', message, at)
     for (const ticket of queued) blockedIds.push(ticket.ticketId)
-    await this.deps.locks.withExecutorLock(executorId, () => {
-      this.deps.resetExecutorRuntime(executorId, 'reconcile_fail_closed')
-    })
     return blockedIds
   }
 

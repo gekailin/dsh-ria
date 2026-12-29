@@ -15,18 +15,25 @@ export class TicketStopController {
     effects: readonly BatchCancellationEffect[],
     excludeQueuedIds?: ReadonlySet<string>,
   ): Promise<void> {
-    const running = effects.filter(effect => effect.previousStatus === 'running' && effect.executorId !== null)
-    for (const effect of running) {
+    // Synchronously lock abortTurn and clear verdict/liveDecision state for every
+    // cancelled running ticket before the first await so a concurrent verdict exit
+    // cannot clear activeVerdicts in between and flip abortTurn from false to true.
+    const running: Array<{ effect: BatchCancellationEffect; executorId: string; abortTurn: boolean }> = []
+    for (const effect of effects) {
+      if (effect.previousStatus !== 'running' || effect.executorId === null) continue
       const executorId = effect.executorId
-      if (executorId === null) continue
-      await this.host.deps.locks.withExecutorLock(executorId, async () => {
-        const abortTurn = this.host.state.activeVerdicts.get(effect.ticket.ticketId) === undefined
-        this.host.resetExecutorRuntime(executorId, 'batch_cancel_running', { abortTurn })
+      const inVerdict = effect.wasInActiveVerdict ?? (this.host.state.activeVerdicts.get(effect.ticket.ticketId) !== undefined)
+      const abortTurn = !inVerdict
+      this.host.resetExecutorRuntime(executorId, 'batch_cancel_running', { abortTurn })
+      running.push({ effect, executorId, abortTurn })
+    }
+    for (const item of running) {
+      await this.host.deps.locks.withExecutorLock(item.executorId, async () => {
         try {
-          await this.host.deps.registry.cancel(executorId, {
-            removeMessageIds: [...effect.pendingMessageIds],
-            stopBackgroundIds: [...effect.backgroundWorkIds],
-            abortTurn,
+          await this.host.deps.registry.cancel(item.executorId, {
+            removeMessageIds: [...item.effect.pendingMessageIds],
+            stopBackgroundIds: [...item.effect.backgroundWorkIds],
+            abortTurn: item.abortTurn,
           })
         } catch { /* executor may already be gone */ }
       })

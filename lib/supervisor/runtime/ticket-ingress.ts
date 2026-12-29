@@ -381,9 +381,10 @@ export class TicketIngress {
       effects.push(async () => this.host.postSettlement(blocked, { claimed: false, executorId: event.executorId, release: 'wake' }))
       return
     }
-    if (pendingSteerMessageIds(running).includes(event.messageId)) {
+    const pendingSteers = pendingSteerMessageIds(running)
+    if (pendingSteers.includes(event.messageId)) {
       const heldTurnEnd = this.host.state.deferredSteeringTurnEnd.get(event.executorId)
-      const willEmptyPending = running.pendingMessageIds.length === 1
+      const willEmptyPending = pendingSteers.length === 1
       const updated = this.host.deps.storage.appendTicketEvent(
         {
           ticketId: running.ticketId,
@@ -396,7 +397,7 @@ export class TicketIngress {
         willEmptyPending && heldTurnEnd ? null : cursor,
       )
       effects.push(() => this.host.notifier.notifyTicket('ticket.message_settled', updated))
-      if (willEmptyPending && heldTurnEnd && updated.pendingMessageIds.length === 0) {
+      if (willEmptyPending && heldTurnEnd && pendingSteerMessageIds(updated).length === 0) {
         // The turn already ended while waiting on this discarded steer; recover immediately into activeVerdicts.
         this.host.state.deferredSteeringTurnEnd.delete(event.executorId)
         const commitSeq = Math.max(heldTurnEnd.seq, event.seq)

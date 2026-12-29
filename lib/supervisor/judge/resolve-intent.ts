@@ -129,7 +129,7 @@ import { executorCompatibilityIssue } from './compat.ts'
 import { resolveExecutor } from './resolve-executor.ts'
 import type { ResolveExecutorSnapshot, ResolveExecutorTicket } from './resolve-executor.ts'
 import type { HostSchedulePort, P6Selection, P6SelectionInput } from '../ports.ts'
-import { TrackedReadonlyStorage } from './tracked-storage.ts'
+import { TrackedReadonlyStorage, untrackedStorage } from './tracked-storage.ts'
 import type { EvidenceTargets } from './tracked-storage.ts'
 
 export type ResolveIntentBase = ResolvedIntentBase
@@ -281,15 +281,18 @@ function makeWorkspaceDraft(
 }
 
 function workspaceExists(storage: ReadonlyRiaStorage): (id: string) => boolean {
-  return id => storage.getWorkspace(id) !== null
+  const raw = untrackedStorage(storage)
+  return id => raw.getWorkspace(id) !== null
 }
 
 function planExists(storage: ReadonlyRiaStorage): (id: string) => boolean {
-  return id => storage.getPlan(id) !== null
+  const raw = untrackedStorage(storage)
+  return id => raw.getPlan(id) !== null
 }
 
 function cognitionExists(storage: ReadonlyRiaStorage): (id: string) => boolean {
-  return id => storage.getCognition(id) !== null
+  const raw = untrackedStorage(storage)
+  return id => raw.getCognition(id) !== null
 }
 
 const SANDBOX_MODES = new Set<string>(['read-only', 'workspace-write', 'danger-full-access'])
@@ -946,10 +949,12 @@ function managedExecutorChange(input: ResolveIntentBase, executor: Executor, toM
 }
 
 function hostSessionChange(input: ResolveIntentBase, snapshot: SessionSnapshot, toMode: ExecutorMode): ResolvedScopeSessionChange | null {
-  const existing = input.storage.getExecutor(snapshot.executorId)
+  const raw = untrackedStorage(input.storage)
+  const existing = raw.getExecutor(snapshot.executorId)
   const fromMode = existing?.mode ?? null
   if (fromMode === toMode && toMode !== 'unfollowed') return null
   if (toMode === 'unfollowed' && fromMode === null) return null
+  if (existing !== null && input.storage instanceof TrackedReadonlyStorage) input.storage.trackExecutor(existing)
   const workspaceId = input.storage.getWorkspaceByLocator(snapshot.driverId, snapshot.cwd)?.workspaceId ?? null
   return {
     executorId: snapshot.executorId,
@@ -2659,7 +2664,7 @@ export async function resolveStopIntent(input: ResolveStopInput): Promise<GateOu
       for (const key of [...groups.keys()].sort()) {
         const group = groups.get(key)
         if (!group) continue
-        const workspace = input.storage.getWorkspaceByLocator(group.driverId, group.cwd)
+        const workspace = untrackedStorage(input.storage).getWorkspaceByLocator(group.driverId, group.cwd)
         otherRunningWorkspaces.push({
           workspaceId: workspace?.workspaceId ?? workspaceIdsByLocator.get(key) ?? null,
           driverId: group.driverId,
@@ -2896,9 +2901,10 @@ interface RespondCandidate {
 
 function respondCandidates(input: ResolveRespondInput): RespondCandidate[] {
   const out: RespondCandidate[] = []
+  const raw = untrackedStorage(input.storage)
   const pending = input.env.listPendingInteractions?.() ?? []
   for (const item of pending) {
-    const executor = input.storage.getExecutor(item.executorId)
+    const executor = raw.getExecutor(item.executorId)
     const kind = item.kind === 'approval' ? 'approval' : 'question'
     out.push({
       kind,
@@ -2912,7 +2918,7 @@ function respondCandidates(input: ResolveRespondInput): RespondCandidate[] {
     })
   }
   for (const row of input.storage.listContinuedQuestions()) {
-    const executor = input.storage.getExecutor(row.executorId)
+    const executor = raw.getExecutor(row.executorId)
     out.push({
       kind: 'continued_question',
       requestId: null,
@@ -3572,7 +3578,10 @@ export async function resolveIntent(input: ResolveIntentInput): Promise<GateOutc
   }
   if (!outcome.ok) return outcome
   if (isPreconditionPlan(outcome.resolvedPlan)) {
-    mergePreconditions(outcome.resolvedPlan, tracked.toPreconditions())
+    // Auto-tracked reads form the base; explicit resolver preconditions always win.
+    const merged = tracked.toPreconditions()
+    mergePreconditions(merged, outcome.resolvedPlan)
+    Object.assign(outcome.resolvedPlan, merged)
   }
   trackedEvidenceByPlan.set(outcome.resolvedPlan, tracked.toEvidenceTargets())
   return outcome

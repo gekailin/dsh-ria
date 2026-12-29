@@ -62,6 +62,7 @@ export interface BatchCancellationEffect {
   previousStatus: Ticket['status']
   executorId: string | null
   wasClaimed: boolean
+  wasInActiveVerdict?: boolean
   pendingMessageIds: string[]
   backgroundWorkIds: string[]
   reason: string

@@ -11,6 +11,7 @@ interface BatchCancelPrep {
   ticket: Ticket
   executorId: string | null
   wasClaimed: boolean
+  wasInActiveVerdict: boolean
   pendingMessageIds: string[]
   backgroundWorkIds: string[]
   reason: string
@@ -87,6 +88,7 @@ export class TicketBatchCoordinator {
               ticket: current,
               executorId: current.executorId,
               wasClaimed: current.status === 'running' ? isClaimed(current) : false,
+              wasInActiveVerdict: activeInfo !== null,
               pendingMessageIds: [...current.pendingMessageIds],
               backgroundWorkIds: [...current.backgroundWorkIds],
               reason,
@@ -156,6 +158,7 @@ export class TicketBatchCoordinator {
         previousStatus: prep.ticket.status,
         executorId: prep.executorId,
         wasClaimed: prep.wasClaimed,
+        wasInActiveVerdict: prep.wasInActiveVerdict,
         pendingMessageIds: prep.pendingMessageIds,
         backgroundWorkIds: prep.backgroundWorkIds,
         reason: prep.reason,

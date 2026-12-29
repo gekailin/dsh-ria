@@ -578,6 +578,51 @@ try {
     await h.runtime.drain()
   }
 
+  // Batch cancellation locks abortTurn synchronously across multiple running tickets
+  // so a verdict finishing during the first executor's cancel cannot flip the second's abortTurn.
+  {
+    const { h, executorId: exec1 } = fresh()
+    const { executorId: exec2 } = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-queue', executorId: 'exec-batch-2' })
+    await createTicket(h, exec1, 'T-batch-c1')
+    await createTicket(h, exec2, 'T-batch-c2')
+    h.driver.claimNext(exec1, h.clock.now())
+    h.driver.claimNext(exec2, h.clock.now())
+    await h.runtime.drain()
+
+    const verdictGate = deferred()
+    const verdictStarted = deferred()
+    h.judge.verdictHandler = async () => {
+      verdictStarted.resolve()
+      await verdictGate.promise
+      return { kind: 'done' }
+    }
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(exec2, { finalText: 'done before cancel', at: h.clock.now() })
+    await verdictStarted.promise
+    assert.equal(h.runtime.engine.hasActiveVerdict('T-batch-c2'), true)
+
+    // Hold exec1's cancel long enough for exec2's verdict to finish after DB commit.
+    const cancelBarrier = h.driver.installBarrier('beforeCancel')
+    const submitPromise = h.runtime.submitTicketBatch({
+      ticketActions: [
+        { type: 'cancel', ticketId: 'T-batch-c1', reason: 'switch plan' },
+        { type: 'cancel', ticketId: 'T-batch-c2', reason: 'switch plan' },
+      ],
+    })
+    await cancelBarrier.entered
+    verdictGate.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    cancelBarrier.release()
+    await submitPromise
+    await h.runtime.drain()
+    const cancel1 = h.driver.cancelCalls.find(call => call.executorId === exec1)
+    const cancel2 = h.driver.cancelCalls.find(call => call.executorId === exec2)
+    assert.ok(cancel1 && cancel2)
+    assert.equal(cancel1.opts.abortTurn, true, 'executing ticket must abort its turn')
+    assert.equal(cancel2.opts.abortTurn, false, 'ticket already in activeVerdicts must never flip to abortTurn=true')
+  }
+
   console.log('queue, follow, stop and unfollow tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

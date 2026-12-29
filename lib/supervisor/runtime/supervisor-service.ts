@@ -241,11 +241,15 @@ export class SupervisorService {
       }
     }
     let outcome: GateOutcome<ResolvedToolPlan>
-    const gateSnapshot: RecentUserSnapshot = reserved.size === 0
+    const committedAssists = this.core.contextAssistUsedTickets()
+    const gateSnapshot: RecentUserSnapshot = reserved.size === 0 && committedAssists.length === 0
       ? snapshot
       : {
           ...snapshot,
-          usedContextAssistTicketIds: new Set(idList(snapshot.usedContextAssistTicketIds).filter(ticketId => !reserved.has(ticketId))),
+          usedContextAssistTicketIds: new Set([
+            ...idList(snapshot.usedContextAssistTicketIds),
+            ...committedAssists,
+          ].filter(ticketId => !reserved.has(ticketId))),
         }
     try {
       outcome = await gateIntent({

@@ -129,6 +129,8 @@ export type ExecutorEvent =
       messageId?: string
       text: string
       callId?: string
+      /** True when this steer was injected as non-binding context by a context_assist. */
+      contextAssist?: boolean
       at: number
     }
   | {
@@ -199,6 +201,7 @@ export interface SteerOptions {
   afterMessageId?: string
   ifBusyOnly?: boolean
   interruptAndContinue?: boolean
+  contextAssist?: boolean
 }
 
 export interface CancelOptions {

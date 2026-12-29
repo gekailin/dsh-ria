@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readDailyLogs, utcDate } from '../../dist/index.js'
+import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 const harnesses = []
@@ -437,6 +438,73 @@ try {
     assert.equal(steered.ok, true)
     const auditLogs = await readDailyLogs(h.root, 'audit', utcDate(h.clock.now()))
     assert.ok(auditLogs.some(entry => entry.event === 'steer.interrupt_and_continue' && entry.ticketId === 'T-acp-audit'))
+  }
+
+  // Concurrent context_assist submissions for one ticket: only the first reserves and succeeds.
+  {
+    const { h, executorId } = fresh({ settings: { contextAssist: true } })
+    await dispatchAndClaim(h, executorId, 'T-super-assist')
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+    })
+    const message = { seq: 1, turn: 1, at: 1000, channel: 'web', text: '补充背景' }
+    const snapshot = {
+      messages: [message],
+      activeTurn: 1,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: ['T-super-assist'],
+      usedContextAssistTicketIds: [],
+      currentTurnHumanMessages: [message],
+    }
+    const intent = {
+      tool: 'ria_chat_tickets',
+      actions: [{ action: 'steer', kind: 'context_assist', ticketId: 'T-super-assist', message: 'first assist' }],
+    }
+    const outcomes = await Promise.all([
+      service.submit(intent, snapshot),
+      service.submit(intent, snapshot),
+    ])
+    assert.equal(outcomes.filter(outcome => outcome.ok).length, 1, 'exactly one concurrent assist must succeed')
+    const rejected = outcomes.find(outcome => !outcome.ok)
+    assert.ok(rejected)
+    assert.equal(rejected.code, 'invalid_intent')
+    assert.match(rejected.reason, /context_assist/)
+    await h.runtime.drain()
+  }
+
+  // A failed context_assist releases its reservation so the same Chat turn can retry.
+  {
+    const { h, executorId } = fresh({ settings: { contextAssist: true } })
+    await dispatchAndClaim(h, executorId, 'T-super-retry')
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+    })
+    const message = { seq: 1, turn: 1, at: 1000, channel: 'web', text: '补充背景' }
+    const snapshot = {
+      messages: [message],
+      activeTurn: 1,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: ['T-super-retry'],
+      usedContextAssistTicketIds: [],
+      currentTurnHumanMessages: [message],
+    }
+    const intent = {
+      tool: 'ria_chat_tickets',
+      actions: [{ action: 'steer', kind: 'context_assist', ticketId: 'T-super-retry', message: 'retry assist' }],
+    }
+    h.driver.failNextSteer(executorId, 'false')
+    const failed = await service.submit(intent, snapshot)
+    assert.equal(failed.ok, false)
+    const retried = await service.submit(intent, snapshot)
+    assert.equal(retried.ok, true, JSON.stringify(retried))
+    await h.runtime.drain()
+    assert.ok(h.runtime.contextAssistUsedTickets().includes('T-super-retry'))
   }
 
   console.log('steer, context assist and ACP interrupt tests passed')

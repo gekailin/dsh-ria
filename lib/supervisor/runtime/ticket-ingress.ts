@@ -314,14 +314,12 @@ export class TicketIngress {
           running.version,
           cursor,
         )
-        if (event.origin === 'ria_steer') this.host.recordTurnInput(event, false)
+        if (event.origin === 'ria_steer') this.host.recordTurnInput(event, event.contextAssist === true)
         effects.push(() => this.host.notifier.notifyTicket('ticket.message_settled', updated))
         return
       }
       if (event.origin === 'ria_steer') {
-        const isAssist = event.messageId ? this.host.state.contextAssistMessageIds.has(event.messageId) : false
-        if (isAssist && event.messageId) this.host.state.contextAssistMessageIds.delete(event.messageId)
-        this.host.recordTurnInput(event, isAssist)
+        this.host.recordTurnInput(event, event.contextAssist === true)
       }
       this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
       return

@@ -43,15 +43,22 @@ export class TicketSteerController {
           if (!isClaimed(ticket)) { result = { ok: false, code: 'not_claimed' }; return }
           if (!(opts.activeTurnWakeTicketIds?.has(ticketId) ?? false)) { result = { ok: false, code: 'not_awake' }; return }
           if (executor.mode === 'unfollowed') { result = { ok: false, code: 'not_enrolled' }; return }
-          if (!opts.reservationHeld && this.host.state.usedContextAssistTicketIds.has(ticketId)) {
+          const quota = this.host.state.turnContextAssistQuota
+          if (opts.reservationHeld) {
+            if (quota.isCommitted(ticketId)) {
+              result = { ok: false, code: 'already_used' }
+              return
+            }
+            if (!quota.hasUsed(ticketId) && !quota.reserve(ticketId)) {
+              result = { ok: false, code: 'already_used' }
+              return
+            }
+          } else if (!quota.reserve(ticketId)) {
             result = { ok: false, code: 'already_used' }
             return
           }
 
           const messageId = this.host.deps.ids.next('S')
-          this.host.state.usedContextAssistTicketIds.add(ticketId)
-          // Register before calling driver.steer so synchronous input_committed sees contextAssist=true.
-          this.host.state.contextAssistMessageIds.add(messageId, executorId)
           const text = `[阿汐补充参考（非强制指令，以用户原话为准）]\n${opts.message}`
           const attempt = currentAttempt(ticket)
           let delivery: { delivered: boolean; reason?: string }
@@ -60,19 +67,19 @@ export class TicketSteerController {
               messageId,
               afterMessageId: attempt?.dispatchMessageId ?? undefined,
               ifBusyOnly: true,
+              contextAssist: true,
             })
           } catch (error) {
-            this.host.state.usedContextAssistTicketIds.delete(ticketId)
-            this.host.state.contextAssistMessageIds.delete(messageId)
+            quota.release(ticketId)
             result = { ok: false, code: 'delivery_failed', reason: error instanceof Error ? error.message : String(error) }
             return
           }
           if (!delivery.delivered) {
-            this.host.state.usedContextAssistTicketIds.delete(ticketId)
-            this.host.state.contextAssistMessageIds.delete(messageId)
+            quota.release(ticketId)
             result = { ok: false, code: 'delivery_failed', reason: delivery.reason ?? 'context assist was not delivered' }
             return
           }
+          quota.commit(ticketId)
           this.host.notifier.audit({
             event: 'steer.context_assist',
             ticketId,

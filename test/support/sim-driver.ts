@@ -50,6 +50,7 @@ export interface SimInboxMessage {
   attachments?: Array<{ path: string; mime: string; name?: string }>
   callId?: string
   ifBusyOnly?: boolean
+  contextAssist?: boolean
 }
 
 export type SimBarrierHook = 'beforeDispatch' | 'beforeSteer' | 'beforeCancel' | 'beforeArchive'
@@ -317,7 +318,13 @@ export class SimExecutorDriver implements ExecutorDriver {
     if (meta.ifBusyOnly) {
       if (!this.capabilities.supportsMidTurnSteer) return { delivered: false, reason: 'mid_turn_steer_unsupported' }
       if (!session.openTurn) return { delivered: false, reason: 'not_in_open_turn' }
-      session.inbox.push({ messageId: meta.messageId, origin: 'ria_steer', text: message, ifBusyOnly: true })
+      session.inbox.push({
+        messageId: meta.messageId,
+        origin: 'ria_steer',
+        text: message,
+        ifBusyOnly: true,
+        ...(meta.contextAssist === true ? { contextAssist: true } : {}),
+      })
       return { delivered: true }
     }
     if (!this.capabilities.supportsMidTurnSteer) {
@@ -328,7 +335,12 @@ export class SimExecutorDriver implements ExecutorDriver {
       session.interruptMessage = { messageId: meta.messageId, text: message }
       return { delivered: true }
     }
-    session.inbox.push({ messageId: meta.messageId, origin: 'ria_steer', text: message })
+    session.inbox.push({
+      messageId: meta.messageId,
+      origin: 'ria_steer',
+      text: message,
+      ...(meta.contextAssist === true ? { contextAssist: true } : {}),
+    })
     return { delivered: true }
   }
 
@@ -473,6 +485,7 @@ export class SimExecutorDriver implements ExecutorDriver {
       messageId: next.messageId,
       text: next.text,
       callId: next.callId,
+      ...(next.contextAssist === true ? { contextAssist: true } : {}),
       at,
     }
     this.emit(session, event)

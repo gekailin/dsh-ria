@@ -78,7 +78,6 @@ interface NormalizeState {
   inboxMirrors: Map<string, InboxMirror>
   turnCaches: Map<string, TurnCache>
   jobSettledSeq: Map<string, number> | null
-  injectedContextAssistIds: Map<string, string> | null
 }
 
 const IMAGE_MEDIA_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
@@ -112,11 +111,21 @@ function isImageMediaType(value: string): value is DshImageMediaType {
   return (IMAGE_MEDIA_TYPES as readonly string[]).includes(value)
 }
 
-function decodeRpcId(rpcId: unknown): { origin: InputOrigin; messageId: string } | null {
+type RpcKind = 'dispatch' | 'steer' | 'assist' | 'inject' | 'forward'
+
+function encodeRpcId(kind: RpcKind, messageId: string): string {
+  return `ria:${kind}:${messageId}`
+}
+
+function decodeRpcId(rpcId: unknown): { origin: InputOrigin; messageId: string; contextAssist: boolean; injected: boolean } | null {
   if (typeof rpcId !== 'string') return null
-  if (rpcId.startsWith('ria:dispatch:')) return { origin: 'ria_dispatch', messageId: rpcId.slice('ria:dispatch:'.length) }
-  if (rpcId.startsWith('ria:steer:')) return { origin: 'ria_steer', messageId: rpcId.slice('ria:steer:'.length) }
-  if (rpcId.startsWith('ria:forward:')) return { origin: 'ria_forward', messageId: rpcId.slice('ria:forward:'.length) }
+  if (rpcId.startsWith('ria:dispatch:')) return { origin: 'ria_dispatch', messageId: rpcId.slice('ria:dispatch:'.length), contextAssist: false, injected: false }
+  if (rpcId.startsWith('ria:steer:')) return { origin: 'ria_steer', messageId: rpcId.slice('ria:steer:'.length), contextAssist: false, injected: false }
+  // ria:assist: is a context_assist; ria:inject: is an ifBusyOnly steer without context semantics
+  // (e.g. an approval-rejection note). Both are injected next-step inputs cleaned on turn end.
+  if (rpcId.startsWith('ria:assist:')) return { origin: 'ria_steer', messageId: rpcId.slice('ria:assist:'.length), contextAssist: true, injected: true }
+  if (rpcId.startsWith('ria:inject:')) return { origin: 'ria_steer', messageId: rpcId.slice('ria:inject:'.length), contextAssist: false, injected: true }
+  if (rpcId.startsWith('ria:forward:')) return { origin: 'ria_forward', messageId: rpcId.slice('ria:forward:'.length), contextAssist: false, injected: false }
   return null
 }
 
@@ -233,7 +242,6 @@ export class DshSessionDriver implements ExecutorDriver {
   private readonly listeners = new Set<(event: ExecutorEvent) => void>()
   private bridge: InteractionBridge | null = null
   private readonly inspectorSessionIds = new Set<string>()
-  private readonly injectedContextAssistIds = new Map<string, string>()
   private readonly inboxMirrors = new Map<string, InboxMirror>()
   private readonly turnCaches = new Map<string, TurnCache>()
   private readonly jobSettledSeq = new Map<string, number>()
@@ -253,7 +261,7 @@ export class DshSessionDriver implements ExecutorDriver {
     }))
     this.unsubscribe.push(ctx.on('agent/status', payload => {
       if (payload.status !== 'idle') return
-      this.cleanupInjectedContextAssist(payload.agent)
+      this.cleanupInjectedSteers(payload.agent)
       const boundary = ctx.agents.turnBoundaryOf(payload.agent.session)
       if (boundary.openTurnStartSeq !== null) {
         this.emit({ type: 'anomaly', executorId: payload.agent.id, kind: 'idle_without_turn_end', at: this.now() })
@@ -347,7 +355,6 @@ export class DshSessionDriver implements ExecutorDriver {
       inboxMirrors: this.inboxMirrors,
       turnCaches: this.turnCaches,
       jobSettledSeq: this.jobSettledSeq,
-      injectedContextAssistIds: this.injectedContextAssistIds,
     }
     this.normalizeSessionEvent(session.id, event, state, true, normalized => this.emit(normalized))
   }
@@ -373,6 +380,7 @@ export class DshSessionDriver implements ExecutorDriver {
         let origin: InputOrigin = 'internal'
         let messageId: string | undefined = eventMessageId
         let callId: string | undefined
+        let contextAssist = false
         if (!replacement && !compactCheckpoint) {
           if (sourceKind === 'user-question-reply') {
             origin = 'continued_reply'
@@ -382,6 +390,7 @@ export class DshSessionDriver implements ExecutorDriver {
             if (decoded) {
               origin = decoded.origin
               messageId = decoded.messageId
+              contextAssist = decoded.contextAssist
             } else {
               origin = 'human'
             }
@@ -397,6 +406,7 @@ export class DshSessionDriver implements ExecutorDriver {
           ...(messageId === undefined ? {} : { messageId }),
           text,
           ...(callId === undefined ? {} : { callId }),
+          ...(contextAssist ? { contextAssist: true } : {}),
           at: event.time,
         })
         return
@@ -427,12 +437,9 @@ export class DshSessionDriver implements ExecutorDriver {
           const insertedIds = new Set(inserted.map(entry => entry.id))
           for (const entry of removed) {
             if (insertedIds.has(entry.id)) continue
-            if (state.injectedContextAssistIds?.has(entry.id)) {
-              state.injectedContextAssistIds.delete(entry.id)
-              continue
-            }
             const decoded = decodeRpcId(entry.rpcId)
-            if (!decoded) continue
+            // Injected next-step inputs (assist/inject) are cleaned without fabricating discards.
+            if (!decoded || decoded.injected) continue
             const messageId = decoded.messageId
             if (decoded.origin !== 'ria_dispatch' && decoded.origin !== 'ria_steer' && decoded.origin !== 'ria_forward') continue
             sink({
@@ -485,8 +492,9 @@ export class DshSessionDriver implements ExecutorDriver {
           at: event.time,
         })
         state.turnCaches.delete(executorId)
-        if (live && TERMINAL_TURN_REASONS.has(reasonKind) && state.injectedContextAssistIds) {
-          this.cleanupInjectedForSession(executorId, state.injectedContextAssistIds)
+        if (live && TERMINAL_TURN_REASONS.has(reasonKind)) {
+          const liveAgent = this.ctx.agents.get(executorId)
+          if (liveAgent) this.cleanupInjectedSteers(liveAgent)
         }
         return
       }
@@ -555,24 +563,16 @@ export class DshSessionDriver implements ExecutorDriver {
     }
   }
 
-  private cleanupInjectedForSession(sessionId: string, map: Map<string, string>): void {
-    const agent = this.ctx.agents.get(sessionId)
-    for (const [messageId, executorId] of [...map.entries()]) {
-      if (executorId !== sessionId) continue
-      const pending = agent !== undefined && (agent.inbox.nextStep.some(message => message.id === messageId) || agent.inbox.nextTurn.some(message => message.id === messageId))
-      if (pending && agent) agent.inbox.remove(messageId)
-      map.delete(messageId)
-      if (pending) this.audit({ event: 'context_assist.discarded_on_turn_end', executorId, messageId })
-    }
-  }
-
-  private cleanupInjectedContextAssist(agent: DshAgent): void {
-    for (const [messageId, executorId] of [...this.injectedContextAssistIds.entries()]) {
-      if (executorId !== agent.id) continue
-      const pending = agent.inbox.nextStep.some(message => message.id === messageId) || agent.inbox.nextTurn.some(message => message.id === messageId)
-      if (pending) agent.inbox.remove(messageId)
-      this.injectedContextAssistIds.delete(messageId)
-      if (pending) this.audit({ event: 'context_assist.discarded_on_turn_end', executorId, messageId })
+  private cleanupInjectedSteers(agent: DshAgent): void {
+    for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
+      const decoded = decodeRpcId(message.source.rpcId)
+      if (!decoded || !decoded.injected) continue
+      agent.inbox.remove(message.id)
+      this.audit({
+        event: decoded.contextAssist ? 'context_assist.discarded_on_turn_end' : 'steer.discarded_on_turn_end',
+        executorId: agent.id,
+        messageId: decoded.messageId,
+      })
     }
   }
 
@@ -923,7 +923,6 @@ export class DshSessionDriver implements ExecutorDriver {
           inboxMirrors: new Map<string, InboxMirror>(),
           turnCaches: new Map<string, TurnCache>(),
           jobSettledSeq: null,
-          injectedContextAssistIds: null,
         }
         let lastSeq = 0
         for (const event of log.events) {
@@ -955,13 +954,14 @@ export class DshSessionDriver implements ExecutorDriver {
       id: payload.messageId,
       role: 'user',
       content,
-      source: { kind: 'user', rpcId: `ria:dispatch:${payload.messageId}` },
+      source: { kind: 'user', rpcId: encodeRpcId('dispatch', payload.messageId) },
     }
     agent.followup(message)
     return { messageId: payload.messageId, baseSeq }
   }
 
   async steer(executorId: string, message: string, meta: SteerOptions): Promise<{ delivered: boolean; reason?: string }> {
+    const rpcKind: RpcKind = meta.contextAssist === true ? 'assist' : 'steer'
     if (meta.ifBusyOnly === true) {
       const agent = this.ctx.agents.get(executorId)
       if (!agent) return { delivered: false, reason: 'not_in_open_turn' }
@@ -971,15 +971,9 @@ export class DshSessionDriver implements ExecutorDriver {
         id: meta.messageId,
         role: 'user',
         content: [{ type: 'text', text: message }],
-        source: { kind: 'user', rpcId: `ria:steer:${meta.messageId}` },
+        source: { kind: 'user', rpcId: encodeRpcId(meta.contextAssist === true ? 'assist' : 'inject', meta.messageId) },
       }
-      this.injectedContextAssistIds.set(meta.messageId, executorId)
-      try {
-        agent.inject(userMessage)
-      } catch (error) {
-        this.injectedContextAssistIds.delete(meta.messageId)
-        throw error
-      }
+      agent.inject(userMessage)
       return { delivered: true }
     }
     const agent = await this.requireAgent(executorId)
@@ -987,7 +981,7 @@ export class DshSessionDriver implements ExecutorDriver {
       id: meta.messageId,
       role: 'user',
       content: [{ type: 'text', text: message }],
-      source: { kind: 'user', rpcId: `ria:steer:${meta.messageId}` },
+      source: { kind: 'user', rpcId: encodeRpcId(rpcKind, meta.messageId) },
     }
     const afterMessageId = meta.afterMessageId
     const queuedAfter = afterMessageId !== undefined && agent.inbox.nextTurn.some(pending => pending.id === afterMessageId || decodeRpcId(pending.source.rpcId)?.messageId === afterMessageId)
@@ -1004,7 +998,7 @@ export class DshSessionDriver implements ExecutorDriver {
       id: messageId,
       role: 'user',
       content,
-      source: { kind: 'user', rpcId: `ria:forward:${messageId}` },
+      source: { kind: 'user', rpcId: encodeRpcId('forward', messageId) },
     }
     agent.steer(message)
     return { messageId }
@@ -1197,7 +1191,6 @@ export class DshSessionDriver implements ExecutorDriver {
       inboxMirrors: new Map<string, InboxMirror>(),
       turnCaches: new Map<string, TurnCache>(),
       jobSettledSeq: null,
-      injectedContextAssistIds: null,
     }
     const results: ExecutorEvent[] = []
     for (const event of events) {
@@ -1225,7 +1218,6 @@ export class DshSessionDriver implements ExecutorDriver {
     this.inboxMirrors.clear()
     this.turnCaches.clear()
     this.jobSettledSeq.clear()
-    this.injectedContextAssistIds.clear()
     this.toolArgsCache.clear()
     this.subagentRuns.clear()
     this.inspectorSessionIds.clear()

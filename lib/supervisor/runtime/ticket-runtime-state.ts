@@ -2,6 +2,7 @@ import type { ExecutorEvent } from '../../executor/types.ts'
 import { RiaInvariantError } from '../../storage/rules.ts'
 import { ExecutorActor } from './executor-actor.ts'
 import type { ActiveVerdictEntry, TurnInput } from './executor-actor.ts'
+import { TurnContextAssistQuota } from './turn-quota.ts'
 
 export type { ActiveVerdictEntry, TurnInput } from './executor-actor.ts'
 
@@ -15,7 +16,7 @@ type TurnEndEvent = Extract<ExecutorEvent, { type: 'turn_end' }>
 export class TicketRuntimeState {
   private readonly actors = new Map<string, ExecutorActor>()
 
-  readonly usedContextAssistTicketIds = new Set<string>()
+  readonly turnContextAssistQuota = new TurnContextAssistQuota()
 
   readonly activeVerdicts = {
     has: (ticketId: string): boolean => {
@@ -124,23 +125,6 @@ export class TicketRuntimeState {
     },
   }
 
-  readonly contextAssistMessageIds = {
-    has: (messageId: string): boolean => {
-      for (const actor of this.actors.values()) {
-        if (actor.contextAssistMessageIds.has(messageId)) return true
-      }
-      return false
-    },
-    add: (messageId: string, executorId = 'unknown'): void => {
-      this.actor(executorId).contextAssistMessageIds.add(messageId)
-    },
-    delete: (messageId: string): boolean => {
-      let deleted = false
-      for (const actor of this.actors.values()) deleted = actor.contextAssistMessageIds.delete(messageId) || deleted
-      return deleted
-    },
-  }
-
   actor(executorId: string): ExecutorActor {
     let actor = this.actors.get(executorId)
     if (!actor) {
@@ -207,6 +191,6 @@ export class TicketRuntimeState {
   }
 
   clearTurnScopedSets(): void {
-    this.usedContextAssistTicketIds.clear()
+    this.turnContextAssistQuota.resetForNewTurn()
   }
 }

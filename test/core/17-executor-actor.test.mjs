@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { ExecutorActor } from '../../dist/supervisor/runtime/executor-actor.js'
 import { TicketRuntimeState } from '../../dist/supervisor/runtime/ticket-runtime-state.js'
+import { TurnContextAssistQuota } from '../../dist/supervisor/runtime/turn-quota.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 // 1. Window union and generation transitions.
@@ -49,10 +50,32 @@ import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
   assert.equal(state.deferredEventCount('exec-2'), 1)
   state.deferredEvents.delete('exec-2')
   assert.equal(state.deferredEventCount('exec-2'), 0)
-  state.contextAssistMessageIds.add('M-1', 'exec-2')
-  assert.equal(state.contextAssistMessageIds.has('M-1'), true)
-  assert.equal(state.actor('exec-2').contextAssistMessageIds.has('M-1'), true)
-  state.contextAssistMessageIds.delete('M-1')
+  assert.equal(state.turnContextAssistQuota.reserve('T-quota'), true)
+  assert.equal(state.turnContextAssistQuota.hasUsed('T-quota'), true)
+  assert.equal(state.turnContextAssistQuota.commit('T-quota'), true)
+  assert.deepEqual(state.turnContextAssistQuota.snapshotUsed(), ['T-quota'])
+  state.clearTurnScopedSets()
+  assert.equal(state.turnContextAssistQuota.hasUsed('T-quota'), false)
+}
+
+// 2b. TurnContextAssistQuota distinguishes in-flight reservations from committed uses.
+{
+  const quota = new TurnContextAssistQuota()
+  assert.equal(quota.reserve('T-a'), true)
+  assert.equal(quota.reserve('T-a'), false, 'concurrent second reservation must fail')
+  assert.equal(quota.hasUsed('T-a'), true)
+  assert.deepEqual(quota.snapshotUsed(), [], 'in-flight reservation is not reported as committed')
+  assert.equal(quota.commit('T-a'), true)
+  assert.equal(quota.isCommitted('T-a'), true)
+  assert.deepEqual(quota.snapshotUsed(), ['T-a'])
+  assert.equal(quota.reserve('T-a'), false)
+  quota.release('T-a')
+  assert.equal(quota.hasUsed('T-a'), true, 'release must not undo a committed use')
+  assert.equal(quota.reserve('T-b'), true)
+  quota.release('T-b')
+  assert.equal(quota.reserve('T-b'), true, 'releasing an in-flight reservation allows retry')
+  quota.resetForNewTurn()
+  assert.equal(quota.hasUsed('T-a'), false)
 }
 
 // 3. Per-executor FIFO mailbox serializes async work.

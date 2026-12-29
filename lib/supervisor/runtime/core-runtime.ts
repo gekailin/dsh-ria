@@ -348,13 +348,16 @@ export class CoreRuntime {
   }
 
   tryReserveContextAssist(ticketId: string): boolean {
-    if (this.engine.state.usedContextAssistTicketIds.has(ticketId)) return false
-    this.engine.state.usedContextAssistTicketIds.add(ticketId)
-    return true
+    return this.engine.state.turnContextAssistQuota.reserve(ticketId)
   }
 
   releaseContextAssist(ticketId: string): void {
-    this.engine.state.usedContextAssistTicketIds.delete(ticketId)
+    this.engine.state.turnContextAssistQuota.release(ticketId)
+  }
+
+  /** Committed context_assist ticket ids for this Chat turn (in-flight reservations excluded). */
+  contextAssistUsedTickets(): string[] {
+    return this.engine.state.turnContextAssistQuota.snapshotUsed()
   }
 
   previewBrief(ticketId: string): string | null {

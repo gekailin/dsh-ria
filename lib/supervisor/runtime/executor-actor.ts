@@ -65,7 +65,6 @@ export class ExecutorActor {
     expectStoppedAbort: false,
     deliveredRefKeys: new Set(),
   }
-  readonly contextAssistMessageIds = new Set<string>()
   private ignoringCurrentTurn = false
   private mailbox: Promise<void> = Promise.resolve()
 

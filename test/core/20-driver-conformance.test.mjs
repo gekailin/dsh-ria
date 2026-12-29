@@ -317,6 +317,45 @@ async function interactionSetup() {
   assert.equal(probe.lastSeq, fake.getSession(session.executorId).seq)
 }
 
+// 6e. DSH-specific: context_assist rpcIds survive replay with contextAssist=true.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-assist-replay', title: 'Assist Replay' })
+  fake.getSession(session.executorId).append('user/message', {
+    id: 'S-replay',
+    role: 'user',
+    content: [{ type: 'text', text: 'optional reference' }],
+    source: { kind: 'user', rpcId: 'ria:assist:S-replay' },
+  }, { surfaceOp: 'append' })
+  const replayed = await driver.replaySince(session.executorId, 0)
+  const committed = replayed.find(event => event.type === 'input_committed' && event.messageId === 'S-replay')
+  assert.ok(committed, 'replayed context_assist input_committed missing')
+  assert.equal(committed.origin, 'ria_steer')
+  assert.equal(committed.contextAssist, true)
+}
+
+// 6f. DSH-specific: live context_assist injects ria:assist and is cleaned without input_discarded.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-assist-live', title: 'Assist Live' })
+  const events = []
+  driver.subscribe(event => events.push(event))
+  await driver.dispatch(session.executorId, { messageId: 'D-assist', text: 'open the turn' })
+  const delivered = await driver.steer(session.executorId, 'optional reference', {
+    messageId: 'S-live',
+    ifBusyOnly: true,
+    contextAssist: true,
+  })
+  assert.equal(delivered.delivered, true)
+  const agent = fake.getAgent(session.executorId)
+  assert.ok(agent.inbox.nextStep.some(message => message.source.rpcId === 'ria:assist:S-live'))
+  fake.finishTurn(session.executorId, { stopReason: 'aborted', finalText: 'aborted' })
+  assert.equal(agent.inbox.nextStep.some(message => message.source.rpcId === 'ria:assist:S-live'), false)
+  assert.equal(events.some(event => event.type === 'input_discarded' && event.messageId === 'S-live'), false)
+}
+
 // 7. DSH-specific: replaySince ignores teardown job settlements.
 {
   const fake = new FakeDshHost()

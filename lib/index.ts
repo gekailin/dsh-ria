@@ -8,6 +8,7 @@ export * from './storage/daily-logs.ts'
 export * from './storage/sqlite/db.ts'
 
 export * from './executor/registry.ts'
+export * from './executor/dsh/index.ts'
 export type {
   ExecutorDriverKind,
   WorkspaceLocator,

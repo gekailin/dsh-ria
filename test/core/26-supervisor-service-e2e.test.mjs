@@ -123,6 +123,32 @@ function okOrFail(outcome, label) {
     assert.equal(finalizeOutcome.tool, 'ria_chat_plan')
     assert.equal(h.storage.getPlan(planId), null)
 
+
+    // Scheduled plan: Resolve + PlanCoordinator create the host schedule, and cancellation deletes it.
+    h.runtime.stateConfig.updateStateConfig(current => { current.chatSessionId = 'chat-1' })
+    const scheduledOutcome = okOrFail(await service.submit({
+      tool: 'ria_chat_plan',
+      ops: [{
+        action: 'create',
+        status: 'active',
+        notes: 'scheduled end-to-end plan',
+        trigger: { kind: 'schedule', timing: { kind: 'at', at: 90000 } },
+      }],
+    }, humanTurnSnapshot('schedule this plan')), 'scheduled plan create')
+    const scheduledPlanId = scheduledOutcome.result.applied[0].planId
+    const scheduledPlan = h.storage.getPlan(scheduledPlanId)
+    assert.ok(scheduledPlan)
+    assert.equal(scheduledPlan.trigger.kind, 'schedule')
+    assert.ok(scheduledPlan.trigger.scheduleId)
+    assert.ok(h.schedule.views.has(scheduledPlan.trigger.scheduleId))
+    const canceledScheduleOutcome = okOrFail(await service.submit({
+      tool: 'ria_chat_plan',
+      ops: [{ action: 'set_status', planId: scheduledPlanId, status: 'cancelled', reason: 'test cleanup' }],
+    }, humanTurnSnapshot('cancel the scheduled plan')), 'scheduled plan cancel')
+    assert.equal(canceledScheduleOutcome.result.ok, true)
+    assert.equal(h.storage.getPlan(scheduledPlanId), null)
+    assert.equal(h.schedule.views.has(scheduledPlan.trigger.scheduleId), false)
+
     // Case 01: create a dedicated executor in a ready workspace, then observe an existing session.
     const scopeOutcome = okOrFail(await service.submit({
       tool: 'ria_chat_scope',

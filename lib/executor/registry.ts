@@ -81,6 +81,7 @@ export class ExecutorRegistry {
     this.bridgeUnsubs.get(driverId)?.()
     this.bridgeUnsubs.delete(driverId)
     this.drivers.delete(driverId)
+    try { driver.dispose?.() } catch { /* driver cleanup must not block unregistration */ }
     return true
   }
 

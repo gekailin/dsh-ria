@@ -162,20 +162,29 @@ export class InspectorAuditController {
     let createdTicketId: string | null = null
     try {
       const settings = this.getSettings()
-      const ticket = await this.core.createTicket({
-        ticketId,
-        goal: buildReflectionAuditPrompt({ forDate, runId, audit: settings.reflection.audit }),
-        driverId: 'dsh',
-        workspaceCwd: this.storage.riaRoot,
-        accessMode: 'read',
-        inspector: true,
-        origin: 'ria',
-        topicTitle: `定期反思 ${forDate}`,
+      // Bind reflection_runs.ticket_id inside the same synchronous ticket-creation
+      // transaction. The FK is DEFERRABLE INITIALLY DEFERRED, so the row may be
+      // stamped before the ticket insert while COMMIT still verifies both rows.
+      const committed = await this.core.submitTicketBatch({
+        tickets: [{
+          ticketId,
+          goal: buildReflectionAuditPrompt({ forDate, runId, audit: settings.reflection.audit }),
+          driverId: 'dsh',
+          workspaceCwd: this.storage.riaRoot,
+          accessMode: 'read',
+          inspector: true,
+          origin: 'ria',
+          topicTitle: `定期反思 ${forDate}`,
+        }],
+      }, {
+        beforeCommit: () => {
+          createdTicketId = ticketId
+          this.storage.putReflectionRun({ ...reservation, ticketId })
+        },
       })
+      const ticket = committed.tickets.find(candidate => candidate.ticketId === ticketId) ?? null
       if (ticket === null) throw new Error('createTicket returned null')
-      createdTicketId = ticket.ticketId
-      this.storage.putReflectionRun({ ...reservation, ticketId: createdTicketId })
-      return { started: true, runId, ticketId: createdTicketId, forDate }
+      return { started: true, runId, ticketId: ticket.ticketId, forDate }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       try {

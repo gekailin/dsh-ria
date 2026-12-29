@@ -34,12 +34,10 @@ import type {
   DshHostContext,
   DshImageMediaType,
   DshModelSelection,
-  DshPreToolDecision,
   DshSession,
   DshSessionEvent,
   DshSessionHeader,
   DshSessionSummary,
-  DshToolExecution,
   DshUserMessage,
   DshUserQuestionProjectionView,
 } from './host-types.ts'
@@ -122,10 +120,6 @@ function decodeRpcId(rpcId: unknown): { origin: InputOrigin; messageId: string }
   return null
 }
 
-function messageIdOfMirror(entry: InboxMirrorEntry): string {
-  return decodeRpcId(entry.rpcId)?.messageId ?? entry.id
-}
-
 function textOfContent(content: unknown): string {
   if (!Array.isArray(content)) return ''
   const parts: string[] = []
@@ -133,10 +127,6 @@ function textOfContent(content: unknown): string {
     if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
   }
   return parts.join('')
-}
-
-function messageIdOfEvent(sessionId: string, firstSeq: number): string {
-  return `${sessionId}:${firstSeq}`
 }
 
 function makeProgrammaticError(name: string, code: string, message: string): Error {
@@ -306,6 +296,7 @@ export class DshSessionDriver implements ExecutorDriver {
     }))
     this.unsubscribe.push(ctx.on('approval/request', (req, next) => this.handleApprovalRequest(req, next), { prepend: true }))
     this.unsubscribe.push(ctx.on('user-questions/request', (req, next) => this.handleQuestionRequest(req, next), { prepend: true }))
+    for (const agent of ctx.agents.list()) this.syncInboxMirrorFromAgent(agent)
   }
 
   private now(): number {
@@ -320,26 +311,24 @@ export class DshSessionDriver implements ExecutorDriver {
     try { this.options.onAudit?.(entry) } catch { /* audit failure must not break delivery */ }
   }
 
+  private mirrorEntries(messages: readonly DshUserMessage[]): InboxMirrorEntry[] {
+    return messages.map(message => ({
+      id: message.id,
+      ...(typeof message.source.rpcId === 'string' ? { rpcId: message.source.rpcId } : {}),
+    }))
+  }
+
+  private syncInboxMirrorFromAgent(agent: DshAgent): void {
+    this.inboxMirrors.set(agent.id, {
+      nextTurn: this.mirrorEntries(agent.inbox.nextTurn),
+      nextStep: this.mirrorEntries(agent.inbox.nextStep),
+    })
+  }
+
   private async requireAgent(executorId: string): Promise<DshAgent> {
     const resolved = await this.ctx.sessionController.resolveAgent(executorId)
     if ('agent' in resolved) return resolved.agent
     throw new Error(`DSH agent unavailable for ${executorId}: ${errorMessage(resolved.error)}`)
-  }
-
-  private mirrorFor(sessionId: string): InboxMirror {
-    const existing = this.inboxMirrors.get(sessionId)
-    if (existing) return existing
-    const mirror: InboxMirror = { nextTurn: [], nextStep: [] }
-    this.inboxMirrors.set(sessionId, mirror)
-    return mirror
-  }
-
-  private turnCacheFor(sessionId: string): TurnCache {
-    const existing = this.turnCaches.get(sessionId)
-    if (existing) return existing
-    const cache: TurnCache = { lastAssistantText: '', deliverables: [] }
-    this.turnCaches.set(sessionId, cache)
-    return cache
   }
 
   private handleLiveSessionEvent(session: DshSession, event: DshSessionEvent): void {
@@ -528,6 +517,7 @@ export class DshSessionDriver implements ExecutorDriver {
         return
       }
       case 'job/settled': {
+        if (asString(data?.cause) === 'teardown') return
         const jobId = asString(data?.jobId)
         if (state.jobSettledSeq) {
           if (jobId !== undefined) state.jobSettledSeq.set(jobId, event.seq)
@@ -714,7 +704,15 @@ export class DshSessionDriver implements ExecutorDriver {
       executorId,
       driverId: this.driverId,
       title: title !== undefined && title.length > 0 ? title : executorId,
-      cwd: session?.header.cwd ?? header.cwd ?? summary?.cwd ?? '',
+      cwd: (() => {
+        if (session) {
+          try {
+            const current = this.ctx.workingDirectory?.get(session)
+            if (typeof current === 'string' && current.length > 0) return current
+          } catch { /* fall back to header */ }
+        }
+        return session?.header.cwd ?? header.cwd ?? summary?.cwd ?? ''
+      })(),
       archived,
       preset,
       ...(model === undefined ? {} : { model }),
@@ -783,6 +781,7 @@ export class DshSessionDriver implements ExecutorDriver {
       } catch { /* best effort workspace attach */ }
     }
     const agent = await this.requireAgent(sessionId)
+    this.syncInboxMirrorFromAgent(agent)
     if (spec.title !== undefined && spec.title.length > 0) {
       await this.ctx.sessionController.rename({ sessionId, title: spec.title })
     }
@@ -804,10 +803,14 @@ export class DshSessionDriver implements ExecutorDriver {
     }
     if (spec.inspector === true) {
       this.inspectorSessionIds.add(sessionId)
-      let allow: readonly string[] = INHERITED_INSPECTOR_TOOLS
+      let allow: readonly string[] = spec.allowInheritedTools ?? INHERITED_INSPECTOR_TOOLS
       if (this.options.onInspectorCreated) {
         const hook = await this.options.onInspectorCreated(agent, spec)
-        if (hook?.allowInheritedTools !== undefined) allow = hook.allowInheritedTools
+        if (hook?.allowInheritedTools !== undefined) {
+          allow = spec.allowInheritedTools === undefined
+            ? hook.allowInheritedTools
+            : hook.allowInheritedTools.filter(tool => allow.includes(tool))
+        }
       }
       agent.ctx.tools.restrict({ allow })
       this.ctx.approval?.setPolicy(agent, 'never')
@@ -836,7 +839,17 @@ export class DshSessionDriver implements ExecutorDriver {
     const archived = this.ctx.workspaceRegistry?.archivedSessionIds.includes(executorId) ?? false
     if (!liveSession && !agent) {
       if (archived) return { status: 'archived' }
-      return { status: 'unreachable' }
+      const persisted = await this.probeColdSession(executorId)
+      if (persisted === null) return { status: 'unreachable' }
+      const activeBackground = this.probeActiveBackground(executorId)
+      const continuedQuestions = await this.readContinuedQuestions(executorId)
+      return {
+        status: 'idle',
+        lastSeq: persisted.lastSeq,
+        pendingInputIds: persisted.pendingInputIds,
+        activeBackground,
+        continuedQuestions,
+      }
     }
     const session = liveSession ?? agent?.session
     const lastSeq = session ? Number(session.seq) : undefined
@@ -862,6 +875,50 @@ export class DshSessionDriver implements ExecutorDriver {
       activeBackground,
       continuedQuestions,
     }
+  }
+
+  private async probeColdSession(executorId: string): Promise<{ lastSeq: number; pendingInputIds: string[] } | null> {
+    const signal = new AbortController().signal
+    const controller = this.ctx.sessionController
+    if (typeof controller.state === 'function') {
+      try {
+        const state = await controller.state({ sessionId: executorId }, signal)
+        const pendingInputIds: string[] = []
+        for (const item of state.queue ?? []) {
+          const decoded = decodeRpcId(item.rpcId)
+          pendingInputIds.push(decoded?.messageId ?? item.id)
+        }
+        return { lastSeq: Number.isFinite(state.cursor) ? state.cursor : 0, pendingInputIds }
+      } catch { /* fall through to persisted log */ }
+    }
+    if (this.ctx.sessionQuery) {
+      try {
+        const log = await this.ctx.sessionQuery.readSession(executorId)
+        const state: NormalizeState = {
+          inboxMirrors: new Map<string, InboxMirror>(),
+          turnCaches: new Map<string, TurnCache>(),
+          jobSettledSeq: null,
+          injectedContextAssistIds: null,
+        }
+        let lastSeq = 0
+        for (const event of log.events) {
+          if (event.seq > lastSeq) lastSeq = event.seq
+          this.normalizeSessionEvent(executorId, event, state, false, () => {})
+        }
+        const mirror = state.inboxMirrors.get(executorId)
+        const pendingInputIds: string[] = []
+        for (const entry of [...(mirror?.nextTurn ?? []), ...(mirror?.nextStep ?? [])]) {
+          const decoded = decodeRpcId(entry.rpcId)
+          pendingInputIds.push(decoded?.messageId ?? entry.id)
+        }
+        return { lastSeq, pendingInputIds }
+      } catch { /* fall through to controller list */ }
+    }
+    try {
+      const listed = await controller.list({}, signal)
+      if (listed.items.some(item => item.sessionId === executorId)) return { lastSeq: 0, pendingInputIds: [] }
+    } catch { /* ignore */ }
+    return null
   }
 
   async dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }> {
@@ -1129,6 +1186,24 @@ export class DshSessionDriver implements ExecutorDriver {
     return () => { this.listeners.delete(listener) }
   }
 
+  /** Release every host listener registered by this driver. Safe to call more than once. */
+  dispose(): void {
+    while (this.unsubscribe.length > 0) {
+      const dispose = this.unsubscribe.pop()
+      if (!dispose) continue
+      try { dispose() } catch { /* best-effort cleanup */ }
+    }
+    this.listeners.clear()
+    this.bridge = null
+    this.inboxMirrors.clear()
+    this.turnCaches.clear()
+    this.jobSettledSeq.clear()
+    this.injectedContextAssistIds.clear()
+    this.toolArgsCache.clear()
+    this.subagentRuns.clear()
+    this.inspectorSessionIds.clear()
+  }
+
   setInteractionBridge(bridge: InteractionBridge): () => void {
     this.bridge = bridge
     return () => { if (this.bridge === bridge) this.bridge = null }
@@ -1235,6 +1310,7 @@ export class DshSessionDriver implements ExecutorDriver {
             return { kind: 'timed_out' }
           }
           if (code === 'ASK_ABORTED' || code === 'ASK_CANCELLED') return { kind: 'cancelled' }
+          if (code === 'NO_PROVIDER') return { kind: 'unavailable' }
           throw error
         }
       },
@@ -1267,7 +1343,6 @@ export class DshSessionDriver implements ExecutorDriver {
         if (options.waitTimed && options.waitCallId !== undefined) return { kind: 'ask_timed_out', callId: options.waitCallId }
         if (options.blockingTimeout) return { kind: 'timeout' }
       }
-      if (options.waitTimed && options.waitCallId !== undefined) return { kind: 'ask_timed_out', callId: options.waitCallId }
       return { kind: 'turn_aborted' }
     }
     if (!upstream) return { signal: controller.signal, dispose: () => {} }

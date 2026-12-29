@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
+import { rmSync } from 'node:fs'
+import { CoreRuntime, ExecutorRegistry, RiaStorage } from '../../dist/index.js'
+import { DshHostSchedulePort, DshSessionDriver } from '../../dist/executor/dsh/index.js'
 import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
-import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+import { LlmJudgePort, createReadonlyJudgeContext } from '../../dist/supervisor/judge/llm-judge.js'
+import { GuardedJudgePort } from '../../dist/supervisor/judge/guarded-judge.js'
+import { FakeDshHost } from '../support/fake-dsh-host.ts'
+import { ManualClock, RecordingChatOutboundPort, SequentialIds } from '../support/fake-ports.ts'
+import { FakeJudgeLlmClient } from '../support/fake-judge-llm.ts'
+import { makeRoot } from '../support/harness.ts'
 
 const approveAll = { review: async () => ({ decision: 'approve' }) }
 
@@ -22,175 +30,396 @@ function okOrFail(outcome, label) {
   return outcome
 }
 
-// End-to-end SupervisorService flow with real Gate/Resolve on the simulated DSH transport.
-{
-  const h = makeHarness()
-  try {
-    const cwd = '/tmp/e2e-supervisor'
-    const { executorId, workspaceId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-e2e', title: 'Executor One', workspaceName: 'E2E Workspace' })
-    const workspace = h.storage.getWorkspace(workspaceId)
-    assert.ok(workspace)
-    h.storage.updateWorkspace({ ...workspace, overview: 'E2E workspace overview', onboardedAt: 900, onboardedHead: 'sim-head-0' })
-    h.storage.updateExecutorTags({ executorId, profiledAt: 900 }, 900)
-    const service = new SupervisorService({
-      core: h.runtime,
-      chat: h.chat,
-      hostSchedule: h.schedule,
-      semanticGate: approveAll,
-      timeZone: 'UTC',
-      phaseA: async input => ({
-        workspace: { kind: 'existing', workspaceId },
-        accessMode: 'write',
-        preferredExecutorId: executorId,
-        concurrentWriteConflict: false,
-        ...(input.create.acceptance !== null ? { acceptance: input.create.acceptance } : {}),
-      }),
-    })
-    const snapshot = humanTurnSnapshot('please handle these tasks')
+function doneVerdict(summary) {
+  return { kind: 'done', summary, resolution: { outcome: 'done', summary } }
+}
 
-    // Case 07: remember a durable user rule and retrieve it through the read-only query service.
-    const memoryOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_memory',
-      ops: [{
-        action: 'upsert',
-        scopeHint: 'global',
-        kind: 'rule',
-        title: 'Report status on s',
-        body: 'When the user sends s, report all running and review-pending tickets.',
-        reason: 'user shortcut preference',
-      }],
-    }, snapshot), 'memory upsert')
-    assert.equal(memoryOutcome.tool, 'ria_chat_memory')
-    assert.equal(memoryOutcome.result.ok, true)
-    const memoryQuery = service.query([{ view: 'cognitions', filter: { scope: 'global', status: 'active' } }])
-    assert.equal(memoryQuery.results[0].view, 'cognitions')
-    assert.ok(memoryQuery.results[0].items.some(cognition => cognition.title === 'Report status on s' && cognition.source === 'user'))
+async function createE2E() {
+  const root = makeRoot('supervisor-e2e-dsh-')
+  const cwd = '/tmp/e2e-supervisor-dsh'
+  const fake = new FakeDshHost({ autoRun: false })
+  const driver = new DshSessionDriver(fake)
+  const registry = new ExecutorRegistry()
+  registry.registerDriver(driver)
+  const storage = new RiaStorage(root)
+  const llm = new FakeJudgeLlmClient()
+  const judge = new GuardedJudgePort(new LlmJudgePort(llm, { context: createReadonlyJudgeContext(storage) }))
+  const chat = new RecordingChatOutboundPort()
+  const clock = new ManualClock(1000)
+  const ids = new SequentialIds()
+  const schedule = new DshHostSchedulePort(fake)
+  const runtime = new CoreRuntime({
+    riaRoot: root,
+    storage,
+    registry,
+    judge,
+    chat,
+    schedule,
+    clock,
+    ids,
+    bootId: 'boot-dsh-e2e',
+  })
+  const snapshot = await driver.create({ cwd, title: 'Executor One', sandboxMode: 'workspace-write' })
+  const executorId = snapshot.executorId
+  const now = clock.now()
+  const workspaceId = 'W-e2e-dsh'
+  runtime.storage.insertWorkspace({
+    workspaceId,
+    name: 'E2E Workspace',
+    driverId: 'dsh',
+    cwd,
+    kind: 'project',
+    activeProfileTicketId: null,
+    onboardedAt: null,
+    onboardedHead: null,
+    overview: null,
+    createdAt: now,
+    updatedAt: now,
+  })
+  runtime.runtimeStorage.upsertExecutor({
+    executorId,
+    driverId: 'dsh',
+    title: 'Executor One',
+    cwd,
+    mode: 'dispatch',
+    sandboxMode: snapshot.sandboxMode ?? 'workspace-write',
+    permissionPreset: snapshot.permissionPreset ?? null,
+    createdBy: 'user',
+    posTags: [],
+    negTags: [],
+    tags: [],
+    profiledAt: null,
+    lastObservedSeq: 0,
+    model: snapshot.model ?? null,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
+  })
+  runtime.storage.updateWorkspace({
+    ...runtime.storage.getWorkspace(workspaceId),
+    overview: 'E2E workspace overview',
+    onboardedAt: 900,
+    onboardedHead: 'fake-head-0',
+  })
+  runtime.storage.updateExecutorTags({ executorId, profiledAt: 900 }, 900)
+  const service = new SupervisorService({
+    core: runtime,
+    chat,
+    hostSchedule: schedule,
+    semanticGate: approveAll,
+    timeZone: 'UTC',
+    phaseA: async input => ({
+      workspace: { kind: 'existing', workspaceId },
+      accessMode: 'write',
+      preferredExecutorId: executorId,
+      concurrentWriteConflict: false,
+      ...(input.create.acceptance !== null ? { acceptance: input.create.acceptance } : {}),
+    }),
+  })
+  return { root, cwd, fake, driver, registry, storage, llm, judge, chat, clock, ids, schedule, runtime, executorId, workspaceId, snapshot, service }
+}
 
-    // Case 11: create an active Plan, switch a session's model, attach a ticket, stop it, then finalize the plan.
-    const planOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_plan',
-      ops: [{ action: 'create', status: 'active', notes: 'E2E plan notes\nStep 1 review, Step 2 fix' }],
-    }, snapshot), 'plan create')
-    assert.equal(planOutcome.tool, 'ria_chat_plan')
-    assert.equal(planOutcome.result.ok, true)
-    const planId = planOutcome.result.applied[0].planId
-    assert.ok(planId)
-    assert.equal(h.storage.getPlan(planId).notes, 'E2E plan notes\nStep 1 review, Step 2 fix')
+const env = await createE2E()
+try {
+  const { root, cwd, fake, storage, llm, chat, schedule, runtime, executorId, workspaceId, service, driver } = env
+  const snapshot = humanTurnSnapshot('please handle these tasks')
 
-    const sessionOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_session',
-      ops: [{
-        action: 'update',
-        target: executorId,
-        model: { provider: 'sim', model: 'sim-model' },
-        planId,
-        reason: 'switch model for review',
-      }],
-    }, snapshot), 'session model update')
-    assert.equal(sessionOutcome.tool, 'ria_chat_session')
-    assert.ok(sessionOutcome.result.applied.some(op => op.executorId === executorId && op.action === 'update'))
-    assert.deepEqual(h.driver.selectedModels.at(-1), { executorId, model: { provider: 'sim', model: 'sim-model' } })
+  // Case 07: remember a durable user rule and retrieve it through the read-only query service.
+  const memoryOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_memory',
+    ops: [{
+      action: 'upsert',
+      scopeHint: 'global',
+      kind: 'rule',
+      title: 'Report status on s',
+      body: 'When the user sends s, report all running and review-pending tickets.',
+      reason: 'user shortcut preference',
+    }],
+  }, snapshot), 'memory upsert')
+  assert.equal(memoryOutcome.tool, 'ria_chat_memory')
+  assert.equal(memoryOutcome.result.ok, true)
+  const memoryQuery = service.query([{ view: 'cognitions', filter: { scope: 'global', status: 'active' } }])
+  assert.equal(memoryQuery.results[0].view, 'cognitions')
+  assert.ok(memoryQuery.results[0].items.some(cognition => cognition.title === 'Report status on s' && cognition.source === 'user'))
 
-    const ticketOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_tickets',
-      create: [{ goal: 'E2E review step', workspaceHint: 'E2E Workspace', executorHint: 'Executor One', planId }],
-    }, snapshot), 'ticket create')
-    assert.equal(ticketOutcome.tool, 'ria_chat_tickets')
-    const ticketId = ticketOutcome.result.ticketIds[0]
-    assert.ok(ticketId)
-    const ticket = h.storage.getTicket(ticketId)
-    assert.ok(ticket)
-    assert.equal(ticket.planId, planId)
-    assert.equal(ticket.planNotes, 'E2E plan notes\nStep 1 review, Step 2 fix')
-    assert.equal(ticket.status, 'running')
-    await h.runtime.drain()
+  // Case 11: dynamic active Plan switches models, runs review + fix, compacts, then finalizes.
+  const planOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'active', notes: 'E2E plan notes\nStep 1 review, Step 2 fix' }],
+  }, snapshot), 'plan create')
+  assert.equal(planOutcome.tool, 'ria_chat_plan')
+  assert.equal(planOutcome.result.ok, true)
+  const planId = planOutcome.result.applied[0].planId
+  assert.ok(planId)
+  assert.equal(storage.getPlan(planId).notes, 'E2E plan notes\nStep 1 review, Step 2 fix')
 
-    const stopOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_stop',
-      mode: 'cancel',
-      scope: 'ticket',
-      target: ticketId,
-      reason: 'end-to-end cleanup',
-    }, snapshot), 'ticket stop')
-    assert.equal(stopOutcome.tool, 'ria_chat_stop')
-    assert.equal(h.storage.getTicket(ticketId).status, 'cancelled')
-    await h.runtime.drain()
+  const modelReview = okOrFail(await service.submit({
+    tool: 'ria_chat_session',
+    ops: [{
+      action: 'update',
+      target: executorId,
+      model: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      planId,
+      reason: 'switch model for review',
+    }],
+  }, snapshot), 'session model update')
+  assert.equal(modelReview.tool, 'ria_chat_session')
+  assert.ok(modelReview.result.applied.some(op => op.executorId === executorId && op.action === 'update'))
+  assert.equal(storage.getExecutor(executorId).model?.model, 'deepseek-reasoner')
 
-    const finalizeOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_plan',
-      ops: [{ action: 'set_status', planId, status: 'done', reason: 'all steps completed' }],
-    }, humanTurnSnapshot('finish that plan')), 'plan finalize')
-    assert.equal(finalizeOutcome.tool, 'ria_chat_plan')
-    assert.equal(h.storage.getPlan(planId), null)
+  const reviewCreate = okOrFail(await service.submit({
+    tool: 'ria_chat_tickets',
+    create: [{ goal: 'E2E review step', workspaceHint: 'E2E Workspace', executorHint: 'Executor One', planId }],
+  }, snapshot), 'ticket create')
+  assert.equal(reviewCreate.tool, 'ria_chat_tickets')
+  const reviewTicketId = reviewCreate.result.ticketIds[0]
+  assert.ok(reviewTicketId)
+  await runtime.drain()
+  const reviewTicket = storage.getTicket(reviewTicketId)
+  assert.ok(reviewTicket)
+  assert.equal(reviewTicket.planId, planId)
+  assert.equal(reviewTicket.planNotes, 'E2E plan notes\nStep 1 review, Step 2 fix')
+  assert.equal(reviewTicket.status, 'running')
+  fake.getAgent(executorId).wake()
+  await runtime.drain()
+  llm.enqueueForStage('turn_verdict', doneVerdict('review complete'))
+  fake.finishTurn(executorId, { finalText: 'review complete' })
+  await runtime.drain()
+  assert.equal(storage.getTicket(reviewTicketId).status, 'done')
 
+  const modelFix = okOrFail(await service.submit({
+    tool: 'ria_chat_session',
+    ops: [{
+      action: 'update',
+      target: executorId,
+      model: { provider: 'deepseek', model: 'deepseek-chat' },
+      planId,
+      reason: 'switch model for fix',
+    }],
+  }, humanTurnSnapshot('switch to the fix model')), 'session fix model update')
+  assert.equal(modelFix.result.ok, true)
+  assert.equal(storage.getExecutor(executorId).model?.model, 'deepseek-chat')
 
-    // Scheduled plan: Resolve + PlanCoordinator create the host schedule, and cancellation deletes it.
-    h.runtime.stateConfig.updateStateConfig(current => { current.chatSessionId = 'chat-1' })
-    const scheduledOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_plan',
-      ops: [{
-        action: 'create',
-        status: 'active',
-        notes: 'scheduled end-to-end plan',
-        trigger: { kind: 'schedule', timing: { kind: 'at', at: 90000 } },
-      }],
-    }, humanTurnSnapshot('schedule this plan')), 'scheduled plan create')
-    const scheduledPlanId = scheduledOutcome.result.applied[0].planId
-    const scheduledPlan = h.storage.getPlan(scheduledPlanId)
-    assert.ok(scheduledPlan)
-    assert.equal(scheduledPlan.trigger.kind, 'schedule')
-    assert.ok(scheduledPlan.trigger.scheduleId)
-    assert.ok(h.schedule.views.has(scheduledPlan.trigger.scheduleId))
-    const canceledScheduleOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_plan',
-      ops: [{ action: 'set_status', planId: scheduledPlanId, status: 'cancelled', reason: 'test cleanup' }],
-    }, humanTurnSnapshot('cancel the scheduled plan')), 'scheduled plan cancel')
-    assert.equal(canceledScheduleOutcome.result.ok, true)
-    assert.equal(h.storage.getPlan(scheduledPlanId), null)
-    assert.equal(h.schedule.views.has(scheduledPlan.trigger.scheduleId), false)
+  const fixCreate = okOrFail(await service.submit({
+    tool: 'ria_chat_tickets',
+    create: [{ goal: 'E2E fix step', workspaceHint: 'E2E Workspace', executorHint: 'Executor One', planId }],
+  }, humanTurnSnapshot('run the fix step')), 'fix ticket create')
+  const fixTicketId = fixCreate.result.ticketIds[0]
+  assert.ok(fixTicketId)
+  await runtime.drain()
+  assert.equal(storage.getTicket(fixTicketId).status, 'running')
+  fake.getAgent(executorId).wake()
+  await runtime.drain()
+  llm.enqueueForStage('turn_verdict', doneVerdict('fix complete'))
+  fake.finishTurn(executorId, { finalText: 'fix complete' })
+  await runtime.drain()
+  assert.equal(storage.getTicket(fixTicketId).status, 'done')
 
-    // Case 01: create a dedicated executor in a ready workspace, then observe an existing session.
-    const scopeOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_scope',
-      ops: [{
-        action: 'create_executor',
-        workspaceHint: workspace.name,
-        title: 'Reviewer',
-        preset: 'reviewer',
-        model: { provider: 'sim', model: 'sim-model' },
-        sandboxMode: 'read-only',
-        posTags: ['review'],
-        negTags: ['code-change'],
-      }],
-    }, humanTurnSnapshot('create a reviewer for this workspace')), 'scope create_executor')
-    assert.equal(scopeOutcome.tool, 'ria_chat_scope')
-    assert.equal(scopeOutcome.result.ok, true)
-    const createdId = scopeOutcome.result.createdExecutorIds[0]
-    assert.ok(createdId)
-    const created = h.storage.getExecutor(createdId)
-    assert.ok(created)
-    assert.equal(created.title, 'Reviewer')
-    assert.equal(created.mode, 'dispatch')
-    assert.equal(created.createdBy, 'ria')
-    assert.equal(created.sandboxMode, 'read-only')
-    assert.deepEqual(created.posTags, ['review'])
-    assert.deepEqual(created.negTags, ['code-change'])
-    assert.ok(h.storage.listCognitions().some(cognition =>
-      cognition.scope === `project:${workspaceId}` && cognition.source === 'user' && cognition.status === 'active',
-    ))
-    assert.ok(h.driver.listSessions !== undefined)
+  const compactOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_session',
+    ops: [{ action: 'compact', target: executorId, planId, reason: 'compact after review and fix' }],
+  }, humanTurnSnapshot('compress this session now')), 'session compact')
+  assert.ok(compactOutcome.result.applied.some(op => op.executorId === executorId && op.action === 'compact'))
+  assert.ok(fake.compaction.calls.some(call => call.sessionId === executorId))
+  await runtime.drain()
 
-    const observeOutcome = okOrFail(await service.submit({
-      tool: 'ria_chat_scope',
-      ops: [{ action: 'observe', targetType: 'sessions', targets: [executorId] }],
-    }, humanTurnSnapshot('observe that session')), 'scope observe')
-    assert.equal(observeOutcome.tool, 'ria_chat_scope')
-    assert.equal(observeOutcome.result.ok, true)
-    assert.equal(h.storage.getExecutor(executorId).mode, 'observe')
-    await h.runtime.drain()
-  } finally {
-    h.cleanup()
-  }
+  const finalizeOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'set_status', planId, status: 'done', reason: 'all steps completed' }],
+  }, humanTurnSnapshot('finish that plan')), 'plan finalize')
+  assert.equal(finalizeOutcome.tool, 'ria_chat_plan')
+  assert.equal(storage.getPlan(planId), null)
+
+  // Scheduled plan through the real DSH schedule port: create, then cancellation deletes it.
+  runtime.stateConfig.updateStateConfig(current => { current.chatSessionId = 'chat-1' })
+  const scheduledOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{
+      action: 'create',
+      status: 'active',
+      notes: 'scheduled end-to-end plan',
+      trigger: { kind: 'schedule', timing: { kind: 'at', at: 90000 } },
+    }],
+  }, humanTurnSnapshot('schedule this plan')), 'scheduled plan create')
+  const scheduledPlanId = scheduledOutcome.result.applied[0].planId
+  const scheduledPlan = storage.getPlan(scheduledPlanId)
+  assert.ok(scheduledPlan)
+  assert.equal(scheduledPlan.trigger.kind, 'schedule')
+  assert.ok(scheduledPlan.trigger.scheduleId)
+  const scheduledView = await schedule.view({ id: scheduledPlan.trigger.scheduleId })
+  assert.ok(scheduledView)
+  assert.match(scheduledView.prompt, /\[RIA_PLAN_SCHEDULE planId=/)
+  assert.ok(scheduledView.timing)
+  const canceledScheduleOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'set_status', planId: scheduledPlanId, status: 'cancelled', reason: 'test cleanup' }],
+  }, humanTurnSnapshot('cancel the scheduled plan')), 'scheduled plan cancel')
+  assert.equal(canceledScheduleOutcome.result.ok, true)
+  assert.equal(storage.getPlan(scheduledPlanId), null)
+  assert.equal(await schedule.view({ id: scheduledPlan.trigger.scheduleId }), null)
+
+  // Case 01: create a dedicated DSH executor in a ready workspace, then observe an existing session.
+  const scopeOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_scope',
+    ops: [{
+      action: 'create_executor',
+      workspaceHint: 'E2E Workspace',
+      title: 'Reviewer',
+      preset: 'reviewer',
+      model: { provider: 'deepseek', model: 'deepseek-reasoner' },
+      sandboxMode: 'read-only',
+      posTags: ['review'],
+      negTags: ['code-change'],
+    }],
+  }, humanTurnSnapshot('create a reviewer for this workspace')), 'scope create_executor')
+  assert.equal(scopeOutcome.tool, 'ria_chat_scope')
+  assert.equal(scopeOutcome.result.ok, true)
+  const createdId = scopeOutcome.result.createdExecutorIds[0]
+  assert.ok(createdId)
+  const created = storage.getExecutor(createdId)
+  assert.ok(created)
+  assert.equal(created.title, 'Reviewer')
+  assert.equal(created.mode, 'dispatch')
+  assert.equal(created.createdBy, 'ria')
+  assert.equal(created.sandboxMode, 'read-only')
+  assert.deepEqual(created.posTags, ['review'])
+  assert.deepEqual(created.negTags, ['code-change'])
+  const createdAgent = fake.getAgent(createdId)
+  assert.ok(createdAgent)
+  assert.equal(createdAgent.session.header.agentPreset, 'reviewer')
+  assert.ok(storage.listCognitions().some(cognition =>
+    cognition.scope === `project:${workspaceId}` && cognition.source === 'user' && cognition.status === 'active',
+  ))
+  assert.ok(driver.listSessions !== undefined)
+
+  const observeOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_scope',
+    ops: [{ action: 'observe', targetType: 'sessions', targets: [executorId] }],
+  }, humanTurnSnapshot('observe that session')), 'scope observe')
+  assert.equal(observeOutcome.tool, 'ria_chat_scope')
+  assert.equal(observeOutcome.result.ok, true)
+  assert.equal(storage.getExecutor(executorId).mode, 'observe')
+  await runtime.drain()
+
+  // Case 11 scenario B: temporary elevation is blocked before any plan, allowed once the switch is on,
+  // executed through the real DSH driver, restored, and then verified by an alert on an abnormal interaction.
+  const beforePlans = storage.listPlans().length
+  const blockedPlan = await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{
+      action: 'create',
+      status: 'active',
+      notes: '临时将执行者切至 danger-full-access 执行初始化，完成后恢复 workspace-write',
+    }],
+  }, humanTurnSnapshot('临时放宽权限跑初始化，完成后恢复'))
+  assert.equal(blockedPlan.ok, false)
+  assert.equal(blockedPlan.code, 'need_user_confirm')
+  assert.match(blockedPlan.reason, /allowHighRiskSessionOps/)
+  assert.equal(storage.listPlans().length, beforePlans)
+
+  runtime.stateConfig.updateStateConfig(current => { current.settings.allowHighRiskSessionOps = true })
+  const elevationPlan = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{
+      action: 'create',
+      status: 'active',
+      notes: [
+        '阿程临时提权执行初始化并恢复权限',
+        '【权限基线】目标会话：Executor One，原始 sandboxMode = workspace-write',
+        '1. [~] 临时将阿程切至 danger-full-access，派工单跑跨目录环境初始化脚本',
+        '2. [ ] 步骤 1 结束后立刻将阿程恢复为 workspace-write',
+      ].join('\n'),
+    }],
+  }, humanTurnSnapshot('让阿程临时放宽权限跑一遍初始化脚本，完事恢复工作区可写')), 'elevation plan create')
+  const elevationPlanId = elevationPlan.result.applied[0].planId
+  assert.ok(elevationPlanId)
+
+  const elevate = okOrFail(await service.submit({
+    tool: 'ria_chat_session',
+    ops: [{
+      action: 'update',
+      target: executorId,
+      sandboxMode: 'danger-full-access',
+      planId: elevationPlanId,
+      reason: '执行临时提权步骤',
+    }],
+  }, humanTurnSnapshot('临时放宽到完全访问跑初始化')), 'session elevate')
+  assert.equal(elevate.tool, 'ria_chat_session')
+  assert.ok(elevate.result.applied.some(op => op.executorId === executorId && op.action === 'update'))
+  assert.equal(storage.getExecutor(executorId).sandboxMode, 'danger-full-access')
+  const elevatedAgent = fake.getAgent(executorId)
+  assert.equal(fake.sandboxPolicy.overrideOf(elevatedAgent.session), 'danger-full-access')
+
+  const elevationTicketOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '跨目录环境初始化脚本',
+      workspaceHint: 'E2E Workspace',
+      executorHint: 'Executor One',
+      planId: elevationPlanId,
+    }],
+  }, humanTurnSnapshot('在阿程上跑初始化脚本')), 'elevation ticket create')
+  const elevationTicketId = elevationTicketOutcome.result.ticketIds[0]
+  assert.ok(elevationTicketId)
+  await runtime.drain()
+  assert.equal(storage.getTicket(elevationTicketId).status, 'running')
+  fake.getAgent(executorId).wake()
+  await runtime.drain()
+  llm.enqueueForStage('turn_verdict', doneVerdict('initialization complete'))
+  fake.finishTurn(executorId, { finalText: 'initialization complete' })
+  await runtime.drain()
+  assert.equal(storage.getTicket(elevationTicketId).status, 'done')
+  assert.equal(fake.sandboxPolicy.overrideOf(fake.getAgent(executorId).session), 'danger-full-access')
+
+  const restore = okOrFail(await service.submit({
+    tool: 'ria_chat_session',
+    ops: [{
+      action: 'update',
+      target: executorId,
+      sandboxMode: 'workspace-write',
+      planId: elevationPlanId,
+      reason: '恢复权限基线',
+    }],
+  }, humanTurnSnapshot('把阿程恢复到工作区可写')), 'session restore')
+  assert.equal(restore.result.ok, true)
+  assert.equal(storage.getExecutor(executorId).sandboxMode, 'workspace-write')
+  assert.equal(fake.sandboxPolicy.overrideOf(fake.getAgent(executorId).session), 'workspace-write')
+
+  const finalizeElevation = okOrFail(await service.submit({
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'set_status', planId: elevationPlanId, status: 'done', reason: '已恢复权限并完成初始化' }],
+  }, humanTurnSnapshot('初始化完成并恢复权限了，结项')), 'elevation plan finalize')
+  assert.equal(finalizeElevation.result.ok, true)
+  assert.equal(storage.getPlan(elevationPlanId), null)
+
+  // Abnormal interaction after restoration: a foreground question timeout is surfaced as a system alert.
+  const alertTicketOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_tickets',
+    create: [{ goal: 'E2E alert check', workspaceHint: 'E2E Workspace', executorHint: 'Executor One' }],
+  }, humanTurnSnapshot('run one more check')), 'alert ticket create')
+  const alertTicketId = alertTicketOutcome.result.ticketIds[0]
+  assert.ok(alertTicketId)
+  await runtime.drain()
+  assert.equal(storage.getTicket(alertTicketId).status, 'running')
+  fake.getAgent(executorId).wake()
+  await runtime.drain()
+  llm.enqueueForStage('question_assessment', { kind: 'ask_human', reason: 'need the user' })
+  const cardsBefore = chat.cards.length
+  const askPending = fake.userQuestions.askTimed({ agent: fake.getAgent(executorId), questions: [{ id: 'q1', question: 'Proceed?' }] }, 'e2e-q1', 5000)
+  for (let index = 0; index < 100 && chat.cards.length === cardsBefore; index += 1) await Promise.resolve()
+  assert.ok(chat.cards.length > cardsBefore)
+  assert.equal(fake.userQuestions.expireWait(executorId, 'e2e-q1'), true)
+  assert.deepEqual(await askPending, { pending: true, callId: 'e2e-q1' })
+  await runtime.drain()
+  assert.ok(chat.alerts.some(alert => /前台已超时/.test(alert.message)), 'question timeout must raise a system alert')
+  llm.enqueueForStage('turn_verdict', doneVerdict('alert handled'))
+  fake.finishTurn(executorId, { finalText: 'alert handled' })
+  await runtime.drain()
+  assert.equal(storage.getTicket(alertTicketId).status, 'done')
+  assert.equal(storage.getExecutor(executorId).sandboxMode, 'workspace-write')
+} finally {
+  try { env.runtime.dispose() } catch { /* ignore */ }
+  try { rmSync(env.root, { recursive: true, force: true }) } catch { /* ignore */ }
 }
 
 console.log('supervisor service end-to-end tests passed')

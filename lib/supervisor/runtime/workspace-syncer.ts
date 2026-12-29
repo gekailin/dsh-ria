@@ -104,6 +104,23 @@ export class WorkspaceProfileSyncer {
     )
   }
 
+  /** Reverse lookup: bound profile pointer first, then exact locator, then a unique cwd fallback for degraded local inspectors. */
+  private workspaceForTicket(ticket: Ticket): Workspace | null {
+    const bound = this.storage.listWorkspaces().find(workspace => workspace.activeProfileTicketId === ticket.ticketId)
+    if (bound) return bound
+    const exact = this.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
+    if (exact) return exact
+    try {
+      const target = normalizeCwd(ticket.driverId, ticket.workspaceCwd)
+      const candidates = this.storage.listWorkspaces().filter(workspace => {
+        try { return normalizeCwd(workspace.driverId, workspace.cwd) === target } catch { return false }
+      })
+      return candidates.length === 1 ? candidates[0] ?? null : null
+    } catch {
+      return null
+    }
+  }
+
   syncWorkspaceProfile(target: Ticket | WorkspaceLocatorInput): Workspace | null {
     if (!isTicket(target)) {
       const workspace = this.storage.getWorkspaceByLocator(target.driverId, target.cwd)
@@ -116,7 +133,7 @@ export class WorkspaceProfileSyncer {
     // A reflection audit ticket is a system ticket; it must never bind to a workspace profile pointer.
     if (this.isReflectionTicket(ticket.ticketId)) return null
     if (!ticket.inspector) return null
-    const workspace = this.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
+    const workspace = this.workspaceForTicket(ticket)
     if (!workspace) return null
     const next: Workspace = { ...workspace }
     const at = ticket.finishedAt ?? ticket.updatedAt

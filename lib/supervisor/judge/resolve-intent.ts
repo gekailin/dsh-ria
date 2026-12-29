@@ -1946,6 +1946,8 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
   const resolvedCreates: ResolvedTicketCreate[] = []
   const resolvedActions: ResolvedTicketAction[] = []
   const newWorkspaces = new Map<string, Workspace>()
+  const observeExecutors = new Map<string, Executor>()
+  const sessionCache = new Map<string, SessionSnapshot[]>()
   const preconditions = emptyPreconditions()
   const capabilities = capabilitiesByDriver(input)
   const allTickets = input.storage.listTickets()
@@ -1972,6 +1974,13 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       const plan = input.storage.getPlan(planId)
       if (plan === null || plan.status !== 'active') {
         return reject({ code: 'invalid_intent', reason: `建单关联的 planId ${planId} 不存在或不是 active 计划；请先建立/激活计划或去掉 planId` })
+      }
+      const scheduleTurn = input.snapshot.isScheduleTurn === true && input.snapshot.isScheduleChange !== true
+      if (scheduleTurn && plan.trigger != null && plan.trigger.firedAt === null) {
+        return reject({
+          code: 'invalid_intent',
+          reason: `计划 ${planId} 的触发器尚未点火（armed），周期定时回合不得在其上建单；请等待点火或改为独立工单`,
+        })
       }
     }
     let follows: string[] = []
@@ -2053,13 +2062,79 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         return reject({ code: 'need_user_confirm', reason: `Phase A 引用了不存在的执行者 ${phaseA.ruleTargetExecutorId}`, candidates: [phaseA.ruleTargetExecutorId] })
       }
     }
+    let executorCandidates = input.storage.listExecutors()
+    let preferredForResolve: string | null = phaseA.preferredExecutorId ?? null
+    let observeExecutor: Executor | null = null
+    const hostPreferred = preferredForResolve !== null && input.storage.getExecutor(preferredForResolve) === null
+      ? preferredForResolve
+      : null
+    if (hostPreferred !== null) {
+      const sessions = await loadDriverSessions(input, choice.driverId, sessionCache)
+      const host = sessions.find(session => session.executorId === hostPreferred)
+      if (!host) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: `指定的执行者 ${hostPreferred} 既不在纳管池中也不是宿主现存会话`,
+          candidates: [hostPreferred],
+        })
+      }
+      if (host.archived) {
+        return reject({ code: 'invalid_intent', reason: `宿主会话 ${hostPreferred} 已归档，不能作为建单目标` })
+      }
+      if (!sameLocator(host.driverId, choice.cwd, host.cwd)) {
+        return reject({ code: 'need_user_confirm', reason: `宿主会话 ${hostPreferred} 与目标工作区不在同一 (driverId, cwd)` })
+      }
+      observeExecutor = {
+        executorId: host.executorId,
+        driverId: host.driverId,
+        title: host.title || host.executorId,
+        cwd: normalizeLocator(host.driverId, host.cwd),
+        mode: 'observe',
+        sandboxMode: host.sandboxMode ?? null,
+        permissionPreset: host.permissionPreset ?? null,
+        createdBy: 'user',
+        posTags: [],
+        negTags: [],
+        tags: [],
+        profiledAt: null,
+        lastObservedSeq: 0,
+        model: host.model ?? null,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      }
+      executorCandidates = [...executorCandidates, observeExecutor]
+      observeExecutors.set(observeExecutor.executorId, observeExecutor)
+      preconditions.expectedExecutorSnapshots.set(host.executorId, expectedAbsentExecutor(host))
+    }
+    const explicitExecutorHint = asTrimmed(create.executorHint)
+    const autoDangerExcluded = executorCandidates
+      .filter(executor => executor.driverId === choice.driverId && executor.sandboxMode === 'danger-full-access')
+      .filter(executor => !(explicitExecutorHint.length > 0
+        && (executor.executorId === explicitExecutorHint || executor.title === explicitExecutorHint)))
+      .map(executor => executor.executorId)
+    const effectiveExcludedExecutorIds = [...new Set([
+      ...(phaseA.excludedExecutorIds ?? []),
+      ...autoDangerExcluded,
+    ])]
+    const probes: Record<string, 'idle' | 'busy' | 'unreachable' | 'archived'> = {}
+    if (driver.probe) {
+      for (const executor of executorCandidates) {
+        if (executor.driverId !== choice.driverId) continue
+        try {
+          probes[executor.executorId] = (await driver.probe(executor.executorId)).status
+        } catch {
+          probes[executor.executorId] = 'unreachable'
+        }
+      }
+    }
     const ticketProbe: ResolveExecutorTicket = {
       driverId: choice.driverId,
       workspaceCwd: choice.cwd,
       accessMode: phaseA.accessMode,
       attachments,
       dispatchSpec,
-      preferredExecutorId: phaseA.preferredExecutorId ?? null,
+      preferredExecutorId: preferredForResolve,
       attempts: [],
     }
     const projectScope = choice.kind === 'existing' ? `project:${choice.workspaceId}` : null
@@ -2067,12 +2142,13 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       cognition.status === 'active' && cognition.kind === 'rule' && cognition.scope === projectScope
     )
     const snapshot: ResolveExecutorSnapshot = {
-      executors: input.storage.listExecutors(),
+      executors: executorCandidates,
       capabilitiesByDriver: capabilities,
       mode: 'create',
       ruleTargetExecutorId: phaseA.ruleTargetExecutorId ?? null,
-      excludedExecutorIds: [...(phaseA.excludedExecutorIds ?? [])],
+      excludedExecutorIds: effectiveExcludedExecutorIds,
       hasProjectDispatchRules,
+      ...(Object.keys(probes).length > 0 ? { probes } : {}),
     }
     const decision = await resolveExecutor(ticketProbe, snapshot, input.selectP6 ? { selectP6: input.selectP6 } : {})
     if (decision.kind === 'ask') {
@@ -2098,9 +2174,9 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       topicTitle: asTrimmed(phaseA.topicTitle).length > 0 ? phaseA.topicTitle ?? null : null,
       workspace: choice,
       executorDecision: decision,
-      observeExecutor: null,
+      observeExecutor,
       ruleTargetExecutorId: phaseA.ruleTargetExecutorId ?? null,
-      excludedExecutorIds: [...(phaseA.excludedExecutorIds ?? [])],
+      excludedExecutorIds: effectiveExcludedExecutorIds,
       concurrentWriteConflict: false,
       requiresPlanForWrapUp: phaseA.requiresPlanForWrapUp === true,
     }
@@ -2334,7 +2410,7 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
     creates: resolvedCreates,
     actions: resolvedActions,
     newWorkspaces: [...newWorkspaces.values()],
-    observeExecutors: [],
+    observeExecutors: [...observeExecutors.values()],
     topicTitle: topicTitles.length > 0 ? topicTitles[0] ?? null : null,
     concurrentWriteConflict: false,
     ruleTargetExecutorId: ruleTargets.length > 0 ? ruleTargets[0] ?? null : null,
@@ -3692,5 +3768,3 @@ export async function gateIntent(input: GateAndResolveInput): Promise<GateOutcom
 export function toolNameOf(intent: ChatToolIntent): ChatToolName {
   return intent.tool
 }
-
-

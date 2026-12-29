@@ -756,7 +756,8 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
     const riskResult = await highRiskEnabled.apply(sessionBatchFor(idle, { sandboxMode: 'danger-full-access', highRisk: true, requiresIdle: true }))
     assert.equal(riskResult.ok, true, JSON.stringify(riskResult))
     assert.equal(h.driver.getSession(executorId).sandboxMode, 'danger-full-access')
-    const compactResult = await coordinator.apply(sessionBatchFor(idle, { action: 'compact', requiresIdle: true }))
+    assert.equal(h.storage.getExecutor(executorId).sandboxMode, 'danger-full-access')
+    const compactResult = await coordinator.apply(sessionBatchFor(h.storage.getExecutor(executorId), { action: 'compact', requiresIdle: true }))
     assert.equal(compactResult.ok, true, JSON.stringify(compactResult))
     assert.ok(h.driver.compactionCalls.includes(executorId))
   } finally {

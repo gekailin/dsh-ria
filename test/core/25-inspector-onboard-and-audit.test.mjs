@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
+import { SimExecutorDriver } from '../support/sim-driver.ts'
 import { appendDailyLog, readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
 import { ReconManager, RECON_STEER_MARKER, RECON_FRESH_WINDOW_MS } from '../../lib/supervisor/runtime/recon-manager.ts'
 import {
@@ -345,6 +346,8 @@ try {
   // ---------------------------------------------------------------------------
   {
     const h = fresh({ driverId: 'acp:remote' })
+    h.registry.registerDriver(new SimExecutorDriver({ driverId: 'dsh' }))
+    await h.runtime.drain()
     const cwd = '/remote/repo'
     const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'acp:remote:seed-1' })
     let probeCalled = false
@@ -355,14 +358,17 @@ try {
     assert.equal(res.decision, 'degraded_transcript')
     assert.equal(probeCalled, false, 'unsupported read-only drivers must not probe heads or local FS')
     const ticket = h.storage.getTicket(res.ticketId)
-    assert.equal(ticket.driverId, 'acp:remote')
+    assert.equal(ticket.driverId, 'dsh')
     assert.equal(ticket.inspector, true)
     assert.match(ticket.goal, /mode=degraded_transcript/)
     assert.match(ticket.goal, /禁止使用 read \/ glob \/ grep \/ bash/)
     assert.match(ticket.goal, /严禁触碰 Master 本地 FS/)
     assert.match(ticket.goal, /ria_session_list/)
     assert.doesNotMatch(ticket.goal, /本机驱动（/)
-    assert.equal(h.storage.listExecutors().filter(executor => executor.driverId === 'dsh').length, 0)
+    const localInspectors = h.storage.listExecutors().filter(executor => executor.driverId === 'dsh')
+    assert.equal(localInspectors.length, 1)
+    assert.equal(localInspectors[0].mode, 'observe')
+    assert.equal(ticket.attempts.at(-1).executorId, localInspectors[0].executorId)
     assert.equal(h.storage.getWorkspace(seeded.workspaceId).activeProfileTicketId, res.ticketId)
   }
   {
@@ -623,6 +629,40 @@ try {
     assert.equal(pausedRun.finishedAt, null)
     assert.equal(h.chat.alerts.length, alertsBeforePause)
     assert.equal(h.storage.getTicket(pausedStart.ticketId).inspectorCleanedAt, null)
+    applier.dispose()
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7b. Audit ticket creation failure finalizes the reservation and can be retried.
+  // ---------------------------------------------------------------------------
+  {
+    const h = fresh()
+    setAuditClock(h)
+    setReflectionSettings(h, { audit: { notifyChat: 'always' } })
+    const { applier, controller } = buildReflector(h)
+    const originalSubmit = h.runtime.submitTicketBatch.bind(h.runtime)
+    h.runtime.submitTicketBatch = async () => { throw new Error('audit ticket commit failed') }
+    let failedStart
+    try {
+      failedStart = await controller.startAudit({ forDate: '2026-02-05' })
+    } finally {
+      h.runtime.submitTicketBatch = originalSubmit
+    }
+    assert.equal(failedStart.started, false)
+    assert.equal(failedStart.reason, 'creation_failed')
+    assert.match(failedStart.error, /audit ticket commit failed/)
+    const failedRun = h.storage.getReflectionRun(failedStart.runId)
+    assert.equal(failedRun.status, 'failed')
+    assert.equal(failedRun.ticketId, null)
+    assert.notEqual(failedRun.finishedAt, null)
+    assert.equal(h.storage.listTickets().some(ticket => ticket.ticketId === failedStart.ticketId), false)
+    const retried = await controller.startAudit({ forDate: '2026-02-05', force: true })
+    assert.equal(retried.started, true, JSON.stringify(retried))
+    const retriedRun = h.storage.getReflectionRun(retried.runId)
+    assert.equal(retriedRun.status, 'running')
+    assert.equal(retriedRun.ticketId, retried.ticketId)
+    assert.ok(h.storage.getTicket(retried.ticketId))
+    assert.equal(h.storage.getReflectionRun(failedStart.runId).status, 'failed')
     applier.dispose()
   }
 

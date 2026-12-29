@@ -14,6 +14,8 @@ export interface DshHostScheduleView {
   status: 'active' | 'paused' | 'ended'
   lastDelivery?: { messageId: string; scheduledAt?: number; deliveredAt?: number } | null
   title?: string
+  prompt?: string
+  timing?: DshScheduleTiming
 }
 
 export interface DshHostScheduleEditRequest {
@@ -171,7 +173,10 @@ function toView(entry: DshScheduleCatalogEntry): DshHostScheduleView {
     id: entry.id,
     status: entry.status,
     ...(entry.title === undefined ? {} : { title: entry.title }),
+    ...(entry.prompt === undefined ? {} : { prompt: entry.prompt }),
   }
+  const timing = timingFromEntry(entry)
+  if (timing !== undefined) view.timing = timing
   if (entry.lastDelivery !== undefined) {
     const scheduledAt = parseIsoMs(entry.lastDelivery.scheduledAt)
     const deliveredAt = parseIsoMs(entry.lastDelivery.deliveredAt)
@@ -182,6 +187,35 @@ function toView(entry: DshScheduleCatalogEntry): DshHostScheduleView {
     }
   }
   return view
+}
+
+function timingFromEntry(entry: DshScheduleCatalogEntry): DshScheduleTiming | undefined {
+  switch (entry.kind) {
+    case 'after':
+      return typeof entry.afterSeconds === 'number' ? { kind: 'after', after_seconds: entry.afterSeconds } : undefined
+    case 'at':
+      return typeof entry.scheduledAt === 'string' && entry.scheduledAt.length > 0
+        ? { kind: 'at', at: entry.scheduledAt }
+        : undefined
+    case 'every':
+      return typeof entry.everySeconds === 'number' ? { kind: 'every', every_seconds: entry.everySeconds } : undefined
+    case 'daily':
+      return typeof entry.time === 'string' && typeof entry.timeZone === 'string'
+        ? { kind: 'daily', daily: { time: entry.time, time_zone: entry.timeZone } }
+        : undefined
+    case 'weekly':
+      return typeof entry.time === 'string' && typeof entry.timeZone === 'string' && Array.isArray(entry.weekdays)
+        ? { kind: 'weekly', weekly: { time: entry.time, time_zone: entry.timeZone, weekdays: [...entry.weekdays] } }
+        : undefined
+    case 'cron':
+      return typeof entry.expression === 'string' && typeof entry.timeZone === 'string'
+        ? { kind: 'cron', cron: { expression: entry.expression, time_zone: entry.timeZone } }
+        : undefined
+    case 'rrule':
+      return typeof entry.rrule === 'string' ? { kind: 'rrule', rrule: entry.rrule } : undefined
+    default:
+      return undefined
+  }
 }
 
 export class DshHostSchedulePort {

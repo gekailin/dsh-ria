@@ -55,6 +55,8 @@ import type {
   DshSessionRecord,
   DshSessionRenameRequest,
   DshSessionRenameValue,
+  DshSessionState,
+  DshSessionStateQueuedItem,
   DshSessionSummary,
   DshSessionTitleSnapshot,
   DshSessions,
@@ -222,6 +224,7 @@ export class FakeDshHost implements DshHostContext {
   private readonly sessionMap = new Map<string, FakeSession>()
   private readonly agentMap = new Map<string, FakeAgent>()
   private readonly inboxStates = new Map<string, InboxQueueState>()
+  private readonly coldSessionIds = new Set<string>()
   private counter = 0
   private nowValue = 1_000_000
   readonly autoRun: boolean
@@ -234,6 +237,7 @@ export class FakeDshHost implements DshHostContext {
   readonly sessionProjections: FakeSessionProjections
   readonly modelController: FakeModelController
   readonly agentPresets: FakeAgentPresets
+  readonly workingDirectory: FakeWorkingDirectory
   readonly agentDefaultModel: FakeAgentDefaultModel
   readonly sandboxPolicy: FakeSandboxPolicy
   readonly permissionPresets: FakePermissionPresets
@@ -268,6 +272,7 @@ export class FakeDshHost implements DshHostContext {
     this.workspaceRegistry = new FakeWorkspaceRegistry(this)
     this.schedule = new FakeScheduleService(this)
     this.agentPresets = new FakeAgentPresets(this)
+    this.workingDirectory = new FakeWorkingDirectory(this)
     this.sessions = new FakeSessions(this)
     this.agents = new FakeAgents(this)
     this.sessionController = new FakeSessionController(this)
@@ -373,6 +378,20 @@ export class FakeDshHost implements DshHostContext {
 
   getAgent(id: string): FakeAgent | undefined {
     return this.agentMap.get(id)
+  }
+
+  /** Test control: keep the persisted session but remove it from live sessions/agents. */
+  markSessionCold(executorId: string): void {
+    if (!this.sessionMap.has(executorId)) throw new Error(`unknown session: ${executorId}`)
+    this.coldSessionIds.add(executorId)
+  }
+
+  markSessionLive(executorId: string): void {
+    this.coldSessionIds.delete(executorId)
+  }
+
+  isColdSession(executorId: string): boolean {
+    return this.coldSessionIds.has(executorId)
   }
 
   allSessions(): FakeSession[] {
@@ -828,16 +847,24 @@ class FakeAgent implements DshAgent {
 class FakeAgents implements DshAgents {
   private readonly host: FakeDshHost
   constructor(host: FakeDshHost) { this.host = host }
-  get(id: string): DshAgent | undefined { return this.host.getAgent(id) }
-  list(): readonly DshAgent[] { return this.host.allAgents() }
+  get(id: string): DshAgent | undefined {
+    return this.host.isColdSession(id) ? undefined : this.host.getAgent(id)
+  }
+  list(): readonly DshAgent[] {
+    return this.host.allAgents().filter(agent => !this.host.isColdSession(agent.id))
+  }
   turnBoundaryOf(session: DshSession): DshTurnBoundary { return this.host.computeTurnBoundary(session) }
 }
 
 class FakeSessions implements DshSessions {
   private readonly host: FakeDshHost
   constructor(host: FakeDshHost) { this.host = host }
-  get(id: string): DshSession | undefined { return this.host.getSession(id) }
-  list(): readonly DshSession[] { return this.host.allSessions() }
+  get(id: string): DshSession | undefined {
+    return this.host.isColdSession(id) ? undefined : this.host.getSession(id)
+  }
+  list(): readonly DshSession[] {
+    return this.host.allSessions().filter(session => !this.host.isColdSession(session.id))
+  }
   async flush(session: DshSession): Promise<boolean> { return this.host.getSession(session.id) === session }
 }
 
@@ -888,6 +915,33 @@ class FakeSessionController implements DshSessionController {
       })
     }
     return { items }
+  }
+  async state(request: { readonly sessionId: string }, signal: AbortSignal): Promise<DshSessionState> {
+    signal.throwIfAborted()
+    const session = this.host.getSession(request.sessionId)
+    if (!session) throw makeCodedError('Error', 'session/not-found', `session not found: ${request.sessionId}`)
+    const cold = this.host.isColdSession(request.sessionId)
+    const agent = cold ? undefined : this.host.getAgent(request.sessionId)
+    const inbox = this.host.inboxState(request.sessionId)
+    const queue: DshSessionStateQueuedItem[] = [
+      ...inbox.nextStep.map(message => ({
+        id: message.id,
+        placement: 'steering' as const,
+        ...(message.source.rpcId === undefined ? {} : { rpcId: message.source.rpcId }),
+      })),
+      ...inbox.nextTurn.map(message => ({
+        id: message.id,
+        placement: 'queued' as const,
+        ...(message.source.rpcId === undefined ? {} : { rpcId: message.source.rpcId }),
+      })),
+    ]
+    return {
+      cursor: session.seq,
+      active: agent?.status === 'running',
+      running: agent?.status === 'running',
+      queue,
+      pendingInput: [],
+    }
   }
   async selectModel(request: { sessionId: string; provider: string; model: string; reasoningEffort?: string }): Promise<{ selected: DshModelSelection }> {
     this.selectModelCalls.push(request)
@@ -1342,7 +1396,11 @@ class FakeSessionQuery implements DshSessionQuery {
   constructor(host: FakeDshHost) { this.host = host }
   async listSessions(signal?: AbortSignal): Promise<readonly DshSessionRecord[]> {
     signal?.throwIfAborted()
-    return this.host.allSessions().map(session => ({ header: session.header, live: this.host.getAgent(session.id) !== undefined, persisted: true }))
+    return this.host.allSessions().map(session => ({
+      header: session.header,
+      live: !this.host.isColdSession(session.id) && this.host.getAgent(session.id) !== undefined,
+      persisted: true,
+    }))
   }
   async readSession(sessionId: string): Promise<DshSessionLogSnapshot> {
     const session = this.host.getSession(sessionId)
@@ -1652,6 +1710,32 @@ function cloneScheduleEntry(entry: DshScheduleCatalogEntry): DshScheduleCatalogE
   }
 }
 
+function scheduleTimingFields(timing: DshScheduleTiming): Partial<DshScheduleCatalogEntry> {
+  switch (timing.kind) {
+    case 'after': return { afterSeconds: timing.after_seconds }
+    case 'every': return { everySeconds: timing.every_seconds }
+    case 'daily': return { time: timing.daily.time, timeZone: timing.daily.time_zone }
+    case 'weekly': return { time: timing.weekly.time, timeZone: timing.weekly.time_zone, weekdays: [...timing.weekly.weekdays] }
+    case 'cron': return { expression: timing.cron.expression, timeZone: timing.cron.time_zone }
+    case 'rrule': return { rrule: timing.rrule }
+    case 'at': return {}
+  }
+}
+
+function clearScheduleTimingFields(entry: DshScheduleCatalogEntry): DshScheduleCatalogEntry {
+  const {
+    afterSeconds: _afterSeconds,
+    everySeconds: _everySeconds,
+    time: _time,
+    timeZone: _timeZone,
+    weekdays: _weekdays,
+    expression: _expression,
+    rrule: _rrule,
+    ...rest
+  } = entry
+  return rest
+}
+
 function validateScheduleTiming(timing: unknown): DshScheduleTiming {
   const record = asRecord(timing)
   if (!record || typeof record.kind !== 'string') throw makeCodedError('Error', 'invalid_rule', 'schedule timing is required')
@@ -1694,6 +1778,23 @@ function validateScheduleTiming(timing: unknown): DshScheduleTiming {
     return { kind: 'rrule', rrule }
   }
   throw makeCodedError('Error', 'invalid_rule', `unsupported schedule timing kind: ${kind}`)
+}
+
+class FakeWorkingDirectory {
+  private readonly host: FakeDshHost
+  constructor(host: FakeDshHost) { this.host = host }
+  get(session: DshSession): string {
+    let cwd = session.header.cwd ?? ''
+    for (const event of session.snapshotEvents(0)) {
+      if (event.type !== 'workspace-root/change') continue
+      const next = asString(asRecord(event.data)?.cwd)
+      if (next !== undefined) cwd = next
+    }
+    return cwd
+  }
+  set(session: DshSession, cwd: string): void {
+    session.append('workspace-root/change', { cwd })
+  }
 }
 
 class FakeScheduleService implements DshScheduleService {
@@ -1746,6 +1847,7 @@ class FakeScheduleService implements DshScheduleService {
       scheduledAt: this.scheduledAtFor(timing),
       createdAt: nowIso,
       updatedAt: nowIso,
+      ...scheduleTimingFields(timing),
       ...(request.target === undefined ? {} : { target: { ...request.target } }),
     }
     this.entries.set(id, entry)
@@ -1780,11 +1882,12 @@ class FakeScheduleService implements DshScheduleService {
     const patch = request.patch
     if (typeof patch !== 'object' || patch === null) throw makeCodedError('Error', 'invalid_rule', 'schedule update requires a patch')
     const timing = patch.timing === undefined ? undefined : validateScheduleTiming(patch.timing)
+    const base = timing === undefined ? entry : clearScheduleTimingFields(entry)
     const next: DshScheduleCatalogEntry = {
-      ...entry,
+      ...base,
       ...(patch.title === undefined ? {} : { title: this.requireTitle(patch.title) }),
       ...(patch.prompt === undefined ? {} : { prompt: this.requirePrompt(patch.prompt) }),
-      ...(timing === undefined ? {} : { kind: timing.kind, scheduledAt: this.scheduledAtFor(timing) }),
+      ...(timing === undefined ? {} : { kind: timing.kind, scheduledAt: this.scheduledAtFor(timing), ...scheduleTimingFields(timing) }),
       ...(patch.target === undefined ? {} : { target: { ...patch.target } }),
       ...(patch.active === undefined ? {} : { status: patch.active ? 'active' as const : 'paused' as const }),
       updatedAt: new Date(this.host.now()).toISOString(),

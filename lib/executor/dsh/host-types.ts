@@ -200,11 +200,27 @@ export interface DshSessionRenameValue {
   readonly seq: number
 }
 
+export interface DshSessionStateQueuedItem {
+  readonly id: string
+  readonly placement?: 'queued' | 'steering' | 'context'
+  readonly rpcId?: string
+}
+
+export interface DshSessionState {
+  readonly cursor: number
+  readonly active: boolean
+  readonly running: boolean
+  readonly queue?: readonly DshSessionStateQueuedItem[] | null
+  readonly pendingInput?: readonly string[]
+}
+
 export interface DshSessionController {
   create(request: DshSessionCreateRequest): Promise<DshSessionCreateValue>
   resolveAgent(sessionId: string): Promise<{ readonly agent: DshAgent } | { readonly error: unknown }>
   rename(request: DshSessionRenameRequest): Promise<DshSessionRenameValue>
   list(request: { readonly cursor?: string }, signal: AbortSignal): Promise<{ readonly items: readonly DshSessionSummary[] }>
+  /** Passive persisted/live state; works for cold sessions without resuming an Agent. */
+  state?(request: { readonly sessionId: string }, signal: AbortSignal): Promise<DshSessionState>
 }
 
 export interface DshSessions {
@@ -525,6 +541,14 @@ export interface DshScheduleCatalogEntry {
   readonly scheduledAt?: string
   readonly createdAt?: string
   readonly updatedAt?: string
+  /** Flat timing fields mirroring DSH's ScheduleRecord variants. */
+  readonly afterSeconds?: number
+  readonly everySeconds?: number
+  readonly time?: string
+  readonly timeZone?: string
+  readonly weekdays?: readonly number[]
+  readonly expression?: string
+  readonly rrule?: string
   readonly target?: DshScheduleTarget
   readonly lastDelivery?: DshScheduleDeliveryReceipt
 }
@@ -598,4 +622,6 @@ export interface DshHostContext {
   readonly compaction?: DshCompaction
   readonly workspaceRegistry?: DshWorkspaceRegistry
   readonly schedule?: DshScheduleService
+  /** Current Session directory service (optional host capability). */
+  readonly workingDirectory?: { get(session: DshSession): string }
 }

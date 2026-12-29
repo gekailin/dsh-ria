@@ -79,6 +79,19 @@ function ensureNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw judgeAbortError(signal)
 }
 
+function streamReasonMessage(reason: DshJudgeStreamReason | undefined): string | undefined {
+  if (reason === undefined) return undefined
+  const failure = reason.failure
+  if (failure instanceof Error && failure.message.length > 0) return failure.message
+  if (failure !== null && typeof failure === 'object' && 'message' in failure) {
+    const message = (failure as { message?: unknown }).message
+    if (typeof message === 'string' && message.length > 0) return message
+  }
+  if (typeof failure === 'string' && failure.length > 0) return failure
+  if (typeof reason.message === 'string' && reason.message.length > 0) return reason.message
+  return undefined
+}
+
 // ---------------------------------------------------------------------------
 // Structural DSH 0.4.0-rc.1 host slice (zero coupling with lib/executor/dsh)
 // ---------------------------------------------------------------------------
@@ -416,9 +429,8 @@ export class DshJudgeLlmClient implements JudgeLlmClient {
         if (chunk.type === 'finish') {
           const kind = chunk.reason?.kind
           if (kind === 'error' || kind === 'aborted') {
-            const detail = typeof chunk.reason?.message === 'string' && chunk.reason.message.length > 0
-              ? `: ${chunk.reason.message}`
-              : ''
+            const message = streamReasonMessage(chunk.reason)
+            const detail = message !== undefined ? `: ${message}` : ''
             if (kind === 'aborted') {
               throw new JudgeLlmAbortError(`judge LLM stream finished with aborted${detail}`)
             }

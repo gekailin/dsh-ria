@@ -200,6 +200,20 @@ export class SessionOpsCoordinator {
         } else if (op.action === 'archive') {
           await this.deps.registry.archive(op.executorId, { permanent: false })
         }
+        // Mirror the session configuration immediately inside the executor lock so
+        // callers never observe stale storage while waiting for the driver's async
+        // meta_changed event (and non-emitting drivers still keep the projection).
+        const appliedAt = this.deps.clock.now()
+        if (op.action === 'update') {
+          this.deps.storage.applyExecutorMetaPatch(op.executorId, {
+            ...(op.title !== null ? { title: op.title } : {}),
+            ...(op.model !== null ? { model: op.model } : {}),
+            ...(op.sandboxMode !== null ? { sandboxMode: op.sandboxMode } : {}),
+            ...(op.permission !== null ? { permissionPreset: op.permission } : {}),
+          }, appliedAt)
+        } else if (op.action === 'archive') {
+          this.deps.storage.applyExecutorMetaPatch(op.executorId, { archived: true }, appliedAt)
+        }
       } catch (error) {
         return reject({
           code: 'need_user_confirm',

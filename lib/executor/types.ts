@@ -225,6 +225,8 @@ export interface ExecutorDriver {
     inspector?: boolean
     model?: ModelRef
     sandboxMode?: SandboxMode
+    /** Optional inherited-tool allowlist for inspector sessions (empty array blocks read/glob/grep). */
+    allowInheritedTools?: readonly string[]
   }): Promise<SessionSnapshot>
 
   dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }>
@@ -247,4 +249,6 @@ export interface ExecutorDriver {
   updateSession?(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: SandboxMode; permission?: string }): Promise<void>
   compact?(executorId: string): Promise<void>
   probeWorkspaceHead?(cwd: string): Promise<string | null>
+  /** Release host listeners/bridges owned by this driver (hot reload / runtime disposal). */
+  dispose?(): void
 }

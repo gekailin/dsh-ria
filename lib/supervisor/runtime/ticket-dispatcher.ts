@@ -285,6 +285,9 @@ export class TicketDispatcher {
         ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
         model: decision.spec?.model,
         ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
+        ...(ticket.inspector && ticket.goal.includes('mode=degraded_transcript')
+          ? { allowInheritedTools: [] as const }
+          : {}),
       })
       const now = this.deps.clock.now()
       this.deps.storage.upsertExecutor({

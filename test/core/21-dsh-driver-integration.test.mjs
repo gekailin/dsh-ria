@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
-import { CoreRuntime, ExecutorRegistry, RiaStorage } from '../../dist/index.js'
+import { CoreRuntime, ExecutorRegistry, RiaStorage, createDefaultStateConfig } from '../../dist/index.js'
 import { DshSessionDriver } from '../../dist/executor/dsh/index.js'
 import { FakeDshHost } from '../support/fake-dsh-host.ts'
 import { FakeHostSchedulePort, FakeJudgePort, ManualClock, RecordingChatOutboundPort, SequentialIds } from '../support/fake-ports.ts'
 import { makeRoot } from '../support/harness.ts'
 
-function createRuntime(root, fake, bootId = 'boot-1', clockStart = 1000) {
+function createRuntime(root, fake, bootId = 'boot-1', clockStart = 1000, settings) {
   const driver = new DshSessionDriver(fake)
   const registry = new ExecutorRegistry()
   registry.registerDriver(driver)
@@ -26,8 +26,46 @@ function createRuntime(root, fake, bootId = 'boot-1', clockStart = 1000) {
     clock,
     ids,
     bootId,
+    ...(settings === undefined ? {} : { settings }),
   })
   return { runtime, driver, registry, storage, judge, chat, clock, ids, schedule }
+}
+
+function seedExecutor(runtime, snapshot, cwd, workspaceId) {
+  const now = runtime.clock.now()
+  runtime.runtimeStorage.insertWorkspace({
+    workspaceId,
+    name: workspaceId,
+    driverId: 'dsh',
+    cwd,
+    kind: 'project',
+    activeProfileTicketId: null,
+    onboardedAt: now,
+    onboardedHead: 'fake-head',
+    overview: 'extra workspace',
+    createdAt: now,
+    updatedAt: now,
+  })
+  runtime.runtimeStorage.upsertExecutor({
+    executorId: snapshot.executorId,
+    driverId: 'dsh',
+    title: 'Extra Executor',
+    cwd,
+    mode: 'dispatch',
+    sandboxMode: snapshot.sandboxMode ?? 'workspace-write',
+    permissionPreset: snapshot.permissionPreset ?? null,
+    createdBy: 'user',
+    posTags: [],
+    negTags: [],
+    tags: [],
+    profiledAt: now,
+    lastObservedSeq: 0,
+    model: snapshot.model ?? null,
+    archived: false,
+    createdAt: now,
+    updatedAt: now,
+  })
+  return snapshot.executorId
 }
 
 const root = makeRoot('dsh-runtime-integration-')
@@ -184,6 +222,138 @@ try {
     }
   }
   try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+}
+
+// Extra CoreRuntime-side regression scenarios.
+{
+  const extraRoot = makeRoot('dsh-runtime-extra-')
+  const extraCwd = '/tmp/dsh-runtime-extra'
+  const extraFake = new FakeDshHost({ autoRun: false })
+  const settings = { ...createDefaultStateConfig().settings, contextAssist: true }
+  const extra = createRuntime(extraRoot, extraFake, 'boot-extra', 3000, settings)
+  let disposed = false
+  try {
+    const snapshot = await extra.driver.create({ cwd: extraCwd, title: 'Extra Executor', sandboxMode: 'workspace-write' })
+    const executorId = seedExecutor(extra.runtime, snapshot, extraCwd, 'W-extra')
+    const agent = extraFake.getAgent(executorId)
+    assert.ok(agent)
+    const events = []
+    extra.driver.subscribe(event => events.push(event))
+    const startRunningTicket = async ticketId => {
+      await extra.runtime.createTicket({
+        ticketId,
+        goal: `run ${ticketId}`,
+        driverId: 'dsh',
+        workspaceCwd: extraCwd,
+        accessMode: 'write',
+        preferredExecutorId: executorId,
+        at: extra.clock.now(),
+      })
+      await extra.runtime.drain()
+      extraFake.getAgent(executorId).wake()
+      await extra.runtime.drain()
+      assert.equal(extra.storage.getTicket(ticketId).status, 'running')
+    }
+
+    // Cold persisted Session stays probeable; only a genuinely unknown id is unreachable.
+    await startRunningTicket('T-extra-cold')
+    extraFake.finishTurn(executorId, { finalText: 'cold-ready' })
+    await extra.runtime.drain()
+    const warmProbe = await extra.driver.probe(executorId)
+    assert.equal(warmProbe.status, 'idle')
+    extraFake.markSessionCold(executorId)
+    const coldProbe = await extra.driver.probe(executorId)
+    assert.equal(coldProbe.status, 'idle')
+    assert.ok((coldProbe.lastSeq ?? 0) > 0)
+    assert.equal((await extra.driver.probe('missing-executor')).status, 'unreachable')
+    extraFake.markSessionLive(executorId)
+
+    // Context assist is pulled out of the inbox when the turn ends abnormally.
+    await startRunningTicket('T-extra-assist')
+    assert.notEqual(extra.storage.getTicket('T-extra-assist').attempts.at(-1).claimedSeq, null)
+    const assist = await extra.runtime.steerTicket({
+      ticketId: 'T-extra-assist',
+      message: 'use this extra context',
+      kind: 'context_assist',
+      activeTurnWakeTicketIds: new Set(['T-extra-assist']),
+    })
+    assert.equal(assist.ok, true, JSON.stringify(assist))
+    assert.ok(agent.inbox.nextStep.some(message => message.id === assist.messageId))
+    extraFake.finishTurn(executorId, { stopReason: 'aborted', finalText: 'turn aborted' })
+    await extra.runtime.drain()
+    assert.equal(agent.inbox.nextStep.some(message => message.id === assist.messageId), false)
+    assert.equal(agent.inbox.nextTurn.some(message => message.id === assist.messageId), false)
+    assert.equal(events.some(event => event.type === 'input_discarded' && event.messageId === assist.messageId), false)
+
+    // Background job and subagent settlements wake the waiting ticket instead of settling it early.
+    await startRunningTicket('T-extra-bg')
+    const job = extraFake.jobs.startJob({ owner: executorId, label: 'bg-job' })
+    extraFake.jobs.settle(job.id, { detail: 'job done' })
+    await extra.runtime.drain()
+    assert.ok(events.some(event => event.type === 'background_settled' && event.settledIds.includes(job.id)))
+    assert.equal(extra.storage.getTicket('T-extra-bg').status, 'running')
+    extraFake.subagents.start({ runId: 'run-bg', provider: 'in-process', parentSessionId: executorId, id: 'sub-bg', local: true })
+    extraFake.subagents.end({ runId: 'run-bg', provider: 'in-process', parentSessionId: executorId, id: 'sub-bg', local: true, stopReason: 'completed' })
+    for (let index = 0; index < 8; index += 1) await Promise.resolve()
+    await extra.runtime.drain()
+    assert.ok(events.some(event => event.type === 'background_settled' && event.settledIds.includes('sub-bg')))
+    assert.equal(extra.storage.getTicket('T-extra-bg').status, 'running')
+    for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) agent.inbox.remove(message.id)
+    extraFake.finishTurn(executorId, { finalText: 'background finished' })
+    await extra.runtime.drain()
+    assert.equal(extra.storage.getTicket('T-extra-bg').status, 'done')
+
+    // askTimed expires into a continued question and the later chat answer queues a DSH reply.
+    await startRunningTicket('T-extra-question')
+    const askPending = extraFake.userQuestions.askTimed({ agent, questions: [{ id: 'q1', question: 'Proceed?' }] }, 'call-q1', 5000)
+    for (let index = 0; index < 100 && extra.chat.cards.length === 0; index += 1) await Promise.resolve()
+    assert.ok(extra.chat.cards.length > 0)
+    assert.equal(extraFake.userQuestions.expireWait(executorId, 'call-q1'), true)
+    const askResult = await askPending
+    assert.deepEqual(askResult, { pending: true, callId: 'call-q1' })
+    await extra.runtime.drain()
+    assert.ok(extra.storage.listContinuedQuestions().some(row => row.callId === 'call-q1'))
+    const answerResult = await extra.runtime.answerContinuedQuestion('call-q1', 'Proceed')
+    assert.equal(answerResult.ok, true, JSON.stringify(answerResult))
+    assert.equal(extra.storage.getContinuedQuestion('call-q1'), null)
+    const reply = agent.inbox.nextStep.find(message => message.source.kind === 'user-question-reply' && message.source.callId === 'call-q1')
+    assert.ok(reply, 'answered continued question must queue a DSH reply message')
+    agent.inbox.remove(reply.id)
+    extraFake.finishTurn(executorId, { finalText: 'question answered' })
+    await extra.runtime.drain()
+    assert.equal(extra.storage.getTicket('T-extra-question').status, 'done')
+
+    // CoreRuntime bridge signals are isolated from the host request signal while still tracking its abort.
+    await startRunningTicket('T-extra-signal')
+    let judgeSignal
+    let releaseJudge
+    extra.judge.approvalHandler = input => {
+      judgeSignal = input.request.signal
+      return new Promise(resolve => { releaseJudge = () => resolve({ decision: 'allow_once' }) })
+    }
+    await extraFake.preExecuteTool(executorId, { callId: 'sig-call', name: 'bash', arguments: { cmd: 'ls' } })
+    const upstream = new AbortController()
+    const approvalPending = extraFake.requestApproval(executorId, { toolName: 'bash', callId: 'sig-call', signal: upstream.signal })
+    for (let index = 0; index < 100 && judgeSignal === undefined; index += 1) await Promise.resolve()
+    assert.ok(judgeSignal, 'approval assessment should start')
+    assert.notEqual(judgeSignal, upstream.signal)
+    assert.equal(upstream.signal.aborted, false)
+    upstream.abort(Object.assign(new Error('user cancelled'), { name: 'UserQuestionError', code: 'ASK_ABORTED' }))
+    const approvalOutcome = await approvalPending
+    assert.equal(approvalOutcome, 'cancelled')
+    assert.equal(judgeSignal.aborted, true)
+    releaseJudge?.()
+    await extra.runtime.drain()
+    extraFake.finishTurn(executorId, { finalText: 'signal handled' })
+    await extra.runtime.drain()
+    assert.equal(extra.storage.getTicket('T-extra-signal').status, 'done')
+  } finally {
+    if (!disposed) {
+      extra.runtime.dispose()
+      disposed = true
+    }
+    try { rmSync(extraRoot, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
 }
 
 console.log('dsh driver integration tests passed')

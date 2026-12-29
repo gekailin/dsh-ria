@@ -87,6 +87,10 @@ await runDriverConformanceSuite(async () => {
     assert.equal(fake.approval.policyOf(agent), 'never')
     assert.deepEqual(agent.ctx.tools.restrictions[0]?.allow, ['read', 'glob', 'grep'])
     assert.equal(workspace.attachCalls.includes(inspector.executorId), false)
+    const restricted = await driver.create({ cwd: root, title: 'Restricted Inspector', inspector: true, allowInheritedTools: [] })
+    const restrictedAgent = fake.getAgent(restricted.executorId)
+    assert.ok(restrictedAgent)
+    assert.deepEqual(restrictedAgent.ctx.tools.restrictions.at(-1)?.allow, [])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -110,7 +114,13 @@ await runDriverConformanceSuite(async () => {
   }, '')
   assert.equal(fake.schedule.createCalls[0]?.actorSessionId, 'actor-1')
   assert.equal(fake.schedule.createCalls[1]?.actorSessionId, undefined)
-  assert.equal((await port.view({ id: oneShot.id }))?.status, 'active')
+  const oneShotView = await port.view({ id: oneShot.id })
+  assert.equal(oneShotView?.status, 'active')
+  assert.equal(oneShotView?.prompt, 'once')
+  assert.deepEqual(oneShotView?.timing, { kind: 'at', at: '2030-01-01T00:00:00.000Z' })
+  const dailyView = await port.view({ id: daily.id })
+  assert.equal(dailyView?.prompt, 'every day')
+  assert.deepEqual(dailyView?.timing, { kind: 'daily', daily: { time: '09:00:00', time_zone: 'UTC' } })
   assert.equal(await port.view({ id: 'missing' }), null)
   fake.schedule.deliver(oneShot.id, {
     scheduledAt: '2030-01-01T00:00:00.000Z',
@@ -226,6 +236,109 @@ async function interactionSetup() {
   const outcome = await fake.requestApproval(executorId, { toolName: 'bash', callId: 'call-reject' })
   assert.equal(outcome, 'rejected')
   assert.equal(agent.inbox.nextStep.length + agent.inbox.nextTurn.length, before)
+  fake.finishTurn(executorId, { finalText: 'done' })
+}
+
+// 5. DSH-specific: dispose is idempotent and detaches host listeners.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-dispose', title: 'Dispose' })
+  const agent = fake.getAgent(session.executorId)
+  assert.ok(agent)
+  driver.dispose()
+  driver.dispose()
+  const events = []
+  driver.subscribe(event => events.push(event))
+  fake.emitHostEvent('agent/error', { agent, error: new Error('after dispose') })
+  assert.equal(events.length, 0)
+}
+
+// 6. DSH-specific: workspace-root/change drives the reported cwd.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-cwd', title: 'Cwd' })
+  const agent = fake.getAgent(session.executorId)
+  assert.ok(agent)
+  fake.workingDirectory.set(agent.session, '/tmp/dsh-cwd-moved')
+  const listed = await driver.listSessions()
+  assert.equal(listed.find(item => item.executorId === session.executorId)?.cwd, '/tmp/dsh-cwd-moved')
+}
+
+// 7. DSH-specific: replaySince ignores teardown job settlements.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const session = await driver.create({ cwd: '/tmp/dsh-teardown', title: 'Teardown' })
+  const job = fake.jobs.startJob({ owner: session.executorId, label: 'teardown-job' })
+  fake.jobs.settle(job.id, { cause: 'teardown', deliverSettlement: false })
+  const replayed = await driver.replaySince(session.executorId, 0)
+  assert.equal(replayed.some(event => event.type === 'background_settled' && event.settledIds.includes(job.id)), false)
+}
+
+// 8. DSH-specific: pre-existing live inbox entries seed the driver mirror.
+{
+  const fake = new FakeDshHost()
+  const session = fake.addSession({ id: 'seeded-inbox', cwd: '/tmp/dsh-seeded-inbox' })
+  const agent = fake.getAgent(session.id)
+  assert.ok(agent)
+  agent.inbox.append('next-turn', {
+    id: 'seeded-message',
+    role: 'user',
+    content: [{ type: 'text', text: 'already queued' }],
+    source: { kind: 'user', rpcId: 'ria:dispatch:seeded-message' },
+  })
+  const driver = new DshSessionDriver(fake)
+  const events = []
+  driver.subscribe(event => events.push(event))
+  agent.inbox.remove('seeded-message')
+  assert.ok(events.some(event => event.type === 'input_discarded' && event.messageId === 'seeded-message'))
+}
+
+// 9. DSH-specific: native question NO_PROVIDER maps to unavailable; active abort is not a timed-out wait.
+{
+  const { fake, driver, executorId, agent } = await interactionSetup()
+  fake.on('user-questions/request', async () => {
+    const error = new Error('no answerer')
+    error.name = 'UserQuestionError'
+    Object.assign(error, { code: 'NO_PROVIDER' })
+    throw error
+  })
+  let outcome
+  driver.setInteractionBridge({
+    isManaged: id => id === executorId,
+    onInteraction: async request => {
+      outcome = await request.fallbackToNativeUi({ signal: new AbortController().signal })
+      return { kind: 'cancelled' }
+    },
+  })
+  await assert.rejects(
+    fake.userQuestions.askTimed({ agent, questions: [{ id: 'q1', question: 'Proceed?' }] }, 'call-no-provider', 5000),
+    error => error?.code === 'ASK_ABORTED',
+  )
+  assert.deepEqual(outcome, { kind: 'unavailable' })
+  fake.finishTurn(executorId, { finalText: 'done' })
+}
+{
+  const { fake, driver, executorId, agent } = await interactionSetup()
+  let seenRequest
+  driver.setInteractionBridge({
+    isManaged: id => id === executorId,
+    onInteraction: request => {
+      seenRequest = request
+      return new Promise(resolve => {
+        request.signal.addEventListener('abort', () => resolve({ kind: 'cancelled' }), { once: true })
+      })
+    },
+  })
+  const upstream = new AbortController()
+  const pending = fake.userQuestions.askTimed({ agent, signal: upstream.signal, questions: [{ id: 'q1', question: 'Proceed?' }] }, 'call-abort', 5000)
+  for (let index = 0; index < 20 && seenRequest === undefined; index += 1) await Promise.resolve()
+  assert.ok(seenRequest)
+  upstream.abort(Object.assign(new Error('user aborted'), { name: 'UserQuestionError', code: 'ASK_ABORTED' }))
+  await assert.rejects(pending, error => error?.code === 'ASK_ABORTED')
+  assert.deepEqual(seenRequest.signal.reason, { kind: 'turn_aborted' })
   fake.finishTurn(executorId, { finalText: 'done' })
 }
 

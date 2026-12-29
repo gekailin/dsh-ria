@@ -108,7 +108,7 @@ export class LlmJudgePort implements JudgePort {
     this.temperature = options.temperature
   }
 
-  private async call<T>(prompt: JudgePrompt, ticketId?: string | null, executorId?: string | null): Promise<T> {
+  private async call<T>(prompt: JudgePrompt, ticketId?: string | null, executorId?: string | null, signal?: AbortSignal): Promise<T> {
     return this.client.completeJson<T>({
       stage: prompt.stage,
       system: prompt.system,
@@ -117,6 +117,7 @@ export class LlmJudgePort implements JudgePort {
       ...(executorId !== undefined ? { executorId } : {}),
       ...(this.maxTokens !== undefined ? { maxTokens: this.maxTokens } : {}),
       ...(this.temperature !== undefined ? { temperature: this.temperature } : {}),
+      ...(signal !== undefined ? { signal } : {}),
     })
   }
 
@@ -147,7 +148,7 @@ export class LlmJudgePort implements JudgePort {
   async assessApprovalRisk(input: ApprovalRiskInput): Promise<ApprovalRiskAssessment> {
     const rules = this.context.approvalRules ? await this.context.approvalRules(input) : []
     const prompt = buildApprovalRiskPrompt(input, rules)
-    const assessment = await this.call<ApprovalRiskAssessment>(prompt, input.ticket?.ticketId ?? null, input.executor.executorId)
+    const assessment = await this.call<ApprovalRiskAssessment>(prompt, input.ticket?.ticketId ?? null, input.executor.executorId, input.request.signal)
     if (isRecord(assessment) && assessment.decision === 'allow_once') {
       if (input.settings.approvalPolicy === 'strict') {
         return { decision: 'ask_human', reason: 'approvalPolicy=strict 禁止自动代批' }
@@ -167,7 +168,7 @@ export class LlmJudgePort implements JudgePort {
 
   async assessQuestion(input: QuestionAssessmentInput): Promise<QuestionAssessment> {
     const prompt = buildQuestionAssessmentPrompt(input)
-    const assessment = await this.call<QuestionAssessment>(prompt, input.ticket?.ticketId ?? null, input.executor.executorId)
+    const assessment = await this.call<QuestionAssessment>(prompt, input.ticket?.ticketId ?? null, input.executor.executorId, input.request.signal)
     if (isRecord(assessment) && assessment.kind === 'reference_request') {
       const delivered = new Set(input.deliveredRefKeys)
       const allowed = new Set(input.allowedCognitions

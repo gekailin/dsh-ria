@@ -200,6 +200,14 @@ function baseFixture() {
     await assert.rejects(() => client.completeJson({ stage: 'stream_error', prompt: 'p' }), JudgeLlmResponseError)
   }
   {
+    const { host } = makeHost(['{}'], { finishReason: { kind: 'error', message: 'outer message', failure: { message: 'failure detail' } } })
+    const client = new DshJudgeLlmClient({ riaRoot: freshRoot(), host })
+    await assert.rejects(
+      () => client.completeJson({ stage: 'stream_error_failure', prompt: 'p' }),
+      error => error instanceof JudgeLlmResponseError && error.message.includes('failure detail') && !error.message.includes('outer message'),
+    )
+  }
+  {
     const { host } = makeHost(['{}'], { finishReason: { kind: 'aborted' } })
     const client = new DshJudgeLlmClient({ riaRoot: freshRoot(), host })
     await assert.rejects(() => client.completeJson({ stage: 'stream_aborted', prompt: 'p' }), JudgeLlmAbortError)
@@ -387,6 +395,7 @@ function baseFixture() {
     settings,
   }
   assert.equal((await guard.assessApprovalRisk(approvalInput)).decision, 'allow_once')
+  assert.equal(fake.calls.at(-1)?.request.signal, signal)
   const approvalPrompt = fake.lastPrompt()
   assert.ok(approvalPrompt.includes('全局审批规则'))
   assert.ok(approvalPrompt.includes('用户私人偏好'))
@@ -427,6 +436,7 @@ function baseFixture() {
   }
   fake.enqueueRaw(markdownJson({ kind: 'reference_request', cognitionIds: ['C-P'], reason: '索取项目规则' }))
   assert.deepEqual(await guard.assessQuestion(questionInput), { kind: 'reference_request', cognitionIds: ['C-P'], reason: '索取项目规则' })
+  assert.equal(fake.calls.at(-1)?.request.signal, signal)
   const questionPrompt = fake.lastPrompt()
   assert.ok(questionPrompt.includes('目标项目规则'))
   assert.equal(questionPrompt.includes('待审草稿秘密标题'), false)

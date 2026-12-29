@@ -247,6 +247,12 @@ export class ReconManager {
     }
 
     const ticketId = this.nextUniqueTicketId()
+    // Degraded transcript profiling runs on the local DSH inspector with inherited
+    // FS tools masked, even when the target workspace belongs to another driver.
+    const ticketDriverId = decision === 'degraded_transcript' ? 'dsh' : locator.driverId
+    if (ticketDriverId === 'dsh' && !this.registry.getDriver('dsh')) {
+      return { action: 'skipped', decision, workspace, ticketId: null, reason: 'local_inspector_driver_missing' }
+    }
     const goal = buildOnboardPrompt({
       mode: decision,
       locator: { driverId: locator.driverId, cwd: workspace.cwd },
@@ -261,7 +267,7 @@ export class ReconManager {
     const created = await this.core.createTicket({
       ticketId,
       goal,
-      driverId: locator.driverId,
+      driverId: ticketDriverId,
       workspaceCwd: workspace.cwd,
       accessMode: 'read',
       inspector: true,
@@ -272,6 +278,18 @@ export class ReconManager {
       return { action: 'skipped', decision, workspace, ticketId: null, reason: 'creation_failed' }
     }
     const ticketAfter: Ticket = this.storage.getTicket(created.ticketId) ?? created
+    if (decision === 'degraded_transcript' && ticketDriverId !== locator.driverId) {
+      // Bind the target workspace explicitly because the local inspector ticket's
+      // driverId/cwd no longer identify it by locator.
+      const latestWorkspace = this.storage.getWorkspace(workspace.workspaceId)
+      if (latestWorkspace && latestWorkspace.activeProfileTicketId !== ticketAfter.ticketId) {
+        this.storage.updateWorkspace({
+          ...latestWorkspace,
+          activeProfileTicketId: ticketAfter.ticketId,
+          updatedAt: Math.max(latestWorkspace.updatedAt, now),
+        })
+      }
+    }
     const synced = this.syncer.syncWorkspaceProfile(ticketAfter) ?? this.storage.getWorkspace(workspace.workspaceId) ?? workspace
     if (ticketAfter.status !== 'open' && ticketAfter.status !== 'running') {
       return { action: 'skipped', decision, workspace: synced, ticketId: ticketAfter.ticketId, reason: `ticket_${ticketAfter.status}` }

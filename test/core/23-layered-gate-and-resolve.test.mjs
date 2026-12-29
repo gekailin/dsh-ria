@@ -1066,6 +1066,108 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(steerAction.message, '改用方案 B')
 }
 
+// 4.3b tickets: probes, danger guard, host preferred -> observe, schedule armed plan.
+{
+  // P6 receives every same-driver candidate probe (busy/idle/unreachable).
+  const h = fresh()
+  const cwd = '/tmp/tickets-probes'
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'probe-a', workspaceName: 'probes' })
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'probe-b' })
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'probe-dead' })
+  h.driver.setOpenTurn('probe-a', true)
+  h.driver.setUnreachable('probe-dead', true)
+  let p6Input
+  const probed = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '需要 P6 选择执行者' }],
+  }, human(), settings(), makeEnv(h), {
+    phaseA: phaseAExisting(seeded.workspaceId),
+    selectP6: async input => {
+      p6Input = input
+      return { kind: 'dispatch', executorId: 'probe-b' }
+    },
+  }))
+  assert.equal(probed.ok, true, JSON.stringify(probed))
+  assert.ok(p6Input)
+  assert.equal(p6Input.probes['probe-a'], 'busy')
+  assert.equal(p6Input.probes['probe-b'], 'idle')
+  assert.equal(p6Input.probes['probe-dead'], 'unreachable')
+  assert.equal(p6Input.candidates.some(item => item.executorId === 'probe-dead'), false)
+  assert.equal(probed.resolvedPlan.creates[0].preferredExecutorId, 'probe-b')
+}
+{
+  // danger-full-access executors are auto-excluded unless create.executorHint names them.
+  const h = fresh()
+  const cwd = '/tmp/tickets-danger'
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-safe', workspaceName: 'danger' })
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-danger', sandboxMode: 'danger-full-access' })
+  const auto = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '自动派活避让危险执行者' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId) }))
+  assert.equal(auto.ok, true, JSON.stringify(auto))
+  assert.equal(auto.resolvedPlan.creates[0].preferredExecutorId, 'exec-safe')
+  assert.ok(auto.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'))
+  const explicit = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '显式指定危险执行者', executorHint: 'exec-danger' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { preferredExecutorId: 'exec-danger' }) }))
+  assert.equal(explicit.ok, true, JSON.stringify(explicit))
+  assert.equal(explicit.resolvedPlan.creates[0].preferredExecutorId, 'exec-danger')
+  assert.equal(explicit.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'), false)
+}
+{
+  // A host Session named as Phase A preferred becomes an observe executor in the same batch.
+  const h = fresh()
+  const cwd = '/tmp/tickets-host-observe'
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-existing', workspaceName: 'host-observe' })
+  h.driver.addSession({ executorId: 'host-session-1', title: '宿主会话', cwd, sandboxMode: 'workspace-write' })
+  assert.equal(h.storage.getExecutor('host-session-1'), null)
+  const resolved = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '派给宿主现存会话' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { preferredExecutorId: 'host-session-1' }) }))
+  assert.equal(resolved.ok, true, JSON.stringify(resolved))
+  const create = resolved.resolvedPlan.creates[0]
+  assert.equal(create.preferredExecutorId, 'host-session-1')
+  assert.equal(create.executorDecision.kind, 'dispatch')
+  assert.equal(create.executorDecision.executorId, 'host-session-1')
+  assert.equal(create.observeExecutor?.executorId, 'host-session-1')
+  assert.equal(create.observeExecutor?.mode, 'observe')
+  assert.ok(resolved.resolvedPlan.observeExecutors.some(executor => executor.executorId === 'host-session-1'))
+  assert.equal(h.storage.getExecutor('host-session-1'), null)
+}
+{
+  // A schedule-turn create may not bind an active plan whose trigger is still armed.
+  const h = fresh()
+  const cwd = '/tmp/tickets-schedule-plan'
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-sched', workspaceName: 'schedule-plan' })
+  insertPlan(h, {
+    planId: 'P-ARMED',
+    notes: '待点火计划',
+    trigger: { kind: 'schedule', timing: { kind: 'at', at: 9_000_000 }, scheduleId: 'sched-armed', triggerVersion: 1, firedAt: null, deliveryMessageId: null },
+  })
+  insertPlan(h, {
+    planId: 'P-FIRED',
+    notes: '已点火计划',
+    trigger: { kind: 'schedule', timing: { kind: 'at', at: 9_000_000 }, scheduleId: 'sched-fired', triggerVersion: 1, firedAt: 1000, deliveryMessageId: 'msg-fired' },
+  })
+  const scheduleSnapshot = system({ isScheduleTurn: true, isScheduleChange: false })
+  const armed = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '周期回合不得绑定未点火计划', planId: 'P-ARMED' }],
+  }, scheduleSnapshot, settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId) }))
+  assert.equal(armed.ok, false)
+  assert.equal(armed.code, 'invalid_intent')
+  assert.match(armed.reason, /触发器尚未点火/)
+  const fired = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '已点火计划可建单', planId: 'P-FIRED' }],
+  }, scheduleSnapshot, settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId) }))
+  assert.equal(fired.ok, true, JSON.stringify(fired))
+  assert.equal(fired.resolvedPlan.creates[0].planId, 'P-FIRED')
+}
+
 // 4.4 memory (upsert / merge / approve_draft / retire + apply)
 {
   const h = fresh()

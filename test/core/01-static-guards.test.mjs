@@ -46,6 +46,14 @@ function importsOf(file) {
   return specs
 }
 
+function runtimeImportsOf(file) {
+  const text = readFileSync(file, 'utf8')
+  const specs = []
+  for (const match of text.matchAll(/(?:import|export)\s+(?!type\b)[^'";]*?from\s+['"]([^'"]+)['"]/g)) specs.push(match[1])
+  for (const match of text.matchAll(/import\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) specs.push(match[1])
+  return specs
+}
+
 for (const file of files) {
   const shown = relative(libDir, file).split(sep).join('/')
   const specs = importsOf(file)
@@ -61,6 +69,55 @@ for (const file of files) {
       const allowed = target.startsWith('supervisor/') || target.startsWith('storage/') || target.startsWith('executor/')
       assert.ok(allowed, `supervisor module ${shown} imports forbidden ${spec} -> ${target}`)
     }
+  }
+}
+
+// Import graph must stay acyclic across lib/.
+const graph = new Map()
+for (const file of files) {
+  const shown = relative(libDir, file).split(sep).join('/')
+  const targets = new Set()
+  for (const spec of runtimeImportsOf(file)) {
+    if (spec.startsWith('node:')) continue
+    targets.add(relative(libDir, resolve(dirname(file), spec)).split(sep).join('/'))
+  }
+  graph.set(shown, [...targets])
+}
+const visiting = new Set()
+const visited = new Set()
+function visit(node, trail) {
+  if (visited.has(node)) return
+  if (visiting.has(node)) {
+    const cycle = [...trail.slice(trail.indexOf(node)), node]
+    assert.fail(`import cycle in lib: ${cycle.join(' -> ')}`)
+  }
+  visiting.add(node)
+  for (const target of graph.get(node) ?? []) visit(target, [...trail, node])
+  visiting.delete(node)
+  visited.add(node)
+}
+for (const node of graph.keys()) visit(node, [])
+
+// judge/ is the pure decision layer; it must not depend on runtime orchestration or SQLite internals.
+for (const file of files) {
+  const shown = relative(libDir, file).split(sep).join('/')
+  if (!shown.startsWith('supervisor/judge/')) continue
+  for (const spec of importsOf(file)) {
+    if (spec.startsWith('node:')) continue
+    const target = relative(libDir, resolve(dirname(file), spec)).split(sep).join('/')
+    assert.equal(target.startsWith('supervisor/runtime/'), false, `judge module ${shown} must not import runtime: ${target}`)
+    assert.equal(target.startsWith('storage/sqlite/'), false, `judge module ${shown} must not import sqlite internals: ${target}`)
+  }
+}
+
+// Pure transition helpers must not acquire runtime I/O dependencies.
+for (const file of files) {
+  const shown = relative(libDir, file).split(sep).join('/')
+  if (shown !== 'supervisor/runtime/ticket-transitions.ts') continue
+  for (const spec of runtimeImportsOf(file)) {
+    if (spec.startsWith('node:')) continue
+    const target = relative(libDir, resolve(dirname(file), spec)).split(sep).join('/')
+    assert.equal(target, 'storage/rules.ts', `pure transition module must not import runtime dependency: ${target}`)
   }
 }
 

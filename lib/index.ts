@@ -34,7 +34,7 @@ export type {
   SandboxMode as ExecutorSandboxMode,
 } from './executor/types.ts'
 
-export * from './supervisor/runtime/ports.ts'
+export * from './supervisor/ports.ts'
 export * from './supervisor/runtime/locks.ts'
 export * from './supervisor/judge/resolve-executor.ts'
 export * from './supervisor/runtime/brief-builder.ts'

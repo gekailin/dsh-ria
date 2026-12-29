@@ -1,12 +1,12 @@
 import type { ExecutorEvent, ProbeResult } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, currentAttempt, driverKindOf, isClaimed, runningPhase } from '../../storage/rules.ts'
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, Ticket, TicketDispatchedPayload } from '../../storage/types.ts'
 import type { InspectorLifecycle } from './inspector-lifecycle.ts'
 import type { LiveDecisionSlotManager } from './live-decision-slot.ts'
 import type { LockManager } from './locks.ts'
-import type { ClockPort } from './ports.ts'
+import type { ClockPort } from '../ports.ts'
 import type { TicketDispatcher } from './ticket-dispatcher.ts'
 
 export interface ReconcileReport {
@@ -19,7 +19,7 @@ export interface ReconcileReport {
 }
 
 export interface TicketReconcilerDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   registry: ExecutorRegistry
   locks: LockManager
   clock: ClockPort

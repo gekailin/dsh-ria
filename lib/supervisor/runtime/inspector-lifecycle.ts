@@ -1,11 +1,11 @@
 import type { ExecutorRegistry } from '../../executor/registry.ts'
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Ticket } from '../../storage/types.ts'
-import type { ClockPort } from './ports.ts'
+import type { ClockPort } from '../ports.ts'
 import type { LockManager } from './locks.ts'
 
 export interface InspectorLifecycleDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   registry: ExecutorRegistry
   clock: ClockPort
   locks: LockManager

@@ -1,4 +1,4 @@
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Ticket, Workspace } from '../../storage/types.ts'
 
 export interface WorkspaceLocatorInput {
@@ -15,9 +15,9 @@ function isTicket(value: Ticket | WorkspaceLocatorInput): value is Ticket {
  * rule tags or cognitions. Every transition is idempotent: unchanged rows are not rewritten.
  */
 export class WorkspaceProfileSyncer {
-  private readonly storage: RiaStorage
+  private readonly storage: SupervisorStorage
 
-  constructor(storage: RiaStorage) {
+  constructor(storage: SupervisorStorage) {
     this.storage = storage
   }
 

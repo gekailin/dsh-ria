@@ -1,7 +1,7 @@
 import type { ExecutorCapabilities } from '../../executor/types.ts'
 import { normalizeCwd } from '../../storage/rules.ts'
 import type { AttachmentRef, AttemptRecord, DispatchSpec, Executor } from '../../storage/types.ts'
-import type { P6Selection, P6SelectionInput, P6ProbeState } from '../runtime/ports.ts'
+import type { P6Selection, P6SelectionInput, P6ProbeState } from '../ports.ts'
 
 export interface ResolveExecutorTicket {
   driverId: string

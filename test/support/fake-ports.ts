@@ -25,7 +25,7 @@ import type {
   TurnVerdictInput,
   ApprovalRiskInput,
   QuestionAssessmentInput as QuestionInput,
-} from '../../lib/supervisor/runtime/ports.ts'
+} from '../../lib/supervisor/ports.ts'
 
 export class ManualClock implements ClockPort {
   private current: number

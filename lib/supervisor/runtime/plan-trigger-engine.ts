@@ -1,10 +1,10 @@
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { PlanItem, PlanTrigger, Ticket } from '../../storage/types.ts'
-import type { ChatOutboundPort, ClockPort, HostSchedulePort } from './ports.ts'
+import type { ChatOutboundPort, ClockPort, HostSchedulePort } from '../ports.ts'
 import type { LockManager } from './locks.ts'
 
 export interface PlanTriggerEngineDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   locks: LockManager
   clock: ClockPort
   chat: ChatOutboundPort

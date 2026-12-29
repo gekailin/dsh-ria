@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { ExecutorCapabilities, ExecutorEvent } from '../../executor/types.ts'
 import { blockerOwner, normalizeCwd, ticketExecutorId } from '../../storage/rules.ts'
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
 import type {
@@ -12,7 +12,7 @@ import type {
   ObservedTurnClassification,
   ObservedTurnMessage,
   TurnEndSnapshot,
-} from './ports.ts'
+} from '../ports.ts'
 
 export interface ObservedSlot {
   epoch: number
@@ -21,7 +21,7 @@ export interface ObservedSlot {
 }
 
 export interface ObservedSlotDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   locks: LockManager
   tasks: TaskTracker
   judge: JudgePort

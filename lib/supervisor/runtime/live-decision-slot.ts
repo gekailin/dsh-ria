@@ -1,14 +1,15 @@
 import type { ExecutorDriver, ExecutorInteractionRequest, InteractionDecision, InteractionResolution, NativeInteractionOutcome } from '../../executor/types.ts'
-import type { RiaStorage } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
-import type { ChatOutboundPort, ClockPort, JudgePort } from './ports.ts'
+import type { ChatOutboundPort, ClockPort, JudgePort } from '../ports.ts'
+import { allowedCognitionsFor, formatReferenceAnswer, selectReferenceDeliveries } from './question-reference-policy.ts'
 
 export type SlotState = 'assessing' | 'waiting_human' | 'settled'
 export type SlotWinner = 'assessing' | 'chat' | 'board' | 'native_ui' | 'signal' | 'stop' | 'unfollow' | 'timeout'
 
 export interface LiveDecisionSlotDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   judge: JudgePort
   clock: ClockPort
   chat: ChatOutboundPort
@@ -289,16 +290,6 @@ export class LiveDecisionSlotManager {
     }
   }
 
-  private allowedCognitionsFor(executor: Executor): { allowed: ReturnType<RiaStorage['listCognitions']>; scopes: Set<string> } {
-    const workspace = this.deps.storage.getWorkspaceByLocator(executor.driverId, executor.cwd)
-    const scopes = new Set<string>(['global'])
-    if (workspace) scopes.add(`project:${workspace.workspaceId}`)
-    const allowed = this.deps.storage.listCognitions().filter(cognition =>
-      cognition.status === 'active' && scopes.has(cognition.scope)
-    )
-    return { allowed, scopes }
-  }
-
   private async assessQuestion(
     slot: Slot,
     request: Extract<ExecutorInteractionRequest, { kind: 'question' }>,
@@ -306,7 +297,7 @@ export class LiveDecisionSlotManager {
     if (request.intent !== 'question') return null
     const { executor, ticket } = slot
     const settings = this.deps.getSettings()
-    const { allowed } = this.allowedCognitionsFor(executor)
+    const { allowed } = allowedCognitionsFor(this.deps.storage, executor)
     const delivered = new Set<string>(ticket ? [...deliveredRefKeys(ticket)] : [])
     for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) delivered.add(key)
     let assessment
@@ -329,41 +320,39 @@ export class LiveDecisionSlotManager {
       || assessment.cognitionIds.length === 0
     ) return null
     const currentExecutor = this.deps.storage.getExecutor(executor.executorId) ?? executor
-    const { allowed: currentAllowed } = this.allowedCognitionsFor(currentExecutor)
+    const { allowed: currentAllowed } = allowedCognitionsFor(this.deps.storage, currentExecutor)
     const allowedById = new Map(currentAllowed.map(cognition => [cognition.cognitionId, cognition]))
     const currentTicket = slot.ticketId !== null ? this.deps.storage.getTicket(slot.ticketId) : null
     const currentDelivered = new Set<string>(currentTicket ? [...deliveredRefKeys(currentTicket)] : [])
     for (const key of this.turnDeliveredRefKeys.get(executor.executorId) ?? []) currentDelivered.add(key)
-    const chosen = []
-    for (const cognitionId of assessment.cognitionIds) {
-      const cognition = allowedById.get(cognitionId)
-      if (!cognition) {
+    const selection = selectReferenceDeliveries({
+      cognitionIds: assessment.cognitionIds,
+      allowedById,
+      delivered: currentDelivered,
+      retiredReplacement: cognitionId => {
         const existing = this.deps.storage.getCognition(cognitionId)
-        if (existing?.status === 'retired' && existing.replacedBy) {
-          slot.hint = `参考资料 ${cognitionId} 已废弃，已由 ${existing.replacedBy} 替代`
-          this.audit({
-            event: 'question.reference_retired',
-            requestId: request.requestId,
-            executorId: executor.executorId,
-            cognitionId,
-            replacedBy: existing.replacedBy,
-          })
-        }
-        return null
-      }
-      const key = `${cognition.cognitionId}@${cognition.version}`
-      if (currentDelivered.has(key)) return null
-      currentDelivered.add(key)
-      chosen.push(cognition)
+        return existing?.status === 'retired' && existing.replacedBy ? existing.replacedBy : null
+      },
+    })
+    if (selection.kind === 'retired') {
+      slot.hint = `参考资料 ${selection.cognitionId} 已废弃，已由 ${selection.replacedBy} 替代`
+      this.audit({
+        event: 'question.reference_retired',
+        requestId: request.requestId,
+        executorId: executor.executorId,
+        cognitionId: selection.cognitionId,
+        replacedBy: selection.replacedBy,
+      })
+      return null
     }
+    if (selection.kind !== 'ok') return null
+    const chosen = selection.chosen
     const turnKeys = this.turnDeliveredRefKeys.get(executor.executorId) ?? new Set<string>()
     for (const cognition of chosen) {
       turnKeys.add(`${cognition.cognitionId}@${cognition.version}`)
     }
     this.turnDeliveredRefKeys.set(executor.executorId, turnKeys)
-    const text = chosen
-      .map(cognition => `[${cognition.cognitionId}] ${cognition.title}\n${cognition.body}`)
-      .join('\n\n')
+    const text = formatReferenceAnswer(chosen)
     this.audit({ event: 'question.reference_delivery', requestId: request.requestId, executorId: executor.executorId, cognitionIds: chosen.map(cognition => cognition.cognitionId) })
     return { kind: 'answer', answers: text }
   }

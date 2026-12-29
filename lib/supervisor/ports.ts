@@ -1,4 +1,4 @@
-import type { BackgroundWorkRef, ExecutorEvent, ExecutorInteractionRequest, InteractionResolution, ModelRef, TurnStopReason } from '../../executor/types.ts'
+import type { BackgroundWorkRef, ExecutorEvent, ExecutorInteractionRequest, InteractionResolution, ModelRef, TurnStopReason } from '../executor/types.ts'
 import type {
   AttachmentRef,
   BlockerCode,
@@ -9,7 +9,7 @@ import type {
   RiaSettings,
   Ticket,
   TicketResolution,
-} from '../../storage/types.ts'
+} from '../storage/types.ts'
 
 export interface ClockPort {
   now(): number

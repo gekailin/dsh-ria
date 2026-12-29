@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { appendDailyLog, cleanupLogTemps, maintainDailyLogs } from '../../storage/daily-logs.ts'
-import { isClaimed, normalizeCwd } from '../../storage/rules.ts'
+import { normalizeCwd } from '../../storage/rules.ts'
 import { RiaStorage } from '../../storage/storage.ts'
 import { StateConfigStore } from '../../storage/state-config.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, NewTicketInput, RiaSettings, Ticket } from '../../storage/types.ts'
@@ -17,13 +17,14 @@ import { PlanTriggerEngine } from './plan-trigger-engine.ts'
 import type { PlanTriggerReconcileResult } from './plan-trigger-engine.ts'
 import { WorkspaceProfileSyncer } from './workspace-syncer.ts'
 import { InspectorLifecycle } from './inspector-lifecycle.ts'
+import { TicketBatchCoordinator } from './ticket-batch-coordinator.ts'
 import type {
   ChatOutboundPort,
   ClockPort,
   HostSchedulePort,
   IdGeneratorPort,
   JudgePort,
-} from './ports.ts'
+} from '../ports.ts'
 
 export interface CoreRuntimeOptions {
   riaRoot?: string
@@ -74,6 +75,7 @@ export class CoreRuntime {
   readonly observed: ObservedSlotManager
   readonly planTrigger: PlanTriggerEngine
   readonly workspaceSyncer: WorkspaceProfileSyncer
+  private readonly batch: TicketBatchCoordinator
   private readonly registryUnsub: () => void
   private readonly readyUnsub: () => void
   private readonly bridgeUnsub: () => void
@@ -169,6 +171,12 @@ export class CoreRuntime {
       },
       syncPausedPlanSchedule: planId => this.planTrigger.syncPausedPlanSchedule(planId),
     })
+    this.batch = new TicketBatchCoordinator({
+      storage: this.storage,
+      engine: this.engine,
+      registry: this.registry,
+      clock: this.clock,
+    })
 
     this.observed = new ObservedSlotManager({
       storage: this.storage,
@@ -217,109 +225,7 @@ export class CoreRuntime {
   }
 
   async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
-    const at = this.clock.now()
-    const cancelPreps = new Map<string, {
-      ticket: Ticket
-      executorId: string | null
-      wasClaimed: boolean
-      pendingMessageIds: string[]
-      backgroundWorkIds: string[]
-      reason: string
-    }>()
-    const cursorUpdates: Array<{ executorId: string; seq: number; at: number }> = []
-
-    const adjustedActions = (input.ticketActions ?? []).map(action => {
-      const current = this.storage.getTicket(action.ticketId)
-      const actionAt = Math.max(action.at ?? at, current?.updatedAt ?? 0)
-      if (action.type === 'cancel') {
-        if (current) {
-          const reason = action.reason?.trim() || 'user_cancelled'
-          const activeInfo = this.engine.activeVerdictCancelInfo(action.ticketId)
-          if (current.status === 'running' && activeInfo?.commitSeq != null && current.executorId !== null) {
-            cursorUpdates.push({ executorId: current.executorId, seq: activeInfo.commitSeq, at: actionAt })
-          }
-          if (current.status !== 'cancelled' && !cancelPreps.has(action.ticketId)) {
-            cancelPreps.set(action.ticketId, {
-              ticket: current,
-              executorId: current.executorId,
-              wasClaimed: current.status === 'running' ? isClaimed(current) : false,
-              pendingMessageIds: [...current.pendingMessageIds],
-              backgroundWorkIds: [...current.backgroundWorkIds],
-              reason,
-            })
-          }
-          return {
-            ...action,
-            reason,
-            at: actionAt,
-            ...(activeInfo !== null ? { endSeq: activeInfo.endSeq, latestReply: activeInfo.latestReply } : {}),
-          }
-        }
-        return { ...action, at: actionAt }
-      }
-
-      // Detach queued open tickets if an update adds image attachments on an executor whose driver lacks supportsImages.
-      if (action.type === 'update' && action.patch.executorId === undefined) {
-        if (current && current.status === 'open' && current.executorId !== null && action.patch.attachments !== undefined) {
-          const hasImage = action.patch.attachments.some(item => item.mime.startsWith('image/'))
-          const executor = this.storage.getExecutor(current.executorId)
-          const driver = executor ? this.registry.getDriver(executor.driverId) : undefined
-          if (hasImage && driver?.capabilities.supportsImages === false) {
-            return { ...action, patch: { ...action.patch, executorId: null }, at: actionAt }
-          }
-        }
-      }
-      return { ...action, at: actionAt }
-    })
-
-    const hasRemainingWork = (input.newTopics?.length ?? 0) > 0
-      || (input.topicTitleUpdates?.length ?? 0) > 0
-      || (input.newWorkspaces?.length ?? 0) > 0
-      || (input.observeExecutors?.length ?? 0) > 0
-      || (input.tickets?.length ?? 0) > 0
-      || adjustedActions.length > 0
-
-    let result: CommitTicketBatchResult = { tickets: [], topics: [] }
-    if (hasRemainingWork) {
-      const normalized: CommitTicketBatchInput = {
-        ...input,
-        tickets: input.tickets?.map(ticket => ({ ...ticket, at: ticket.at ?? at })),
-        ticketActions: adjustedActions,
-        topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
-      }
-      result = this.storage.transaction(() => {
-        const committed = this.storage.commitTicketBatch(normalized)
-        for (const cursor of cursorUpdates) {
-          this.storage.updateExecutorObservedSeq(cursor.executorId, cursor.seq, cursor.at)
-        }
-        return committed
-      })
-      const effects = [...cancelPreps.values()].flatMap(prep => {
-        const ticket = result.tickets.find(candidate => candidate.ticketId === prep.ticket.ticketId)
-        if (!ticket || ticket.status !== 'cancelled') return []
-        return [{
-          ticket,
-          previousStatus: prep.ticket.status,
-          executorId: prep.executorId,
-          wasClaimed: prep.wasClaimed,
-          pendingMessageIds: prep.pendingMessageIds,
-          backgroundWorkIds: prep.backgroundWorkIds,
-          reason: prep.reason,
-        }]
-      })
-      const sameBatchOpenIds = new Set(
-        result.tickets.filter(ticket => ticket.status === 'open').map(ticket => ticket.ticketId),
-      )
-      await this.engine.completeBatchCancellations(effects, sameBatchOpenIds)
-      for (const ticket of result.tickets) {
-        if (ticket.status === 'open') await this.engine.tryAutoDispatch(ticket.ticketId)
-      }
-    }
-
-    return {
-      ...result,
-      tickets: result.tickets.map(ticket => this.storage.getTicket(ticket.ticketId) ?? ticket),
-    }
+    return this.batch.submit(input)
   }
 
   async createTicket(input: NewTicketInput): Promise<Ticket | null> {

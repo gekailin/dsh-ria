@@ -1,7 +1,8 @@
 import type { ExecutorCapabilities, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
-import type { CursorAdvance, RiaStorage } from '../../storage/storage.ts'
+import type { CursorAdvance } from '../../storage/storage.ts'
+import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type {
   AttachmentRef,
   AttemptOutcome,
@@ -16,7 +17,7 @@ import type {
 import { resolveExecutor } from '../judge/resolve-executor.ts'
 import { buildDispatchBrief } from './brief-builder.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
-import type { ChatOutboundPort, ClockPort, IdGeneratorPort, JudgePort } from './ports.ts'
+import type { ChatOutboundPort, ClockPort, IdGeneratorPort, JudgePort } from '../ports.ts'
 
 export interface DispatchOutcome {
   kind: 'dispatched' | 'queued' | 'blocked' | 'failed' | 'skipped'
@@ -56,7 +57,7 @@ export interface ContinueInSlotInput {
 }
 
 export interface TicketDispatcherDeps {
-  storage: RiaStorage
+  storage: SupervisorStorage
   registry: ExecutorRegistry
   locks: LockManager
   tasks: TaskTracker

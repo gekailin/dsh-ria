@@ -591,178 +591,18 @@ export class RiaStorage implements ReadonlyRiaStorage {
     return this.transaction(() => {
       const fallbackAt = Date.now()
       const creatingIds = new Set((input.tickets ?? []).map(ticket => ticket.ticketId))
-      for (const [id, expected] of Object.entries(input.expectedVersions ?? {})) {
-        const existing = this.tickets.get(id)
-        if (!existing) {
-          if (!creatingIds.has(id)) throw new RiaInvariantError(`ticket ${id}: expectedVersions references a missing ticket`)
-          assertInvariant(expected === 0, `ticket ${id}: a newly created ticket must be expected at version 0`)
-          continue
-        }
-        assertInvariant(existing.version === expected, `ticket ${id}: optimistic version conflict (expected ${expected}, actual ${existing.version})`)
-      }
-
-      const createdTopics: Topic[] = []
-      for (const topic of input.newTopics ?? []) {
-        this.topics.insert(topic)
-        createdTopics.push(topic)
-      }
-      for (const update of input.topicTitleUpdates ?? []) {
-        this.topics.updateTitle(update.topicId, update.title, update.at ?? fallbackAt)
-      }
-      for (const workspace of input.newWorkspaces ?? []) {
-        this.workspaces.insert({
-          ...workspace,
-          cwd: normalizeCwd(workspace.driverId, workspace.cwd),
-        })
-      }
-      for (const executor of input.observeExecutors ?? []) {
-        this.executors.observe({
-          ...executor,
-          cwd: normalizeCwd(executor.driverId, executor.cwd),
-        })
-      }
+      this.validateBatchExpectedVersions(input.expectedVersions, creatingIds)
+      const createdTopics = this.insertBatchRecords(input, fallbackAt)
 
       const touched = new Map<string, Ticket>()
       for (const ticketInput of input.tickets ?? []) {
-        const at = ticketInput.at ?? fallbackAt
-        const follows = ticketInput.follows ?? []
-        this.assertFollowsAcyclic(ticketInput.ticketId, follows)
-        const planId = ticketInput.planId ?? null
-        let planNotes: string | null = null
-        if (planId !== null) {
-          const plan = this.plans.get(planId)
-          assertInvariant(plan !== null, `ticket ${ticketInput.ticketId}: plan ${planId} not found`)
-          assertInvariant(plan.status === 'active', `ticket ${ticketInput.ticketId}: plan ${planId} must be active`)
-          planNotes = plan.notes
-        }
-        const topicId = this.resolveTopicForNewTicket(ticketInput, at, follows, planId, createdTopics)
-        const created = this.tickets.appendEvent(
-          {
-            ticketId: ticketInput.ticketId,
-            type: 'ticket.created',
-            payload: {
-              topicId,
-              goal: ticketInput.goal,
-              acceptance: ticketInput.acceptance ?? null,
-              attachments: (ticketInput.attachments ?? []).map(item => ({ ...item })),
-              origin: ticketInput.origin ?? 'ria',
-              driverId: ticketInput.driverId,
-              workspaceCwd: normalizeCwd(ticketInput.driverId, ticketInput.workspaceCwd),
-              accessMode: ticketInput.accessMode ?? 'read',
-              inspector: ticketInput.inspector ?? false,
-              dispatchSpec: ticketInput.dispatchSpec ?? null,
-              planId,
-              planNotes,
-              preferredExecutorId: ticketInput.preferredExecutorId ?? null,
-              follows,
-              status: ticketInput.status ?? 'open',
-              executorId: ticketInput.executorId ?? null,
-              attempts: ticketInput.attempts ?? [],
-              pendingMessageIds: ticketInput.pendingMessageIds ?? [],
-              backgroundWorkIds: ticketInput.backgroundWorkIds ?? [],
-              retryNote: ticketInput.retryNote ?? null,
-            },
-            actor: ticketInput.actor ?? 'system',
-            at,
-          },
-        )
+        const created = this.createTicketFromBatch(ticketInput, fallbackAt, createdTopics)
         touched.set(created.ticketId, created)
       }
 
       for (const action of input.ticketActions ?? []) {
         const expected = action.expectedVersion ?? (touched.has(action.ticketId) ? undefined : input.expectedVersions?.[action.ticketId])
-        const at = action.at ?? fallbackAt
-        const actor = action.actor ?? 'system'
-        if (action.type === 'update') {
-          const current = this.tickets.require(action.ticketId)
-          if (action.patch.follows !== undefined) {
-            this.assertFollowsAcyclic(action.ticketId, action.patch.follows)
-          }
-          const restored = action.restore ?? current.status === 'blocked'
-          const patch: TicketUpdatePatch = { ...action.patch }
-          if (current.status === 'open' && current.executorId !== null && patch.executorId === undefined) {
-            const preferredChanged = patch.preferredExecutorId !== undefined && patch.preferredExecutorId !== current.executorId
-            const executor = this.executors.get(current.executorId)
-            const accessBecameIncompatible = patch.accessMode !== undefined
-              && patch.accessMode === 'write'
-              && executor?.sandboxMode === 'read-only'
-            if (preferredChanged || accessBecameIncompatible) patch.executorId = null
-          }
-          const updated = this.tickets.appendEvent(
-            {
-              ticketId: action.ticketId,
-              type: 'ticket.updated',
-              payload: {
-                patch,
-                restore: restored && current.status === 'blocked',
-                retryNote: action.retryNote,
-              },
-              actor,
-              at: Math.max(at, current.updatedAt),
-            },
-            expected,
-          )
-          touched.set(updated.ticketId, updated)
-        } else if (action.type === 'reopen') {
-          const current = this.tickets.require(action.ticketId)
-          const all = this.tickets.list()
-          assertInvariant(canReopen(current, hasAppliedFollower(current.ticketId, all)), `ticket ${current.ticketId}: reopen is not allowed`)
-          const reopened = this.tickets.appendEvent(
-            {
-              ticketId: action.ticketId,
-              type: 'ticket.reopened',
-              payload: {
-                preferredExecutorId: action.preferredExecutorId,
-                retryNote: action.retryNote,
-              },
-              actor,
-              at: Math.max(at, current.updatedAt),
-            },
-            expected,
-          )
-          touched.set(reopened.ticketId, reopened)
-        } else if (action.type === 'mark_reviewed') {
-          const current = this.tickets.require(action.ticketId)
-          const reviewed = this.tickets.appendEvent(
-            {
-              ticketId: action.ticketId,
-              type: 'ticket.reviewed',
-              payload: { reviewedBy: action.reviewedBy ?? 'user' },
-              actor,
-              at: Math.max(at, current.updatedAt),
-            },
-            expected,
-          )
-          touched.set(reviewed.ticketId, reviewed)
-        } else {
-          const current = this.tickets.require(action.ticketId)
-          if (current.status === 'cancelled') {
-            if (expected !== undefined) {
-              assertInvariant(current.version === expected, `ticket ${current.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
-            }
-            touched.set(current.ticketId, current)
-            continue
-          }
-          const settled = this.tickets.appendEvent(
-            {
-              ticketId: action.ticketId,
-              type: 'ticket.settled',
-              payload: {
-                status: 'cancelled',
-                resolution: { outcome: 'cancelled', reason: action.reason ?? null },
-                attemptMode: current.status === 'running' ? 'finalize_current' : 'none',
-                reviewedBy: 'user',
-                ...(action.endSeq !== undefined ? { endSeq: action.endSeq } : {}),
-                ...(action.latestReply !== undefined ? { latestReply: action.latestReply } : {}),
-              },
-              actor,
-              at: Math.max(at, current.updatedAt),
-            },
-            expected,
-          )
-          this.control.deleteContinuedForTicket(action.ticketId)
-          touched.set(settled.ticketId, settled)
-        }
+        this.applyBatchTicketAction(action, expected, touched, fallbackAt)
       }
 
       return {
@@ -770,6 +610,235 @@ export class RiaStorage implements ReadonlyRiaStorage {
         topics: createdTopics,
       }
     })
+  }
+
+  private validateBatchExpectedVersions(
+    expectedVersions: CommitTicketBatchInput['expectedVersions'],
+    creatingIds: ReadonlySet<string>,
+  ): void {
+    for (const [id, expected] of Object.entries(expectedVersions ?? {})) {
+      const existing = this.tickets.get(id)
+      if (!existing) {
+        if (!creatingIds.has(id)) throw new RiaInvariantError(`ticket ${id}: expectedVersions references a missing ticket`)
+        assertInvariant(expected === 0, `ticket ${id}: a newly created ticket must be expected at version 0`)
+        continue
+      }
+      assertInvariant(existing.version === expected, `ticket ${id}: optimistic version conflict (expected ${expected}, actual ${existing.version})`)
+    }
+  }
+
+  private insertBatchRecords(input: CommitTicketBatchInput, fallbackAt: number): Topic[] {
+    const createdTopics: Topic[] = []
+    for (const topic of input.newTopics ?? []) {
+      this.topics.insert(topic)
+      createdTopics.push(topic)
+    }
+    for (const update of input.topicTitleUpdates ?? []) {
+      this.topics.updateTitle(update.topicId, update.title, update.at ?? fallbackAt)
+    }
+    for (const workspace of input.newWorkspaces ?? []) {
+      this.workspaces.insert({
+        ...workspace,
+        cwd: normalizeCwd(workspace.driverId, workspace.cwd),
+      })
+    }
+    for (const executor of input.observeExecutors ?? []) {
+      this.executors.observe({
+        ...executor,
+        cwd: normalizeCwd(executor.driverId, executor.cwd),
+      })
+    }
+    return createdTopics
+  }
+
+  private createTicketFromBatch(ticketInput: NewTicketInput, fallbackAt: number, createdTopics: Topic[]): Ticket {
+    const at = ticketInput.at ?? fallbackAt
+    const follows = ticketInput.follows ?? []
+    this.assertFollowsAcyclic(ticketInput.ticketId, follows)
+    const planId = ticketInput.planId ?? null
+    let planNotes: string | null = null
+    if (planId !== null) {
+      const plan = this.plans.get(planId)
+      assertInvariant(plan !== null, `ticket ${ticketInput.ticketId}: plan ${planId} not found`)
+      assertInvariant(plan.status === 'active', `ticket ${ticketInput.ticketId}: plan ${planId} must be active`)
+      planNotes = plan.notes
+    }
+    const topicId = this.resolveTopicForNewTicket(ticketInput, at, follows, planId, createdTopics)
+    return this.tickets.appendEvent(
+      {
+        ticketId: ticketInput.ticketId,
+        type: 'ticket.created',
+        payload: {
+          topicId,
+          goal: ticketInput.goal,
+          acceptance: ticketInput.acceptance ?? null,
+          attachments: (ticketInput.attachments ?? []).map(item => ({ ...item })),
+          origin: ticketInput.origin ?? 'ria',
+          driverId: ticketInput.driverId,
+          workspaceCwd: normalizeCwd(ticketInput.driverId, ticketInput.workspaceCwd),
+          accessMode: ticketInput.accessMode ?? 'read',
+          inspector: ticketInput.inspector ?? false,
+          dispatchSpec: ticketInput.dispatchSpec ?? null,
+          planId,
+          planNotes,
+          preferredExecutorId: ticketInput.preferredExecutorId ?? null,
+          follows,
+          status: ticketInput.status ?? 'open',
+          executorId: ticketInput.executorId ?? null,
+          attempts: ticketInput.attempts ?? [],
+          pendingMessageIds: ticketInput.pendingMessageIds ?? [],
+          backgroundWorkIds: ticketInput.backgroundWorkIds ?? [],
+          retryNote: ticketInput.retryNote ?? null,
+        },
+        actor: ticketInput.actor ?? 'system',
+        at,
+      },
+    )
+  }
+
+  private applyBatchTicketAction(
+    action: TicketBatchAction,
+    expected: number | undefined,
+    touched: Map<string, Ticket>,
+    fallbackAt: number,
+  ): void {
+    const at = action.at ?? fallbackAt
+    const actor = action.actor ?? 'system'
+    switch (action.type) {
+      case 'update':
+        this.applyBatchUpdate(action, expected, at, actor, touched)
+        break
+      case 'reopen':
+        this.applyBatchReopen(action, expected, at, actor, touched)
+        break
+      case 'mark_reviewed':
+        this.applyBatchMarkReviewed(action, expected, at, actor, touched)
+        break
+      case 'cancel':
+        this.applyBatchCancel(action, expected, at, actor, touched)
+        break
+    }
+  }
+
+  private applyBatchUpdate(
+    action: Extract<TicketBatchAction, { type: 'update' }>,
+    expected: number | undefined,
+    at: number,
+    actor: string,
+    touched: Map<string, Ticket>,
+  ): void {
+    const current = this.tickets.require(action.ticketId)
+    if (action.patch.follows !== undefined) {
+      this.assertFollowsAcyclic(action.ticketId, action.patch.follows)
+    }
+    const restored = action.restore ?? current.status === 'blocked'
+    const patch: TicketUpdatePatch = { ...action.patch }
+    if (current.status === 'open' && current.executorId !== null && patch.executorId === undefined) {
+      const preferredChanged = patch.preferredExecutorId !== undefined && patch.preferredExecutorId !== current.executorId
+      const executor = this.executors.get(current.executorId)
+      const accessBecameIncompatible = patch.accessMode !== undefined
+        && patch.accessMode === 'write'
+        && executor?.sandboxMode === 'read-only'
+      if (preferredChanged || accessBecameIncompatible) patch.executorId = null
+    }
+    const updated = this.tickets.appendEvent(
+      {
+        ticketId: action.ticketId,
+        type: 'ticket.updated',
+        payload: {
+          patch,
+          restore: restored && current.status === 'blocked',
+          retryNote: action.retryNote,
+        },
+        actor,
+        at: Math.max(at, current.updatedAt),
+      },
+      expected,
+    )
+    touched.set(updated.ticketId, updated)
+  }
+
+  private applyBatchReopen(
+    action: Extract<TicketBatchAction, { type: 'reopen' }>,
+    expected: number | undefined,
+    at: number,
+    actor: string,
+    touched: Map<string, Ticket>,
+  ): void {
+    const current = this.tickets.require(action.ticketId)
+    const all = this.tickets.list()
+    assertInvariant(canReopen(current, hasAppliedFollower(current.ticketId, all)), `ticket ${current.ticketId}: reopen is not allowed`)
+    const reopened = this.tickets.appendEvent(
+      {
+        ticketId: action.ticketId,
+        type: 'ticket.reopened',
+        payload: {
+          preferredExecutorId: action.preferredExecutorId,
+          retryNote: action.retryNote,
+        },
+        actor,
+        at: Math.max(at, current.updatedAt),
+      },
+      expected,
+    )
+    touched.set(reopened.ticketId, reopened)
+  }
+
+  private applyBatchMarkReviewed(
+    action: Extract<TicketBatchAction, { type: 'mark_reviewed' }>,
+    expected: number | undefined,
+    at: number,
+    actor: string,
+    touched: Map<string, Ticket>,
+  ): void {
+    const current = this.tickets.require(action.ticketId)
+    const reviewed = this.tickets.appendEvent(
+      {
+        ticketId: action.ticketId,
+        type: 'ticket.reviewed',
+        payload: { reviewedBy: action.reviewedBy ?? 'user' },
+        actor,
+        at: Math.max(at, current.updatedAt),
+      },
+      expected,
+    )
+    touched.set(reviewed.ticketId, reviewed)
+  }
+
+  private applyBatchCancel(
+    action: Extract<TicketBatchAction, { type: 'cancel' }>,
+    expected: number | undefined,
+    at: number,
+    actor: string,
+    touched: Map<string, Ticket>,
+  ): void {
+    const current = this.tickets.require(action.ticketId)
+    if (current.status === 'cancelled') {
+      if (expected !== undefined) {
+        assertInvariant(current.version === expected, `ticket ${current.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
+      }
+      touched.set(current.ticketId, current)
+      return
+    }
+    const settled = this.tickets.appendEvent(
+      {
+        ticketId: action.ticketId,
+        type: 'ticket.settled',
+        payload: {
+          status: 'cancelled',
+          resolution: { outcome: 'cancelled', reason: action.reason ?? null },
+          attemptMode: current.status === 'running' ? 'finalize_current' : 'none',
+          reviewedBy: 'user',
+          ...(action.endSeq !== undefined ? { endSeq: action.endSeq } : {}),
+          ...(action.latestReply !== undefined ? { latestReply: action.latestReply } : {}),
+        },
+        actor,
+        at: Math.max(at, current.updatedAt),
+      },
+      expected,
+    )
+    this.control.deleteContinuedForTicket(action.ticketId)
+    touched.set(settled.ticketId, settled)
   }
 
   commitCognitionBatch(input: CommitCognitionBatchInput): CommitCognitionBatchResult {

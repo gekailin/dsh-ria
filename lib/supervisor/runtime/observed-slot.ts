@@ -17,6 +17,7 @@ import type {
 
 export interface ObservedSlot {
   epoch: number
+  windowGeneration: number
   abort: AbortController
   message: ObservedTurnMessage
 }
@@ -34,6 +35,10 @@ export interface ObservedSlotDeps {
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
   onWindowChange?: (executorId: string, active: boolean) => void
+  enterWindow?: (executorId: string) => number | null
+  exitWindow?: (executorId: string, generation: number) => void
+  isCurrentWindow?: (executorId: string, generation: number) => boolean
+  flushEffects?: () => Promise<void>
 }
 
 export interface AcceptObservedResult {
@@ -146,13 +151,21 @@ export class ObservedSlotManager {
       origin: event.origin,
       msgId: event.messageId,
     }
+    let windowGeneration = 0
+    if (this.deps.enterWindow) {
+      const entered = this.deps.enterWindow(executor.executorId)
+      if (entered === null) return { started: false, notifyUserMessage: userNotice }
+      windowGeneration = entered
+    } else {
+      this.deps.onWindowChange?.(executor.executorId, true)
+    }
     const slot: ObservedSlot = {
       epoch: ++this.epochCounter,
+      windowGeneration,
       abort: new AbortController(),
       message,
     }
     this.slots.set(executor.executorId, slot)
-    this.deps.onWindowChange?.(executor.executorId, true)
     this.deps.tasks.track(
       this.deps.locks.outside(() => this.classify(executor.executorId, slot, slot.epoch, peekEndedSnapshot)),
     )
@@ -171,13 +184,19 @@ export class ObservedSlotManager {
   }
 
   private dropSlot(executorId: string): boolean {
+    const existing = this.slots.get(executorId)
     const deleted = this.slots.delete(executorId)
-    if (deleted) this.deps.onWindowChange?.(executorId, false)
+    if (deleted && existing) {
+      if (this.deps.exitWindow) this.deps.exitWindow(executorId, existing.windowGeneration)
+      else this.deps.onWindowChange?.(executorId, false)
+    }
     return deleted
   }
 
   private isCurrent(executorId: string, slot: ObservedSlot, epoch: number): boolean {
-    return this.slots.get(executorId) === slot && slot.epoch === epoch && !slot.abort.signal.aborted
+    if (this.slots.get(executorId) !== slot || slot.epoch !== epoch || slot.abort.signal.aborted) return false
+    if (this.deps.isCurrentWindow && !this.deps.isCurrentWindow(executorId, slot.windowGeneration)) return false
+    return true
   }
 
   private async classify(
@@ -376,6 +395,7 @@ export class ObservedSlotManager {
       this.deps.onTicketLanded?.(executorId, nextTicket.ticketId)
       return nextTicket
     }))
+    if (resumed) await this.deps.flushEffects?.()
     return resumed
   }
 

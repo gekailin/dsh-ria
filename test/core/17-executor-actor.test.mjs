@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { ExecutorActor } from '../../dist/supervisor/runtime/executor-actor.js'
 import { TicketRuntimeState } from '../../dist/supervisor/runtime/ticket-runtime-state.js'
+import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 // 1. Window union and generation transitions.
 {
@@ -69,6 +70,121 @@ import { TicketRuntimeState } from '../../dist/supervisor/runtime/ticket-runtime
   })
   await Promise.all([first, second])
   assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2'])
+}
+
+// 4. Strict window exclusivity: cannot overwrite an active window, and stale generation cannot clear a newer window.
+{
+  const actor = new ExecutorActor()
+  const gObserved = actor.tryEnterObserved()
+  assert.ok(gObserved !== null && gObserved > 0)
+  assert.equal(actor.tryEnterObserved(), null, 'tryEnterObserved must fail closed when non-idle')
+  assert.throws(() => actor.setPostHoc(), /window transition violation/)
+  assert.throws(() => actor.setContinued('T-x'), /window transition violation/)
+  assert.throws(() => actor.setVerdict({
+    ticketId: 'T-x', executorId: 'exec-x', attemptNo: 1, claimedSeq: 1, endSeq: 2, commitSeq: 2,
+    baseVersion: 1, snapshot: {}, transientRetry: false, transientError: null, allowWaitingBackground: true,
+  }), /window transition violation/)
+  assert.equal(actor.clearObserved(gObserved + 99), false, 'stale generation must not clear active observed window')
+  assert.equal(actor.windowState.kind, 'observed')
+  assert.equal(actor.clearObserved(gObserved), true)
+  assert.equal(actor.windowState.kind, 'idle')
+}
+
+// 5. Outbound Chat effect inside onExecutorEvent never deadlocks or blocks same-executor control/domain events.
+{
+  const h = makeHarness()
+  try {
+    const cwd = '/tmp/actor-no-deadlock'
+    const { executorId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-live', mode: 'observe' })
+    let releaseChat
+    const chatGate = new Promise(resolve => { releaseChat = resolve })
+    let chatEntered
+    const chatEnteredPromise = new Promise(resolve => { chatEntered = resolve })
+    let reentrantCompleted = false
+
+    const originalUserMsg = h.chat.notifySessionUserMessage.bind(h.chat)
+    h.chat.notifySessionUserMessage = async msg => {
+      chatEntered()
+      // Re-entrantly deliver and await a same-executor control event while outbound Chat IO is in flight.
+      await h.runtime.onExecutorEvent({
+        type: 'meta_changed',
+        executorId,
+        patch: { title: 'Renamed While Notifying' },
+        at: 1005,
+      })
+      reentrantCompleted = true
+      await chatGate
+      await originalUserMsg(msg)
+    }
+
+    // Short confirmation triggers outbound notifySessionUserMessage directly without opening observed window.
+    const firstEvent = h.runtime.onExecutorEvent({
+      type: 'input_committed',
+      executorId,
+      seq: 1,
+      origin: 'human',
+      text: 'ok',
+      at: 1001,
+    })
+    await chatEnteredPromise
+    // While firstEvent's outbound Chat notification is blocked, another domain event on the same executor must also not block.
+    await h.runtime.onExecutorEvent({
+      type: 'meta_changed',
+      executorId,
+      patch: { archived: true },
+      at: 1006,
+    })
+    assert.equal(reentrantCompleted, true, 're-entrant same-executor event must complete without deadlocking actor mailbox')
+    assert.equal(h.storage.getExecutor(executorId).archived, true, 'archived control event must not be head-of-line blocked by slow Chat IO')
+    releaseChat()
+    await firstEvent
+    await h.runtime.drain()
+  } finally {
+    h.cleanup()
+  }
+}
+
+// 6. Stale post-hoc attribution cancelled by executor close must not commit a late settlement.
+{
+  const h = makeHarness()
+  try {
+    const cwd = '/tmp/actor-posthoc-gen'
+    const { executorId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-posthoc' })
+    await h.runtime.createTicket({
+      ticketId: 'T-ph',
+      goal: 'blocked candidate for posthoc',
+      driverId: 'dsh',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+      at: 1000,
+    })
+    h.driver.claimNext(executorId, 1001)
+    await h.runtime.drain()
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'need details' })
+    h.driver.emitTurnEnd(executorId, { finalText: 'please clarify', at: 1002 })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-ph').status, 'blocked')
+
+    let releaseJudge
+    const judgeGate = new Promise(resolve => { releaseJudge = resolve })
+    let judgeEntered
+    const judgeEnteredPromise = new Promise(resolve => { judgeEntered = resolve })
+    h.judge.verdictHandler = async () => {
+      judgeEntered()
+      await judgeGate
+      return { kind: 'done', summary: 'stale late done' }
+    }
+
+    h.driver.emitTurnEnd(executorId, { finalText: 'user finished directly', at: 1003 })
+    await judgeEnteredPromise
+    // Executor closes while post-hoc judge is still in flight; generation advances.
+    await h.runtime.onExecutorEvent({ type: 'closed', executorId, reason: 'process exited', at: 1004 })
+    releaseJudge()
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-ph').status, 'blocked', 'stale post-hoc completion after close must not settle ticket')
+  } finally {
+    h.cleanup()
+  }
 }
 
 console.log('executor actor tests passed')

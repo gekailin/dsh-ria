@@ -1,5 +1,6 @@
 import type { ExecutorEvent, ProbeResult } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
+import { executorBindingIssue } from '../../storage/executor-binding.ts'
 import { autoRetryCount, currentAttempt, driverKindOf, isClaimed, runningPhase } from '../../storage/rules.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Executor, Ticket, TicketDispatchedPayload } from '../../storage/types.ts'
@@ -34,6 +35,7 @@ export interface TicketReconcilerDeps {
   replayExecutorSince: (executorId: string, afterSeq: number) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
   postSettlement: (ticket: Ticket, opts: { claimed: boolean; executorId: string | null; release: 'wake' | 'block_queued' | 'block_environment' | 'none'; reason?: string }) => void
+  flushEffects?: () => Promise<void>
 }
 
 export class TicketReconciler {
@@ -57,6 +59,7 @@ export class TicketReconciler {
     message: string,
     at: number,
     release: 'wake' | 'block_queued' | 'block_environment' | 'none',
+    blockerCode: 'environment_lost' | 'choose_executor' = 'environment_lost',
   ): Promise<Ticket | null> {
     let settled: Ticket | null = null
     let wasClaimed = false
@@ -71,7 +74,7 @@ export class TicketReconciler {
         ticketId,
         'blocked',
         {
-          blockerCode: 'environment_lost',
+          blockerCode,
           blockerMessage: message,
           attemptMode,
           attemptOutcome: attemptMode === 'finalize_current' ? 'blocked' : undefined,
@@ -182,7 +185,7 @@ export class TicketReconciler {
       }
 
       let completed: Ticket | null = null
-      const followSettled: Ticket[] = []
+      let commitError: { message: string; blockerCode: 'environment_lost' | 'choose_executor' } | null = null
       await this.deps.locks.withTicketLock(pending.ticketId, () => this.deps.locks.withExecutorLock(executor.executorId, () => {
         const ticket = this.deps.storage.getTicket(pending.ticketId)
         if (!ticket || (ticket.status !== 'open' && ticket.status !== 'running')) {
@@ -190,22 +193,49 @@ export class TicketReconciler {
           return
         }
         const effectiveAt = Math.max(this.deps.clock.now(), ticket.updatedAt)
-        completed = this.deps.storage.completeDispatch({
-          ticketId: pending.ticketId,
-          expectedVersion: ticket.version,
-          payload,
-          actor: 'system:reconcile',
-          at: effectiveAt,
-          advanceCursor: pending.commitSeq != null ? { executorId: executor.executorId, seq: pending.commitSeq, at: effectiveAt } : null,
-          followCancelledOut: followSettled,
-        })
-        this.deps.clearActiveVerdict(pending.ticketId)
+        try {
+          completed = this.deps.storage.completeDispatch({
+            ticketId: pending.ticketId,
+            expectedVersion: ticket.version,
+            payload,
+            actor: 'system:reconcile',
+            at: effectiveAt,
+            advanceCursor: pending.commitSeq != null ? { executorId: executor.executorId, seq: pending.commitSeq, at: effectiveAt } : null,
+          })
+          this.deps.clearActiveVerdict(pending.ticketId)
+        } catch (error) {
+          const currentExecutor = this.deps.storage.getExecutor(executor.executorId)
+          const bindingIssue = executorBindingIssue(ticket, currentExecutor)
+          commitError = {
+            message: error instanceof Error ? error.message : String(error),
+            blockerCode: bindingIssue?.blockerCode ?? 'environment_lost',
+          }
+          this.deps.storage.deletePendingDispatch(pending.ticketId)
+        }
       }))
+      if (commitError !== null) {
+        const failure: { message: string; blockerCode: 'environment_lost' | 'choose_executor' } = commitError
+        if (inInbox) {
+          await this.deps.locks.withExecutorLock(executor.executorId, async () => {
+            try {
+              await this.deps.registry.cancel(executor.executorId, { removeMessageIds: [pending.dispatchMessageId], abortTurn: false })
+            } catch { /* best-effort inbox compensation */ }
+          })
+        }
+        const settled = await this.settleBlockedLocked(
+          pending.ticketId,
+          executor.executorId,
+          `重启恢复派发校验失败：${failure.message}`,
+          at,
+          'block_queued',
+          failure.blockerCode,
+        )
+        if (settled) blocked.push(settled.ticketId)
+        continue
+      }
       if (completed) {
         recovered.push(pending.ticketId)
-        for (const upstream of followSettled) {
-          this.deps.postSettlement(upstream, { claimed: false, executorId: null, release: 'none', reason: 'superseded_by_follow' })
-        }
+        await this.deps.flushEffects?.()
         await this.deps.notifyTicket('ticket.dispatched', completed, 'reconcile_pending_dispatch')
       }
     }

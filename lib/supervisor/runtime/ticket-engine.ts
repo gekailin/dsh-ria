@@ -145,6 +145,7 @@ export class TicketEngine implements TicketEngineHost {
       hasOccupancy: executorId => this.hasOccupancy(executorId),
       syncManagedForDriver: driverId => this.syncManagedForDriver(driverId),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),
+      flushEffects: () => this.effects.flush(),
     })
     this.effects = new TicketEffectExit({
       notifier: this.notifier,
@@ -178,6 +179,7 @@ export class TicketEngine implements TicketEngineHost {
       replayExecutorSince: (executorId, afterSeq) => this.replayExecutorSince(executorId, afterSeq),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),
       postSettlement: (ticket, opts) => this.postSettlement(ticket, opts),
+      flushEffects: () => this.effects.flush(),
     })
     this.ingress = new TicketIngress(this)
     this.verdict = new TicketVerdictWindow(this)
@@ -192,9 +194,7 @@ export class TicketEngine implements TicketEngineHost {
 
   handleCommittedDomainEvents(events: readonly CommittedDomainEvent[]): void {
     if (events.length === 0) return
-    this.deps.tasks.track(this.deps.locks.outside(async () => {
-      await this.effects.emit(events)
-    }))
+    void this.effects.enqueue(events)
   }
 
   clearTurnScopedSets(): void {
@@ -230,6 +230,7 @@ export class TicketEngine implements TicketEngineHost {
 
   async drain(): Promise<void> {
     await this.deps.tasks.drain()
+    await this.effects.flush()
     await this.deps.liveDecision.drain()
   }
 
@@ -246,6 +247,7 @@ export class TicketEngine implements TicketEngineHost {
   hasOccupancy(executorId: string): boolean {
     return this.hasRunningTicket(executorId)
       || this.state.actor(executorId).windowState.kind !== 'idle'
+      || (this.observed?.hasSlot(executorId) ?? false)
   }
 
   activeVerdictForExecutor(executorId: string): ActiveVerdictEntry | undefined {
@@ -255,6 +257,7 @@ export class TicketEngine implements TicketEngineHost {
 
   isExecutorPaused(executorId: string): boolean {
     return this.state.actor(executorId).windowState.kind !== 'idle'
+      || (this.observed?.hasSlot(executorId) ?? false)
   }
 
   hasDeferredTurnEnd(executorId: string): boolean {
@@ -431,7 +434,7 @@ export class TicketEngine implements TicketEngineHost {
 
 
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
-    await this.state.enqueue(event.executorId, () => this.ingress.onExecutorEvent(event))
+    await this.ingress.onExecutorEvent(event)
   }
 
   async completeBatchCancellations(

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { appendDailyLog, cleanupLogTemps, maintainDailyLogs } from '../../storage/daily-logs.ts'
 import { normalizeCwd } from '../../storage/rules.ts'
 import { RiaStorage } from '../../storage/storage.ts'
+import { createSupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { StateConfigStore } from '../../storage/state-config.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, NewTicketInput, RiaSettings, Ticket } from '../../storage/types.ts'
 import { ExecutorRegistry } from '../../executor/registry.ts'
@@ -101,19 +102,22 @@ export class CoreRuntime {
     this.judge = new GuardedJudgePort(options.judge, {
       onInvalid: info => writeAudit({ event: 'judge.invalid_output', ...info }),
     })
+    const runtimeStorage = createSupervisorStorage(this.storage, events => {
+      this.engine?.handleCommittedDomainEvents(events)
+    })
 
     this.inspectorLifecycle = new InspectorLifecycle({
-      storage: this.storage,
+      storage: runtimeStorage,
       registry: this.registry,
       clock: this.clock,
       locks: this.locks,
       onExecutorArchived: driverId => this.registry.syncManagedExecutors(this.liveDecision.managedExecutorIds(), driverId),
     })
 
-    this.workspaceSyncer = new WorkspaceProfileSyncer(this.storage)
+    this.workspaceSyncer = new WorkspaceProfileSyncer(runtimeStorage)
 
     this.planTrigger = new PlanTriggerEngine({
-      storage: this.storage,
+      storage: runtimeStorage,
       locks: this.locks,
       clock: this.clock,
       chat: options.chat,
@@ -124,7 +128,7 @@ export class CoreRuntime {
     })
 
     this.liveDecision = new LiveDecisionSlotManager({
-      storage: this.storage,
+      storage: runtimeStorage,
       judge: this.judge,
       clock: this.clock,
       chat: options.chat,
@@ -157,7 +161,7 @@ export class CoreRuntime {
     })
 
     this.engine = new TicketEngine({
-      storage: this.storage,
+      storage: runtimeStorage,
       registry: this.registry,
       locks: this.locks,
       tasks: this.tasks,
@@ -177,14 +181,14 @@ export class CoreRuntime {
       syncPausedPlanSchedule: planId => this.planTrigger.syncPausedPlanSchedule(planId),
     })
     this.batch = new TicketBatchCoordinator({
-      storage: this.storage,
+      storage: runtimeStorage,
       engine: this.engine,
       registry: this.registry,
       clock: this.clock,
     })
 
     this.observed = new ObservedSlotManager({
-      storage: this.storage,
+      storage: runtimeStorage,
       locks: this.locks,
       tasks: this.tasks,
       judge: this.judge,
@@ -197,10 +201,12 @@ export class CoreRuntime {
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
       },
-      onWindowChange: (executorId, active) => this.engine.state.setObservedWindow(executorId, active),
+      enterWindow: executorId => this.engine.state.tryEnterObservedWindow(executorId),
+      exitWindow: (executorId, generation) => { this.engine.state.exitObservedWindow(executorId, generation) },
+      isCurrentWindow: (executorId, generation) => this.engine.state.isCurrentGeneration(executorId, generation),
+      flushEffects: () => this.engine.effects.flush(),
     })
     this.engine.attachObserved(this.observed)
-    this.storage.setCommittedEventSink(events => this.engine.handleCommittedDomainEvents(events))
 
     this.bridgeUnsub = this.registry.setInteractionBridge({
       isManaged: executorId => this.liveDecision.isBridgeActive(executorId),
@@ -215,25 +221,23 @@ export class CoreRuntime {
   }
 
   async drain(): Promise<void> {
-    await this.storage.runWithEffectScope(() => this.engine.drain())
+    await this.engine.drain()
   }
 
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
-    await this.storage.runWithEffectScope(() => this.engine.onExecutorEvent(event))
+    await this.engine.onExecutorEvent(event)
   }
 
   private async handleDriverReady(driverId: string): Promise<void> {
-    await this.storage.runWithEffectScope(async () => {
-      try {
-        await this.registry.syncManagedExecutors(this.liveDecision.managedExecutorIds(), driverId)
-      } catch { /* optional driver capability */ }
-      await this.engine.reconcileDriver(driverId)
-      await this.planTrigger.onDriverReady(driverId)
-    })
+    try {
+      await this.registry.syncManagedExecutors(this.liveDecision.managedExecutorIds(), driverId)
+    } catch { /* optional driver capability */ }
+    await this.engine.reconcileDriver(driverId)
+    await this.planTrigger.onDriverReady(driverId)
   }
 
   async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
-    return this.storage.runWithEffectScope(() => this.batch.submit(input))
+    return this.batch.submit(input)
   }
 
   async createTicket(input: NewTicketInput): Promise<Ticket | null> {
@@ -242,11 +246,11 @@ export class CoreRuntime {
   }
 
   async steerTicket(opts: SteerTicketOptions): Promise<SteerTicketResult> {
-    return this.storage.runWithEffectScope(() => this.engine.steerTicket(opts))
+    return this.engine.steerTicket(opts)
   }
 
   async stopTickets(opts: StopTicketsOptions): Promise<StopTicketsResult> {
-    return this.storage.runWithEffectScope(() => this.engine.stopTickets(opts))
+    return this.engine.stopTickets(opts)
   }
 
   async respondInteraction(
@@ -254,52 +258,48 @@ export class CoreRuntime {
     resolution: InteractionResolution,
     winner?: SlotWinner,
   ): Promise<{ ok: boolean; code?: string; winner?: string; outcome?: unknown; reason?: string }> {
-    return this.storage.runWithEffectScope(() => this.engine.respondInteraction(requestId, resolution, winner))
+    return this.engine.respondInteraction(requestId, resolution, winner)
   }
 
   async answerContinuedQuestion(callId: string, answers: unknown): Promise<AnswerContinuedResult> {
-    return this.storage.runWithEffectScope(() => this.engine.answerContinuedQuestion(callId, answers))
+    return this.engine.answerContinuedQuestion(callId, answers)
   }
 
   async applyScopeUnfollow(executorId: string): Promise<boolean> {
-    return this.storage.runWithEffectScope(() => this.engine.applyScopeUnfollow(executorId))
+    return this.engine.applyScopeUnfollow(executorId)
   }
 
   async onInteraction(req: ExecutorInteractionRequest): Promise<InteractionDecision> {
-    return this.storage.runWithEffectScope(() => this.engine.onInteraction(req))
+    return this.engine.onInteraction(req)
   }
 
   async holdInteraction(requestId: string): Promise<boolean> {
-    return this.storage.runWithEffectScope(() => this.liveDecision.holdInteraction(requestId))
+    return this.liveDecision.holdInteraction(requestId)
   }
 
   async reconcileDriver(driverId: string): Promise<ReconcileReport> {
-    return this.storage.runWithEffectScope(() => this.engine.reconcileDriver(driverId))
+    return this.engine.reconcileDriver(driverId)
   }
 
   async reconcileOnBoot(): Promise<BootReconcileResult> {
-    return this.storage.runWithEffectScope(async () => {
-      try {
-        cleanupLogTemps(this.storage.riaRoot)
-        await maintainDailyLogs(this.storage.riaRoot, this.clock.now(), this.getSettings().logRetentionDays)
-      } catch {
-        // Log maintenance must never prevent core reconciliation from running.
-      }
-      const drivers = await this.engine.reconcileOnBoot()
-      const plans = await this.planTrigger.reconcilePlansOnBoot(this.bootId)
-      for (const workspace of this.storage.listWorkspaces()) {
-        this.workspaceSyncer.syncWorkspaceProfile({ driverId: workspace.driverId, cwd: workspace.cwd })
-      }
-      const inspectorCleaned = await this.inspectorLifecycle.cleanupAll()
-      return { drivers, plans, inspectorCleaned }
-    })
+    try {
+      cleanupLogTemps(this.storage.riaRoot)
+      await maintainDailyLogs(this.storage.riaRoot, this.clock.now(), this.getSettings().logRetentionDays)
+    } catch {
+      // Log maintenance must never prevent core reconciliation from running.
+    }
+    const drivers = await this.engine.reconcileOnBoot()
+    const plans = await this.planTrigger.reconcilePlansOnBoot(this.bootId)
+    for (const workspace of this.storage.listWorkspaces()) {
+      this.workspaceSyncer.syncWorkspaceProfile({ driverId: workspace.driverId, cwd: workspace.cwd })
+    }
+    const inspectorCleaned = await this.inspectorLifecycle.cleanupAll()
+    return { drivers, plans, inspectorCleaned }
   }
 
   async dispatchTicket(ticketId: string, executorId?: string): Promise<void> {
-    await this.storage.runWithEffectScope(async () => {
-      if (executorId) await this.engine.dispatchOpenTicketToExecutor(ticketId, executorId)
-      else await this.engine.tryAutoDispatch(ticketId)
-    })
+    if (executorId) await this.engine.dispatchOpenTicketToExecutor(ticketId, executorId)
+    else await this.engine.tryAutoDispatch(ticketId)
   }
 
   /** Clear Chat-turn-scoped guards (e.g. usedContextAssistTicketIds). Does NOT touch executor-turn ref keys. */

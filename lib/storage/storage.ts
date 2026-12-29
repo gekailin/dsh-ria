@@ -1,5 +1,4 @@
 import { mkdirSync } from 'node:fs'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import { join } from 'node:path'
 import { RiaInvariantError, assertInvariant, canReopen, firstLinePreview, hasAppliedFollower, normalizeCwd, validatePlanItem } from './rules.ts'
 import { executorBindingIssue } from './executor-binding.ts'
@@ -54,8 +53,6 @@ export interface CompleteDispatchInput {
   actor: string
   at: number
   advanceCursor?: CursorAdvance | null
-  /** Optional collector populated with any blocked upstream tickets cancelled by Follow effects. */
-  followCancelledOut?: Ticket[]
 }
 
 export interface ReadonlyRiaStorage {
@@ -132,9 +129,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
   private readonly executors: ExecutorRepo
   private readonly cognitions: CognitionRepo
   private readonly control: ControlRepo
-  private readonly effectScope = new AsyncLocalStorage<boolean>()
   private readonly pendingDomainEvents: CommittedDomainEvent[] = []
-  private committedEventSink: ((events: readonly CommittedDomainEvent[]) => void) | null = null
   private transactionDepth = 0
 
   constructor(riaRoot: string) {
@@ -155,33 +150,33 @@ export class RiaStorage implements ReadonlyRiaStorage {
   }
 
   transaction<T>(fn: () => T): T {
+    return this.transactionWithEvents(fn).result
+  }
+
+  /**
+   * Run a synchronous SQLite transaction and return committed domain events
+   * when the outermost transaction commits. Nested calls buffer into the outer
+   * transaction and return an empty event list; any thrown error rolls back
+   * both SQLite state and buffered events.
+   */
+  transactionWithEvents<T>(fn: () => T): { result: T; events: CommittedDomainEvent[] } {
     const outer = this.transactionDepth === 0
     const eventStart = this.pendingDomainEvents.length
     this.transactionDepth += 1
     try {
       const result = this.db.transaction(fn)
       this.transactionDepth -= 1
+      let events: CommittedDomainEvent[] = []
       if (outer) {
-        const events = this.effectScope.getStore() === true ? [...this.pendingDomainEvents] : []
+        events = [...this.pendingDomainEvents]
         this.pendingDomainEvents.length = 0
-        if (events.length > 0) {
-          try { this.committedEventSink?.(events) } catch { /* effects never break a committed transaction */ }
-        }
       }
-      return result
+      return { result, events }
     } catch (error) {
       this.transactionDepth -= 1
       this.pendingDomainEvents.length = eventStart
       throw error
     }
-  }
-
-  runWithEffectScope<T>(fn: () => T): T {
-    return this.effectScope.run(true, fn)
-  }
-
-  setCommittedEventSink(sink: ((events: readonly CommittedDomainEvent[]) => void) | null): void {
-    this.committedEventSink = sink
   }
 
   // ---------- reads ----------
@@ -485,17 +480,28 @@ export class RiaStorage implements ReadonlyRiaStorage {
   }
 
   private assertEventExecutorBinding(draft: TicketEventDraft): void {
-    if (draft.type === 'ticket.dispatched') {
+    if (draft.type === 'ticket.dispatched' || draft.type === 'ticket.queued') {
       const ticket = this.tickets.get(draft.ticketId)
       if (ticket) this.assertExecutorBindingForSubject(ticket, draft.payload.executorId, `ticket ${draft.ticketId}`)
       return
     }
-    if (draft.type === 'ticket.created' && draft.payload.status === 'running') {
+    if (draft.type === 'ticket.created' && draft.payload.executorId != null) {
       this.assertExecutorBindingForSubject({
         driverId: draft.payload.driverId,
         workspaceCwd: draft.payload.workspaceCwd,
         accessMode: draft.payload.accessMode ?? 'read',
-      }, draft.payload.executorId ?? null, `ticket ${draft.ticketId}`)
+      }, draft.payload.executorId, `ticket ${draft.ticketId}`)
+      return
+    }
+    if (draft.type === 'ticket.updated' && draft.payload.patch.executorId != null) {
+      const ticket = this.tickets.get(draft.ticketId)
+      if (ticket) {
+        this.assertExecutorBindingForSubject({
+          driverId: ticket.driverId,
+          workspaceCwd: ticket.workspaceCwd,
+          accessMode: draft.payload.patch.accessMode ?? ticket.accessMode,
+        }, draft.payload.patch.executorId, `ticket ${draft.ticketId}`)
+      }
     }
   }
 
@@ -524,7 +530,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
     draft: TicketEventDraft,
     expectedVersion?: number,
     advanceCursor?: CursorAdvance | null,
-    followCancelledOut?: Ticket[],
+    notificationReason?: string,
   ): Ticket {
     return this.transaction(() => {
       this.assertEventExecutorBinding(draft)
@@ -535,7 +541,11 @@ export class RiaStorage implements ReadonlyRiaStorage {
         && before.followAppliedAt === null
       const next = this.tickets.appendEvent(draft, expectedVersion)
       if (draft.type === 'ticket.settled') {
-        this.recordDomainEvent({ type: 'ticket.settled', ticket: next, reason: this.settlementReason(next) })
+        this.recordDomainEvent({
+          type: 'ticket.settled',
+          ticket: next,
+          reason: notificationReason ?? this.settlementReason(next),
+        })
       }
       if (advanceCursor) {
         this.executors.updateObservedSeq(advanceCursor.executorId, advanceCursor.seq, advanceCursor.at)
@@ -544,8 +554,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
         this.control.deleteContinuedForTicket(draft.ticketId)
       }
       if (applyFollow && before) {
-        const cancelled = this.applyFollowEffectsSync(draft.ticketId, before.follows, draft.at)
-        if (followCancelledOut) followCancelledOut.push(...cancelled)
+        this.applyFollowEffectsSync(draft.ticketId, before.follows, draft.at)
       }
       return next
     })
@@ -559,6 +568,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
     at: number,
     expectedVersion?: number,
     advanceCursor?: CursorAdvance | null,
+    notificationReason?: string,
   ): Ticket {
     const draft: TicketEventDraft = {
       ticketId,
@@ -567,7 +577,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
       actor,
       at,
     }
-    return this.appendTicketEvent(draft, expectedVersion, advanceCursor)
+    return this.appendTicketEvent(draft, expectedVersion, advanceCursor, notificationReason)
   }
 
   /**
@@ -594,8 +604,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
         this.executors.updateObservedSeq(input.advanceCursor.executorId, input.advanceCursor.seq, input.advanceCursor.at)
       }
       if (applyFollow) {
-        const cancelled = this.applyFollowEffectsSync(input.ticketId, before.follows, input.at)
-        if (input.followCancelledOut) input.followCancelledOut.push(...cancelled)
+        this.applyFollowEffectsSync(input.ticketId, before.follows, input.at)
       }
       return dispatched
     })
@@ -743,12 +752,12 @@ export class RiaStorage implements ReadonlyRiaStorage {
       planNotes = plan.notes
     }
     const topicId = this.resolveTopicForNewTicket(ticketInput, at, follows, planId, createdTopics)
-    if ((ticketInput.status ?? 'open') === 'running') {
+    if (ticketInput.executorId != null) {
       this.assertExecutorBindingForSubject({
         driverId: ticketInput.driverId,
         workspaceCwd: normalizeCwd(ticketInput.driverId, ticketInput.workspaceCwd),
         accessMode: ticketInput.accessMode ?? 'read',
-      }, ticketInput.executorId ?? null, `ticket ${ticketInput.ticketId}`)
+      }, ticketInput.executorId, `ticket ${ticketInput.ticketId}`)
     }
     return this.tickets.appendEvent(
       {
@@ -826,6 +835,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
         && patch.accessMode === 'write'
         && executor?.sandboxMode === 'read-only'
       if (preferredChanged || accessBecameIncompatible) patch.executorId = null
+    }
+    if (patch.executorId != null) {
+      this.assertExecutorBindingForSubject({
+        driverId: current.driverId,
+        workspaceCwd: current.workspaceCwd,
+        accessMode: patch.accessMode ?? current.accessMode,
+      }, patch.executorId, `ticket ${action.ticketId}`)
     }
     const updated = this.tickets.appendEvent(
       {

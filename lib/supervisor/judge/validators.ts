@@ -10,10 +10,14 @@ function stringArray(value: unknown): value is string[] {
 }
 
 function nonEmptyStringArray(value: unknown): value is string[] {
-  return stringArray(value) && value.every(item => item.length > 0)
+  return stringArray(value) && value.length > 0 && value.every(item => item.trim().length > 0)
 }
 
 function optionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string'
+}
+
+function nullableOptionalString(value: unknown): boolean {
   return value === undefined || value === null || typeof value === 'string'
 }
 
@@ -48,8 +52,8 @@ export function invalidTurnVerdictReason(value: unknown): string | null {
       }
     }
   }
-  if (kind === 'waiting_background' && !stringArray(value.backgroundWorkIds)) {
-    return 'backgroundWorkIds 必须是字符串数组'
+  if (kind === 'waiting_background' && !nonEmptyStringArray(value.backgroundWorkIds)) {
+    return 'backgroundWorkIds 必须是非空字符串数组'
   }
   if (kind === 'request_references' && !nonEmptyStringArray(value.cognitionIds)) {
     return 'cognitionIds 必须是非空字符串数组'
@@ -64,12 +68,12 @@ export function invalidObservedTurnClassificationReason(value: unknown): string 
   if (kind === 'new_task') {
     if (typeof value.goal !== 'string' || value.goal.trim().length === 0) return 'goal 不能为空'
     if (value.accessMode !== 'read' && value.accessMode !== 'write') return 'accessMode 必须是 read 或 write'
-    if (!optionalString(value.topicTitle)) return 'topicTitle 必须是字符串或 null'
-    if (!optionalString(value.acceptance)) return 'acceptance 必须是字符串或 null'
+    if (!nullableOptionalString(value.topicTitle)) return 'topicTitle 必须是字符串或 null'
+    if (!nullableOptionalString(value.acceptance)) return 'acceptance 必须是字符串或 null'
     return null
   }
   if (kind === 'resume_existing') {
-    if (typeof value.ticketId !== 'string' || value.ticketId.length === 0) return 'ticketId 不能为空'
+    if (typeof value.ticketId !== 'string' || value.ticketId.trim().length === 0) return 'ticketId 不能为空'
     return null
   }
   return `未知分类类型 ${String(kind)}`
@@ -97,12 +101,12 @@ export function invalidQuestionAssessmentReason(value: unknown): string | null {
 export function invalidP6SelectionReason(value: unknown): string | null {
   if (!isPlainRecord(value)) return '选人结果必须是对象'
   if (value.kind === 'dispatch') {
-    if (typeof value.executorId !== 'string' || value.executorId.length === 0) return 'executorId 不能为空'
+    if (typeof value.executorId !== 'string' || value.executorId.trim().length === 0) return 'executorId 不能为空'
     return null
   }
   if (value.kind === 'create') {
-    if (typeof value.driverId !== 'string' || value.driverId.length === 0) return 'driverId 不能为空'
-    if (value.model !== undefined && value.model !== null) {
+    if (typeof value.driverId !== 'string' || value.driverId.trim().length === 0) return 'driverId 不能为空'
+    if (value.model !== undefined) {
       if (!isPlainRecord(value.model)) return 'model 必须是对象'
       for (const key of ['provider', 'model', 'reasoningEffort'] as const) {
         if (!optionalString(value.model[key])) return `model.${key} 必须是字符串`

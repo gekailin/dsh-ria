@@ -74,10 +74,10 @@ export class TicketVerdictWindow {
       const candidates = allowPostHoc ? this.host.postHoc.postHocCandidates(event.executorId) : []
       if (candidates.length === 1) {
         // Hold committed cursor & pause subsequent events until async post-hoc attribution finishes.
-        this.host.state.postHocBusy.add(event.executorId)
+        const generation = this.host.state.enterPostHocWindow(event.executorId)
         const candidate = candidates[0]!
         effects.push(async () => {
-          this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.runPostHocWindow(event.executorId, candidate, snapshot, event.error)))
+          this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.runPostHocWindow(event.executorId, candidate, snapshot, event.error, generation)))
         })
         return
       }
@@ -315,6 +315,7 @@ export class TicketVerdictWindow {
     }
     await this.host.deps.locks.withTicketLock(entry.ticketId, () => this.host.deps.locks.withExecutorLock(entry.executorId, async () => {
       if (this.host.state.activeVerdicts.get(entry.ticketId) !== entry) return
+      if (entry.generation !== undefined && !this.host.state.isCurrentGeneration(entry.executorId, entry.generation)) return
       const current = this.host.deps.storage.getTicket(entry.ticketId)
       if (!current || current.status !== 'running' || current.version !== entry.baseVersion) {
         releaseEntry()
@@ -337,6 +338,7 @@ export class TicketVerdictWindow {
       return
     }
     const resolved = outcome as { ticket: Ticket | null; event: string; release: ReleaseMode; reason?: string }
+    await this.host.effects.flush()
     if (resolved.ticket && resolved.event !== 'ticket.settled') {
       await this.host.notifier.notifyTicket(resolved.event, resolved.ticket, resolved.reason)
     }

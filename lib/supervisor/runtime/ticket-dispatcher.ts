@@ -1,8 +1,7 @@
 import type { ExecutorCapabilities, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
-import { executorIdentityIssue, executorWorkspaceIssue } from '../../storage/executor-binding.ts'
-import { executorImageIssue } from './executor-compat.ts'
+import { executorCompatibilityIssue } from './executor-compat.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type {
@@ -70,6 +69,7 @@ export interface TicketDispatcherDeps {
   hasOccupancy: (executorId: string) => boolean
   syncManagedForDriver: (driverId: string) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
+  flushEffects?: () => Promise<void>
 }
 
 export function isTransientError(message: string | null | undefined): boolean {
@@ -308,6 +308,7 @@ export class TicketDispatcher {
         current.version,
       )
     })
+    await this.deps.flushEffects?.()
   }
 
   async dispatchOpenTicketToExecutor(ticketId: string, executorId: string): Promise<DispatchOutcome> {
@@ -339,9 +340,10 @@ export class TicketDispatcher {
         settleBlock('environment_lost', '目标执行者不存在')
         return
       }
-      const identityIssue = executorIdentityIssue(ticket, executor)
-      if (identityIssue) {
-        settleBlock(identityIssue.blockerCode, identityIssue.message)
+      const driver = this.deps.registry.getDriver(executor.driverId)
+      const compatIssue = executorCompatibilityIssue(ticket, executor, driver?.capabilities)
+      if (compatIssue) {
+        settleBlock(compatIssue.blockerCode, compatIssue.message)
         return
       }
 
@@ -377,17 +379,6 @@ export class TicketDispatcher {
       if (probe.status === 'archived' || executor.archived) {
         this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
         settleBlock('environment_lost', '目标执行者已归档')
-        return
-      }
-      const workspaceIssue = executorWorkspaceIssue(ticket, executor)
-      if (workspaceIssue) {
-        settleBlock(workspaceIssue.blockerCode, workspaceIssue.message)
-        return
-      }
-      const driver = this.deps.registry.getDriver(executor.driverId)
-      const imageIssue = executorImageIssue(ticket, driver?.capabilities)
-      if (imageIssue) {
-        settleBlock(imageIssue.blockerCode, imageIssue.message)
         return
       }
 
@@ -471,6 +462,7 @@ export class TicketDispatcher {
       }
     }))
 
+    await this.deps.flushEffects?.()
     for (const run of effects) this.deps.tasks.track(this.deps.locks.outside(run))
     return outcome
   }
@@ -523,6 +515,8 @@ export class TicketDispatcher {
     at = this.deps.clock.now(),
     excludeTicketIds?: ReadonlySet<string>,
   ): Promise<Ticket[]> {
-    return this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at, excludeTicketIds)
+    const blocked = this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at, excludeTicketIds)
+    if (blocked.length > 0) await this.deps.flushEffects?.()
+    return blocked
   }
 }

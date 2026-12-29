@@ -161,6 +161,45 @@ export class TicketRuntimeState {
     this.actor(executorId).setObserved(active)
   }
 
+  tryEnterObservedWindow(executorId: string): number | null {
+    return this.actor(executorId).tryEnterObserved()
+  }
+
+  exitObservedWindow(executorId: string, expectedGeneration?: number): boolean {
+    const actor = this.actors.get(executorId)
+    return actor ? actor.clearObserved(expectedGeneration) : false
+  }
+
+  enterPostHocWindow(executorId: string): number {
+    return this.actor(executorId).setPostHoc()
+  }
+
+  exitPostHocWindow(executorId: string, expectedGeneration?: number): boolean {
+    const actor = this.actors.get(executorId)
+    return actor ? actor.clearPostHoc(expectedGeneration) : false
+  }
+
+  enterContinuedWindow(executorId: string, ticketId: string | null): number {
+    return this.actor(executorId).setContinued(ticketId)
+  }
+
+  exitContinuedWindow(executorId: string, expectedGeneration?: number): boolean {
+    const actor = this.actors.get(executorId)
+    return actor ? actor.clearContinued(expectedGeneration) : false
+  }
+
+  isCurrentGeneration(executorId: string, generation: number): boolean {
+    return this.actors.get(executorId)?.isCurrentGeneration(generation) ?? false
+  }
+
+  clearAnyWindow(executorId: string): void {
+    const actor = this.actors.get(executorId)
+    if (!actor) return
+    const verdict = actor.verdictEntry()
+    if (verdict) this.verdictExecutors.delete(verdict.ticketId)
+    actor.clearAnyWindow()
+  }
+
   deferredEventCount(executorId: string): number {
     return this.actors.get(executorId)?.deferredEvents.length ?? 0
   }

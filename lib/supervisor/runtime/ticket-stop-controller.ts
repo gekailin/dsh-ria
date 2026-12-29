@@ -41,6 +41,7 @@ export class TicketStopController {
         } catch { /* executor may already be gone */ }
       })
     }
+    await this.host.effects.flush()
     for (const effect of effects) {
       if (effect.previousStatus === 'running' && effect.executorId !== null) {
         await this.host.drainDeferred(effect.executorId)
@@ -105,6 +106,7 @@ export class TicketStopController {
 
     // Abort any explicitly requested ticketless busy sessions.
     const abortedSessionIds = await this.abortTicketlessSessions(opts.abortSessions ?? [], stoppedRunningExecutors)
+    await this.host.effects.flush()
 
     // Drain any executors whose observedSlot was cleared without a running ticket settlement.
     for (const executorId of clearedObservedExecutors) {

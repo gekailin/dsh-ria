@@ -11,14 +11,56 @@ export class TicketIngress {
     this.host = host
   }
 
+  private isControlEvent(event: ExecutorEvent): boolean {
+    return event.type === 'meta_changed' || event.type === 'anomaly' || event.type === 'closed'
+  }
+
   async onExecutorEvent(event: ExecutorEvent): Promise<void> {
-    await this.processExecutorEvent(event, false)
+    if (!this.host.deps.storage.getExecutor(event.executorId)) return
+    // Out-of-band control events bypass the domain ingress mailbox so slow probes
+    // or outbound notifications never block closed/archived teardown.
+    const effects = this.isControlEvent(event)
+      ? await this.ingestControlEvent(event)
+      : await this.host.state.enqueue(event.executorId, () => this.ingestDomainEvent(event, false))
+    // Outbound effects always run outside both executorLock and actor.mailbox to prevent
+    // re-entrant deadlocks and head-of-line blocking.
+    for (const run of effects) {
+      await run()
+    }
   }
 
 
   async processExecutorEvent(event: ExecutorEvent, fromDrain: boolean): Promise<void> {
     if (!this.host.deps.storage.getExecutor(event.executorId)) return
+    const effects = this.isControlEvent(event)
+      ? await this.ingestControlEvent(event)
+      : await this.ingestDomainEvent(event, fromDrain)
+    for (const run of effects) {
+      await run()
+    }
+  }
 
+  private async ingestControlEvent(event: ExecutorEvent): Promise<Array<() => Promise<void>>> {
+    const effects: Array<() => Promise<void>> = []
+    await this.host.deps.locks.withExecutorLock(event.executorId, () => {
+      const executor = this.host.deps.storage.getExecutor(event.executorId)
+      if (!executor) return
+      if (event.type === 'meta_changed') {
+        this.handleMetaChangedSync(event, executor, effects)
+        return
+      }
+      if (event.type === 'anomaly') {
+        this.handleAnomalySync(event, effects)
+        return
+      }
+      if (event.type === 'closed') {
+        this.handleClosedSync(event, executor, effects)
+      }
+    })
+    return effects
+  }
+
+  private async ingestDomainEvent(event: ExecutorEvent, fromDrain: boolean): Promise<Array<() => Promise<void>>> {
     // Pre-probe outside executorLock for background_settled so the lock body stays 100% synchronous.
     let bgProbeStatus: 'idle' | 'busy' | 'unreachable' | 'archived' = 'busy'
     if (event.type === 'background_settled' && !this.host.isExecutorPaused(event.executorId)) {
@@ -34,20 +76,6 @@ export class TicketIngress {
     await this.host.deps.locks.withExecutorLock(event.executorId, () => {
       const executor = this.host.deps.storage.getExecutor(event.executorId)
       if (!executor) return
-
-      // Out-of-band control events always bypass domain-event pausing.
-      if (event.type === 'meta_changed') {
-        this.handleMetaChangedSync(event, executor, effects)
-        return
-      }
-      if (event.type === 'anomaly') {
-        this.handleAnomalySync(event, effects)
-        return
-      }
-      if (event.type === 'closed') {
-        this.handleClosedSync(event, executor, effects)
-        return
-      }
 
       // Pause all domain events while any async judgment window is open OR while draining deferred events
       // (so new live events never jump ahead of older buffered events).
@@ -80,9 +108,7 @@ export class TicketIngress {
       }
     })
 
-    for (const run of effects) {
-      await run()
-    }
+    return effects
   }
 
 
@@ -118,7 +144,10 @@ export class TicketIngress {
       if (entry) this.host.state.activeVerdicts.delete(running.ticketId)
       effects.push(async () => this.host.postSettlement(settled, { claimed: isClaimed(running), executorId, release: 'block_environment', reason }))
     }
-    this.host.dispatcher.blockQueuedTicketsSync(executorId, 'environment_lost', reason, at)
+    const queued = this.host.dispatcher.blockQueuedTicketsSync(executorId, 'environment_lost', reason, at)
+    if (!running && queued.length > 0) {
+      effects.push(() => this.host.effects.flush())
+    }
   }
 
 
@@ -150,6 +179,9 @@ export class TicketIngress {
           ticket.version,
         )
         // settlement effects are emitted by the committed domain-event exit
+      }
+      if (open.length > 0) {
+        effects.push(() => this.host.effects.flush())
       }
       this.host.deps.storage.removeExecutorSessionMetadata(old.executorId, event.at)
       const workspace = this.host.deps.storage.getWorkspaceByLocator(updated.driverId, updated.cwd)
@@ -307,9 +339,9 @@ export class TicketIngress {
         if (row.ticketId !== null && event.callId) {
           const targetTicketId = row.ticketId
           // Pause subsequent events (e.g. fast turn_end) until resumeFromContinued finishes under ticketLock -> executorLock.
-          this.host.state.continuedResumeBusy.add(event.executorId)
+          const generation = this.host.state.enterContinuedWindow(event.executorId, targetTicketId)
           effects.push(async () => {
-            this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.resumeFromContinued(targetTicketId, event)))
+            this.host.deps.tasks.track(this.host.deps.locks.outside(() => this.host.postHoc.resumeFromContinued(targetTicketId, event, generation)))
           })
           return
         }

@@ -26,7 +26,6 @@ export class TicketPostHocController {
     if (!row) {
       return { ok: false, code: 'not_found', reason: `continued question ${callId} not found` }
     }
-    const followCancelled: Ticket[] = []
     const execute = async (): Promise<AnswerContinuedResult> => {
       const currentRow = this.host.deps.storage.getContinuedQuestion(callId)
       if (!currentRow) {
@@ -76,7 +75,6 @@ export class TicketPostHocController {
             },
             ticket.version,
             null,
-            followCancelled,
           )
         }
       }
@@ -86,6 +84,7 @@ export class TicketPostHocController {
     const result = row.ticketId !== null
       ? await this.host.deps.locks.withTicketLock(row.ticketId, () => this.host.deps.locks.withExecutorLock(row.executorId, execute))
       : await this.host.deps.locks.withExecutorLock(row.executorId, execute)
+    await this.host.effects.flush()
     if (result.ok && result.ticket) {
       await this.host.notifier.notifyTicket('ticket.dispatched', result.ticket, 'continued_reply')
     }
@@ -96,12 +95,17 @@ export class TicketPostHocController {
   async resumeFromContinued(
     ticketId: string,
     event: Extract<ExecutorEvent, { type: 'input_committed' }>,
+    expectedGeneration?: number,
   ): Promise<void> {
     let resumed: Ticket | null = null
     let crossTalkRunningId: string | null = null
-    const followCancelled: Ticket[] = []
+    let stillCurrent = true
     try {
       await this.host.deps.locks.withTicketLock(ticketId, () => this.host.deps.locks.withExecutorLock(event.executorId, () => {
+        if (expectedGeneration !== undefined && !this.host.state.isCurrentGeneration(event.executorId, expectedGeneration)) {
+          stillCurrent = false
+          return
+        }
         const running = this.host.runningTicket(event.executorId)
         if (running && running.ticketId !== ticketId) {
           crossTalkRunningId = running.ticketId
@@ -139,14 +143,15 @@ export class TicketPostHocController {
           },
           ticket.version,
           { executorId: event.executorId, seq: event.seq, at: now },
-          followCancelled,
         )
       }))
     } finally {
       await this.host.deps.locks.withExecutorLock(event.executorId, () => {
-        this.host.state.continuedResumeBusy.delete(event.executorId)
+        this.host.state.exitContinuedWindow(event.executorId, expectedGeneration)
       })
     }
+    if (!stillCurrent) return
+    await this.host.effects.flush()
     if (crossTalkRunningId) {
       await this.host.notifier.notifyAlert(
         `续答属于工单 ${ticketId}，但执行者正在运行另一张工单 ${crossTalkRunningId}，拒绝串台`,
@@ -186,20 +191,27 @@ export class TicketPostHocController {
     candidate: Ticket,
     snapshot: TurnEndSnapshot,
     error?: string,
+    expectedGeneration?: number,
   ): Promise<void> {
     let outcome: { status: 'unrelated' | 'ambiguous' } | { status: 'settled'; ticket: Ticket } = { status: 'ambiguous' }
+    let stillCurrent = true
     try {
-      outcome = await this.attributePostHoc({ executorId, ticket: candidate, snapshot })
+      outcome = await this.attributePostHoc({ executorId, ticket: candidate, snapshot, expectedGeneration })
     } catch {
       outcome = { status: 'ambiguous' }
     } finally {
       await this.host.deps.locks.withExecutorLock(executorId, () => {
+        if (expectedGeneration !== undefined && !this.host.state.isCurrentGeneration(executorId, expectedGeneration)) {
+          stillCurrent = false
+          return
+        }
         this.host.deps.storage.updateExecutorObservedSeq(executorId, snapshot.endSeq, Math.max(this.host.deps.clock.now(), snapshot.at))
-        this.host.state.postHocBusy.delete(executorId)
+        this.host.state.exitPostHocWindow(executorId, expectedGeneration)
       })
     }
+    if (!stillCurrent) return
     if (outcome.status === 'settled') {
-      // settlement effects are emitted by the committed domain-event exit
+      await this.host.effects.flush()
     } else {
       await this.host.notifier.replyToSession(executorId, snapshot.finalText, snapshot.stopReason, error)
     }
@@ -211,7 +223,7 @@ export class TicketPostHocController {
 
 
   async attributePostHoc(
-    input: { executorId: string; ticket: Ticket; snapshot: TurnEndSnapshot },
+    input: { executorId: string; ticket: Ticket; snapshot: TurnEndSnapshot; expectedGeneration?: number },
   ): Promise<{ status: 'unrelated' | 'ambiguous' } | { status: 'settled'; ticket: Ticket }> {
     const executor = this.host.deps.storage.getExecutor(input.executorId)
     if (!executor) return { status: 'ambiguous' }
@@ -236,6 +248,9 @@ export class TicketPostHocController {
     const now = Math.max(this.host.deps.clock.now(), input.ticket.updatedAt, adjustedSnapshot.at)
     const cursor: CursorAdvance = { executorId: input.executorId, seq: adjustedSnapshot.endSeq, at: now }
     await this.host.deps.locks.withTicketLock(input.ticket.ticketId, () => this.host.deps.locks.withExecutorLock(input.executorId, () => {
+      if (input.expectedGeneration !== undefined && !this.host.state.isCurrentGeneration(input.executorId, input.expectedGeneration)) {
+        return
+      }
       const current = this.host.deps.storage.getTicket(input.ticket.ticketId)
       if (!current || current.version !== input.ticket.version) return
       if (current.status !== 'blocked' && current.status !== 'failed') return
@@ -271,6 +286,7 @@ export class TicketPostHocController {
             now,
             current.version,
             cursor,
+            'post_hoc_attribution',
           )
           this.host.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
           return next
@@ -294,6 +310,7 @@ export class TicketPostHocController {
             now,
             current.version,
             cursor,
+            'post_hoc_attribution',
           )
           this.host.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
           return next
@@ -317,6 +334,7 @@ export class TicketPostHocController {
             now,
             current.version,
             cursor,
+            'post_hoc_attribution',
           )
           this.host.applyOptionalTopicTitleSync(current.topicId, verdict.topicTitle, now)
           return next

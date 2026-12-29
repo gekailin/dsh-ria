@@ -1,0 +1,1196 @@
+// Declarative Chat intents, read-only Resolve inputs, Resolved*Plan shapes and the
+// unified binary GateOutcome. This module is pure types plus deterministic helpers;
+// it never imports runtime orchestration or SQLite internals.
+
+import type {
+  ExecutorCapabilities,
+  ExecutorInteractionRequest,
+  InteractionResolution,
+  ProbeResult,
+  SessionSnapshot,
+} from '../../executor/types.ts'
+import type { ReadonlyRiaStorage } from '../../storage/storage.ts'
+import type {
+  AttachmentRef,
+  BlockerCode,
+  CognitionEventDraft,
+  CognitionKind,
+  CognitionScope,
+  CognitionStatus,
+  DispatchSpec,
+  Executor,
+  ExecutorMode,
+  ExecutorTagUpdate,
+  ModelRef,
+  PlanItem,
+  PlanStatus,
+  RiaSettings,
+  SandboxMode,
+  ScheduleTiming,
+  Ticket,
+  TicketResolution,
+  TicketStatus,
+  TicketUpdatePatch,
+  Workspace,
+  WorkspaceKind,
+} from '../../storage/types.ts'
+import type { HostSchedulePort, P6ProbeState, P6Selection, P6SelectionInput } from '../ports.ts'
+import type { ResolveExecutorDecision } from './resolve-executor.ts'
+
+// ---------------------------------------------------------------------------
+// Shared primitive shapes
+// ---------------------------------------------------------------------------
+
+export type IdCollection = readonly string[] | ReadonlySet<string>
+
+export function hasId(collection: IdCollection | undefined | null, id: string): boolean {
+  if (collection === undefined || collection === null) return false
+  if (Array.isArray(collection)) return (collection as readonly string[]).includes(id)
+  return (collection as ReadonlySet<string>).has(id)
+}
+
+export function idList(collection: IdCollection | undefined | null): string[] {
+  if (collection === undefined || collection === null) return []
+  if (Array.isArray(collection)) return [...(collection as readonly string[])]
+  return [...(collection as ReadonlySet<string>)]
+}
+
+export interface RecentUserMessage {
+  seq: number
+  turn: number
+  at: number
+  channel: 'web' | 'wechat' | 'qq' | 'board'
+  text: string
+  attachments?: AttachmentRef[]
+}
+
+/**
+ * Snapshot of the Chat-side RecentUserBuffer plus the turn-scoped causal wake sets
+ * and DSH scheduler turn flags. All sets may be provided as arrays or Sets.
+ */
+export interface RecentUserSnapshot {
+  /** Recent real human messages, oldest first (bounded by the Chat buffer). */
+  messages: readonly RecentUserMessage[]
+  /** Current Chat turn number. */
+  activeTurn: number
+  /** True only when this turn actually claimed at least one real human message. */
+  isHumanTurn: boolean
+  /** Plan ids derived from this turn's actually claimed messages (monotonic union within the turn). */
+  activeTurnWakePlanIds: IdCollection
+  /** Ticket ids derived from this turn's actually claimed messages (monotonic union within the turn). */
+  activeTurnWakeTicketIds: IdCollection
+  /** Per-turn context_assist reservation set (one per ticket per Chat turn). */
+  usedContextAssistTicketIds: IdCollection
+  /**
+   * Current-turn real human messages. When omitted, callers fall back to messages
+   * whose turn === activeTurn; earlier-turn confirmations must never satisfy a
+   * same-turn interrupt confirmation requirement.
+   */
+  currentTurnHumanMessages?: readonly RecentUserMessage[]
+  /** DSH native periodic scheduler turn (source.kind === 'schedule' && not [SCHEDULE CHANGE]). */
+  isScheduleTurn?: boolean
+  /** True when the scheduler turn is a [SCHEDULE CHANGE] system notice. */
+  isScheduleChange?: boolean
+  /** Optional runtime-memory activeVerdicts ticket ids (for context_assist level 1). */
+  activeVerdictTicketIds?: IdCollection
+}
+
+// ---------------------------------------------------------------------------
+// Resolve environment ports (all read-only; no runtime import)
+// ---------------------------------------------------------------------------
+
+export interface ResolveModelEntry {
+  provider: string
+  model: string
+  label?: string
+  reasoningEfforts?: readonly string[]
+}
+
+export interface ResolvePresetEntry {
+  id: string
+  name?: string
+  description?: string
+  isDefault?: boolean
+}
+
+export interface ResolveSessionOpsSupport {
+  updateSession?: boolean
+  compact?: boolean
+  archive?: boolean
+  answerContinuedQuestion?: boolean
+}
+
+/** Structural read-only projection of one ExecutorDriver. */
+export interface ResolveDriverPort {
+  readonly driverId: string
+  readonly capabilities: ExecutorCapabilities
+  listSessions(): Promise<readonly SessionSnapshot[]>
+  listModels?(): Promise<readonly ResolveModelEntry[]>
+  listPresets?(): Promise<readonly ResolvePresetEntry[]>
+  probe?(executorId: string): Promise<ProbeResult>
+  probeWorkspaceHead?(cwd: string): Promise<string | null>
+  supportsSessionOps?: ResolveSessionOpsSupport
+}
+
+export interface HostWorkspaceCandidate {
+  workspaceId?: string
+  name?: string
+  driverId?: string
+  cwd: string
+}
+
+export interface PendingInteractionSummary {
+  requestId: string
+  kind: 'approval' | 'question'
+  executorId: string
+  executorTitle?: string
+  ticketId?: string | null
+  toolName?: string
+  callId?: string
+  question?: string
+  questions?: ReadonlyArray<{ id?: string; question: string }>
+  createdAt?: number
+}
+
+/** Everything Resolve/Gate may read. None of these methods may mutate storage or disk. */
+export interface ResolveEnvironment {
+  getDriver(driverId: string): ResolveDriverPort | undefined
+  listDriverIds(): readonly string[]
+  /** Unique host workspace lookup by path hint (for create_executor preflight). */
+  resolveHostWorkspace?(hint: string): Promise<HostWorkspaceCandidate | null> | HostWorkspaceCandidate | null
+  /** DSH native schedule port; presence (and create) gates one-shot schedule Plans. */
+  hostSchedule?: HostSchedulePort
+  /** Current Ria process boot id, needed to arm on_boot triggers. */
+  currentBootId?: string
+  /** Whether a driver is currently online (for on_driver_ready validation). */
+  isDriverOnline?(driverId: string): boolean
+  /** Root for scratch workspace paths. */
+  riaRoot?: string
+  /** Pending in-memory approval/question slots for ria_chat_respond resolution. */
+  listPendingInteractions?(): readonly PendingInteractionSummary[]
+  /** Host-wide or per-driver model catalog for memory rule model validation. */
+  listModels?(driverId?: string): Promise<readonly ResolveModelEntry[]> | readonly ResolveModelEntry[]
+  /** Optional id allocator for planId / workspaceId / cognitionId preallocation. */
+  allocateId?(prefix: string): string
+  /** Chat session id (used to reject forwarding to an internal role session). */
+  chatSessionId?: string | null
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Chat intents (8 core orthogonal tools + 1 session-ops write tool)
+// ---------------------------------------------------------------------------
+
+export type ChatToolName =
+  | 'ria_chat_query'
+  | 'ria_chat_scope'
+  | 'ria_chat_plan'
+  | 'ria_chat_tickets'
+  | 'ria_chat_stop'
+  | 'ria_chat_forward'
+  | 'ria_chat_respond'
+  | 'ria_chat_memory'
+  | 'ria_chat_session'
+
+export interface RiaQueryRequest {
+  view: 'workspaces' | 'sessions' | 'tickets' | 'topics' | 'plans' | 'cognitions'
+  filter?: Record<string, unknown>
+  limit?: number
+  includeReply?: boolean
+  includeLog?: boolean
+}
+
+export interface RiaChatQueryIntent {
+  tool: 'ria_chat_query'
+  queries: RiaQueryRequest[]
+}
+
+export interface ScopeOpIntent {
+  action: 'takeover' | 'observe' | 'unfollow' | 'set_observe_auto_approve' | 'create_executor'
+  targetType?: 'all_workspaces' | 'workspaces' | 'sessions' | 'auto'
+  targets?: string[]
+  forceRecon?: boolean
+  enabled?: boolean
+  workspaceHint?: string
+  driverHint?: string
+  title?: string
+  presetHint?: string
+  preset?: string
+  posTags?: string[]
+  negTags?: string[]
+  modelHint?: string
+  model?: ModelRef
+  sandboxMode?: SandboxMode
+  mode?: 'dispatch' | 'observe'
+}
+
+export interface RiaChatScopeIntent {
+  tool: 'ria_chat_scope'
+  ops: ScopeOpIntent[]
+  chatContext?: string
+}
+
+export interface PlanTriggerIntent {
+  kind: 'schedule' | 'on_boot' | 'on_tickets' | 'on_driver_ready'
+  timing?: ScheduleTiming
+  watchTicketHints?: string[]
+  mode?: 'all' | 'any'
+  match?: 'done' | 'terminal'
+  condition?: string
+  driverHint?: string
+}
+
+export interface PlanOpIntent {
+  action: 'create' | 'update' | 'set_status' | 'set_trigger' | 'clear_trigger'
+  planId?: string
+  topicTitle?: string
+  notes?: string
+  status?: PlanStatus | 'done' | 'cancelled'
+  reason?: string
+  trigger?: PlanTriggerIntent
+  /** Optional structured hint that the notes contain high-risk session ops. */
+  highRiskSessionOps?: boolean
+}
+
+export interface RiaChatPlanIntent {
+  tool: 'ria_chat_plan'
+  ops: PlanOpIntent[]
+  chatContext?: string
+}
+
+export interface TicketCreateIntent {
+  goal: string
+  acceptance?: string
+  workspaceHint?: string
+  executorHint?: string
+  followsHint?: string
+  planId?: string
+  attachments?: AttachmentRef[]
+}
+
+export interface TicketUpdateIntentPatch extends TicketUpdatePatch {
+  executorHint?: string
+}
+
+export interface TicketActionIntent {
+  action: 'update' | 'steer' | 'cancel' | 'reopen' | 'mark_reviewed'
+  ticketId: string
+  kind?: 'user' | 'context_assist'
+  message?: string
+  reason?: string
+  patch?: TicketUpdateIntentPatch
+  retryNote?: string | null
+  preferredExecutorId?: string | null
+  /** Optional explicit access mode for update patches. */
+  accessMode?: 'read' | 'write'
+  attachments?: AttachmentRef[]
+  follows?: string[]
+}
+
+export interface RiaChatTicketsIntent {
+  tool: 'ria_chat_tickets'
+  create?: TicketCreateIntent[]
+  actions?: TicketActionIntent[]
+  chatContext?: string
+}
+
+export interface RiaChatStopIntent {
+  tool: 'ria_chat_stop'
+  mode: 'pause' | 'cancel'
+  scope: 'ticket' | 'executor' | 'workspace' | 'all'
+  target?: string
+  includeQueued?: boolean
+  reason?: string
+  chatContext?: string
+}
+
+export interface RiaChatForwardIntent {
+  tool: 'ria_chat_forward'
+  target: string
+  content: string
+  attachments?: AttachmentRef[]
+  chatContext?: string
+}
+
+export interface RespondItemIntent {
+  targetHint?: string
+  kind?: 'approval' | 'question' | 'continued_question'
+  decision?: 'allow_once' | 'reject'
+  answers?: unknown
+  note?: string
+}
+
+export interface RiaChatRespondIntent {
+  tool: 'ria_chat_respond'
+  responses: RespondItemIntent[]
+  chatContext?: string
+}
+
+export interface MemoryUpsertIntent {
+  action: 'upsert'
+  scopeHint?: 'global' | 'user' | string
+  kind?: CognitionKind
+  cognitionId?: string
+  important?: boolean
+  title: string
+  body: string
+  reason?: string
+  replacesHint?: string
+}
+
+export interface MemoryMergeIntent {
+  action: 'merge'
+  mergedFromIds: string[]
+  cognitionId?: string
+  scopeHint?: 'global' | 'user' | string
+  kind?: CognitionKind
+  important?: boolean
+  title: string
+  body: string
+  reason?: string
+}
+
+export interface MemoryApproveDraftIntent {
+  action: 'approve_draft'
+  targetHint: string
+  important?: boolean
+  editedTitle?: string
+  editedBody?: string
+  reason?: string
+}
+
+export interface MemoryRetireIntent {
+  action: 'retire'
+  targetHint: string
+  reason?: string
+}
+
+export type MemoryOpIntent = MemoryUpsertIntent | MemoryMergeIntent | MemoryApproveDraftIntent | MemoryRetireIntent
+
+export interface RiaChatMemoryIntent {
+  tool: 'ria_chat_memory'
+  ops: MemoryOpIntent[]
+  chatContext?: string
+}
+
+export interface SessionOpIntent {
+  action: 'update' | 'compact' | 'archive'
+  target: string
+  title?: string
+  modelHint?: string
+  model?: ModelRef
+  sandboxMode?: SandboxMode
+  permission?: string
+  /** Requesting a preset change on an existing session is always rejected. */
+  preset?: string
+  presetHint?: string
+  planId?: string
+  reason?: string
+}
+
+export interface RiaChatSessionIntent {
+  tool: 'ria_chat_session'
+  ops: SessionOpIntent[]
+  chatContext?: string
+}
+
+export type ChatToolIntent =
+  | RiaChatQueryIntent
+  | RiaChatScopeIntent
+  | RiaChatPlanIntent
+  | RiaChatTicketsIntent
+  | RiaChatStopIntent
+  | RiaChatForwardIntent
+  | RiaChatRespondIntent
+  | RiaChatMemoryIntent
+  | RiaChatSessionIntent
+
+// ---------------------------------------------------------------------------
+// GateOutcome (unified binary return)
+// ---------------------------------------------------------------------------
+
+export type GateRejectCode = 'invalid_intent' | 'need_user_confirm' | 'executor_busy' | 'already_decided'
+
+export interface GateRejectDetails {
+  ok: false
+  code: GateRejectCode
+  reason: string
+  question?: string
+  options?: string[]
+  candidates?: string[]
+  runningTicketId?: string
+  winner?: string
+  outcome?: InteractionResolution
+}
+
+export interface GateApprove<T> {
+  ok: true
+  resolvedPlan: T
+}
+
+export type GateOutcome<T> = GateApprove<T> | GateRejectDetails
+
+export function approve<T>(resolvedPlan: T): GateApprove<T> {
+  return { ok: true, resolvedPlan }
+}
+
+export function reject(details: Omit<GateRejectDetails, 'ok'>): GateRejectDetails {
+  return { ok: false, ...details }
+}
+
+// ---------------------------------------------------------------------------
+// Read-time precondition summary shared by every Resolved*Plan
+// ---------------------------------------------------------------------------
+
+export interface ExpectedExecutorSnapshot {
+  /** Optional id echo; the Map key is authoritative. */
+  executorId?: string
+  /** false means no executors row was expected to exist (unmanaged host session). Defaults to true. */
+  present?: boolean
+  mode: ExecutorMode
+  archived: boolean
+  driverId: string
+  cwd: string
+  sandboxMode: SandboxMode | null
+  title?: string
+  permissionPreset?: string | null
+  createdBy?: 'user' | 'ria'
+  model?: ModelRef | null
+}
+
+export interface ExpectedWorkspaceLocator {
+  workspaceId: string | null
+  driverId: string
+  cwd: string
+  exists: boolean
+  name?: string
+}
+
+export interface ResolvedPreconditions {
+  expectedTicketVersions: Record<string, number>
+  expectedCognitionVersions: Record<string, number>
+  expectedPlanUpdatedAt: Record<string, number>
+  expectedExecutorSnapshots: Map<string, ExpectedExecutorSnapshot>
+  expectedWorkspaceLocators: ExpectedWorkspaceLocator[]
+}
+
+export function emptyPreconditions(): ResolvedPreconditions {
+  return {
+    expectedTicketVersions: {},
+    expectedCognitionVersions: {},
+    expectedPlanUpdatedAt: {},
+    expectedExecutorSnapshots: new Map(),
+    expectedWorkspaceLocators: [],
+  }
+}
+
+export function clonePreconditions(input: ResolvedPreconditions): ResolvedPreconditions {
+  return {
+    expectedTicketVersions: { ...input.expectedTicketVersions },
+    expectedCognitionVersions: { ...input.expectedCognitionVersions },
+    expectedPlanUpdatedAt: { ...input.expectedPlanUpdatedAt },
+    expectedExecutorSnapshots: new Map(input.expectedExecutorSnapshots),
+    expectedWorkspaceLocators: input.expectedWorkspaceLocators.map(item => ({ ...item })),
+  }
+}
+
+export function mergePreconditions(target: ResolvedPreconditions, source: ResolvedPreconditions): ResolvedPreconditions {
+  Object.assign(target.expectedTicketVersions, source.expectedTicketVersions)
+  Object.assign(target.expectedCognitionVersions, source.expectedCognitionVersions)
+  Object.assign(target.expectedPlanUpdatedAt, source.expectedPlanUpdatedAt)
+  for (const [id, snap] of source.expectedExecutorSnapshots) target.expectedExecutorSnapshots.set(id, snap)
+  for (const locator of source.expectedWorkspaceLocators) {
+    const index = target.expectedWorkspaceLocators.findIndex(item =>
+      item.driverId === locator.driverId && item.cwd === locator.cwd
+    )
+    if (index >= 0) target.expectedWorkspaceLocators[index] = { ...locator }
+    else target.expectedWorkspaceLocators.push({ ...locator })
+  }
+  return target
+}
+
+/**
+ * Runtime-side read-time precondition verification. Coordinators call this inside
+ * the synchronous write transaction (or immediately before applying) and convert a
+ * non-null result into the whole-batch need_user_confirm rejection. It never writes.
+ */
+export function verifyResolvedPreconditions(
+  storage: ReadonlyRiaStorage,
+  plan: ResolvedPreconditions,
+): GateRejectDetails | null {
+  for (const [ticketId, expected] of Object.entries(plan.expectedTicketVersions)) {
+    const ticket = storage.getTicket(ticketId)
+    if (ticket === null) {
+      return reject({ code: 'need_user_confirm', reason: `工单 ${ticketId} 已不存在，计划已过期，请重新确认`, candidates: [ticketId] })
+    }
+    if (ticket.version !== expected) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `工单 ${ticketId} 在裁决期间已变更（读时版本 ${expected}，当前版本 ${ticket.version}），整批未执行，请重新确认`,
+        candidates: [ticketId],
+      })
+    }
+  }
+  for (const [cognitionId, expected] of Object.entries(plan.expectedCognitionVersions)) {
+    const cognition = storage.getCognition(cognitionId)
+    if (expected === 0) {
+      if (cognition !== null) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: `新记忆编号 ${cognitionId} 在裁决期间已被占用，整批未执行，请重新确认`,
+          candidates: [cognitionId],
+        })
+      }
+      continue
+    }
+    if (cognition === null) {
+      return reject({ code: 'need_user_confirm', reason: `记忆 ${cognitionId} 已不存在，请重新确认`, candidates: [cognitionId] })
+    }
+    if (cognition.version !== expected) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `记忆 ${cognitionId} 在裁决期间已变更（读时版本 ${expected}，当前版本 ${cognition.version}），整批未执行，请重新确认`,
+        candidates: [cognitionId],
+      })
+    }
+  }
+  for (const [planId, expectedUpdatedAt] of Object.entries(plan.expectedPlanUpdatedAt)) {
+    const item = storage.getPlan(planId)
+    if (item === null) {
+      return reject({ code: 'need_user_confirm', reason: `计划 ${planId} 已不存在，请重新确认`, candidates: [planId] })
+    }
+    if (item.updatedAt !== expectedUpdatedAt) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `计划 ${planId} 在裁决期间已变更（读时 updatedAt ${expectedUpdatedAt}，当前 ${item.updatedAt}），整批未执行，请重新确认`,
+        candidates: [planId],
+      })
+    }
+  }
+  for (const [executorId, snap] of plan.expectedExecutorSnapshots) {
+    const executor = storage.getExecutor(executorId)
+    if (snap.present === false) {
+      if (executor !== null) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: `会话 ${executorId} 在裁决期间已纳管，状态发生变化，整批未执行，请重新确认`,
+          candidates: [executorId],
+        })
+      }
+      continue
+    }
+    if (executor === null) {
+      return reject({ code: 'need_user_confirm', reason: `会话 ${executorId} 已不存在，请重新确认`, candidates: [executorId] })
+    }
+    if (
+      executor.mode !== snap.mode
+      || executor.archived !== snap.archived
+      || executor.driverId !== snap.driverId
+      || executor.cwd !== snap.cwd
+      || executor.sandboxMode !== snap.sandboxMode
+    ) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `会话 ${executorId} 在裁决期间状态已漂移（纳管模式/归档/驱动/工作区/沙箱不一致），整批未执行，请重新确认`,
+        candidates: [executorId],
+      })
+    }
+  }
+  for (const locator of plan.expectedWorkspaceLocators) {
+    const workspace = storage.getWorkspaceByLocator(locator.driverId, locator.cwd)
+    if (locator.exists === false) {
+      if (workspace !== null) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: `工作区 ${locator.cwd} 在裁决期间已纳管，整批未执行，请重新确认`,
+          candidates: [workspace.workspaceId],
+        })
+      }
+      continue
+    }
+    if (workspace === null) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `工作区 ${locator.cwd} 已不存在，整批未执行，请重新确认`,
+      })
+    }
+    if (locator.workspaceId !== null && workspace.workspaceId !== locator.workspaceId) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `工作区 ${locator.cwd} 的标识在裁决期间已变更，整批未执行，请重新确认`,
+        candidates: [workspace.workspaceId],
+      })
+    }
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Phase A (single no-session LLM call for ticket creation) ports
+// ---------------------------------------------------------------------------
+
+export interface PhaseACognitionEntry {
+  cognitionId: string
+  scope: CognitionScope
+  kind: CognitionKind
+  title: string
+  body: string
+  important: boolean
+}
+
+export interface PhaseAExecutorProfile {
+  executorId: string
+  title: string
+  mode: ExecutorMode
+  createdBy: 'user' | 'ria'
+  sandboxMode: SandboxMode | null
+  permissionPreset: string | null
+  posTags: string[]
+  negTags: string[]
+  tags: string[]
+  archived: boolean
+  model: ModelRef | null
+}
+
+export interface PhaseAWorkspaceProfile {
+  workspaceId: string
+  name: string
+  driverId: string
+  cwd: string
+  kind: WorkspaceKind
+  overview: string | null
+  executors: PhaseAExecutorProfile[]
+  rules: PhaseACognitionEntry[]
+}
+
+export interface PhaseATicketCreate {
+  goal: string
+  acceptance: string | null
+  workspaceHint: string | null
+  executorHint: string | null
+  follows: string[]
+  planId: string | null
+  attachments: AttachmentRef[]
+}
+
+export interface PhaseASettingsSummary {
+  observeAutoApprove: boolean
+  contextAssist: boolean
+  allowHighRiskSessionOps: boolean
+}
+
+export interface PhaseAInput {
+  create: PhaseATicketCreate
+  chatContext: string | null
+  recentUserMessages: readonly RecentUserMessage[]
+  globalRules: readonly PhaseACognitionEntry[]
+  userRules: readonly PhaseACognitionEntry[]
+  workspaces: readonly PhaseAWorkspaceProfile[]
+  plans: readonly PlanItem[]
+  drivers: readonly string[]
+  scratchRoot: string | null
+  settings: PhaseASettingsSummary
+}
+
+export type PhaseAWorkspaceDecision =
+  | { kind: 'existing'; workspaceId: string }
+  | { kind: 'create'; name: string; path: string; driverId?: string }
+  | { kind: 'temp'; name?: string }
+  | { kind: 'need_user_confirm'; reason: string; options?: string[] }
+
+export interface PhaseAResult {
+  workspace: PhaseAWorkspaceDecision
+  accessMode: 'read' | 'write'
+  acceptance?: string | null
+  preferredExecutorId?: string | null
+  ruleTargetExecutorId?: string | null
+  excludedExecutorIds?: string[]
+  dispatchSpec?: DispatchSpec | null
+  concurrentWriteConflict: boolean
+  topicTitle?: string | null
+  planId?: string | null
+  follows?: string[]
+  /** True when a project rule requires post-ticket wrap-up (archive/compact/restore) and a Plan must wrap this ticket. */
+  requiresPlanForWrapUp?: boolean
+  requiresPlanReason?: string | null
+}
+
+export type PhaseAHandler = (input: PhaseAInput) => Promise<PhaseAResult>
+
+// ---------------------------------------------------------------------------
+// Resolved plans
+// ---------------------------------------------------------------------------
+
+export interface ResolvedQueryIntent {
+  tool: 'ria_chat_query'
+  queries: RiaQueryRequest[]
+}
+
+export interface ResolvedScopeWorkspace {
+  workspaceId: string | null
+  driverId: string
+  name: string
+  cwd: string
+  kind: WorkspaceKind
+  create: boolean
+  draft?: Workspace
+}
+
+export interface ResolvedScopeSessionChange {
+  executorId: string
+  driverId: string
+  cwd: string
+  title: string
+  fromMode: ExecutorMode | null
+  toMode: ExecutorMode
+  workspaceId: string | null
+}
+
+export interface ResolvedScopeCreateExecutor {
+  title: string
+  driverId: string
+  cwd: string
+  workspace: ResolvedScopeWorkspace
+  preset: string | null
+  model: ModelRef | null
+  sandboxMode: SandboxMode | null
+  mode: 'dispatch' | 'observe'
+  posTags: string[]
+  negTags: string[]
+  ruleTitle: string | null
+  ruleBody: string | null
+  createSpec: {
+    cwd: string
+    title: string
+    preset?: string
+    model?: ModelRef
+    sandboxMode?: SandboxMode
+  }
+}
+
+export interface ResolvedScopeRule {
+  title: string
+  body: string
+  executorId: string
+  posTags: string[]
+  negTags: string[]
+}
+
+export interface ResolvedScopeOp {
+  action: ScopeOpIntent['action']
+  forceRecon: boolean
+  sessionChanges: ResolvedScopeSessionChange[]
+  workspaceIds: string[]
+  observeAutoApprove: boolean | null
+  createExecutor: ResolvedScopeCreateExecutor | null
+  rule: ResolvedScopeRule | null
+}
+
+export interface ResolvedScopePlan extends ResolvedPreconditions {
+  ops: ResolvedScopeOp[]
+  sessionChanges: ResolvedScopeSessionChange[]
+  newWorkspaces: Workspace[]
+  createExecutors: ResolvedScopeCreateExecutor[]
+  userRules: ResolvedScopeRule[]
+  observeAutoApprove: boolean | null
+  touchedWorkspaceIds: string[]
+  reconWorkspaceLocators: Array<{ driverId: string; cwd: string }>
+  forceRecon: boolean
+}
+
+export type ResolvedPlanTrigger =
+  | {
+      kind: 'schedule'
+      timing: ScheduleTiming
+      triggerVersion: number
+      scheduleId: string | null
+      firedAt: number | null
+      deliveryMessageId: string | null
+      createSchedule: boolean
+    }
+  | { kind: 'on_boot'; armedBootId: string; firedAt: null }
+  | { kind: 'on_tickets'; ticketIds: string[]; mode: 'all' | 'any'; match: 'done' | 'terminal'; condition: string | null; firedAt: null }
+  | { kind: 'on_driver_ready'; driverId: string; firedAt: null }
+
+export interface ResolvedPlanScheduleCreate {
+  title: string
+  prompt: string
+  timing: ScheduleTiming
+}
+
+export interface ResolvedPlanScheduleEdit {
+  scheduleId: string
+  action: 'update' | 'delete'
+  patch?: { active?: boolean; title?: string; timing?: unknown; prompt?: string }
+}
+
+export interface ResolvedPlanOp extends ResolvedPreconditions {
+  action: PlanOpIntent['action']
+  planId: string
+  existingPlan: PlanItem | null
+  status: PlanStatus
+  finalize: 'done' | 'cancelled' | null
+  notes: string
+  statusReason: string | null
+  trigger: ResolvedPlanTrigger | null
+  topicTitle: string | null
+  topicId: string | null
+  displayTitle: string
+  scheduleCreate: ResolvedPlanScheduleCreate | null
+  scheduleEdit: ResolvedPlanScheduleEdit | null
+  inFlightTicketIds: string[]
+  requiresHighRiskOps: boolean
+  highRiskReasons: string[]
+  requiresHumanTurn: boolean
+  actor: 'user' | 'system'
+}
+
+export interface ResolvedPlanBatch extends ResolvedPreconditions {
+  ops: ResolvedPlanOp[]
+  inFlightTicketIds: string[]
+}
+
+export type ResolvedWorkspaceChoice =
+  | { kind: 'existing'; workspaceId: string; name: string; driverId: string; cwd: string }
+  | { kind: 'create'; workspaceId: string; name: string; driverId: string; cwd: string; draft: Workspace }
+  | { kind: 'temp'; workspaceId: string; name: string; driverId: string; cwd: string; draft: Workspace }
+
+export interface ResolvedTicketCreate {
+  goal: string
+  acceptance: string | null
+  attachments: AttachmentRef[]
+  driverId: string
+  workspaceCwd: string
+  accessMode: 'read' | 'write'
+  follows: string[]
+  planId: string | null
+  preferredExecutorId: string | null
+  dispatchSpec: DispatchSpec | null
+  topicTitle: string | null
+  workspace: ResolvedWorkspaceChoice
+  executorDecision: ResolveExecutorDecision
+  observeExecutor: Executor | null
+  ruleTargetExecutorId: string | null
+  excludedExecutorIds: string[]
+  concurrentWriteConflict: boolean
+  requiresPlanForWrapUp: boolean
+}
+
+export type ResolvedTicketAction =
+  | {
+      type: 'update'
+      ticketId: string
+      patch: TicketUpdatePatch
+      restore: boolean
+      retryNote: string | null
+      reason: string | null
+      expectedVersion: number
+    }
+  | {
+      type: 'reopen'
+      ticketId: string
+      preferredExecutorId: string | null
+      retryNote: string | null
+      expectedVersion: number
+    }
+  | { type: 'mark_reviewed'; ticketId: string; reviewedBy: 'user'; expectedVersion: number }
+  | { type: 'cancel'; ticketId: string; reason: string | null; expectedVersion: number }
+  | {
+      type: 'steer'
+      ticketId: string
+      kind: 'user' | 'context_assist'
+      message: string
+      targetExecutorId: string
+      expectedVersion: number
+      interruptAndContinue: boolean
+    }
+
+export interface ResolvedBatchPlan extends ResolvedPreconditions {
+  creates: ResolvedTicketCreate[]
+  actions: ResolvedTicketAction[]
+  newWorkspaces: Workspace[]
+  observeExecutors: Executor[]
+  topicTitle: string | null
+  concurrentWriteConflict: boolean
+  ruleTargetExecutorId: string | null
+  excludedExecutorIds: string[]
+  dispatchSpec: DispatchSpec | null
+  accessMode: 'read' | 'write' | null
+  markReviewedOnly: boolean
+}
+
+export type ResolvedStopResolutionKind = 'all' | 'single_ticket' | 'single_executor' | 'explicit_workspace' | 'nearest_workspace'
+
+export interface ResolvedStopTicket {
+  ticketId: string
+  status: TicketStatus
+  executorId: string | null
+  planId: string | null
+  goal: string
+  version: number
+  workspaceCwd: string
+  driverId: string
+}
+
+export interface ResolvedStopWorkspace {
+  workspaceId: string | null
+  name: string
+  driverId: string
+  cwd: string
+}
+
+export interface ResolvedStopOtherWorkspace {
+  workspaceId: string | null
+  driverId: string
+  cwd: string
+  label: string
+  runningTicketIds: string[]
+  openTicketIds: string[]
+}
+
+export interface ResolvedStopPlan extends ResolvedPreconditions {
+  mode: 'pause' | 'cancel'
+  scope: 'ticket' | 'executor' | 'workspace' | 'all'
+  includeQueued: boolean
+  reason: string
+  resolution: ResolvedStopResolutionKind
+  targetWorkspace: ResolvedStopWorkspace | null
+  targetTicketIds: string[]
+  runningTicketIds: string[]
+  openTicketIds: string[]
+  abortSessionIds: string[]
+  pausePlanIds: string[]
+  schedulePauses: Array<{ planId: string; scheduleId: string }>
+  armedPlanIds: string[]
+  otherRunningWorkspaces: ResolvedStopOtherWorkspace[]
+  targetTickets: ResolvedStopTicket[]
+}
+
+export interface ResolvedForwardPlan extends ResolvedPreconditions {
+  executorId: string
+  driverId: string
+  cwd: string
+  content: string
+  attachments: AttachmentRef[]
+  enrollObserve: boolean
+  observeExecutor: Executor | null
+  rawForward: boolean
+}
+
+export type ResolvedRespondTargetKind = 'approval' | 'question' | 'continued_question'
+
+export interface ResolvedRespondTarget {
+  kind: ResolvedRespondTargetKind
+  requestId: string | null
+  callId: string | null
+  ticketId: string | null
+  executorId: string
+  executorTitle: string | null
+  decision: 'allow_once' | 'reject' | null
+  answers: unknown
+  note: string | null
+}
+
+export interface ResolvedRespondPlan extends ResolvedPreconditions {
+  responses: ResolvedRespondTarget[]
+}
+
+export interface ResolvedCognitionOperation {
+  action: MemoryOpIntent['action']
+  cognitionIds: string[]
+  scope: CognitionScope | null
+}
+
+export interface ResolvedCognitionPlan extends ResolvedPreconditions {
+  cognitionEvents: CognitionEventDraft[]
+  executorTagUpdates: ExecutorTagUpdate[]
+  expectedVersions: Record<string, number>
+  source: 'user'
+  reason: string
+  summary: string | null
+  operations: ResolvedCognitionOperation[]
+}
+
+export interface ResolvedSessionOp extends ResolvedPreconditions {
+  action: SessionOpIntent['action']
+  executorId: string
+  driverId: string
+  cwd: string
+  title: string | null
+  model: ModelRef | null
+  sandboxMode: SandboxMode | null
+  permission: string | null
+  planId: string | null
+  reason: string
+  highRisk: boolean
+  requiresIdle: boolean
+  openTicketIds: string[]
+  runningTicketIds: string[]
+}
+
+export interface ResolvedSessionBatch extends ResolvedPreconditions {
+  ops: ResolvedSessionOp[]
+}
+
+export type ResolvedToolPlan =
+  | ResolvedQueryIntent
+  | ResolvedScopePlan
+  | ResolvedPlanBatch
+  | ResolvedBatchPlan
+  | ResolvedStopPlan
+  | ResolvedForwardPlan
+  | ResolvedRespondPlan
+  | ResolvedCognitionPlan
+  | ResolvedSessionBatch
+
+// ---------------------------------------------------------------------------
+// Binary semantic Gate port
+// ---------------------------------------------------------------------------
+
+export interface SemanticTicketSummary {
+  ticketId: string
+  topicId: string
+  status: TicketStatus
+  goal: string
+  acceptance: string | null
+  latestReply: string | null
+  resolution: TicketResolution | null
+  blockerCode: BlockerCode | null
+  blockerMessage: string | null
+  planId: string | null
+  planNotes: string | null
+  workspaceCwd: string
+  driverId: string
+  accessMode: 'read' | 'write'
+  origin: 'ria' | 'observed'
+  version: number
+  updatedAt: number
+}
+
+export interface SemanticExecutorSummary {
+  executorId: string
+  driverId: string
+  title: string
+  cwd: string
+  mode: ExecutorMode
+  sandboxMode: SandboxMode | null
+  permissionPreset: string | null
+  createdBy: 'user' | 'ria'
+  posTags: string[]
+  negTags: string[]
+  tags: string[]
+  archived: boolean
+  model: ModelRef | null
+}
+
+export interface SemanticRuleSummary {
+  cognitionId: string
+  scope: CognitionScope
+  kind: CognitionKind
+  status: CognitionStatus
+  important: boolean
+  title: string
+  body: string
+}
+
+export interface SemanticGateEvidence {
+  recentUserMessages: readonly RecentUserMessage[]
+  currentTurnHumanMessages: readonly RecentUserMessage[]
+  activeTopics: ReadonlyArray<{ topicId: string; title: string; updatedAt: number }>
+  recentTickets: readonly SemanticTicketSummary[]
+  targetTickets: readonly SemanticTicketSummary[]
+  targetExecutors: readonly SemanticExecutorSummary[]
+  relevantPlans: readonly PlanItem[]
+  relevantRules: readonly SemanticRuleSummary[]
+  activeTurnWakePlanIds: string[]
+  activeTurnWakeTicketIds: string[]
+  usedContextAssistTicketIds: string[]
+  isScheduleTurn: boolean
+  isScheduleChange: boolean
+}
+
+export type SemanticGateDecision =
+  | { decision: 'approve' }
+  | {
+      decision: 'reject'
+      code?: GateRejectCode
+      reason: string
+      question?: string
+      options?: string[]
+      candidates?: string[]
+    }
+
+export interface SemanticGateInput {
+  tool: ChatToolName
+  intent: ChatToolIntent
+  resolvedPlan: ResolvedToolPlan
+  snapshot: RecentUserSnapshot
+  settings: RiaSettings
+  evidence: SemanticGateEvidence
+}
+
+export interface SemanticGatePort {
+  review(input: SemanticGateInput): Promise<SemanticGateDecision>
+}
+
+const GATE_REJECT_CODES = new Set<string>(['invalid_intent', 'need_user_confirm', 'executor_busy', 'already_decided'])
+
+export function isGateRejectCode(value: unknown): value is GateRejectCode {
+  return typeof value === 'string' && GATE_REJECT_CODES.has(value)
+}
+
+/** Validate an untrusted semantic Gate payload; anything malformed fails closed to need_user_confirm. */
+export function normalizeSemanticGateDecision(value: unknown): SemanticGateDecision {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { decision: 'reject', code: 'need_user_confirm', reason: '语义 Gate 返回了无效结构' }
+  }
+  const record = value as Record<string, unknown>
+  if (record.decision === 'approve') return { decision: 'approve' }
+  if (record.decision === 'reject') {
+    const reason = typeof record.reason === 'string' && record.reason.trim().length > 0
+      ? record.reason
+      : '语义 Gate 拒绝执行'
+    const decision: Extract<SemanticGateDecision, { decision: 'reject' }> = {
+      decision: 'reject',
+      reason,
+      code: isGateRejectCode(record.code) ? record.code : 'need_user_confirm',
+    }
+    if (typeof record.question === 'string') decision.question = record.question
+    if (Array.isArray(record.options) && record.options.every(item => typeof item === 'string')) {
+      decision.options = [...record.options]
+    }
+    if (Array.isArray(record.candidates) && record.candidates.every(item => typeof item === 'string')) {
+      decision.candidates = [...record.candidates]
+    }
+    return decision
+  }
+  return { decision: 'reject', code: 'need_user_confirm', reason: '语义 Gate 未给出 approve/reject 二元结论' }
+}
+
+export function semanticGateReject(decision: Extract<SemanticGateDecision, { decision: 'reject' }>): GateRejectDetails {
+  return reject({
+    code: decision.code ?? 'need_user_confirm',
+    reason: decision.reason,
+    ...(decision.question !== undefined ? { question: decision.question } : {}),
+    ...(decision.options !== undefined ? { options: decision.options } : {}),
+    ...(decision.candidates !== undefined ? { candidates: decision.candidates } : {}),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Convenience types for tool-specific resolution inputs (implemented in resolve-intent.ts)
+// ---------------------------------------------------------------------------
+
+export interface ResolvedIntentBase {
+  snapshot: RecentUserSnapshot
+  settings: RiaSettings
+  storage: ReadonlyRiaStorage
+  env: ResolveEnvironment
+  clock?: { now(): number }
+  phaseA?: PhaseAHandler
+  selectP6?: (input: P6SelectionInput) => Promise<P6Selection>
+  sourceRef?: string | null
+}
+
+export type P6SelectionHandler = (input: P6SelectionInput) => Promise<P6Selection>
+
+export type { P6ProbeState, P6Selection, P6SelectionInput, ExecutorInteractionRequest }

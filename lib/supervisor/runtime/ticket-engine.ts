@@ -24,6 +24,8 @@ import { TicketStopController } from './ticket-stop-controller.ts'
 import { TicketSteerController } from './ticket-steer-controller.ts'
 import { TicketPostHocController } from './ticket-posthoc.ts'
 import type { TicketEngineHost } from './ticket-engine-host.ts'
+import { applyExecutorReset } from './executor-reset.ts'
+import type { ExecutorResetOptions, ExecutorResetReason, ExecutorResetResult } from './executor-reset.ts'
 
 export type { DispatchOutcome, ReconcileReport }
 
@@ -177,6 +179,7 @@ export class TicketEngine implements TicketEngineHost {
       },
       clearTurnDeliveredRefKeys: executorId => this.deps.liveDecision.clearTurnDeliveredRefKeys(executorId),
       clearDeferredEvents: executorId => this.clearDeferredState(executorId),
+      resetExecutorRuntime: (executorId, reason, options) => this.resetExecutorRuntime(executorId, reason, options),
       replayExecutorSince: (executorId, afterSeq) => this.replayExecutorSince(executorId, afterSeq),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),
       postSettlement: (ticket, opts) => this.postSettlement(ticket, opts),
@@ -383,6 +386,33 @@ export class TicketEngine implements TicketEngineHost {
     opts: { claimed: boolean; executorId: string | null; release: ReleaseMode; reason?: string },
   ): void {
     this.effects.postSettlement(ticket, opts)
+  }
+
+  /** Caller must hold withExecutorLock(executorId). One table-driven reset for all exits. */
+  resetExecutorRuntime(
+    executorId: string,
+    reason: ExecutorResetReason,
+    options: ExecutorResetOptions = {},
+  ): ExecutorResetResult {
+    const actor = this.state.actor(executorId)
+    const { policy, result } = applyExecutorReset(actor, reason, options)
+    switch (policy.liveDecision) {
+      case 'settle_cancelled':
+        this.deps.liveDecision.settleAllForStop(executorId, 'cancelled')
+        break
+      case 'settle_reject':
+        this.deps.liveDecision.settleAllForStop(executorId, 'reject')
+        break
+      case 'settle_all_unfollow':
+        this.deps.liveDecision.settleAllForUnfollow(executorId)
+        break
+      case 'settle_unowned_unfollow':
+        this.deps.liveDecision.settleUnownedForUnfollow(executorId)
+        break
+      case 'none':
+        break
+    }
+    return result
   }
 
   async applyRelease(

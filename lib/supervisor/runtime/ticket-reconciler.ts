@@ -9,6 +9,7 @@ import type { LiveDecisionSlotManager } from './live-decision-slot.ts'
 import type { LockManager } from './locks.ts'
 import type { ClockPort } from '../ports.ts'
 import type { TicketDispatcher } from './ticket-dispatcher.ts'
+import type { ExecutorResetOptions, ExecutorResetReason, ExecutorResetResult } from './executor-reset.ts'
 
 export interface ReconcileReport {
   driverId: string
@@ -32,6 +33,7 @@ export interface TicketReconcilerDeps {
   clearActiveVerdict: (ticketId: string) => number | null
   clearTurnDeliveredRefKeys: (executorId: string) => void
   clearDeferredEvents: (executorId: string) => void
+  resetExecutorRuntime: (executorId: string, reason: ExecutorResetReason, options?: ExecutorResetOptions) => ExecutorResetResult
   replayExecutorSince: (executorId: string, afterSeq: number) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
   postSettlement: (ticket: Ticket, opts: { claimed: boolean; executorId: string | null; release: 'wake' | 'block_queued' | 'block_environment' | 'none'; reason?: string }) => void
@@ -95,7 +97,6 @@ export class TicketReconciler {
 
   private async failClosedExecutor(executorId: string, message: string, at: number): Promise<string[]> {
     const blockedIds: string[] = []
-    this.deps.clearDeferredEvents(executorId)
     const running = this.deps.storage.listRunningTicketsForExecutor(executorId)
     for (const ticket of running) {
       const blocked = await this.settleBlockedLocked(ticket.ticketId, executorId, message, at, 'block_environment')
@@ -103,6 +104,9 @@ export class TicketReconciler {
     }
     const queued = await this.deps.dispatcher.blockQueuedTickets(executorId, 'environment_lost', message, at)
     for (const ticket of queued) blockedIds.push(ticket.ticketId)
+    await this.deps.locks.withExecutorLock(executorId, () => {
+      this.deps.resetExecutorRuntime(executorId, 'reconcile_fail_closed')
+    })
     return blockedIds
   }
 
@@ -303,7 +307,6 @@ export class TicketReconciler {
           }
           const blocked = await this.failClosedExecutor(executor.executorId, 'ACP 驱动未注册，重启后无法确认现场', at)
           report.blockedTicketIds.push(...blocked)
-          this.deps.liveDecision.settleAllForStop(executor.executorId, 'cancelled')
         }
       }
       return report

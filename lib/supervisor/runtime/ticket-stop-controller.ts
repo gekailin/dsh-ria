@@ -15,28 +15,18 @@ export class TicketStopController {
     effects: readonly BatchCancellationEffect[],
     excludeQueuedIds?: ReadonlySet<string>,
   ): Promise<void> {
-    const running: Array<{ effect: BatchCancellationEffect; abortTurn: boolean }> = []
-    for (const effect of effects) {
-      if (effect.previousStatus !== 'running' || effect.executorId === null) continue
+    const running = effects.filter(effect => effect.previousStatus === 'running' && effect.executorId !== null)
+    for (const effect of running) {
       const executorId = effect.executorId
-      const entry = this.host.state.activeVerdicts.get(effect.ticket.ticketId)
-      if (entry) this.host.state.activeVerdicts.delete(effect.ticket.ticketId)
-      const abortTurn = entry === undefined
-      if (abortTurn) this.host.state.expectStoppedAbort.add(executorId)
-      this.host.state.deferredSteeringTurnEnd.delete(executorId)
-      this.host.deps.liveDecision.settleAllForStop(executorId, 'reject')
-      this.host.deps.liveDecision.clearTurnDeliveredRefKeys(executorId)
-      running.push({ effect, abortTurn })
-    }
-    for (const item of running) {
-      const executorId = item.effect.executorId
       if (executorId === null) continue
       await this.host.deps.locks.withExecutorLock(executorId, async () => {
+        const abortTurn = this.host.state.activeVerdicts.get(effect.ticket.ticketId) === undefined
+        this.host.resetExecutorRuntime(executorId, 'batch_cancel_running', { abortTurn })
         try {
           await this.host.deps.registry.cancel(executorId, {
-            removeMessageIds: [...item.effect.pendingMessageIds],
-            stopBackgroundIds: [...item.effect.backgroundWorkIds],
-            abortTurn: item.abortTurn,
+            removeMessageIds: [...effect.pendingMessageIds],
+            stopBackgroundIds: [...effect.backgroundWorkIds],
+            abortTurn,
           })
         } catch { /* executor may already be gone */ }
       })
@@ -298,10 +288,8 @@ export class TicketStopController {
         const entry = this.host.state.activeVerdicts.get(ticket.ticketId)
         wasClaimed = isClaimed(ticket)
         const abortTurn = !(opts.scope === 'ticket' && entry !== undefined)
-        if (abortTurn) {
-          this.host.state.expectStoppedAbort.add(executorId)
-        }
-        this.host.state.deferredSteeringTurnEnd.delete(executorId)
+        const reset = this.host.resetExecutorRuntime(executorId, 'stop_running', { abortTurn })
+        const activeEntry = reset.verdict?.ticketId === ticket.ticketId ? reset.verdict : null
         try {
           await this.host.deps.registry.cancel(executorId, {
             removeMessageIds: [...ticket.pendingMessageIds],
@@ -313,8 +301,8 @@ export class TicketStopController {
         const current = this.host.deps.storage.getTicket(ticket.ticketId)
         if (!current || current.status !== 'running') return
         const effectiveAt = Math.max(at, current.updatedAt)
-        const cursor: CursorAdvance | null = entry?.commitSeq != null
-          ? { executorId, seq: entry.commitSeq, at: effectiveAt }
+        const cursor: CursorAdvance | null = activeEntry?.commitSeq != null
+          ? { executorId, seq: activeEntry.commitSeq, at: effectiveAt }
           : null
         if (opts.mode === 'pause') {
           settled = this.host.deps.storage.settleTicket(
@@ -325,8 +313,8 @@ export class TicketStopController {
               blockerMessage: pauseReason,
               attemptMode: 'finalize_current',
               attemptOutcome: 'blocked',
-              endSeq: entry?.endSeq,
-              latestReply: entry?.snapshot.finalText,
+              endSeq: activeEntry?.endSeq,
+              latestReply: activeEntry?.snapshot.finalText,
               summary: pauseReason,
             },
             'system:stop',
@@ -342,8 +330,8 @@ export class TicketStopController {
               resolution: { outcome: 'cancelled', reason: cancelReason },
               attemptMode: 'finalize_current',
               attemptOutcome: 'cancelled',
-              endSeq: entry?.endSeq,
-              latestReply: entry?.snapshot.finalText,
+              endSeq: activeEntry?.endSeq,
+              latestReply: activeEntry?.snapshot.finalText,
               reviewedBy: 'user',
             },
             'system:stop',
@@ -352,8 +340,6 @@ export class TicketStopController {
             cursor,
           )
         }
-        if (entry) this.host.state.activeVerdicts.delete(ticket.ticketId)
-        this.host.deps.liveDecision.clearTurnDeliveredRefKeys(executorId)
       })
     })
     if (settled === null) return null
@@ -393,16 +379,11 @@ export class TicketStopController {
       if (!executor) return
       driverId = executor.driverId
       this.host.deps.storage.setExecutorMode(executorId, 'unfollowed', this.host.deps.clock.now())
-      clearedObserved = this.host.observed?.clearSlot(executorId) ?? false
       const running = this.host.deps.storage.listRunningTicketsForExecutor(executorId)
       const queued = this.host.deps.storage.listOpenTicketsForExecutor(executorId)
       remainingIds = [...running, ...queued].map(ticket => ticket.ticketId)
-      if (remainingIds.length === 0) {
-        this.host.clearDeferredState(executorId)
-        this.host.deps.liveDecision.settleAllForUnfollow(executorId)
-      } else {
-        this.host.deps.liveDecision.settleUnownedForUnfollow(executorId)
-      }
+      const reset = this.host.resetExecutorRuntime(executorId, remainingIds.length === 0 ? 'unfollow_empty' : 'unfollow_keep_tickets')
+      clearedObserved = reset.hadObservedSlot
     })
     if (driverId === null) return false
     await this.host.syncManagedForDriver(driverId)

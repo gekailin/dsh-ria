@@ -14,6 +14,7 @@ import type { TicketStopController } from './ticket-stop-controller.ts'
 import type { TicketSteerController } from './ticket-steer-controller.ts'
 import type { TicketPostHocController } from './ticket-posthoc.ts'
 import type { ReleaseMode } from './ticket-transitions.ts'
+import type { ExecutorResetOptions, ExecutorResetReason, ExecutorResetResult } from './executor-reset.ts'
 
 /** Narrow host surface shared by the split ticket-runtime controllers. */
 export interface TicketEngineHost {
@@ -47,6 +48,7 @@ export interface TicketEngineHost {
     ticket: Ticket,
     opts: { claimed: boolean; executorId: string | null; release: ReleaseMode; reason?: string },
   ): void
+  resetExecutorRuntime(executorId: string, reason: ExecutorResetReason, options?: ExecutorResetOptions): ExecutorResetResult
   applyRelease(executorId: string, release: ReleaseMode, excludeTicketIds?: ReadonlySet<string>): Promise<void>
   queueOrphanMessageCleanup(executorId: string, messageIds: readonly string[], effects: Array<() => Promise<void>>): void
   applyOptionalTopicTitleSync(topicId: string, topicTitle: string | null | undefined, now: number): void

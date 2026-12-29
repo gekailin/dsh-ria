@@ -114,17 +114,15 @@ export class TicketIngress {
 
   private teardownExecutorSync(
     executorId: string,
+    resetReason: 'closed' | 'archived',
     reason: string,
     at: number,
     effects: Array<() => Promise<void>>,
   ): void {
-    this.host.observed?.clearSlot(executorId)
-    this.host.clearDeferredState(executorId)
-    this.host.deps.liveDecision.settleAllForStop(executorId, 'cancelled')
-    this.host.deps.liveDecision.clearTurnDeliveredRefKeys(executorId)
     const running = this.host.runningTicket(executorId)
+    const reset = this.host.resetExecutorRuntime(executorId, resetReason)
     if (running) {
-      const entry = this.host.state.activeVerdicts.get(running.ticketId)
+      const entry = reset.verdict?.ticketId === running.ticketId ? reset.verdict : null
       const effectiveAt = Math.max(at, running.updatedAt)
       const settled = this.host.deps.storage.settleTicket(
         running.ticketId,
@@ -141,7 +139,6 @@ export class TicketIngress {
         running.version,
         entry?.commitSeq != null ? { executorId, seq: entry.commitSeq, at: effectiveAt } : null,
       )
-      if (entry) this.host.state.activeVerdicts.delete(running.ticketId)
       effects.push(async () => this.host.postSettlement(settled, { claimed: isClaimed(running), executorId, release: 'block_environment', reason }))
     }
     const queued = this.host.dispatcher.blockQueuedTicketsSync(executorId, 'environment_lost', reason, at)
@@ -162,7 +159,7 @@ export class TicketIngress {
     }
     const updated = this.host.deps.storage.applyExecutorMetaPatch(old.executorId, patch, event.at)
     if (patch.archived === true) {
-      this.teardownExecutorSync(old.executorId, '执行者会话已归档', event.at, effects)
+      this.teardownExecutorSync(old.executorId, 'archived', '执行者会话已归档', event.at, effects)
       effects.push(() => this.host.syncManagedForDriver(old.driverId))
       return
     }
@@ -229,7 +226,7 @@ export class TicketIngress {
     executor: Executor,
     effects: Array<() => Promise<void>>,
   ): void {
-    this.teardownExecutorSync(executor.executorId, `执行者关闭：${event.reason}`, event.at, effects)
+    this.teardownExecutorSync(executor.executorId, 'closed', `执行者关闭：${event.reason}`, event.at, effects)
   }
 
 

@@ -320,7 +320,7 @@ export class RiaBootstrap {
     this.bootId = 'boot-' + randomBytes(4).toString('hex')
     if (this.role === 'relay') {
       try {
-        this.driver = new DshSessionDriver(ctx as DshHostContext)
+        this.driver = new DshSessionDriver(createSafeHostContext(ctx))
       } catch { /* relay stays a lightweight placeholder even without full host services */ }
       this.log('info', 'dsh-ria relay mode: state.sqlite, Chat, Supervisor, reflection and channels are disabled')
       return

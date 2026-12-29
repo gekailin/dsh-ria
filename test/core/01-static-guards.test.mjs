@@ -64,8 +64,8 @@ for (const file of files) {
   }
 }
 
-// The test matrix itself must exist as 14 concrete suites.
+// The planned core matrix must exist; additional regression suites are allowed.
 const testDir = join(root, 'test', 'core')
 const suites = readdirSync(testDir).filter(name => /^\d\d-.*\.test\.mjs$/.test(name)).sort()
-assert.equal(suites.length, 14, `expected 14 core test suites, found ${suites.length}`)
+assert.ok(suites.length >= 14, `expected at least 14 core test suites, found ${suites.length}`)
 console.log('static guards ok:', files.length, 'source files,', suites.length, 'test suites')

@@ -35,6 +35,41 @@ export type {
 } from './executor/types.ts'
 
 export * from './supervisor/ports.ts'
+export * from './supervisor/judge/gate-types.ts'
+export * from './supervisor/judge/hard-gates.ts'
+export * from './supervisor/judge/llm-client.ts'
+export * from './supervisor/judge/llm-judge.ts'
+export * from './supervisor/judge/prompts.ts'
+export {
+  createRegistryResolveEnvironment,
+  gateIntent,
+  resolveForwardIntent,
+  resolveIntent,
+  resolveMemoryIntent,
+  resolvePlanIntent,
+  resolveQueryIntent,
+  resolveRespondIntent,
+  resolveScopeIntent,
+  resolveSessionIntent,
+  resolveStopIntent,
+  resolveTicketsIntent,
+  toolNameOf,
+} from './supervisor/judge/resolve-intent.ts'
+export type {
+  GateAndResolveInput,
+  RegistryResolveEnvironmentOptions,
+  ResolveForwardInput,
+  ResolveIntentBase,
+  ResolveIntentInput,
+  ResolveMemoryInput,
+  ResolvePlanInput,
+  ResolveQueryInput,
+  ResolveRespondInput,
+  ResolveScopeInput,
+  ResolveSessionInput,
+  ResolveStopInput,
+  ResolveTicketsInput,
+} from './supervisor/judge/resolve-intent.ts'
 export * from './supervisor/runtime/locks.ts'
 export * from './supervisor/judge/resolve-executor.ts'
 export * from './supervisor/runtime/brief-builder.ts'

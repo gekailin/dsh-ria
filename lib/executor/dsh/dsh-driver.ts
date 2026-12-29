@@ -1,0 +1,1358 @@
+import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import type {
+  ArchiveOptions,
+  BackgroundWorkRef,
+  CancelOptions,
+  DispatchPayload,
+  ExecutorCapabilities,
+  ExecutorDriver,
+  ExecutorDriverKind,
+  ExecutorEvent,
+  ExecutorInteractionRequest,
+  InputOrigin,
+  InteractionAbortReason,
+  InteractionDecision,
+  InteractionQuestion,
+  InteractionTimeout,
+  ModelRef,
+  NativeInteractionOutcome,
+  ProbeResult,
+  SandboxMode,
+  SessionSnapshot,
+  SteerOptions,
+  TurnStopReason,
+} from '../types.ts'
+import type {
+  DshAgent,
+  DshAgentPresetRow,
+  DshApprovalOutcome,
+  DshApprovalRequestEvent,
+  DshAskUserQuestionAnswer,
+  DshAskUserQuestionRequestEvent,
+  DshContentBlock,
+  DshHostContext,
+  DshImageMediaType,
+  DshModelSelection,
+  DshPreToolDecision,
+  DshSession,
+  DshSessionEvent,
+  DshSessionHeader,
+  DshSessionSummary,
+  DshToolExecution,
+  DshUserMessage,
+  DshUserQuestionProjectionView,
+} from './host-types.ts'
+
+type CreateSpec = Parameters<ExecutorDriver['create']>[0]
+type InteractionBridge = {
+  isManaged: (executorId: string) => boolean
+  onInteraction: (req: ExecutorInteractionRequest) => Promise<InteractionDecision>
+}
+
+export interface DshInspectorCreatedResult {
+  readonly allowInheritedTools?: readonly string[]
+}
+
+export interface DshSessionDriverOptions {
+  readonly driverId?: string
+  readonly now?: () => number
+  readonly onInspectorCreated?: (agent: DshAgent, spec: CreateSpec) => DshInspectorCreatedResult | void | Promise<DshInspectorCreatedResult | void>
+  readonly onAudit?: (entry: Record<string, unknown>) => void
+}
+
+interface InboxMirrorEntry {
+  id: string
+  rpcId?: string
+}
+
+interface InboxMirror {
+  nextTurn: InboxMirrorEntry[]
+  nextStep: InboxMirrorEntry[]
+}
+
+interface TurnCache {
+  lastAssistantText: string
+  deliverables: string[]
+}
+
+interface NormalizeState {
+  inboxMirrors: Map<string, InboxMirror>
+  turnCaches: Map<string, TurnCache>
+  jobSettledSeq: Map<string, number> | null
+  injectedContextAssistIds: Map<string, string> | null
+}
+
+const IMAGE_MEDIA_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const TERMINAL_TURN_REASONS = new Set(['aborted', 'error', 'blocked', 'interrupted', 'forked'])
+const INHERITED_INSPECTOR_TOOLS: readonly string[] = ['read', 'glob', 'grep']
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return isRecord(value) ? value : undefined
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (isRecord(error) && typeof error.message === 'string') return error.message
+  return String(error)
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (isRecord(error) && typeof error.code === 'string') return error.code
+  return undefined
+}
+
+function isImageMediaType(value: string): value is DshImageMediaType {
+  return (IMAGE_MEDIA_TYPES as readonly string[]).includes(value)
+}
+
+function decodeRpcId(rpcId: unknown): { origin: InputOrigin; messageId: string } | null {
+  if (typeof rpcId !== 'string') return null
+  if (rpcId.startsWith('ria:dispatch:')) return { origin: 'ria_dispatch', messageId: rpcId.slice('ria:dispatch:'.length) }
+  if (rpcId.startsWith('ria:steer:')) return { origin: 'ria_steer', messageId: rpcId.slice('ria:steer:'.length) }
+  if (rpcId.startsWith('ria:forward:')) return { origin: 'ria_forward', messageId: rpcId.slice('ria:forward:'.length) }
+  return null
+}
+
+function messageIdOfMirror(entry: InboxMirrorEntry): string {
+  return decodeRpcId(entry.rpcId)?.messageId ?? entry.id
+}
+
+function textOfContent(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+  }
+  return parts.join('')
+}
+
+function messageIdOfEvent(sessionId: string, firstSeq: number): string {
+  return `${sessionId}:${firstSeq}`
+}
+
+function makeProgrammaticError(name: string, code: string, message: string): Error {
+  const error = new Error(message)
+  error.name = name
+  Object.assign(error, { code })
+  return error
+}
+
+function makeUserQuestionError(message: string, code: string): Error {
+  return makeProgrammaticError('UserQuestionError', code, message)
+}
+
+function isInteractionAbortReason(reason: unknown): reason is InteractionAbortReason {
+  if (!isRecord(reason) || typeof reason.kind !== 'string') return false
+  if (reason.kind === 'ask_timed_out') return typeof reason.callId === 'string'
+  return reason.kind === 'timeout' || reason.kind === 'turn_aborted' || reason.kind === 'peer_cancelled'
+}
+
+function interactionQuestionsFromDsh(raw: readonly { readonly id: string; readonly question: string; readonly options?: readonly { readonly label: string }[]; readonly multiSelect?: boolean }[]): InteractionQuestion[] {
+  return raw.map(item => ({
+    id: item.id,
+    question: item.question,
+    ...(item.options === undefined ? {} : { options: item.options.map(option => ({ id: option.label, label: option.label })) }),
+    ...(item.multiSelect === undefined ? {} : { multiSelect: item.multiSelect }),
+  }))
+}
+
+function normalizedAnswersFromUnknown(answers: unknown): DshAskUserQuestionAnswer | null {
+  if (Array.isArray(answers)) {
+    const items = answers.flatMap(item => {
+      const record = asRecord(item)
+      if (!record) return []
+      const id = asString(record.id)
+      if (id === undefined) return []
+      const selected = Array.isArray(record.selected) ? record.selected.filter((value): value is string => typeof value === 'string') : []
+      const custom = asString(record.custom)
+      return [{ id, selected, ...(custom === undefined ? {} : { custom }) }]
+    })
+    return { answers: items }
+  }
+  const record = asRecord(answers)
+  if (!record) return null
+  if ('answers' in record) {
+    const nested = asRecord({ answers: record.answers })
+    if (nested) return normalizedAnswersFromUnknown(record.answers)
+  }
+  return null
+}
+
+function withIsolatedSignal<T>(target: { signal?: AbortSignal }, signal: AbortSignal, call: () => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(target, 'signal')
+  Object.defineProperty(target, 'signal', { value: signal, configurable: true, writable: true })
+  let promise: Promise<T> | undefined
+  try {
+    promise = call()
+  } finally {
+    if (descriptor === undefined) Reflect.deleteProperty(target, 'signal')
+    else Object.defineProperty(target, 'signal', descriptor)
+  }
+  if (promise === undefined) throw new Error('waterfall next() did not return a promise')
+  return promise
+}
+
+function gitHead(cwd: string): Promise<string | null> {
+  return new Promise(resolve => {
+    try {
+      execFile('git', ['-C', cwd, 'rev-parse', 'HEAD'], { encoding: 'utf8' }, (error, stdout) => {
+        if (error) {
+          resolve(null)
+          return
+        }
+        const head = stdout.trim()
+        resolve(head.length > 0 ? head : null)
+      })
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+export class DshSessionDriver implements ExecutorDriver {
+  readonly kind: ExecutorDriverKind = 'dsh'
+  readonly driverId: string
+  readonly capabilities: ExecutorCapabilities = {
+    rawForward: true,
+    supportsMidTurnSteer: true,
+    supportsImages: true,
+    supportsReadOnlyInspector: true,
+  }
+  private readonly ctx: DshHostContext
+  private readonly options: DshSessionDriverOptions
+  private readonly listeners = new Set<(event: ExecutorEvent) => void>()
+  private bridge: InteractionBridge | null = null
+  private readonly inspectorSessionIds = new Set<string>()
+  private readonly injectedContextAssistIds = new Map<string, string>()
+  private readonly inboxMirrors = new Map<string, InboxMirror>()
+  private readonly turnCaches = new Map<string, TurnCache>()
+  private readonly jobSettledSeq = new Map<string, number>()
+  private readonly toolArgsCache = new Map<string, { name: string; arguments: unknown }>()
+  private readonly subagentRuns = new Map<string, Map<string, BackgroundWorkRef>>()
+  private interactionCounter = 0
+  private forwardCounter = 0
+  private readonly unsubscribe: Array<() => void> = []
+
+  constructor(ctx: DshHostContext, options: DshSessionDriverOptions = {}) {
+    this.ctx = ctx
+    this.options = options
+    this.driverId = options.driverId ?? 'dsh'
+    this.unsubscribe.push(ctx.on('session/event', (session, event) => this.handleLiveSessionEvent(session, event)))
+    this.unsubscribe.push(ctx.on('workspace/session-archived', payload => {
+      this.emit({ type: 'meta_changed', executorId: payload.sessionId, patch: { archived: true }, at: this.now() })
+    }))
+    this.unsubscribe.push(ctx.on('agent/status', payload => {
+      if (payload.status !== 'idle') return
+      this.cleanupInjectedContextAssist(payload.agent)
+      const boundary = ctx.agents.turnBoundaryOf(payload.agent.session)
+      if (boundary.openTurnStartSeq !== null) {
+        this.emit({ type: 'anomaly', executorId: payload.agent.id, kind: 'idle_without_turn_end', at: this.now() })
+      }
+    }))
+    this.unsubscribe.push(ctx.on('agent/error', payload => {
+      this.emit({ type: 'anomaly', executorId: payload.agent.id, kind: 'error', at: this.now() })
+    }))
+    if (ctx.jobs) {
+      this.unsubscribe.push(ctx.jobs.events.subscribe({ owners: 'all' }, event => this.handleJobEvent(event)))
+    }
+    this.unsubscribe.push(ctx.on('subagent/start', info => {
+      const runs = this.subagentRuns.get(info.parentSessionId) ?? new Map<string, BackgroundWorkRef>()
+      runs.set(info.id, { id: info.id, kind: 'subagent', label: `${info.provider}:${info.id}` })
+      this.subagentRuns.set(info.parentSessionId, runs)
+    }))
+    this.unsubscribe.push(ctx.on('subagent/end', info => {
+      const runs = this.subagentRuns.get(info.parentSessionId)
+      runs?.delete(info.id)
+      if (runs && runs.size === 0) this.subagentRuns.delete(info.parentSessionId)
+      queueMicrotask(() => {
+        const agent = ctx.agents.get(info.parentSessionId)
+        if (!agent) return
+        const wokeNextTurn = agent.status === 'running' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0
+        this.emit({
+          type: 'background_settled',
+          executorId: info.parentSessionId,
+          settledIds: [info.id],
+          summary: `subagent ${info.provider} ${info.stopReason}`,
+          wokeNextTurn,
+          at: this.now(),
+        })
+      })
+    }))
+    this.unsubscribe.push(ctx.on('tools/pre-execute', (exec, next) => {
+      if (exec.agent && exec.callId.length > 0 && this.bridge?.isManaged(exec.agent.id)) {
+        const key = `${exec.agent.id}:${exec.callId}`
+        this.toolArgsCache.delete(key)
+        this.toolArgsCache.set(key, { name: exec.name, arguments: exec.arguments })
+        while (this.toolArgsCache.size > 500) {
+          const first = this.toolArgsCache.keys().next()
+          if (first.done) break
+          this.toolArgsCache.delete(first.value)
+        }
+      }
+      return next()
+    }, { prepend: true }))
+    this.unsubscribe.push(ctx.on('tools/result', exec => {
+      if (exec.agent) this.toolArgsCache.delete(`${exec.agent.id}:${exec.callId}`)
+      return undefined
+    }))
+    this.unsubscribe.push(ctx.on('approval/request', (req, next) => this.handleApprovalRequest(req, next), { prepend: true }))
+    this.unsubscribe.push(ctx.on('user-questions/request', (req, next) => this.handleQuestionRequest(req, next), { prepend: true }))
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  private emit(event: ExecutorEvent): void {
+    for (const listener of [...this.listeners]) listener(event)
+  }
+
+  private audit(entry: Record<string, unknown>): void {
+    try { this.options.onAudit?.(entry) } catch { /* audit failure must not break delivery */ }
+  }
+
+  private async requireAgent(executorId: string): Promise<DshAgent> {
+    const resolved = await this.ctx.sessionController.resolveAgent(executorId)
+    if ('agent' in resolved) return resolved.agent
+    throw new Error(`DSH agent unavailable for ${executorId}: ${errorMessage(resolved.error)}`)
+  }
+
+  private mirrorFor(sessionId: string): InboxMirror {
+    const existing = this.inboxMirrors.get(sessionId)
+    if (existing) return existing
+    const mirror: InboxMirror = { nextTurn: [], nextStep: [] }
+    this.inboxMirrors.set(sessionId, mirror)
+    return mirror
+  }
+
+  private turnCacheFor(sessionId: string): TurnCache {
+    const existing = this.turnCaches.get(sessionId)
+    if (existing) return existing
+    const cache: TurnCache = { lastAssistantText: '', deliverables: [] }
+    this.turnCaches.set(sessionId, cache)
+    return cache
+  }
+
+  private handleLiveSessionEvent(session: DshSession, event: DshSessionEvent): void {
+    const state: NormalizeState = {
+      inboxMirrors: this.inboxMirrors,
+      turnCaches: this.turnCaches,
+      jobSettledSeq: this.jobSettledSeq,
+      injectedContextAssistIds: this.injectedContextAssistIds,
+    }
+    this.normalizeSessionEvent(session.id, event, state, true, normalized => this.emit(normalized))
+  }
+
+  private normalizeSessionEvent(
+    executorId: string,
+    event: DshSessionEvent,
+    state: NormalizeState,
+    live: boolean,
+    sink: (event: ExecutorEvent) => void,
+  ): void {
+    const data = asRecord(event.data)
+    switch (event.type) {
+      case 'user/message': {
+        if (!data) return
+        const source = asRecord(data.source) ?? {}
+        const sourceKind = asString(source.kind) ?? ''
+        const replacement = event.surfaceOp !== undefined && event.surfaceOp !== 'append'
+        const compactCheckpoint = sourceKind === 'compact-checkpoint'
+        const text = textOfContent(data.content)
+        const eventMessageId = asString(data.id)
+        let origin: InputOrigin = 'internal'
+        let messageId: string | undefined = eventMessageId
+        let callId: string | undefined
+        if (!replacement && !compactCheckpoint) {
+          if (sourceKind === 'user-question-reply') {
+            origin = 'continued_reply'
+            callId = asString(source.callId)
+          } else if (sourceKind === 'user' || sourceKind === 'retry') {
+            const decoded = decodeRpcId(source.rpcId)
+            if (decoded) {
+              origin = decoded.origin
+              messageId = decoded.messageId
+            } else {
+              origin = 'human'
+            }
+          } else {
+            origin = 'internal'
+          }
+        }
+        sink({
+          seq: event.seq,
+          type: 'input_committed',
+          executorId,
+          origin,
+          ...(messageId === undefined ? {} : { messageId }),
+          text,
+          ...(callId === undefined ? {} : { callId }),
+          at: event.time,
+        })
+        return
+      }
+      case 'agent/inbox/spliced': {
+        if (!data) return
+        const target = asString(data.target)
+        if (target !== 'next-turn' && target !== 'next-step') return
+        const mirror = state.inboxMirrors.get(executorId) ?? { nextTurn: [], nextStep: [] }
+        if (!state.inboxMirrors.has(executorId)) state.inboxMirrors.set(executorId, mirror)
+        const list = target === 'next-turn' ? mirror.nextTurn : mirror.nextStep
+        const start = typeof data.start === 'number' ? Math.trunc(data.start) : 0
+        const removedCount = typeof data.removedCount === 'number' ? Math.trunc(data.removedCount) : 0
+        const insertedRaw = Array.isArray(data.inserted) ? data.inserted : []
+        const inserted: InboxMirrorEntry[] = insertedRaw.flatMap(item => {
+          const record = asRecord(item)
+          if (!record) return []
+          const id = asString(record.id)
+          if (id === undefined) return []
+          const source = asRecord(record.source)
+          const rpcId = asString(source?.rpcId)
+          return [{ id, ...(rpcId === undefined ? {} : { rpcId }) }]
+        })
+        const actualStart = start < 0 ? Math.max(list.length + start, 0) : Math.min(start, list.length)
+        const actualRemoved = Math.max(Math.min(removedCount, list.length - actualStart), 0)
+        const removed = list.splice(actualStart, actualRemoved, ...inserted)
+        if (data.outcome === 'canceled' && removed.length > 0) {
+          const insertedIds = new Set(inserted.map(entry => entry.id))
+          for (const entry of removed) {
+            if (insertedIds.has(entry.id)) continue
+            if (state.injectedContextAssistIds?.has(entry.id)) {
+              state.injectedContextAssistIds.delete(entry.id)
+              continue
+            }
+            const decoded = decodeRpcId(entry.rpcId)
+            if (!decoded) continue
+            const messageId = decoded.messageId
+            if (decoded.origin !== 'ria_dispatch' && decoded.origin !== 'ria_steer' && decoded.origin !== 'ria_forward') continue
+            sink({
+              seq: event.seq,
+              type: 'input_discarded',
+              executorId,
+              messageId,
+              reason: 'inbox_canceled',
+              at: event.time,
+            })
+          }
+        }
+        return
+      }
+      case 'assistant/message': {
+        if (!data) return
+        const message = asRecord(data.message)
+        const text = textOfContent(message?.content)
+        if (text.length > 0) state.turnCaches.get(executorId) ? (state.turnCaches.get(executorId)!.lastAssistantText = text) : state.turnCaches.set(executorId, { lastAssistantText: text, deliverables: [] })
+        return
+      }
+      case 'deliverables/presented': {
+        if (!data || !Array.isArray(data.files)) return
+        const cache = state.turnCaches.get(executorId) ?? { lastAssistantText: '', deliverables: [] }
+        if (!state.turnCaches.has(executorId)) state.turnCaches.set(executorId, cache)
+        for (const item of data.files) {
+          const record = asRecord(item)
+          const path = asString(record?.path)
+          if (path !== undefined && !cache.deliverables.includes(path)) cache.deliverables.push(path)
+        }
+        return
+      }
+      case 'turn/end': {
+        if (!data) return
+        const reasonRecord = asRecord(data.reason) ?? {}
+        const reasonKind = asString(reasonRecord.kind) ?? 'completed'
+        const stopReason = mapTurnEndReason(reasonKind)
+        const cache = state.turnCaches.get(executorId)
+        const error = stopReason === 'error' ? turnEndErrorMessage(reasonRecord.error) : undefined
+        const activeBackground = live ? this.probeActiveBackground(executorId) : []
+        sink({
+          seq: event.seq,
+          type: 'turn_end',
+          executorId,
+          stopReason,
+          finalText: cache?.lastAssistantText ?? '',
+          ...(cache && cache.deliverables.length > 0 ? { deliverables: [...cache.deliverables] } : {}),
+          ...(error === undefined ? {} : { error }),
+          activeBackground,
+          at: event.time,
+        })
+        state.turnCaches.delete(executorId)
+        if (live && TERMINAL_TURN_REASONS.has(reasonKind) && state.injectedContextAssistIds) {
+          this.cleanupInjectedForSession(executorId, state.injectedContextAssistIds)
+        }
+        return
+      }
+      case 'sandbox/mode': {
+        const mode = asString(data?.mode)
+        if (mode !== 'read-only' && mode !== 'workspace-write' && mode !== 'danger-full-access') return
+        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { sandboxMode: mode }, at: event.time })
+        return
+      }
+      case 'permission/preset': {
+        const preset = asString(data?.preset)
+        if (preset === undefined) return
+        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { permissionPreset: preset }, at: event.time })
+        return
+      }
+      case 'session/title': {
+        const title = asString(data?.title)
+        if (title === undefined) return
+        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { title }, at: event.time })
+        return
+      }
+      case 'model/selection': {
+        const provider = asString(data?.provider)
+        const model = asString(data?.model)
+        if (provider === undefined || model === undefined) return
+        const reasoningEffort = asString(data?.reasoningEffort)
+        sink({
+          seq: event.seq,
+          type: 'meta_changed',
+          executorId,
+          patch: { model: { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) } },
+          at: event.time,
+        })
+        return
+      }
+      case 'workspace-root/change': {
+        const cwd = asString(data?.cwd)
+        if (cwd === undefined) return
+        sink({ seq: event.seq, type: 'meta_changed', executorId, patch: { cwd }, at: event.time })
+        return
+      }
+      case 'job/settled': {
+        if (state.jobSettledSeq) {
+          const jobId = asString(data?.jobId)
+          if (jobId !== undefined) state.jobSettledSeq.set(jobId, event.seq)
+        }
+        return
+      }
+      default:
+        return
+    }
+  }
+
+  private cleanupInjectedForSession(sessionId: string, map: Map<string, string>): void {
+    const agent = this.ctx.agents.get(sessionId)
+    for (const [messageId, executorId] of [...map.entries()]) {
+      if (executorId !== sessionId) continue
+      const pending = agent !== undefined && (agent.inbox.nextStep.some(message => message.id === messageId) || agent.inbox.nextTurn.some(message => message.id === messageId))
+      if (pending && agent) agent.inbox.remove(messageId)
+      map.delete(messageId)
+      if (pending) this.audit({ event: 'context_assist.discarded_on_turn_end', executorId, messageId })
+    }
+  }
+
+  private cleanupInjectedContextAssist(agent: DshAgent): void {
+    for (const [messageId, executorId] of [...this.injectedContextAssistIds.entries()]) {
+      if (executorId !== agent.id) continue
+      const pending = agent.inbox.nextStep.some(message => message.id === messageId) || agent.inbox.nextTurn.some(message => message.id === messageId)
+      if (pending) agent.inbox.remove(messageId)
+      this.injectedContextAssistIds.delete(messageId)
+      if (pending) this.audit({ event: 'context_assist.discarded_on_turn_end', executorId, messageId })
+    }
+  }
+
+  private handleJobEvent(event: { readonly type: string; readonly job?: { readonly id: string; readonly owner?: string; readonly label: string; readonly description?: string; readonly detail?: string; readonly finishedAt?: number }; readonly cause?: string }): void {
+    if (event.type !== 'settled' || !event.job) return
+    if (event.cause === 'teardown') return
+    const job = event.job
+    const owner = job.owner
+    if (owner === undefined) return
+    const seq = this.jobSettledSeq.get(job.id)
+    this.jobSettledSeq.delete(job.id)
+    queueMicrotask(() => {
+      const agent = this.ctx.agents.get(owner)
+      if (!agent) return
+      const wokeNextTurn = agent.status === 'running' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0
+      const base = job.label.length > 0 ? job.label : (job.description ?? job.id)
+      const summary = job.detail !== undefined && job.detail.length > 0 ? `${base} (${job.detail})` : base
+      this.emit({
+        ...(seq === undefined ? {} : { seq }),
+        type: 'background_settled',
+        executorId: owner,
+        settledIds: [job.id],
+        summary,
+        wokeNextTurn,
+        at: job.finishedAt ?? this.now(),
+      })
+    })
+  }
+
+  private probeActiveBackground(executorId: string): BackgroundWorkRef[] {
+    const result: BackgroundWorkRef[] = []
+    const jobs = this.ctx.jobs?.list(executorId) ?? []
+    for (const job of jobs) {
+      if (job.status !== 'running' && job.status !== 'stopping') continue
+      result.push({ id: job.id, kind: 'job', label: job.label })
+    }
+    const runs = this.subagentRuns.get(executorId)
+    if (runs) for (const ref of runs.values()) result.push({ ...ref })
+    return result
+  }
+
+  private async readContinuedQuestions(executorId: string, session?: DshSession): Promise<Array<{ callId: string; questions: InteractionQuestion[] }>> {
+    const projections = this.ctx.sessionProjections
+    if (!projections) return []
+    try {
+      let snapshot = session ? projections.getProjections(session, ['userQuestions']) : undefined
+      if (!snapshot && !session && this.ctx.sessionQuery) {
+        const log = await this.ctx.sessionQuery.readSession(executorId)
+        snapshot = projections.getProjectionsFromCache(log.session, ['userQuestions'])
+      }
+      const value = asRecord(snapshot?.values.userQuestions) as unknown as DshUserQuestionProjectionView | undefined
+      if (!value || !Array.isArray(value.active)) return []
+      const result: Array<{ callId: string; questions: InteractionQuestion[] }> = []
+      for (const item of value.active) {
+        if (!isRecord(item) || item.state !== 'continued' || typeof item.callId !== 'string' || !Array.isArray(item.questions)) continue
+        result.push({ callId: item.callId, questions: interactionQuestionsFromDsh(item.questions as never) })
+      }
+      return result
+    } catch {
+      return []
+    }
+  }
+
+  async listSessions(): Promise<SessionSnapshot[]> {
+    const seen = new Map<string, SessionSnapshot>()
+    const signal = new AbortController().signal
+    const add = async (header: DshSessionHeader, summary?: DshSessionSummary, liveSession?: DshSession): Promise<void> => {
+      if (header.origin === 'subagent') return
+      if (seen.has(header.id)) return
+      const snapshot = await this.snapshotForSession(header, signal, summary, liveSession)
+      if (snapshot) seen.set(snapshot.executorId, snapshot)
+    }
+    try {
+      if (this.ctx.sessionQuery) {
+        const records = await this.ctx.sessionQuery.listSessions(signal)
+        for (const record of records) {
+          const liveSession = this.ctx.sessions.get(record.header.id)
+          await add(record.header, undefined, liveSession)
+        }
+      } else if (this.ctx.sessionController) {
+        const listed = await this.ctx.sessionController.list({}, signal)
+        for (const item of listed.items) {
+          if (item.origin === 'subagent') continue
+          const liveSession = this.ctx.sessions.get(item.sessionId)
+          const header: DshSessionHeader = liveSession?.header ?? {
+            id: item.sessionId,
+            createdAt: item.updatedAt,
+            ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
+            ...(item.origin === undefined ? {} : { origin: item.origin }),
+            ...(item.parentSessionId === undefined ? {} : { parentSession: item.parentSessionId }),
+          }
+          await add(header, item, liveSession)
+        }
+      }
+      for (const session of this.ctx.sessions.list()) {
+        await add(session.header, undefined, session)
+      }
+    } catch (error) {
+      throw new Error(`failed to list DSH sessions: ${errorMessage(error)}`)
+    }
+    return [...seen.values()]
+  }
+
+  private async snapshotForSession(header: DshSessionHeader, signal: AbortSignal, summary?: DshSessionSummary, liveSession?: DshSession): Promise<SessionSnapshot | null> {
+    const executorId = header.id
+    const session = liveSession ?? this.ctx.sessions.get(executorId)
+    const agent = this.ctx.agents.get(executorId)
+    const projectionKeys = ['title', 'agentPreset', 'permissions', 'modelSelection', 'sandboxMode']
+    let projectionValues: Readonly<Record<string, unknown>> | undefined
+    try {
+      const snapshot = session && this.ctx.sessionProjections
+        ? this.ctx.sessionProjections.getProjections(session, projectionKeys)
+        : this.ctx.sessionProjections?.getProjectionsFromCache(header, projectionKeys)
+      projectionValues = snapshot?.values
+    } catch {
+      projectionValues = undefined
+    }
+    const summaryValues = summary?.projections?.values
+    const values = projectionValues ?? summaryValues ?? {}
+    let title = asString(values.title) ?? asString(summaryValues?.title)
+    if (title === undefined && this.ctx.sessionQuery) {
+      try {
+        title = (await this.ctx.sessionQuery.readTitle(executorId, signal))?.title
+      } catch {
+        title = undefined
+      }
+    }
+    const archived = this.ctx.workspaceRegistry?.archivedSessionIds.includes(executorId) ?? false
+    const preset = session?.header.agentPreset ?? asString(values.agentPreset) ?? asString(summaryValues?.agentPreset) ?? null
+    const onlineModel = agent?.model.current()
+    const model = onlineModel !== undefined
+      ? modelRefFromSelection(onlineModel)
+      : parseModelRef(values.modelSelection) ?? parseModelRef(summaryValues?.modelSelection)
+    const sandboxMode: SandboxMode | undefined = session
+      ? (this.ctx.sandboxPolicy?.overrideOf(session) ?? this.ctx.sandboxPolicy?.defaultMode)
+      : parseSandboxMode(values.sandboxMode) ?? parseSandboxMode(summaryValues?.sandboxMode)
+    const permissionPreset = session && this.ctx.permissionPresets
+      ? this.ctx.permissionPresets.current(session)
+      : parsePermissionPreset(values.permissions) ?? parsePermissionPreset(summaryValues?.permissions) ?? null
+    return {
+      executorId,
+      driverId: this.driverId,
+      title: title !== undefined && title.length > 0 ? title : executorId,
+      cwd: session?.header.cwd ?? header.cwd ?? summary?.cwd ?? '',
+      archived,
+      preset,
+      ...(model === undefined ? {} : { model }),
+      ...(sandboxMode === undefined ? {} : { sandboxMode }),
+      permissionPreset,
+    }
+  }
+
+  async listModels(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>> {
+    if (this.ctx.modelController) {
+      try {
+        const catalog = await this.ctx.modelController.catalog()
+        const models: Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }> = []
+        for (const group of catalog.groups) {
+          for (const item of group.models) {
+            const efforts = item.reasoning?.efforts?.map(effort => effort.id)
+            models.push({
+              provider: group.id,
+              model: item.id,
+              label: item.name,
+              ...(efforts !== undefined && efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+            })
+          }
+        }
+        if (models.length > 0) return models
+      } catch { /* fall through to llm registry */ }
+    }
+    const providers = await this.ctx.llm.listProviders()
+    const models: Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }> = []
+    for (const provider of providers) {
+      const listed = await this.ctx.llm.listModels(provider.id)
+      for (const item of listed) {
+        models.push({ provider: item.provider.length > 0 ? item.provider : provider.id, model: item.id, label: item.name })
+      }
+    }
+    return models
+  }
+
+  async listPresets(): Promise<Array<{ id: string; name?: string; description?: string; isDefault?: boolean }>> {
+    const service = this.ctx.agentPresets
+    if (!service) return []
+    let rows: readonly DshAgentPresetRow[]
+    if (service.remoteExportList) rows = (await service.remoteExportList()).presets
+    else if (service.list) rows = await service.list()
+    else return []
+    return rows
+      .filter(row => row.broken === undefined)
+      .map(row => ({
+        id: row.id,
+        ...(row.name === undefined ? {} : { name: row.name }),
+        ...(row.description === undefined ? {} : { description: row.description }),
+        ...(row.isDefault === undefined ? {} : { isDefault: row.isDefault }),
+      }))
+  }
+
+  async create(spec: CreateSpec): Promise<SessionSnapshot> {
+    const created = await this.ctx.sessionController.create({
+      cwd: spec.cwd,
+      ...(spec.preset !== undefined && spec.preset.length > 0 ? { agentPreset: spec.preset } : {}),
+    })
+    const sessionId = created.sessionId
+    if (spec.inspector !== true) {
+      try {
+        const workspace = await this.ctx.workspaceRegistry?.resolveByPath?.(spec.cwd)
+        if (workspace) await workspace.attachSession(sessionId)
+      } catch { /* best effort workspace attach */ }
+    }
+    const agent = await this.requireAgent(sessionId)
+    if (spec.title !== undefined && spec.title.length > 0) {
+      await this.ctx.sessionController.rename({ sessionId, title: spec.title })
+    }
+    let selectedModel: DshModelSelection | undefined
+    if (spec.model?.provider !== undefined && spec.model?.provider.length > 0 && spec.model?.model !== undefined && spec.model?.model.length > 0) {
+      const resolved = await this.ctx.llm.resolveCallConfig({
+        provider: spec.model.provider,
+        model: spec.model.model,
+        ...(spec.model.reasoningEffort === undefined ? {} : { reasoningEffort: spec.model.reasoningEffort }),
+      })
+      agent.model.select(resolved)
+      await this.ctx.sessions.flush(agent.session)
+      selectedModel = resolved
+    }
+    const targetMode: SandboxMode | undefined = spec.inspector === true ? 'read-only' : spec.sandboxMode
+    if (targetMode !== undefined && this.ctx.sandboxPolicy?.overrideOf(agent.session) !== targetMode) {
+      agent.session.append('sandbox/mode', { mode: targetMode })
+      await this.ctx.sessions.flush(agent.session)
+    }
+    if (spec.inspector === true) {
+      this.inspectorSessionIds.add(sessionId)
+      let allow: readonly string[] = INHERITED_INSPECTOR_TOOLS
+      if (this.options.onInspectorCreated) {
+        const hook = await this.options.onInspectorCreated(agent, spec)
+        if (hook?.allowInheritedTools !== undefined) allow = hook.allowInheritedTools
+      }
+      agent.ctx.tools.restrict({ allow })
+      this.ctx.approval?.setPolicy(agent, 'never')
+    }
+    const session = agent.session
+    const model = spec.model !== undefined ? (selectedModel ?? spec.model) : undefined
+    const snapshotSandbox = this.ctx.sandboxPolicy?.overrideOf(session) ?? targetMode ?? this.ctx.sandboxPolicy?.defaultMode
+    const title = spec.title !== undefined && spec.title.length > 0 ? spec.title : sessionId
+    const snapshot: SessionSnapshot = {
+      executorId: sessionId,
+      driverId: this.driverId,
+      title,
+      cwd: session.header.cwd ?? spec.cwd,
+      archived: false,
+      preset: session.header.agentPreset ?? spec.preset ?? null,
+      ...(model === undefined ? {} : { model }),
+      ...(snapshotSandbox === undefined ? {} : { sandboxMode: snapshotSandbox }),
+      permissionPreset: this.ctx.permissionPresets?.current(session) ?? null,
+    }
+    return snapshot
+  }
+
+  async probe(executorId: string): Promise<ProbeResult> {
+    const liveSession = this.ctx.sessions.get(executorId)
+    const agent = this.ctx.agents.get(executorId)
+    const archived = this.ctx.workspaceRegistry?.archivedSessionIds.includes(executorId) ?? false
+    if (!liveSession && !agent) {
+      if (archived) return { status: 'archived' }
+      return { status: 'unreachable' }
+    }
+    const session = liveSession ?? agent?.session
+    const lastSeq = session ? Number(session.seq) : undefined
+    if (archived) return { status: 'archived', ...(lastSeq === undefined ? {} : { lastSeq }) }
+    const pendingInputIds: string[] = []
+    if (agent) {
+      for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+        const decoded = decodeRpcId(message.source.rpcId)
+        pendingInputIds.push(decoded?.messageId ?? message.id)
+      }
+    }
+    const activeBackground = this.probeActiveBackground(executorId)
+    const boundary = agent ? this.ctx.agents.turnBoundaryOf(agent.session) : null
+    const busy = (agent !== undefined && agent.status === 'running')
+      || (boundary?.openTurnStartSeq ?? null) !== null
+      || pendingInputIds.length > 0
+      || activeBackground.length > 0
+    const continuedQuestions = await this.readContinuedQuestions(executorId, session)
+    return {
+      status: busy ? 'busy' : 'idle',
+      ...(lastSeq === undefined ? {} : { lastSeq }),
+      pendingInputIds,
+      activeBackground,
+      continuedQuestions,
+    }
+  }
+
+  async dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }> {
+    const agent = await this.requireAgent(executorId)
+    const content = await this.buildMessageContent(payload.text, payload.attachments)
+    const baseSeq = Number(agent.session.seq)
+    const message: DshUserMessage = {
+      id: payload.messageId,
+      role: 'user',
+      content,
+      source: { kind: 'user', rpcId: `ria:dispatch:${payload.messageId}` },
+    }
+    agent.followup(message)
+    return { messageId: payload.messageId, baseSeq }
+  }
+
+  async steer(executorId: string, message: string, meta: SteerOptions): Promise<{ delivered: boolean; reason?: string }> {
+    if (meta.ifBusyOnly === true) {
+      const agent = this.ctx.agents.get(executorId)
+      if (!agent) return { delivered: false, reason: 'not_in_open_turn' }
+      const boundary = this.ctx.agents.turnBoundaryOf(agent.session)
+      if (agent.status !== 'running' || boundary.openTurnStartSeq === null) return { delivered: false, reason: 'not_in_open_turn' }
+      const userMessage: DshUserMessage = {
+        id: meta.messageId,
+        role: 'user',
+        content: [{ type: 'text', text: message }],
+        source: { kind: 'user', rpcId: `ria:steer:${meta.messageId}` },
+      }
+      this.injectedContextAssistIds.set(meta.messageId, executorId)
+      try {
+        agent.inject(userMessage)
+      } catch (error) {
+        this.injectedContextAssistIds.delete(meta.messageId)
+        throw error
+      }
+      return { delivered: true }
+    }
+    const agent = await this.requireAgent(executorId)
+    const userMessage: DshUserMessage = {
+      id: meta.messageId,
+      role: 'user',
+      content: [{ type: 'text', text: message }],
+      source: { kind: 'user', rpcId: `ria:steer:${meta.messageId}` },
+    }
+    const afterMessageId = meta.afterMessageId
+    const queuedAfter = afterMessageId !== undefined && agent.inbox.nextTurn.some(pending => pending.id === afterMessageId || decodeRpcId(pending.source.rpcId)?.messageId === afterMessageId)
+    if (queuedAfter) agent.followup(userMessage)
+    else agent.steer(userMessage)
+    return { delivered: true }
+  }
+
+  async forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }> {
+    const agent = await this.requireAgent(executorId)
+    const messageId = opts?.requestId ?? `F-${++this.forwardCounter}`
+    const content = await this.buildMessageContent(rawContent, opts?.attachments)
+    const message: DshUserMessage = {
+      id: messageId,
+      role: 'user',
+      content,
+      source: { kind: 'user', rpcId: `ria:forward:${messageId}` },
+    }
+    agent.steer(message)
+    return { messageId }
+  }
+
+  private async buildMessageContent(text: string, attachments?: Array<{ path: string; mime: string; name?: string }>): Promise<DshContentBlock[]> {
+    const blocks: DshContentBlock[] = [{ type: 'text', text }]
+    if (!attachments || attachments.length === 0) return blocks
+    const fallbackLines: string[] = []
+    for (const attachment of attachments) {
+      let data: Uint8Array
+      try {
+        data = readFileSync(attachment.path)
+      } catch (error) {
+        throw new Error(`failed to read attachment ${attachment.name ?? attachment.path}: ${errorMessage(error)}`)
+      }
+      if (attachment.mime.startsWith('image/')) {
+        if (!isImageMediaType(attachment.mime)) throw new Error(`unsupported image media type: ${attachment.mime}`)
+        if (!this.ctx.attachments?.saveImage) throw new Error('DSH attachments.saveImage is unavailable')
+        const ref = await this.ctx.attachments.saveImage({
+          data,
+          mediaType: attachment.mime,
+          ...(attachment.name === undefined ? {} : { name: attachment.name }),
+        })
+        blocks.push({ type: 'image', attachment: ref })
+      } else if (this.ctx.attachments?.saveFile) {
+        const ref = await this.ctx.attachments.saveFile({
+          data,
+          ...(attachment.name === undefined ? {} : { name: attachment.name }),
+        })
+        blocks.push({ type: 'file', attachment: ref })
+      } else {
+        fallbackLines.push(`[附件文件: ${attachment.name ?? attachment.path} (${attachment.mime}, ${data.length} 字节) 路径: ${attachment.path}]`)
+      }
+    }
+    if (fallbackLines.length > 0) blocks.push({ type: 'text', text: fallbackLines.join('\n') })
+    return blocks
+  }
+
+  async cancel(executorId: string, opts?: CancelOptions): Promise<{ signalSent: boolean; removedMessageIds: string[] }> {
+    const agent = this.ctx.agents.get(executorId)
+    const removedMessageIds: string[] = []
+    if (agent) {
+      for (const wanted of opts?.removeMessageIds ?? []) {
+        const nextTurn = agent.inbox.nextTurn
+        const nextStep = agent.inbox.nextStep
+        const target = nextTurn.find(message => message.id === wanted || decodeRpcId(message.source.rpcId)?.messageId === wanted)
+          ?? nextStep.find(message => message.id === wanted || decodeRpcId(message.source.rpcId)?.messageId === wanted)
+        if (!target) continue
+        if (agent.inbox.remove(target.id)) removedMessageIds.push(target.id)
+      }
+    }
+    for (const backgroundId of opts?.stopBackgroundIds ?? []) {
+      try { this.ctx.jobs?.kill(backgroundId, executorId, 'ria cancel') } catch { /* absent or foreign background */ }
+      try { this.ctx.subagents?.interrupt(backgroundId, { kind: 'user' }) } catch { /* absent or unauthorized */ }
+    }
+    let signalSent = false
+    if (opts?.abortTurn !== false && agent?.status === 'running') {
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+      signalSent = true
+    }
+    return { signalSent, removedMessageIds }
+  }
+
+  async archive(executorId: string, opts?: ArchiveOptions): Promise<void> {
+    void opts
+    await this.ctx.workspaceRegistry?.archiveSession(executorId)
+  }
+
+  async updateSession(executorId: string, patch: { title?: string; model?: ModelRef; sandboxMode?: SandboxMode; permission?: string }): Promise<void> {
+    let cachedAgent: DshAgent | undefined
+    const getAgent = async (): Promise<DshAgent> => {
+      if (!cachedAgent) cachedAgent = await this.requireAgent(executorId)
+      return cachedAgent
+    }
+    if (patch.title !== undefined) {
+      await this.ctx.sessionController.rename({ sessionId: executorId, title: patch.title })
+    }
+    if (patch.model !== undefined) {
+      const provider = patch.model.provider
+      const model = patch.model.model
+      if (provider === undefined || provider.length === 0 || model === undefined || model.length === 0) {
+        throw new Error('model selection requires provider and model')
+      }
+      const agent = await getAgent()
+      const resolved = await this.ctx.llm.resolveCallConfig({
+        provider,
+        model,
+        ...(patch.model.reasoningEffort === undefined ? {} : { reasoningEffort: patch.model.reasoningEffort }),
+      })
+      agent.model.select(resolved)
+      await this.ctx.sessions.flush(agent.session)
+    }
+    if (patch.permission !== undefined) {
+      const presets = this.ctx.permissionPresets
+      if (!presets) throw new Error('DSH permissionPresets service is unavailable')
+      const agent = await getAgent()
+      presets.set(agent.session, patch.permission)
+      await this.ctx.sessions.flush(agent.session)
+    }
+    if (patch.sandboxMode !== undefined) {
+      const agent = await getAgent()
+      agent.session.append('sandbox/mode', { mode: patch.sandboxMode })
+      await this.ctx.sessions.flush(agent.session)
+    }
+  }
+
+  async compact(executorId: string): Promise<void> {
+    const compaction = this.ctx.compaction
+    if (!compaction) throw new Error('DSH compaction service is unavailable')
+    const agent = await this.requireAgent(executorId)
+    const ac = new AbortController()
+    const current = agent.model.current()
+    await compaction.compactNow({
+      session: agent.session,
+      options: current ?? {},
+      runMaintenance: task => agent.runMaintenance(task),
+    }, ac.signal)
+  }
+
+  async answerContinuedQuestion(executorId: string, callId: string, answers: unknown): Promise<void> {
+    const userQuestions = this.ctx.userQuestions
+    if (!userQuestions) throw new Error('DSH userQuestions service is unavailable')
+    const agent = await this.requireAgent(executorId)
+    let questions: InteractionQuestion[] | undefined
+    if (typeof answers === 'string') {
+      const continued = await this.readContinuedQuestions(executorId, agent.session)
+      questions = continued.find(item => item.callId === callId)?.questions
+    }
+    const normalized = this.toDshAnswer(answers, questions)
+    const accepted = userQuestions.answer(agent, callId, normalized)
+    if (!accepted) throw new Error(`continued question ${callId} is no longer active`)
+  }
+
+  async readTranscript(executorId: string, opts?: { fromSeq?: number; toSeq?: number; maxChars?: number }): Promise<{ text: string; at?: number } | null> {
+    let events: readonly DshSessionEvent[]
+    const live = this.ctx.sessions.get(executorId)
+    if (live) {
+      events = live.snapshotEvents(0)
+    } else if (this.ctx.sessionQuery) {
+      try { events = (await this.ctx.sessionQuery.readSession(executorId)).events } catch { return null }
+    } else {
+      return null
+    }
+    const fromSeq = opts?.fromSeq ?? 0
+    const toSeq = opts?.toSeq ?? Number.POSITIVE_INFINITY
+    const lines: string[] = []
+    let at: number | undefined
+    for (const event of events) {
+      if (event.seq < fromSeq || event.seq > toSeq) continue
+      const data = asRecord(event.data)
+      if (event.type === 'user/message') {
+        lines.push(`[user] ${textOfContent(data?.content)}`)
+        at = event.time
+      } else if (event.type === 'assistant/message') {
+        const message = asRecord(data?.message)
+        lines.push(`[assistant] ${textOfContent(message?.content)}`)
+        at = event.time
+      } else if (event.type === 'tool/result') {
+        const message = asRecord(data?.message)
+        const callId = asString(message?.toolCallId) ?? asString(data?.callId)
+        const content = textOfContent(message?.content)
+        const errorRecord = asRecord(data?.error)
+        const errorText = errorRecord ? `${asString(errorRecord.name) ?? 'error'}${asString(errorRecord.code) === undefined ? '' : `:${String(errorRecord.code)}`}${asString(errorRecord.reason) === undefined ? '' : ` ${String(errorRecord.reason)}`}` : ''
+        lines.push(`[tool${callId === undefined ? '' : ` ${callId}`}] ${content}${errorText.length > 0 ? ` (${errorText})` : ''}`)
+        at = event.time
+      }
+    }
+    let text = lines.join('\n')
+    const maxChars = opts?.maxChars
+    if (maxChars !== undefined) {
+      if (maxChars <= 0) text = ''
+      else if (text.length > maxChars) text = text.slice(text.length - maxChars)
+    }
+    return at === undefined ? { text } : { text, at }
+  }
+
+  async replaySince(executorId: string, afterSeq: number): Promise<ExecutorEvent[]> {
+    let events: readonly DshSessionEvent[]
+    const live = this.ctx.sessions.get(executorId)
+    if (live) {
+      events = live.snapshotEvents(0)
+    } else if (this.ctx.sessionQuery) {
+      try { events = (await this.ctx.sessionQuery.readSession(executorId)).events } catch { return [] }
+    } else {
+      return []
+    }
+    const state: NormalizeState = {
+      inboxMirrors: new Map<string, InboxMirror>(),
+      turnCaches: new Map<string, TurnCache>(),
+      jobSettledSeq: null,
+      injectedContextAssistIds: null,
+    }
+    const results: ExecutorEvent[] = []
+    for (const event of events) {
+      this.normalizeSessionEvent(executorId, event, state, false, normalized => {
+        if ('seq' in normalized && typeof normalized.seq === 'number' && normalized.seq > afterSeq) results.push(normalized)
+      })
+    }
+    return results
+  }
+
+  subscribe(listener: (event: ExecutorEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  setInteractionBridge(bridge: InteractionBridge): () => void {
+    this.bridge = bridge
+    return () => { if (this.bridge === bridge) this.bridge = null }
+  }
+
+  async probeWorkspaceHead(cwd: string): Promise<string | null> {
+    return gitHead(cwd)
+  }
+
+  private approvalDetail(req: DshApprovalRequestEvent): unknown {
+    if (req.callId === undefined) return { argsUnknown: true }
+    const entry = this.toolArgsCache.get(`${req.agent.id}:${req.callId}`)
+    if (!entry) return { argsUnknown: true }
+    return { toolName: entry.name, arguments: entry.arguments }
+  }
+
+  private async handleApprovalRequest(req: DshApprovalRequestEvent, next: () => Promise<DshApprovalOutcome>): Promise<DshApprovalOutcome> {
+    const bridge = this.bridge
+    if (!bridge || !bridge.isManaged(req.agent.id)) return next()
+    const signal = this.buildSignal(req.signal, { waitCallId: undefined, waitTimed: false, blockingTimeout: false })
+    const requestId = `approval-${++this.interactionCounter}`
+    const request: ExecutorInteractionRequest = {
+      requestId,
+      executorId: req.agent.id,
+      kind: 'approval',
+      toolName: req.toolName,
+      detail: this.approvalDetail(req),
+      signal: signal.signal,
+      fallbackToNativeUi: async ({ signal: downstream }) => {
+        try {
+          const outcome = await withIsolatedSignal(req, downstream, () => next())
+          return nativeApprovalOutcome(outcome)
+        } catch {
+          return { kind: 'unavailable' }
+        }
+      },
+    }
+    try {
+      const decision = await bridge.onInteraction(request)
+      if (decision.kind === 'passthrough_to_native') return await next()
+      if (decision.kind === 'allow_once') return 'allowed-once'
+      if (decision.kind === 'reject') return 'rejected'
+      if (decision.kind === 'cancelled' || decision.kind === 'timed_out') return 'cancelled'
+      return 'unavailable'
+    } finally {
+      signal.dispose()
+    }
+  }
+
+  private async handleQuestionRequest(req: DshAskUserQuestionRequestEvent, next: () => Promise<DshAskUserQuestionAnswer>): Promise<DshAskUserQuestionAnswer> {
+    const bridge = this.bridge
+    const agent = req.agent
+    if (!bridge || !agent || !bridge.isManaged(agent.id)) return next()
+    const waitCallId = req.wait?.callId
+    const waitTimed = req.wait?.timed === true
+    const blockingTimeoutId = req.timeout?.id
+    let timeout: InteractionTimeout | undefined
+    if (waitTimed) {
+      timeout = { mode: 'continue_in_background', ...(waitCallId === undefined ? {} : { callId: waitCallId }) }
+    } else if (blockingTimeoutId !== undefined) {
+      const userQuestions = this.ctx.userQuestions
+      let remainingMs: number | undefined
+      if (userQuestions?.watchTimeout) {
+        const watcher = new AbortController()
+        try {
+          const stream = userQuestions.watchTimeout(agent, blockingTimeoutId, watcher.signal)
+          const iterator = stream[Symbol.asyncIterator]()
+          const first = await iterator.next()
+          if (!first.done && typeof first.value.remainingMs === 'number') remainingMs = first.value.remainingMs
+          watcher.abort()
+          try { await iterator.return?.() } catch { /* stream already closed */ }
+        } catch {
+          watcher.abort()
+        }
+      }
+      const hold = userQuestions?.holdTimeout ? () => userQuestions.holdTimeout(agent, blockingTimeoutId) : undefined
+      timeout = {
+        mode: 'fail_closed',
+        ...(remainingMs === undefined ? {} : { remainingMs }),
+        ...(hold === undefined ? {} : { hold }),
+      }
+    }
+    const signal = this.buildSignal(req.signal, { waitCallId, waitTimed, blockingTimeout: blockingTimeoutId !== undefined })
+    const questions = interactionQuestionsFromDsh(req.questions)
+    const intent: 'question' | 'approval' | 'plan_review' = req.questions.some(item => item.intent?.kind === 'plan-review')
+      ? 'plan_review'
+      : req.questions.some(item => item.intent?.kind === 'approval') ? 'approval' : 'question'
+    const request: ExecutorInteractionRequest = {
+      requestId: `question-${++this.interactionCounter}`,
+      executorId: agent.id,
+      kind: 'question',
+      intent,
+      questions,
+      ...(timeout === undefined ? {} : { timeout }),
+      signal: signal.signal,
+      fallbackToNativeUi: async ({ signal: downstream }) => {
+        try {
+          const answer = await withIsolatedSignal(req, downstream, () => next())
+          return { kind: 'answer', answers: answer }
+        } catch (error) {
+          const code = errorCode(error)
+          if (code === 'ASK_TIMED_OUT') {
+            if (waitCallId !== undefined) return { kind: 'continued', callId: waitCallId }
+            return { kind: 'timed_out' }
+          }
+          if (code === 'ASK_ABORTED' || code === 'ASK_CANCELLED') return { kind: 'cancelled' }
+          throw error
+        }
+      },
+    }
+    try {
+      const decision = await bridge.onInteraction(request)
+      if (decision.kind === 'passthrough_to_native') return await next()
+      if (decision.kind === 'answer') return this.toDshAnswer(decision.answers, questions)
+      if (decision.kind === 'continued') {
+        throw makeUserQuestionError(`ask_user_question continued in background (${decision.callId})`, 'ASK_TIMED_OUT')
+      }
+      if (decision.kind === 'timed_out') {
+        throw makeUserQuestionError('user question timed out before the user answered', 'ASK_TIMED_OUT')
+      }
+      if (decision.kind === 'cancelled') {
+        throw makeUserQuestionError('the user question was cancelled', 'ASK_ABORTED')
+      }
+      throw makeUserQuestionError('the user question was cancelled', 'ASK_ABORTED')
+    } finally {
+      signal.dispose()
+    }
+  }
+
+  private buildSignal(upstream: AbortSignal | undefined, options: { waitCallId: string | undefined; waitTimed: boolean; blockingTimeout: boolean }): { signal: AbortSignal; dispose: () => void } {
+    const controller = new AbortController()
+    const normalize = (reason: unknown): InteractionAbortReason => {
+      if (isInteractionAbortReason(reason)) return reason
+      const code = errorCode(reason)
+      if (code === 'ASK_TIMED_OUT') {
+        if (options.waitTimed && options.waitCallId !== undefined) return { kind: 'ask_timed_out', callId: options.waitCallId }
+        if (options.blockingTimeout) return { kind: 'timeout' }
+      }
+      if (options.waitTimed && options.waitCallId !== undefined) return { kind: 'ask_timed_out', callId: options.waitCallId }
+      return { kind: 'turn_aborted' }
+    }
+    if (!upstream) return { signal: controller.signal, dispose: () => {} }
+    if (upstream.aborted) {
+      controller.abort(normalize(upstream.reason))
+      return { signal: controller.signal, dispose: () => {} }
+    }
+    const onAbort = (): void => { controller.abort(normalize(upstream.reason)) }
+    upstream.addEventListener('abort', onAbort, { once: true })
+    return { signal: controller.signal, dispose: () => { upstream.removeEventListener('abort', onAbort) } }
+  }
+
+  private toDshAnswer(answers: unknown, questions?: readonly InteractionQuestion[]): DshAskUserQuestionAnswer {
+    if (typeof answers === 'string') {
+      if (!questions || questions.length === 0) throw new Error('cannot answer user questions without question ids')
+      return {
+        answers: questions.map((question, index) => ({
+          id: question.id ?? `question-${index}`,
+          selected: [],
+          custom: answers,
+        })),
+      }
+    }
+    const normalized = normalizedAnswersFromUnknown(answers)
+    if (normalized) return normalized
+    throw new Error('invalid user question answer')
+  }
+}
+
+function nativeApprovalOutcome(outcome: DshApprovalOutcome): NativeInteractionOutcome {
+  if (outcome === 'allowed-once') return { kind: 'allow_once' }
+  if (outcome === 'rejected') return { kind: 'reject' }
+  if (outcome === 'cancelled') return { kind: 'cancelled' }
+  return { kind: 'unavailable' }
+}
+
+function mapTurnEndReason(kind: string): TurnStopReason {
+  switch (kind) {
+    case 'completed': return 'completed'
+    case 'aborted': return 'aborted'
+    case 'forked': return 'aborted'
+    case 'error': return 'error'
+    case 'max-tokens': return 'limit'
+    case 'blocked': return 'blocked'
+    case 'interrupted': return 'interrupted'
+    default: return 'error'
+  }
+}
+
+function turnEndErrorMessage(error: unknown): string {
+  if (isRecord(error)) {
+    const message = asString(error.message)
+    const code = asString(error.code)
+    if (message !== undefined && code !== undefined) return `${code}: ${message}`
+    if (message !== undefined) return message
+  }
+  return errorMessage(error)
+}
+
+function modelRefFromSelection(selection: DshModelSelection): ModelRef {
+  return {
+    provider: selection.provider,
+    model: selection.model,
+    ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+  }
+}
+
+function parseModelSelectionRecord(value: unknown): ModelRef | undefined {
+  const record = asRecord(value)
+  if (!record) return undefined
+  const provider = asString(record.provider)
+  const model = asString(record.model)
+  if (provider === undefined || model === undefined) return undefined
+  const reasoningEffort = asString(record.reasoningEffort)
+  return { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+}
+
+function parseModelRef(value: unknown): ModelRef | undefined {
+  const direct = parseModelSelectionRecord(value)
+  if (direct) return direct
+  const record = asRecord(value)
+  if (!record) return undefined
+  const next = record.next !== undefined ? parseModelSelectionRecord(record.next) : undefined
+  if (next) return next
+  const lastUsed = record.lastUsed !== undefined ? parseModelSelectionRecord(record.lastUsed) : undefined
+  if (lastUsed) return lastUsed
+  const pending = record.pending !== undefined ? parseModelSelectionRecord(record.pending) : undefined
+  return pending
+}
+
+function parsePermissionPreset(value: unknown): string | null | undefined {
+  if (typeof value === 'string') return value
+  const record = asRecord(value)
+  if (!record) return undefined
+  const currentValue = asString(record.currentValue)
+  return currentValue
+}
+
+function parseSandboxMode(value: unknown): SandboxMode | undefined {
+  if (value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access') return value
+  return undefined
+}

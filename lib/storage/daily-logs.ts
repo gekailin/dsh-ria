@@ -190,6 +190,33 @@ function readZstdIfExists(path: string): string | null {
   }
 }
 
+function nonEmptyLines(text: string): string[] {
+  return text.split('\n').filter(line => line.trim().length > 0)
+}
+
+/**
+ * Compute the non-overlapping tail of `plainLines` relative to `existingLines` by finding
+ * the longest suffix of `existingLines` that equals a prefix of `plainLines`.
+ * Handles both pure rename-before-unlink crash windows (100% overlap) and crash windows
+ * where additional entries were appended before recovery (partial overlap), without
+ * collapsing legitimate duplicate lines or normal late backfills (0 overlap).
+ */
+function nonOverlappingTail(existingLines: readonly string[], plainLines: readonly string[]): string[] {
+  const maxOverlap = Math.min(existingLines.length, plainLines.length)
+  for (let k = maxOverlap; k > 0; k -= 1) {
+    const start = existingLines.length - k
+    let matched = true
+    for (let i = 0; i < k; i += 1) {
+      if (existingLines[start + i] !== plainLines[i]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return plainLines.slice(k)
+  }
+  return [...plainLines]
+}
+
 export function readDailyLogsSync(
   riaRoot: string,
   channel: DailyLogChannel,
@@ -199,18 +226,18 @@ export function readDailyLogsSync(
   assertValidDate(date)
   const zstdPath = logPath(riaRoot, date, channel, true)
   const plainPath = logPath(riaRoot, date, channel, false)
-  let content: string | null = null
   const zstd = readZstdIfExists(zstdPath)
-  if (zstd !== null) content = zstd
   const plain = readFileIfExists(plainPath)
-  if (plain !== null) {
-    if (content === null || content.length === 0) content = plain
-    else if (!content.endsWith(plain)) content = content + (content.endsWith('\n') ? '' : '\n') + plain
-  }
-  if (content === null) return []
+  if (zstd === null && plain === null) return []
+  const zLines = zstd !== null ? nonEmptyLines(zstd) : []
+  const pLines = plain !== null ? nonEmptyLines(plain) : []
+  const lines = zLines.length === 0
+    ? pLines
+    : pLines.length === 0
+      ? zLines
+      : [...zLines, ...nonOverlappingTail(zLines, pLines)]
   const entries: LogEntry[] = []
-  for (const line of content.split('\n')) {
-    if (line.trim().length === 0) continue
+  for (const line of lines) {
     try {
       const parsed = JSON.parse(line) as unknown
       if (isRecord(parsed)) entries.push(parsed)
@@ -250,18 +277,21 @@ function removeIfExists(path: string, removed: string[]): void {
   }
 }
 
-function mergePayloadBytes(source: string, target: string): Buffer {
+function mergePayloadBytes(source: string, target: string): Buffer | null {
   const raw = readFileSync(source)
   if (!existsSync(target)) return raw
   try {
     const existing = zstdDecompressSync(readFileSync(target))
     if (existing.length === 0) return raw
-    if (raw.length === 0) return existing
-    if (existing.length >= raw.length && existing.subarray(existing.length - raw.length).equals(raw)) {
-      return existing
-    }
+    if (raw.length === 0) return null
+    const zLines = nonEmptyLines(existing.toString('utf8'))
+    const pLines = nonEmptyLines(raw.toString('utf8'))
+    if (pLines.length === 0) return null
+    const tail = nonOverlappingTail(zLines, pLines)
+    if (tail.length === 0) return null
+    const tailBuf = Buffer.from(tail.join('\n') + '\n', 'utf8')
     const needsNewline = existing[existing.length - 1] !== 0x0a
-    return needsNewline ? Buffer.concat([existing, Buffer.from('\n'), raw]) : Buffer.concat([existing, raw])
+    return needsNewline ? Buffer.concat([existing, Buffer.from('\n'), tailBuf]) : Buffer.concat([existing, tailBuf])
   } catch {
     return raw
   }
@@ -272,6 +302,10 @@ function compressHistoryFileSync(riaRoot: string, date: string, file: string): s
   if (!existsSync(source)) return null
   const target = source + '.zstd'
   const merged = mergePayloadBytes(source, target)
+  if (merged === null) {
+    removeIfExists(source, [])
+    return target
+  }
   const compressed = zstdCompressSync(merged, { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } })
   const temp = `${target}.tmp-${process.pid}-${++logTempSeq}`
   try {
@@ -290,12 +324,20 @@ async function compressHistoryFileAsync(riaRoot: string, date: string, file: str
   const source = join(logDir(riaRoot, date), file)
   if (!existsSync(source)) return null
   const target = source + '.zstd'
+  let merged: Buffer | null = null
+  const hasExisting = existsSync(target)
+  if (hasExisting) {
+    merged = mergePayloadBytes(source, target)
+    if (merged === null) {
+      removeIfExists(source, [])
+      return target
+    }
+  }
   const temp = `${target}.tmp-${process.pid}-${++logTempSeq}`
   try {
     const compressor = createZstdCompress({ params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } })
     const output = createWriteStream(temp, { mode: 0o600 })
-    if (existsSync(target)) {
-      const merged = mergePayloadBytes(source, target)
+    if (hasExisting && merged !== null) {
       await pipeline(Readable.from([merged]), compressor, output)
     } else {
       await pipeline(createReadStream(source), compressor, output)

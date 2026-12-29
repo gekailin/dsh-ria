@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import type { ExecutorCapabilities, ExecutorEvent } from '../../executor/types.ts'
 import { blockerOwner, normalizeCwd, ticketExecutorId } from '../../storage/rules.ts'
 import type { RiaStorage } from '../../storage/storage.ts'
@@ -31,6 +32,7 @@ export interface ObservedSlotDeps {
   capabilitiesFor?: (driverId: string) => ExecutorCapabilities | undefined
   onSlotReleased: (executorId: string, opts: { landed: boolean }) => Promise<void>
   onTicketLanded?: (executorId: string, ticketId: string) => void
+  onFollowCancelled?: (ticket: Ticket) => Promise<void> | void
 }
 
 export interface AcceptObservedResult {
@@ -99,11 +101,22 @@ export class ObservedSlotManager {
   }
 
   private blockedUserTickets(executorId: string): Ticket[] {
+    const executor = this.deps.storage.getExecutor(executorId)
+    if (!executor) return []
     return this.deps.storage.listTicketsByStatuses(['blocked']).filter(ticket => {
       if (blockerOwner(ticket.blockerCode) !== 'user') return false
       const owner = ticketExecutorId(ticket)
-      return owner === executorId || (owner === null && ticket.preferredExecutorId === executorId)
+      if (!(owner === executorId || (owner === null && ticket.preferredExecutorId === executorId))) return false
+      return this.executorCanResume(ticket, executor)
     })
+  }
+
+  private nextUniqueTicketId(): string {
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const candidate = this.deps.ids.next('T')
+      if (this.deps.storage.getTicket(candidate) === null) return candidate
+    }
+    return `T-${randomBytes(4).toString('hex')}`
   }
 
   /**
@@ -259,11 +272,14 @@ export class ObservedSlotManager {
       const currentExecutor = this.deps.storage.getExecutor(executorId)
       if (!currentExecutor || currentExecutor.archived) return null
       if (this.deps.storage.listRunningTicketsForExecutor(executorId).length > 0) return null
-      const accessMode = classification.accessMode === 'write' && currentExecutor.sandboxMode === 'read-only'
+      if (typeof classification.goal !== 'string' || classification.goal.trim().length === 0) return null
+      const accessMode: 'read' | 'write' = currentExecutor.sandboxMode === 'read-only'
         ? 'read'
-        : classification.accessMode
+        : classification.accessMode === 'write'
+          ? 'write'
+          : 'read'
       const now = this.deps.clock.now()
-      const ticketId = this.deps.ids.next('T')
+      const ticketId = this.nextUniqueTicketId()
       const created = this.deps.storage.transaction(() => {
         const committed = this.deps.storage.commitTicketBatch({
           tickets: [{
@@ -317,7 +333,8 @@ export class ObservedSlotManager {
     ticketId: string,
     expectedVersion: number,
   ): Promise<Ticket | null> {
-    return this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, () => {
+    const followCancelled: Ticket[] = []
+    const resumed = await this.deps.locks.withTicketLock(ticketId, () => this.deps.locks.withExecutorLock(executorId, () => {
       if (!this.isCurrent(executorId, slot, epoch)) return null
       if (!this.isEnrolled(executorId)) return null
       if (this.deps.storage.listRunningTicketsForExecutor(executorId).length > 0) return null
@@ -328,7 +345,7 @@ export class ObservedSlotManager {
       const currentExecutor = this.deps.storage.getExecutor(executorId)
       if (!currentExecutor || !this.executorCanResume(ticket, currentExecutor)) return null
       const now = Math.max(this.deps.clock.now(), ticket.updatedAt)
-      const resumed = this.deps.storage.transaction(() => {
+      const nextTicket = this.deps.storage.transaction(() => {
         const next = this.deps.storage.appendTicketEvent(
           {
             ticketId,
@@ -346,15 +363,22 @@ export class ObservedSlotManager {
           },
           expectedVersion,
           { executorId, seq: slot.message.seq, at: now },
+          followCancelled,
         )
         this.deps.storage.backfillContinuedTicketId(executorId, ticketId)
         return next
       })
       slot.epoch += 1
       this.slots.delete(executorId)
-      this.deps.onTicketLanded?.(executorId, resumed.ticketId)
-      return resumed
+      this.deps.onTicketLanded?.(executorId, nextTicket.ticketId)
+      return nextTicket
     }))
+    for (const upstream of followCancelled) {
+      if (this.deps.onFollowCancelled) {
+        this.deps.tasks.track(this.deps.locks.outside(() => Promise.resolve(this.deps.onFollowCancelled!(upstream))))
+      }
+    }
+    return resumed
   }
 
   private async landIgnore(

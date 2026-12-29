@@ -13,7 +13,7 @@ import {
   utcDate,
 } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
-import { FakeHostSchedulePort, FakeJudgePort, RecordingChatOutboundPort } from '../support/fake-ports.ts'
+import { FakeHostSchedulePort, FakeJudgePort, RecordingChatOutboundPort, SequentialIds } from '../support/fake-ports.ts'
 import { SimExecutorDriver } from '../support/sim-driver.ts'
 
 function deferred() {
@@ -605,6 +605,359 @@ check('explicit dispatch must not send a ticket to a different driver executor',
       `ticket driver ${ticket.driverId} was dispatched to ${executor?.driverId}`,
     )
     void dsh
+  })
+})
+
+check('batch cancel must reject done/failed tickets atomically and clear continued_questions on valid cancel', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-cancel-immutable'
+    const { executorId } = fresh(h, cwd)
+    await runningTicket(h, executorId, 'T-done-cancel', cwd)
+    h.judge.verdicts.push({ kind: 'done', summary: 'already done' })
+    h.clock.advance(10)
+    h.driver.emitTurnEnd(executorId, { finalText: 'done', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-done-cancel').status, 'done')
+
+    await assert.rejects(
+      () => h.runtime.submitTicketBatch({
+        tickets: [{ ticketId: 'T-never-created', goal: 'should rollback', driverId: 'dsh', workspaceCwd: cwd }],
+        ticketActions: [{ type: 'cancel', ticketId: 'T-done-cancel', reason: 'too late' }],
+      }),
+      /done is immutable/,
+    )
+    assert.equal(h.storage.getTicket('T-never-created'), null, 'failed batch cancel on done ticket must roll back new tickets')
+
+    await runningTicket(h, executorId, 'T-failed-cancel', cwd)
+    h.judge.verdicts.push({ kind: 'failed', error: 'hard failure' })
+    h.clock.advance(10)
+    h.driver.emitTurnEnd(executorId, { finalText: 'fail', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-failed-cancel').status, 'failed')
+    await assert.rejects(
+      () => h.runtime.submitTicketBatch({
+        ticketActions: [{ type: 'cancel', ticketId: 'T-failed-cancel', reason: 'cannot cancel failed' }],
+      }),
+      /cannot settle a failed ticket/,
+    )
+
+    await runningTicket(h, executorId, 'T-cancel-continued', cwd)
+    h.storage.putContinuedQuestion({
+      callId: 'call-cancel-cleanup',
+      ticketId: 'T-cancel-continued',
+      executorId,
+      questionsJson: JSON.stringify([{ question: 'still waiting?' }]),
+      createdAt: h.clock.now(),
+    })
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'cancel', ticketId: 'T-cancel-continued', reason: 'abort' }],
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getContinuedQuestion('call-cancel-cleanup'), null, 'cancelling a ticket must delete its continued_questions')
+  })
+})
+
+check('batch update+cancel shares expectedVersions and batch cancel finishes slot release before dispatching replacement', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-batch-order'
+    const { executorId } = fresh(h, cwd)
+
+    // Multi-action [update, cancel] with top-level expectedVersions must not conflict with itself.
+    h.storage.commitTicketBatch({
+      tickets: [{ ticketId: 'T-multi-ver', goal: 'initial', driverId: 'dsh', workspaceCwd: cwd, at: h.clock.now() }],
+    })
+    await h.runtime.submitTicketBatch({
+      expectedVersions: { 'T-multi-ver': 1 },
+      ticketActions: [
+        { type: 'update', ticketId: 'T-multi-ver', patch: { goal: 'updated before cancel' } },
+        { type: 'cancel', ticketId: 'T-multi-ver', reason: 'cancelled after update' },
+      ],
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-multi-ver').status, 'cancelled')
+    assert.equal(h.storage.getTicket('T-multi-ver').goal, 'updated before cancel')
+
+    // Cancelling a claimed running ticket while queueing a prior ticket & creating a same-batch replacement.
+    await runningTicket(h, executorId, 'T-old-claimed', cwd)
+    await h.runtime.createTicket({
+      ticketId: 'T-prior-queued',
+      goal: 'queued behind old',
+      driverId: 'dsh',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+      accessMode: 'write',
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-prior-queued').status, 'open')
+    assert.equal(h.storage.getTicket('T-prior-queued').executorId, executorId)
+
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'cancel', ticketId: 'T-old-claimed', reason: 'replace' }],
+      tickets: [{
+        ticketId: 'T-replacement',
+        goal: 'replacement task',
+        driverId: 'dsh',
+        workspaceCwd: cwd,
+        preferredExecutorId: executorId,
+        executorId,
+        accessMode: 'write',
+      }],
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-old-claimed').status, 'cancelled')
+    assert.equal(h.storage.getTicket('T-prior-queued').status, 'blocked')
+    assert.equal(h.storage.getTicket('T-prior-queued').blockerCode, 'executor_interrupted')
+    assert.equal(h.storage.getTicket('T-replacement').status, 'running', 'same-batch replacement must dispatch cleanly after prior queue is blocked')
+  })
+})
+
+check('explicit cross-driver dispatch must reject immediately even when target executor is busy', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-cross-driver-busy'
+    fresh(h, cwd)
+    const acp = new SimExecutorDriver({ driverId: 'acp:busy' })
+    h.registry.registerDriver(acp)
+    await h.runtime.drain()
+    const acpExec = fresh(h, cwd, { driver: acp, driverId: 'acp:busy' })
+    await h.runtime.createTicket({
+      ticketId: 'T-acp-occupy',
+      goal: 'occupy acp',
+      driverId: 'acp:busy',
+      workspaceCwd: cwd,
+      preferredExecutorId: acpExec.executorId,
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-acp-occupy').status, 'running')
+
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-dsh-wrong-busy',
+        goal: 'must not queue on busy acp',
+        driverId: 'dsh',
+        workspaceCwd: cwd,
+        at: h.clock.now(),
+      }],
+    })
+    await h.runtime.dispatchTicket('T-dsh-wrong-busy', acpExec.executorId)
+    await h.runtime.drain()
+    const ticket = h.storage.getTicket('T-dsh-wrong-busy')
+    assert.equal(ticket.status, 'blocked', 'cross-driver dispatch to busy executor must block instead of queueing')
+    assert.equal(ticket.blockerCode, 'choose_executor')
+    assert.equal(ticket.executorId, null)
+  })
+})
+
+check('inspector cleanup still persists executor.archived if ticket is concurrently reopened during archive', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-inspector-reopen'
+    const { executorId } = fresh(h, cwd, { createdBy: 'ria' })
+    await h.runtime.createTicket({
+      ticketId: 'T-inspector-reopen',
+      goal: 'inspect then fail',
+      driverId: 'dsh',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+      accessMode: 'read',
+      inspector: true,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    const barrier = h.driver.installBarrier('beforeArchive')
+    let archiveEntered = false
+    barrier.entered.then(() => { archiveEntered = true })
+    h.judge.verdicts.push({ kind: 'failed', error: 'inspect failed' })
+    h.clock.advance(10)
+    h.driver.emitTurnEnd(executorId, { finalText: 'failed', at: h.clock.now() })
+    await waitUntil(() => archiveEntered, 'inspector cleanup never reached archive')
+
+    const failedTicket = h.storage.getTicket('T-inspector-reopen')
+    assert.equal(failedTicket.status, 'failed')
+    // Concurrently reopen directly in storage while driver.archive is suspended.
+    h.storage.commitTicketBatch({
+      ticketActions: [{ type: 'reopen', ticketId: 'T-inspector-reopen', expectedVersion: failedTicket.version, at: h.clock.now() + 1 }],
+    })
+    barrier.release()
+    await h.runtime.drain()
+
+    const exec = h.storage.getExecutor(executorId)
+    assert.equal(exec.archived, true, 'irreversible driver archive must still persist executors.archived=true')
+    assert.equal(exec.mode, 'unfollowed', 'archived executor must transition to mode=unfollowed')
+    assert.equal(h.storage.getTicket('T-inspector-reopen').status, 'open')
+  })
+})
+
+check('daily log crash window tolerates additional appended entries (partial suffix/prefix overlap)', async () => {
+  await withHarness(async h => {
+    const now = Date.UTC(2026, 0, 4, 10, 0, 0)
+    const oldAt = now - 24 * 60 * 60 * 1000
+    const oldDate = utcDate(oldAt)
+    appendDailyLog(h.root, 'audit', { event: 'crash-e1' }, oldAt, 90)
+    const source = join(h.root, 'logs', oldDate, 'audit.jsonl')
+    const target = source + '.zstd'
+    writeFileSync(target, zstdCompressSync(Buffer.from(readFileSync(source, 'utf8'), 'utf8')))
+    // Crash happened after rename and before unlink; later a new line is appended to plain .jsonl.
+    appendDailyLog(h.root, 'audit', { event: 'crash-e2' }, oldAt + 1000, 90)
+    const before = readDailyLogsSync(h.root, 'audit', oldDate)
+    assert.deepEqual(before.map(e => e.event), ['crash-e1', 'crash-e2'], 'readDailyLogsSync must deduplicate overlapping prefix without losing appended entries')
+    await maintainDailyLogs(h.root, now, 90)
+    assert.equal(existsSync(source), false, 'plain log must be unlinked after merge')
+    const after = readDailyLogsSync(h.root, 'audit', oldDate)
+    assert.deepEqual(after.map(e => e.event), ['crash-e1', 'crash-e2'], 'maintainDailyLogs must merge only non-overlapping tail')
+  })
+})
+
+check('P6 cross-driver create ask uses choose_executor code and real executor candidates', async () => {
+  const capabilities = { rawForward: true, supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }
+  const makeExecutor = executorId => ({
+    executorId,
+    driverId: 'dsh',
+    title: executorId,
+    cwd: '/tmp/review-p6-cands',
+    mode: 'dispatch',
+    sandboxMode: 'workspace-write',
+    permissionPreset: null,
+    createdBy: 'user',
+    posTags: [],
+    negTags: [],
+    tags: [],
+    profiledAt: null,
+    lastObservedSeq: 0,
+    model: null,
+    archived: false,
+    createdAt: 1,
+    updatedAt: 2,
+  })
+  const decision = await resolveExecutor(
+    { driverId: 'dsh', workspaceCwd: '/tmp/review-p6-cands', accessMode: 'read', attachments: [], dispatchSpec: null, preferredExecutorId: null, attempts: [] },
+    {
+      executors: [makeExecutor('E-cand-1'), makeExecutor('E-cand-2')],
+      capabilitiesByDriver: { dsh: capabilities },
+      mode: 'create',
+      hasProjectDispatchRules: false,
+      probes: { 'E-cand-1': 'idle', 'E-cand-2': 'idle' },
+    },
+    { selectP6: async () => ({ kind: 'create', driverId: 'acp:other' }) },
+  )
+  assert.equal(decision.kind, 'ask')
+  assert.equal(decision.code, 'choose_executor')
+  assert.deepEqual(decision.candidates, ['E-cand-1', 'E-cand-2'])
+})
+
+check('observed new_task avoids collisions even with an explicitly reset SequentialIds generator', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-custom-reset-ids'
+    h.storage.commitTicketBatch({
+      tickets: [{ ticketId: 'T-1', goal: 'pre-existing T-1', driverId: 'dsh', workspaceCwd: cwd, at: 1000 }],
+    })
+    const driver2 = new SimExecutorDriver({ driverId: 'dsh' })
+    const registry2 = new ExecutorRegistry()
+    registry2.registerDriver(driver2)
+    const judge2 = new FakeJudgePort()
+    const chat2 = new RecordingChatOutboundPort()
+    const runtime2 = new CoreRuntime({
+      riaRoot: h.root,
+      registry: registry2,
+      judge: judge2,
+      chat: chat2,
+      ids: new SequentialIds(),
+      clock: h.clock,
+      bootId: 'boot-reset-seq',
+      settings: createDefaultStateConfig().settings,
+    })
+    try {
+      const h2 = {
+        root: h.root,
+        storage: runtime2.storage,
+        registry: registry2,
+        driver: driver2,
+        runtime: runtime2,
+        judge: judge2,
+        chat: chat2,
+        clock: h.clock,
+        schedule: new FakeHostSchedulePort(),
+        cleanup() {},
+      }
+      const seeded = seedWorkspaceAndExecutor(h2, {
+        cwd,
+        executorId: 'E-seq-reset',
+        mode: 'observe',
+      })
+      judge2.observedResults.push({ kind: 'new_task', goal: 'should pick T-2', accessMode: 'read' })
+      driver2.enqueueHuman(seeded.executorId, 'M-seq-reset', 'please handle this second task cleanly', h.clock.now())
+      await runtime2.drain()
+      assert.ok(runtime2.storage.getTicket('T-2') !== null, 'observed new_task must skip colliding T-1 and allocate T-2')
+    } finally {
+      runtime2.dispose()
+    }
+  })
+})
+
+check('observed resume_existing follow cancellation notifies plan watch degradation', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-observed-follow-plan'
+    const { executorId } = fresh(h, cwd)
+    await runningTicket(h, executorId, 'T-obs-up', cwd)
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-obs-up'], includeQueued: false, reason: 'pause' })
+    await h.runtime.drain()
+    h.storage.insertPlan(plan('PL-obs-follow', ['T-obs-up']))
+    // Create child ticket with unapplied follows, then pause it before its first dispatch completes.
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-obs-child',
+        goal: 'child following T-obs-up',
+        driverId: 'dsh',
+        workspaceCwd: cwd,
+        preferredExecutorId: executorId,
+        accessMode: 'write',
+        follows: ['T-obs-up'],
+        at: h.clock.now(),
+      }],
+    })
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-obs-child'], includeQueued: false, reason: 'pause child' })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-obs-up').status, 'blocked')
+
+    h.judge.observedResults.push({ kind: 'resume_existing', ticketId: 'T-obs-child' })
+    h.driver.enqueueHuman(executorId, 'M-obs-resume-follow', 'go ahead with the child follow task now', h.clock.now())
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-obs-up').status, 'cancelled')
+    assert.ok(
+      h.chat.planDegraded.some(notice => notice.plan.planId === 'PL-obs-follow'),
+      'observed resume_existing follow auto-cancellation must notify PlanTriggerEngine degradation',
+    )
+  })
+})
+
+check('continued reply respects read-only guard and observeExecutors archived syncs mode=unfollowed', async () => {
+  await withHarness(async h => {
+    const cwd = '/tmp/review-continued-ro'
+    const { executorId } = fresh(h, cwd)
+    await runningTicket(h, executorId, 'T-cont-write', cwd, { accessMode: 'write' })
+    await h.runtime.stopTickets({ mode: 'pause', scope: 'ticket', ticketIds: ['T-cont-write'], includeQueued: false, reason: 'pause' })
+    await h.runtime.drain()
+    h.storage.putContinuedQuestion({
+      callId: 'call-ro-guard',
+      ticketId: 'T-cont-write',
+      executorId,
+      questionsJson: JSON.stringify([{ question: 'proceed?' }]),
+      createdAt: h.clock.now(),
+    })
+    h.driver.emitMetaChanged(executorId, { sandboxMode: 'read-only' }, { at: h.clock.now() })
+    await h.runtime.drain()
+    const answerRes = await h.runtime.answerContinuedQuestion('call-ro-guard', { answer: 'yes' })
+    await h.runtime.drain()
+    assert.equal(answerRes.ok, true)
+    assert.equal(answerRes.ticket, null, 'answerContinuedQuestion must not resume a write ticket on a read-only executor')
+    assert.equal(h.storage.getTicket('T-cont-write').status, 'blocked')
+
+    const existing = h.storage.getExecutor(executorId)
+    h.storage.commitTicketBatch({
+      observeExecutors: [{ ...existing, archived: true, updatedAt: existing.updatedAt + 1 }],
+    })
+    const afterObserve = h.storage.getExecutor(executorId)
+    assert.equal(afterObserve.archived, true)
+    assert.equal(afterObserve.mode, 'unfollowed', 'observeExecutors with archived=true must also sync mode=unfollowed')
   })
 })
 

@@ -54,12 +54,13 @@ export class InspectorLifecycle {
       } catch {
         return false
       }
+      archivedDriverId = executor.driverId
       const completed = this.deps.storage.transaction(() => {
         const latest = this.deps.storage.getTicket(ticketId)
+        const now = Math.max(this.deps.clock.now(), latest?.updatedAt ?? ticket.updatedAt)
+        this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, now)
         if (!latest || !latest.inspector || latest.inspectorCleanedAt !== null) return false
         if (latest.status !== 'done' && latest.status !== 'failed' && latest.status !== 'cancelled') return false
-        const now = Math.max(this.deps.clock.now(), latest.updatedAt)
-        this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, now)
         this.deps.storage.appendTicketEvent({
           ticketId,
           type: 'ticket.inspector_cleaned',
@@ -69,11 +70,9 @@ export class InspectorLifecycle {
         }, latest.version)
         return true
       })
-      if (!completed) return false
-      archivedDriverId = executor.driverId
-      return true
+      return completed
     }))
-    if (cleaned && archivedDriverId && this.deps.onExecutorArchived) {
+    if (archivedDriverId && this.deps.onExecutorArchived) {
       await this.deps.onExecutorArchived(archivedDriverId).catch(() => {})
     }
     return cleaned

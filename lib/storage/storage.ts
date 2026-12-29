@@ -50,6 +50,8 @@ export interface CompleteDispatchInput {
   actor: string
   at: number
   advanceCursor?: CursorAdvance | null
+  /** Optional collector populated with any blocked upstream tickets cancelled by Follow effects. */
+  followCancelledOut?: Ticket[]
 }
 
 export interface ReadonlyRiaStorage {
@@ -383,12 +385,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
 
   // ---------- ticket event writes ----------
 
-  private applyFollowEffectsSync(ticketId: string, follows: readonly string[], at: number): void {
+  private applyFollowEffectsSync(ticketId: string, follows: readonly string[], at: number): Ticket[] {
+    const cancelledUpstreams: Ticket[] = []
     for (const upstreamId of follows) {
       const upstream = this.tickets.get(upstreamId)
       if (!upstream) throw new RiaInvariantError(`ticket ${ticketId}: follow references missing ticket ${upstreamId}`)
       if (upstream.status === 'blocked') {
-        this.tickets.appendEvent(
+        const cancelled = this.tickets.appendEvent(
           {
             ticketId: upstreamId,
             type: 'ticket.settled',
@@ -402,6 +405,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
             at: Math.max(at, upstream.updatedAt),
           },
         )
+        cancelledUpstreams.push(cancelled)
         this.control.deleteContinuedForTicket(upstreamId)
       } else if (upstream.status === 'done' || upstream.status === 'failed' || upstream.status === 'cancelled') {
         if (upstream.reviewedBy !== 'auto_thread') {
@@ -418,6 +422,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
         if (upstream.status !== 'done') this.control.deleteContinuedForTicket(upstreamId)
       }
     }
+    return cancelledUpstreams
   }
 
   private assertFollowsAcyclic(ticketId: string, follows: readonly string[]): void {
@@ -441,7 +446,12 @@ export class RiaStorage implements ReadonlyRiaStorage {
     }
   }
 
-  appendTicketEvent(draft: TicketEventDraft, expectedVersion?: number, advanceCursor?: CursorAdvance | null): Ticket {
+  appendTicketEvent(
+    draft: TicketEventDraft,
+    expectedVersion?: number,
+    advanceCursor?: CursorAdvance | null,
+    followCancelledOut?: Ticket[],
+  ): Ticket {
     return this.transaction(() => {
       const before = draft.type === 'ticket.dispatched' ? this.tickets.get(draft.ticketId) : null
       const applyFollow = draft.type === 'ticket.dispatched'
@@ -452,8 +462,12 @@ export class RiaStorage implements ReadonlyRiaStorage {
       if (advanceCursor) {
         this.executors.updateObservedSeq(advanceCursor.executorId, advanceCursor.seq, advanceCursor.at)
       }
+      if (draft.type === 'ticket.settled' && draft.payload.status === 'cancelled') {
+        this.control.deleteContinuedForTicket(draft.ticketId)
+      }
       if (applyFollow && before) {
-        this.applyFollowEffectsSync(draft.ticketId, before.follows, draft.at)
+        const cancelled = this.applyFollowEffectsSync(draft.ticketId, before.follows, draft.at)
+        if (followCancelledOut) followCancelledOut.push(...cancelled)
       }
       return next
     })
@@ -501,7 +515,8 @@ export class RiaStorage implements ReadonlyRiaStorage {
         this.executors.updateObservedSeq(input.advanceCursor.executorId, input.advanceCursor.seq, input.advanceCursor.at)
       }
       if (applyFollow) {
-        this.applyFollowEffectsSync(input.ticketId, before.follows, input.at)
+        const cancelled = this.applyFollowEffectsSync(input.ticketId, before.follows, input.at)
+        if (input.followCancelledOut) input.followCancelledOut.push(...cancelled)
       }
       return dispatched
     })
@@ -721,7 +736,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
           touched.set(reviewed.ticketId, reviewed)
         } else {
           const current = this.tickets.require(action.ticketId)
-          if (current.status === 'done' || current.status === 'failed' || current.status === 'cancelled') {
+          if (current.status === 'cancelled') {
             if (expected !== undefined) {
               assertInvariant(current.version === expected, `ticket ${current.ticketId}: optimistic version conflict (expected ${expected}, actual ${current.version})`)
             }
@@ -745,6 +760,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
             },
             expected,
           )
+          this.control.deleteContinuedForTicket(action.ticketId)
           touched.set(settled.ticketId, settled)
         }
       }

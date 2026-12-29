@@ -184,6 +184,7 @@ export class CoreRuntime {
       onTicketLanded: (executorId, ticketId) => {
         this.liveDecision.backfillActiveTicketId(executorId, ticketId)
       },
+      onFollowCancelled: ticket => this.engine.emitFollowCancelled(ticket),
     })
     this.engine.attachObserved(this.observed)
 
@@ -217,30 +218,28 @@ export class CoreRuntime {
 
   async submitTicketBatch(input: CommitTicketBatchInput): Promise<CommitTicketBatchResult> {
     const at = this.clock.now()
-    const cancelledIds = new Set<string>()
-    const cancelPreps: Array<{
+    const cancelPreps = new Map<string, {
       ticket: Ticket
       executorId: string | null
       wasClaimed: boolean
       pendingMessageIds: string[]
       backgroundWorkIds: string[]
       reason: string
-    }> = []
+    }>()
     const cursorUpdates: Array<{ executorId: string; seq: number; at: number }> = []
 
     const adjustedActions = (input.ticketActions ?? []).map(action => {
       const current = this.storage.getTicket(action.ticketId)
       const actionAt = Math.max(action.at ?? at, current?.updatedAt ?? 0)
       if (action.type === 'cancel') {
-        cancelledIds.add(action.ticketId)
         if (current) {
           const reason = action.reason?.trim() || 'user_cancelled'
           const activeInfo = this.engine.activeVerdictCancelInfo(action.ticketId)
           if (current.status === 'running' && activeInfo?.commitSeq != null && current.executorId !== null) {
             cursorUpdates.push({ executorId: current.executorId, seq: activeInfo.commitSeq, at: actionAt })
           }
-          if (current.status === 'open' || current.status === 'running' || current.status === 'blocked') {
-            cancelPreps.push({
+          if (current.status !== 'cancelled' && !cancelPreps.has(action.ticketId)) {
+            cancelPreps.set(action.ticketId, {
               ticket: current,
               executorId: current.executorId,
               wasClaimed: current.status === 'running' ? isClaimed(current) : false,
@@ -249,12 +248,10 @@ export class CoreRuntime {
               reason,
             })
           }
-          const expectedFromBatch = action.expectedVersion === undefined ? input.expectedVersions?.[action.ticketId] : undefined
           return {
             ...action,
             reason,
             at: actionAt,
-            ...(expectedFromBatch !== undefined ? { expectedVersion: expectedFromBatch } : {}),
             ...(activeInfo !== null ? { endSeq: activeInfo.endSeq, latestReply: activeInfo.latestReply } : {}),
           }
         }
@@ -275,10 +272,6 @@ export class CoreRuntime {
       return { ...action, at: actionAt }
     })
 
-    const filteredExpected: Record<string, number> | undefined = input.expectedVersions
-      ? Object.fromEntries(Object.entries(input.expectedVersions).filter(([id]) => !cancelledIds.has(id)))
-      : undefined
-
     const hasRemainingWork = (input.newTopics?.length ?? 0) > 0
       || (input.topicTitleUpdates?.length ?? 0) > 0
       || (input.newWorkspaces?.length ?? 0) > 0
@@ -293,7 +286,6 @@ export class CoreRuntime {
         tickets: input.tickets?.map(ticket => ({ ...ticket, at: ticket.at ?? at })),
         ticketActions: adjustedActions,
         topicTitleUpdates: input.topicTitleUpdates?.map(update => ({ ...update, at: update.at ?? at })),
-        expectedVersions: filteredExpected,
       }
       result = this.storage.transaction(() => {
         const committed = this.storage.commitTicketBatch(normalized)
@@ -302,9 +294,9 @@ export class CoreRuntime {
         }
         return committed
       })
-      const effects = cancelPreps.flatMap(prep => {
+      const effects = [...cancelPreps.values()].flatMap(prep => {
         const ticket = result.tickets.find(candidate => candidate.ticketId === prep.ticket.ticketId)
-        if (!ticket) return []
+        if (!ticket || ticket.status !== 'cancelled') return []
         return [{
           ticket,
           previousStatus: prep.ticket.status,
@@ -315,7 +307,10 @@ export class CoreRuntime {
           reason: prep.reason,
         }]
       })
-      await this.engine.completeBatchCancellations(effects)
+      const sameBatchOpenIds = new Set(
+        result.tickets.filter(ticket => ticket.status === 'open').map(ticket => ticket.ticketId),
+      )
+      await this.engine.completeBatchCancellations(effects, sameBatchOpenIds)
       for (const ticket of result.tickets) {
         if (ticket.status === 'open') await this.engine.tryAutoDispatch(ticket.ticketId)
       }

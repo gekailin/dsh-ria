@@ -118,12 +118,17 @@ export class ExecutorRepo {
   observe(executor: Executor): void {
     const existing = this.get(executor.executorId)
     if (!existing) {
-      this.upsert(executor)
+      const archived = executor.archived
+      const mode = archived ? 'unfollowed' : executor.mode
+      this.upsert({ ...executor, mode, archived })
       return
     }
-    const mode = existing.mode === 'unfollowed' || existing.mode === 'dispatch'
-      ? existing.mode
-      : executor.mode
+    const archived = existing.archived || executor.archived
+    const mode = archived
+      ? 'unfollowed'
+      : existing.mode === 'unfollowed' || existing.mode === 'dispatch'
+        ? existing.mode
+        : executor.mode
     this.upsert({
       ...existing,
       driverId: executor.driverId,
@@ -139,7 +144,7 @@ export class ExecutorRepo {
       profiledAt: existing.profiledAt ?? executor.profiledAt,
       lastObservedSeq: Math.max(existing.lastObservedSeq, executor.lastObservedSeq),
       model: executor.model ?? existing.model,
-      archived: existing.archived || executor.archived,
+      archived,
       updatedAt: Math.max(existing.updatedAt, executor.updatedAt),
     })
   }

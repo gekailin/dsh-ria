@@ -141,11 +141,7 @@ export class TicketDispatcher {
     const advanceCursor: CursorAdvance | null = targetSeq != null
       ? { executorId: executor.executorId, seq: targetSeq, at }
       : null
-    const followBlocked = ticket.follows.length > 0 && ticket.followAppliedAt === null
-      ? ticket.follows
-        .map(upstreamId => this.deps.storage.getTicket(upstreamId))
-        .filter((upstream): upstream is Ticket => upstream !== null && upstream.status === 'blocked')
-      : []
+    const followCancelled: Ticket[] = []
 
     try {
       const updated = this.deps.storage.completeDispatch({
@@ -155,14 +151,10 @@ export class TicketDispatcher {
         actor,
         at,
         advanceCursor,
+        followCancelledOut: followCancelled,
       })
-      for (const upstream of followBlocked) {
-        const upstreamId = upstream.ticketId
-        this.deps.tasks.track(this.deps.locks.outside(async () => {
-          const current = this.deps.storage.getTicket(upstreamId)
-          if (!current || current.status !== 'cancelled' || current.resolution?.reason !== 'superseded_by_follow') return
-          await this.deps.onTicketSettled(current, 'superseded_by_follow')
-        }))
+      for (const upstream of followCancelled) {
+        this.deps.tasks.track(this.deps.locks.outside(() => this.deps.onTicketSettled(upstream, 'superseded_by_follow')))
       }
       return { ok: true, ticket: updated, messageId }
     } catch (error) {
@@ -354,6 +346,14 @@ export class TicketDispatcher {
         settleBlock('environment_lost', '目标执行者不存在')
         return
       }
+      if (executor.driverId !== ticket.driverId) {
+        settleBlock('choose_executor', `执行者驱动 (${executor.driverId}) 与工单驱动 (${ticket.driverId}) 不一致`)
+        return
+      }
+      if (executor.archived) {
+        settleBlock('environment_lost', '目标执行者已归档')
+        return
+      }
 
       const enqueue = (): void => {
         if (ticket.executorId !== executorId) {
@@ -387,10 +387,6 @@ export class TicketDispatcher {
       if (probe.status === 'archived' || executor.archived) {
         this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, at)
         settleBlock('environment_lost', '目标执行者已归档')
-        return
-      }
-      if (executor.driverId !== ticket.driverId) {
-        settleBlock('choose_executor', '执行者驱动与工单不一致')
         return
       }
       if (normalizeCwd(executor.driverId, executor.cwd) !== normalizeCwd(ticket.driverId, ticket.workspaceCwd)) {
@@ -510,11 +506,13 @@ export class TicketDispatcher {
     blockerCode: BlockerCode,
     blockerMessage: string,
     at = this.deps.clock.now(),
+    excludeTicketIds?: ReadonlySet<string>,
   ): Ticket[] {
     return this.deps.storage.transaction(() => {
       const open = this.deps.storage.listOpenTicketsForExecutor(executorId)
       const blocked: Ticket[] = []
       for (const ticket of open) {
+        if (excludeTicketIds?.has(ticket.ticketId)) continue
         try {
           blocked.push(this.deps.storage.settleTicket(
             ticket.ticketId,
@@ -535,8 +533,9 @@ export class TicketDispatcher {
     blockerCode: BlockerCode,
     blockerMessage: string,
     at = this.deps.clock.now(),
+    excludeTicketIds?: ReadonlySet<string>,
   ): Promise<Ticket[]> {
-    const blocked = this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at)
+    const blocked = this.blockQueuedTicketsSync(executorId, blockerCode, blockerMessage, at, excludeTicketIds)
     for (const ticket of blocked) {
       await this.deps.onTicketSettled(ticket, blockerMessage)
     }

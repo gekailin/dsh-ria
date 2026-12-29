@@ -33,7 +33,7 @@ export interface TicketReconcilerDeps {
   clearDeferredEvents: (executorId: string) => void
   replayExecutorSince: (executorId: string, afterSeq: number) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
-  postSettlement: (ticket: Ticket, opts: { claimed: boolean; executorId: string | null; release: 'wake' | 'block_queued' | 'block_environment' | 'none' }) => void
+  postSettlement: (ticket: Ticket, opts: { claimed: boolean; executorId: string | null; release: 'wake' | 'block_queued' | 'block_environment' | 'none'; reason?: string }) => void
 }
 
 export class TicketReconciler {
@@ -189,12 +189,6 @@ export class TicketReconciler {
           this.deps.storage.deletePendingDispatch(pending.ticketId)
           return
         }
-        const followBlocked = ticket.follows.length > 0 && ticket.followAppliedAt === null
-          ? ticket.follows
-            .map(upstreamId => this.deps.storage.getTicket(upstreamId))
-            .filter((upstream): upstream is Ticket => upstream !== null && upstream.status === 'blocked')
-            .map(upstream => upstream.ticketId)
-          : []
         const effectiveAt = Math.max(this.deps.clock.now(), ticket.updatedAt)
         completed = this.deps.storage.completeDispatch({
           ticketId: pending.ticketId,
@@ -203,19 +197,14 @@ export class TicketReconciler {
           actor: 'system:reconcile',
           at: effectiveAt,
           advanceCursor: pending.commitSeq != null ? { executorId: executor.executorId, seq: pending.commitSeq, at: effectiveAt } : null,
+          followCancelledOut: followSettled,
         })
         this.deps.clearActiveVerdict(pending.ticketId)
-        for (const upstreamId of followBlocked) {
-          const upstream = this.deps.storage.getTicket(upstreamId)
-          if (upstream && upstream.status === 'cancelled' && upstream.resolution?.reason === 'superseded_by_follow') {
-            followSettled.push(upstream)
-          }
-        }
       }))
       if (completed) {
         recovered.push(pending.ticketId)
         for (const upstream of followSettled) {
-          this.deps.postSettlement(upstream, { claimed: false, executorId: null, release: 'none' })
+          this.deps.postSettlement(upstream, { claimed: false, executorId: null, release: 'none', reason: 'superseded_by_follow' })
         }
         await this.deps.notifyTicket('ticket.dispatched', completed, 'reconcile_pending_dispatch')
       }
@@ -477,7 +466,23 @@ export class TicketReconciler {
         return
       }
       const executor = this.deps.storage.getExecutor(executorId)
-      if (!executor) return
+      if (!executor) {
+        blockedNotice = this.deps.storage.settleTicket(
+          ticket.ticketId,
+          'blocked',
+          {
+            blockerCode: 'environment_lost',
+            blockerMessage: '派发消息滞留后执行者已不存在',
+            attemptMode: 'finalize_current',
+            attemptOutcome: 'blocked',
+            summary: '派发消息滞留后执行者已不存在',
+          },
+          'system:reconcile',
+          at,
+          ticket.version,
+        )
+        return
+      }
       const text = this.deps.dispatcher.buildFullBrief(ticket, executor)
       const result = await this.deps.dispatcher.continueInSlot({
         ticket,

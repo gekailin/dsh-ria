@@ -126,7 +126,12 @@ async function runP6(
   }
   if (selection.kind === 'create') {
     if (selection.driverId !== ticket.driverId) {
-      return asAsk('selected driver does not match the ticket driver', [selection.driverId])
+      return {
+        kind: 'ask',
+        reason: `selected driver (${selection.driverId}) does not match the ticket driver (${ticket.driverId})`,
+        code: 'choose_executor',
+        candidates: candidates.map(candidate => candidate.executorId),
+      }
     }
     if (hasImageAttachment(ticket) && capsFor(snapshot, selection.driverId)?.supportsImages === false) {
       return asAsk('target driver does not support image attachments')

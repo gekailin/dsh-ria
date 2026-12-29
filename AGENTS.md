@@ -23,3 +23,11 @@
 
 - 工单的“有始有终”必须靠事件驱动、状态机与启动检查等机制本身来保证，**禁止**定时轮询、看门狗或兜底扫表逻辑来掩盖状态不一致或事件遗漏；若运行中仍有遗漏或卡死，应通过定期反思暴露根因并修复机制本身的 bug。
 - **Ria 内严禁任何定时器**：禁止新增或使用 `setTimeout` / `setInterval` 等业务定时器、轮询或超时兜底。
+
+## 测试与验证规范
+
+- 改动 `lib/` 后提交前必须通过 `npm test`（`typecheck` 0 错误 + `build` + 全量 `test/**/*.mjs`）；测试同样保持确定性，不依赖真实墙钟等待或业务定时器。
+- 修复任何状态机、存储或并发缺陷必须补最小回归用例；凡被确定性仿真（DST）复现出的缺陷，须将失败种子固化进 `test/core/19-deterministic-simulation-dst.test.mjs` 的 `DEFAULT_SEEDS`。
+- 新增或变更工单状态、Actor 窗口、入站事件或执行者绑定规则时，须同步补齐 L1 覆盖矩阵（`test/core/18-state-event-matrix.test.mjs`），并将新的全局安全/活性不变量收口到 `test/support/oracle.ts`。
+- 涉及锁、异步交错、WAL 或启动对账的改动，除默认 `npm test` 外，应以多组随机种子压测 L2 DST（如 `DST_SEEDS=$(seq -s, 1 50) node test/core/19-deterministic-simulation-dst.test.mjs`）。
+- 接入外部驱动或 Judge 实现时，须验证驱动契约一致性，且不得绕过 `GuardedJudgePort` 边界校验与存储层绑定/状态不变量。

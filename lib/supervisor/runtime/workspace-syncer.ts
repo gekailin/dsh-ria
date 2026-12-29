@@ -104,21 +104,11 @@ export class WorkspaceProfileSyncer {
     )
   }
 
-  /** Reverse lookup: bound profile pointer first, then exact locator, then a unique cwd fallback for degraded local inspectors. */
+  /** Reverse lookup: bound profile pointer first (supports degraded local inspectors), then exact (driverId, cwd) locator. */
   private workspaceForTicket(ticket: Ticket): Workspace | null {
     const bound = this.storage.listWorkspaces().find(workspace => workspace.activeProfileTicketId === ticket.ticketId)
     if (bound) return bound
-    const exact = this.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
-    if (exact) return exact
-    try {
-      const target = normalizeCwd(ticket.driverId, ticket.workspaceCwd)
-      const candidates = this.storage.listWorkspaces().filter(workspace => {
-        try { return normalizeCwd(workspace.driverId, workspace.cwd) === target } catch { return false }
-      })
-      return candidates.length === 1 ? candidates[0] ?? null : null
-    } catch {
-      return null
-    }
+    return this.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
   }
 
   syncWorkspaceProfile(target: Ticket | WorkspaceLocatorInput): Workspace | null {

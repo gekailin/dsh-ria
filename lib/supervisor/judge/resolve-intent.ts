@@ -2108,8 +2108,28 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       preconditions.expectedExecutorSnapshots.set(host.executorId, expectedAbsentExecutor(host))
     }
     const explicitExecutorHint = asTrimmed(create.executorHint)
+    const activeElevationPlans = input.storage.listActivePlans()
+      .filter(activePlan => activePlan.planId !== planId && detectHighRiskSessionSteps(activePlan.notes, input.storage).highRisk)
+    const isTemporarilyElevatedByOtherPlan = (executor: Executor): boolean => {
+      if (executor.sandboxMode !== 'danger-full-access') return false
+      const trimmedTitle = executor.title.trim()
+      for (const otherPlan of activeElevationPlans) {
+        if (otherPlan.notes.includes(executor.executorId)) return true
+        if (trimmedTitle.length > 0 && otherPlan.notes.includes(trimmedTitle)) return true
+        const planTickets = input.storage.listTicketsByPlan(otherPlan.planId)
+        if (planTickets.some(ticket =>
+          ticket.executorId === executor.executorId
+          || ticket.preferredExecutorId === executor.executorId
+          || ticket.attempts.some(attempt => attempt.executorId === executor.executorId)
+        )) {
+          return true
+        }
+      }
+      return false
+    }
     const autoDangerExcluded = executorCandidates
-      .filter(executor => executor.driverId === choice.driverId && executor.sandboxMode === 'danger-full-access')
+      .filter(executor => executor.driverId === choice.driverId && isTemporarilyElevatedByOtherPlan(executor))
+      .filter(executor => preferredForResolve !== executor.executorId)
       .filter(executor => !(explicitExecutorHint.length > 0
         && (executor.executorId === explicitExecutorHint || executor.title === explicitExecutorHint)))
       .map(executor => executor.executorId)

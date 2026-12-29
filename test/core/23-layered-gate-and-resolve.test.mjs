@@ -235,6 +235,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
       ...(extra.requiresPlanForWrapUp !== undefined ? { requiresPlanForWrapUp: extra.requiresPlanForWrapUp } : {}),
       ...(extra.requiresPlanReason !== undefined ? { requiresPlanReason: extra.requiresPlanReason } : {}),
       ...(extra.preferredExecutorId !== undefined ? { preferredExecutorId: extra.preferredExecutorId } : {}),
+      ...(extra.ruleTargetExecutorId !== undefined ? { ruleTargetExecutorId: extra.ruleTargetExecutorId } : {}),
       ...(extra.dispatchSpec !== undefined ? { dispatchSpec: extra.dispatchSpec } : {}),
       ...(extra.topicTitle !== undefined ? { topicTitle: extra.topicTitle } : {}),
       ...(extra.follows !== undefined ? { follows: extra.follows } : {}),
@@ -1096,18 +1097,56 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(probed.resolvedPlan.creates[0].preferredExecutorId, 'probe-b')
 }
 {
-  // danger-full-access executors are auto-excluded unless create.executorHint names them.
+  // Temporary danger-full-access elevation guard:
+  // - Phase B auto-pool (P5/P6) always isolates danger-full-access (asks if sole candidate).
+  // - Resolve additionally excludes a danger-full-access executor (even from P3 ruleTargetExecutorId)
+  //   only when ANOTHER active Plan has temporarily elevated it; normal danger-full-access
+  //   sessions without an elevation Plan, same-plan tickets, and explicitly named targets stay eligible.
   const h = fresh()
   const cwd = '/tmp/tickets-danger'
-  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-safe', workspaceName: 'danger' })
-  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-danger', sandboxMode: 'danger-full-access' })
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-danger', sandboxMode: 'danger-full-access', workspaceName: 'danger' })
+
+  // 1) No active elevation Plan: P3 ruleTargetExecutorId targeting a normal danger-full-access session is NOT excluded.
+  const normalRule = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '无临时提权计划时规则路由命中常规全权限会话' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { ruleTargetExecutorId: 'exec-danger' }) }))
+  assert.equal(normalRule.ok, true, JSON.stringify(normalRule))
+  assert.equal(normalRule.resolvedPlan.creates[0].preferredExecutorId, 'exec-danger')
+  assert.equal(normalRule.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'), false)
+
+  // 2) Active elevation Plan referencing exec-danger: unrelated ticket (even with P3 rule target) excludes exec-danger and asks when sole.
+  insertPlan(h, {
+    planId: 'P-ELEV',
+    notes: '临时将 exec-danger 切至 danger-full-access 执行初始化，完成后恢复 workspace-write',
+  })
+  const soleBlocked = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '无关工单不能静默继承临时提权' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { ruleTargetExecutorId: 'exec-danger' }) }))
+  assert.equal(soleBlocked.ok, false)
+  assert.equal(soleBlocked.code, 'need_user_confirm')
+
+  // 3) Ticket belonging to the SAME elevation Plan (P-ELEV) is NOT excluded from P3 rule target.
+  const samePlan = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '本提权计划自己的执行步骤', planId: 'P-ELEV' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { ruleTargetExecutorId: 'exec-danger' }) }))
+  assert.equal(samePlan.ok, true, JSON.stringify(samePlan))
+  assert.equal(samePlan.resolvedPlan.creates[0].preferredExecutorId, 'exec-danger')
+  assert.equal(samePlan.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'), false)
+
+  // 4) With a safe peer present, unrelated auto-dispatch (even with P3 rule target) excludes exec-danger and picks exec-safe.
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-safe', workspaceName: 'danger' })
   const auto = await resolveTicketsIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
-    create: [{ goal: '自动派活避让危险执行者' }],
-  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId) }))
+    create: [{ goal: '自动派活避让临时提权执行者' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { ruleTargetExecutorId: 'exec-danger' }) }))
   assert.equal(auto.ok, true, JSON.stringify(auto))
   assert.equal(auto.resolvedPlan.creates[0].preferredExecutorId, 'exec-safe')
   assert.ok(auto.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'))
+
+  // 5) Explicitly naming exec-danger via executorHint or Phase A preferred bypasses auto-avoidance.
   const explicit = await resolveTicketsIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
     create: [{ goal: '显式指定危险执行者', executorHint: 'exec-danger' }],
@@ -1115,6 +1154,14 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(explicit.ok, true, JSON.stringify(explicit))
   assert.equal(explicit.resolvedPlan.creates[0].preferredExecutorId, 'exec-danger')
   assert.equal(explicit.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'), false)
+
+  const phaseAPreferred = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '自然语言点名危险执行者' }],
+  }, human(), settings(), makeEnv(h), { phaseA: phaseAExisting(seeded.workspaceId, null, { preferredExecutorId: 'exec-danger' }) }))
+  assert.equal(phaseAPreferred.ok, true, JSON.stringify(phaseAPreferred))
+  assert.equal(phaseAPreferred.resolvedPlan.creates[0].preferredExecutorId, 'exec-danger')
+  assert.equal(phaseAPreferred.resolvedPlan.creates[0].excludedExecutorIds.includes('exec-danger'), false)
 }
 {
   // A host Session named as Phase A preferred becomes an observe executor in the same batch.

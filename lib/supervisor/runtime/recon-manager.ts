@@ -248,8 +248,10 @@ export class ReconManager {
 
     const ticketId = this.nextUniqueTicketId()
     // Degraded transcript profiling runs on the local DSH inspector with inherited
-    // FS tools masked, even when the target workspace belongs to another driver.
+    // FS tools masked and anchored at riaRoot so a non-local path is never opened
+    // or created on the Master host.
     const ticketDriverId = decision === 'degraded_transcript' ? 'dsh' : locator.driverId
+    const ticketWorkspaceCwd = decision === 'degraded_transcript' ? this.storage.riaRoot : workspace.cwd
     if (ticketDriverId === 'dsh' && !this.registry.getDriver('dsh')) {
       return { action: 'skipped', decision, workspace, ticketId: null, reason: 'local_inspector_driver_missing' }
     }
@@ -264,32 +266,37 @@ export class ReconManager {
       localFsAllowed: supportsInspector && localDriver,
       ...(force === true ? { reason: 'force' } : {}),
     })
-    const created = await this.core.createTicket({
-      ticketId,
-      goal,
-      driverId: ticketDriverId,
-      workspaceCwd: workspace.cwd,
-      accessMode: 'read',
-      inspector: true,
-      origin: 'ria',
-      topicTitle: `工作区摸底 · ${workspace.name}`,
+    // Bind workspaces.active_profile_ticket_id atomically inside the same
+    // synchronous commit transaction (FK is DEFERRABLE INITIALLY DEFERRED) so
+    // any synchronous settlement during dispatch resolves the target workspace.
+    const committed = await this.core.submitTicketBatch({
+      tickets: [{
+        ticketId,
+        goal,
+        driverId: ticketDriverId,
+        workspaceCwd: ticketWorkspaceCwd,
+        accessMode: 'read',
+        inspector: true,
+        origin: 'ria',
+        topicTitle: `工作区摸底 · ${workspace.name}`,
+      }],
+    }, {
+      beforeCommit: () => {
+        const latestWorkspace = this.storage.getWorkspace(workspace.workspaceId)
+        if (latestWorkspace && latestWorkspace.activeProfileTicketId !== ticketId) {
+          this.storage.updateWorkspace({
+            ...latestWorkspace,
+            activeProfileTicketId: ticketId,
+            updatedAt: Math.max(latestWorkspace.updatedAt, now),
+          })
+        }
+      },
     })
+    const created = committed.tickets.find(candidate => candidate.ticketId === ticketId) ?? null
     if (created === null) {
       return { action: 'skipped', decision, workspace, ticketId: null, reason: 'creation_failed' }
     }
     const ticketAfter: Ticket = this.storage.getTicket(created.ticketId) ?? created
-    if (decision === 'degraded_transcript' && ticketDriverId !== locator.driverId) {
-      // Bind the target workspace explicitly because the local inspector ticket's
-      // driverId/cwd no longer identify it by locator.
-      const latestWorkspace = this.storage.getWorkspace(workspace.workspaceId)
-      if (latestWorkspace && latestWorkspace.activeProfileTicketId !== ticketAfter.ticketId) {
-        this.storage.updateWorkspace({
-          ...latestWorkspace,
-          activeProfileTicketId: ticketAfter.ticketId,
-          updatedAt: Math.max(latestWorkspace.updatedAt, now),
-        })
-      }
-    }
     const synced = this.syncer.syncWorkspaceProfile(ticketAfter) ?? this.storage.getWorkspace(workspace.workspaceId) ?? workspace
     if (ticketAfter.status !== 'open' && ticketAfter.status !== 'running') {
       return { action: 'skipped', decision, workspace: synced, ticketId: ticketAfter.ticketId, reason: `ticket_${ticketAfter.status}` }

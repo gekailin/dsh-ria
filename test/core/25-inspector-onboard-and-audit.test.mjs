@@ -359,6 +359,7 @@ try {
     assert.equal(probeCalled, false, 'unsupported read-only drivers must not probe heads or local FS')
     const ticket = h.storage.getTicket(res.ticketId)
     assert.equal(ticket.driverId, 'dsh')
+    assert.equal(ticket.workspaceCwd, h.storage.riaRoot, 'degraded local inspector must anchor at riaRoot, never a remote path')
     assert.equal(ticket.inspector, true)
     assert.match(ticket.goal, /mode=degraded_transcript/)
     assert.match(ticket.goal, /禁止使用 read \/ glob \/ grep \/ bash/)
@@ -368,8 +369,23 @@ try {
     const localInspectors = h.storage.listExecutors().filter(executor => executor.driverId === 'dsh')
     assert.equal(localInspectors.length, 1)
     assert.equal(localInspectors[0].mode, 'observe')
+    assert.equal(localInspectors[0].cwd, h.storage.riaRoot)
     assert.equal(ticket.attempts.at(-1).executorId, localInspectors[0].executorId)
     assert.equal(h.storage.getWorkspace(seeded.workspaceId).activeProfileTicketId, res.ticketId)
+    // Verify settling the riaRoot-anchored degraded inspector writes back to the bound ACP workspace.
+    const dshDriver = h.registry.getDriver('dsh')
+    dshDriver.claimNext(localInspectors[0].executorId, h.clock.now())
+    await h.runtime.drain()
+    h.clock.advance(50)
+    dshDriver.emitTurnEnd(localInspectors[0].executorId, {
+      finalText: '```json\n{"overview":"ACP session transcript overview","sessionTags":{"acp:remote:seed-1":["remote-work"]}}\n```',
+      at: h.clock.now(),
+    })
+    await h.runtime.drain()
+    const updatedAcpWorkspace = h.storage.getWorkspace(seeded.workspaceId)
+    assert.equal(updatedAcpWorkspace.activeProfileTicketId, null)
+    assert.equal(updatedAcpWorkspace.overview, 'ACP session transcript overview')
+    assert.deepEqual(h.storage.getExecutor('acp:remote:seed-1').tags, ['remote-work'])
   }
   {
     const h = fresh({ driverId: 'dsh:remote', capabilities: { supportsReadOnlyInspector: true } })

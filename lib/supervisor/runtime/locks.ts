@@ -79,19 +79,49 @@ export class LockManager {
   }
 }
 
+export interface TaskTrackerOptions {
+  /** Observer invoked once for each rejected tracked task (must not throw). */
+  onError?: (error: unknown) => void
+  /** Maximum number of recent failures kept for diagnostics; oldest are evicted first. */
+  maxRecentErrors?: number
+}
+
 /** Shared deterministic tracker for fire-and-forget async tasks (zero timers). */
 export class TaskTracker {
   private readonly pending = new Set<Promise<unknown>>()
+  private readonly failures: unknown[] = []
+  private readonly onError?: (error: unknown) => void
+  private readonly maxRecentErrors: number
+
+  constructor(options: TaskTrackerOptions = {}) {
+    this.onError = options.onError
+    const max = options.maxRecentErrors
+    this.maxRecentErrors = typeof max === 'number' && Number.isFinite(max) ? Math.max(1, Math.floor(max)) : 20
+  }
 
   get size(): number {
     return this.pending.size
+  }
+
+  /** Bounded snapshot of the most recent background task rejections. */
+  recentErrors(): readonly unknown[] {
+    return [...this.failures]
   }
 
   track<T>(promise: Promise<T>): Promise<T> {
     this.pending.add(promise)
     promise.then(
       () => { this.pending.delete(promise) },
-      () => { this.pending.delete(promise) },
+      (error: unknown) => {
+        this.pending.delete(promise)
+        this.failures.push(error)
+        if (this.failures.length > this.maxRecentErrors) {
+          this.failures.splice(0, this.failures.length - this.maxRecentErrors)
+        }
+        try {
+          this.onError?.(error)
+        } catch { /* an observer failure must not break task tracking */ }
+      },
     )
     return promise
   }

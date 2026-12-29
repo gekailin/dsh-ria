@@ -435,6 +435,26 @@ async function loadDriverSessions(
   return sessions
 }
 
+/**
+ * Read the host session's current committed cursor for a Session that Ria is
+ * about to adopt. Starting from 0 would replay old history into a fresh
+ * executor; an unavailable probe stays 0 so reconciliation can still catch up.
+ */
+async function probeLastObservedSeq(
+  input: ResolvedIntentBase,
+  driverId: string,
+  executorId: string,
+): Promise<number> {
+  const driver = input.env.getDriver(driverId)
+  if (!driver?.probe) return 0
+  try {
+    const probe = await driver.probe(executorId)
+    return typeof probe.lastSeq === 'number' && Number.isFinite(probe.lastSeq) ? probe.lastSeq : 0
+  } catch {
+    return 0
+  }
+}
+
 async function resolveWorkspaceTarget(
   input: ResolvedIntentBase,
   hintArg: string,
@@ -2084,6 +2104,7 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       if (!sameLocator(host.driverId, choice.cwd, host.cwd)) {
         return reject({ code: 'need_user_confirm', reason: `宿主会话 ${hostPreferred} 与目标工作区不在同一 (driverId, cwd)` })
       }
+      const hostCursor = await probeLastObservedSeq(input, host.driverId, host.executorId)
       observeExecutor = {
         executorId: host.executorId,
         driverId: host.driverId,
@@ -2097,7 +2118,7 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         negTags: [],
         tags: [],
         profiledAt: null,
-        lastObservedSeq: 0,
+        lastObservedSeq: hostCursor,
         model: host.model ?? null,
         archived: false,
         createdAt: now,
@@ -2814,6 +2835,7 @@ export async function resolveForwardIntent(input: ResolveForwardInput): Promise<
     if (resolved.existing !== null) {
       observeExecutor = { ...resolved.existing, cwd, mode: 'observe', updatedAt: now }
     } else if (resolved.snapshot !== null) {
+      const forwardCursor = await probeLastObservedSeq(input, resolved.driverId, resolved.snapshot.executorId)
       observeExecutor = {
         executorId: resolved.snapshot.executorId,
         driverId: resolved.driverId,
@@ -2827,7 +2849,7 @@ export async function resolveForwardIntent(input: ResolveForwardInput): Promise<
         negTags: [],
         tags: [],
         profiledAt: null,
-        lastObservedSeq: 0,
+        lastObservedSeq: forwardCursor,
         model: resolved.snapshot.model ?? null,
         archived: false,
         createdAt: now,

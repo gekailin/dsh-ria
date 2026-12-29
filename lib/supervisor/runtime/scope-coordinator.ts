@@ -1,5 +1,5 @@
 import type { ExecutorRegistry } from '../../executor/registry.ts'
-import type { SessionSnapshot } from '../../executor/types.ts'
+import type { ProbeResult, SessionSnapshot } from '../../executor/types.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { CognitionEventDraft, CognitionScope, Executor, Workspace } from '../../storage/types.ts'
 import { normalizeCwd } from '../../storage/rules.ts'
@@ -53,6 +53,7 @@ function snapshotExecutor(
   snapshot: SessionSnapshot,
   change: ResolvedScopeSessionChange,
   now: number,
+  lastObservedSeq: number,
 ): Executor {
   return {
     executorId: snapshot.executorId,
@@ -67,7 +68,7 @@ function snapshotExecutor(
     negTags: [],
     tags: [],
     profiledAt: null,
-    lastObservedSeq: 0,
+    lastObservedSeq,
     model: snapshot.model ?? null,
     archived: snapshot.archived,
     createdAt: now,
@@ -96,13 +97,17 @@ export class ScopeCoordinator {
     // targets and fetch fresh snapshots for new (previously unmanaged) sessions.
     const unmanagedSnapshots = new Map<string, SessionSnapshot>()
     const snapshotsByDriver = new Map<string, SessionSnapshot[]>()
+    const adoptedCursorByExecutor = new Map<string, number>()
     for (const change of plan.sessionChanges) {
-      if (change.toMode !== 'unfollowed') {
-        let probeStatus: string = 'unreachable'
-        try { probeStatus = (await this.deps.registry.probe(change.executorId)).status } catch { /* unreachable */ }
-        if (probeStatus === 'archived') {
-          return reject({ code: 'need_user_confirm', reason: `会话 ${change.executorId} 已归档，无法纳管，请重新确认`, candidates: [change.executorId] })
-        }
+      let probe: ProbeResult | null = null
+      try { probe = await this.deps.registry.probe(change.executorId) } catch { /* unreachable */ }
+      if (change.toMode !== 'unfollowed' && probe?.status === 'archived') {
+        return reject({ code: 'need_user_confirm', reason: `会话 ${change.executorId} 已归档，无法纳管，请重新确认`, candidates: [change.executorId] })
+      }
+      // A newly managed Session starts after its existing host history; replaying
+      // that history would mis-attribute old turns to Ria's first ticket.
+      if (probe && typeof probe.lastSeq === 'number' && Number.isFinite(probe.lastSeq)) {
+        adoptedCursorByExecutor.set(change.executorId, probe.lastSeq)
       }
       if (change.fromMode !== null) continue
       const driver = this.deps.registry.getDriver(change.driverId)
@@ -125,6 +130,7 @@ export class ScopeCoordinator {
     }
 
     const createdSnapshots: Array<{ create: ResolvedScopeCreateExecutor; snapshot: SessionSnapshot }> = []
+    const createdCursorByExecutor = new Map<string, number>()
     for (const create of plan.createExecutors) {
       const driver = this.deps.registry.getDriver(create.driverId)
       if (!driver) {
@@ -133,6 +139,12 @@ export class ScopeCoordinator {
       }
       try {
         const snapshot = await this.deps.registry.create(create.driverId, create.createSpec)
+        try {
+          const probe = await this.deps.registry.probe(snapshot.executorId)
+          if (typeof probe.lastSeq === 'number' && Number.isFinite(probe.lastSeq)) {
+            createdCursorByExecutor.set(snapshot.executorId, probe.lastSeq)
+          }
+        } catch { /* cursor stays 0; reconcile aligns idle Sessions later */ }
         createdSnapshots.push({ create, snapshot })
       } catch (error) {
         await this.archiveCompensation(createdSnapshots.map(item => item.snapshot.executorId))
@@ -205,7 +217,7 @@ export class ScopeCoordinator {
             negTags: [...create.negTags],
             tags: [],
             profiledAt: now,
-            lastObservedSeq: 0,
+            lastObservedSeq: createdCursorByExecutor.get(snapshot.executorId) ?? 0,
             model: snapshot.model ?? create.model,
             archived: snapshot.archived,
             createdAt: now,
@@ -223,7 +235,7 @@ export class ScopeCoordinator {
           if (change.fromMode === null) {
             const snapshot = unmanagedSnapshots.get(change.executorId)
             if (!snapshot) throw new CoordinatorReject(reject({ code: 'need_user_confirm', reason: `宿主会话 ${change.executorId} 的快照缺失，请重新确认` }))
-            this.deps.storage.upsertExecutor(snapshotExecutor(snapshot, change, now))
+            this.deps.storage.upsertExecutor(snapshotExecutor(snapshot, change, now, adoptedCursorByExecutor.get(change.executorId) ?? 0))
             if (change.toMode === 'unfollowed') unfollowedExecutorIds.push(change.executorId)
             else updatedExecutorIds.push(change.executorId)
             if (workspaceIdByExecutor.has(change.executorId) === false) {

@@ -92,7 +92,6 @@ export class CoreRuntime {
     this.storage = options.storage ?? new RiaStorage(options.riaRoot ?? '.')
     this.registry = options.registry ?? new ExecutorRegistry()
     this.locks = new LockManager()
-    this.tasks = new TaskTracker()
     this.clock = options.clock ?? defaultClock
     this.ids = options.ids ?? new RuntimeIdGenerator()
     this.stateConfig = options.stateConfig ?? new StateConfigStore(this.storage.riaRoot)
@@ -103,6 +102,15 @@ export class CoreRuntime {
     const writeAudit = (entry: Record<string, unknown>): void => {
       appendDailyLog(this.storage.riaRoot, 'audit', entry, this.clock.now(), this.getSettings().logRetentionDays)
     }
+    // Fire-and-forget event work must never fail silently: every rejected tracked
+    // task is kept in a bounded in-memory ring and written to the audit log so a
+    // wedged ticket (e.g. a swallowed lock-order error) stays observable.
+    this.tasks = new TaskTracker({
+      onError: error => {
+        const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+        writeAudit({ event: 'runtime.task_failed', error: message })
+      },
+    })
     this.judge = new GuardedJudgePort(options.judge, {
       onInvalid: info => writeAudit({ event: 'judge.invalid_output', ...info }),
     })

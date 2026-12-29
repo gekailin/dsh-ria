@@ -882,4 +882,52 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
   }
 }
 
+// ScopeCoordinator: adopting an unmanaged Session starts its cursor at the host's latest seq.
+{
+  const h = makeHarness()
+  try {
+    const cwd = '/tmp/scope-adopt'
+    const session = h.driver.addSession({ executorId: 'adopt-1', title: 'Adopt', cwd, sandboxMode: 'workspace-write' })
+    session.seq = 7
+    const coordinator = new ScopeCoordinator({
+      storage: h.runtime.runtimeStorage,
+      registry: h.registry,
+      clock: h.clock,
+      ids: h.ids,
+      unfollowExecutor: async () => false,
+      syncManagedForDriver: async () => {},
+      setObserveAutoApprove: () => {},
+    })
+    const plan = scopePlan({
+      sessionChanges: [{
+        executorId: 'adopt-1',
+        driverId: 'dsh',
+        cwd,
+        title: 'Adopt',
+        fromMode: null,
+        toMode: 'observe',
+        workspaceId: null,
+      }],
+      expectedExecutorSnapshots: new Map([['adopt-1', {
+        executorId: 'adopt-1',
+        present: false,
+        mode: 'unfollowed',
+        archived: false,
+        driverId: 'dsh',
+        cwd,
+        sandboxMode: 'workspace-write',
+      }]]),
+    })
+    const result = await coordinator.apply(plan)
+    assert.equal(result.ok, true, JSON.stringify(result))
+    const executor = h.storage.getExecutor('adopt-1')
+    assert.ok(executor)
+    assert.equal(executor.mode, 'observe')
+    assert.equal(executor.lastObservedSeq, 7, 'adoption must skip host history before the latest seq')
+    await h.runtime.drain()
+  } finally {
+    h.cleanup()
+  }
+}
+
 console.log('coordinator and query tests passed')

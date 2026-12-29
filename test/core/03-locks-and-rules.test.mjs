@@ -326,6 +326,30 @@ assert.equal(executorIsEligibleForDispatch({
   }
 }
 
+// TaskTracker surfaces rejections through a bounded recent-error ring and the onError observer.
+{
+  const seen = []
+  let observerThrows = false
+  const tracker = new TaskTracker({
+    maxRecentErrors: 2,
+    onError: error => {
+      seen.push(error)
+      if (observerThrows) throw new Error('observer failure')
+    },
+  })
+  tracker.track(Promise.reject(new Error('failure-1')))
+  tracker.track(Promise.resolve('ok'))
+  tracker.track(Promise.reject(new Error('failure-2')))
+  tracker.track(Promise.reject(new Error('failure-3')))
+  observerThrows = true
+  tracker.track(Promise.reject(new Error('failure-4')))
+  await tracker.drain()
+  await Promise.resolve()
+  assert.equal(tracker.size, 0)
+  assert.equal(seen.length, 4)
+  assert.deepEqual(tracker.recentErrors().map(error => error.message), ['failure-3', 'failure-4'])
+}
+
 // Reducer guards: immediate claim omits pendingMessageIds, ticket.claimed requires numeric claimedSeq,
 // ticket.reopened clears inspectorCleanedAt, validateTicketInvariants catches stale running attempt & bad blockerCode.
 {

@@ -1169,6 +1169,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   const cwd = '/tmp/tickets-host-observe'
   const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-existing', workspaceName: 'host-observe' })
   h.driver.addSession({ executorId: 'host-session-1', title: '宿主会话', cwd, sandboxMode: 'workspace-write' })
+  h.driver.getSession('host-session-1').seq = 11
   assert.equal(h.storage.getExecutor('host-session-1'), null)
   const resolved = await resolveTicketsIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
@@ -1181,6 +1182,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(create.executorDecision.executorId, 'host-session-1')
   assert.equal(create.observeExecutor?.executorId, 'host-session-1')
   assert.equal(create.observeExecutor?.mode, 'observe')
+  assert.equal(create.observeExecutor?.lastObservedSeq, 11)
   assert.ok(resolved.resolvedPlan.observeExecutors.some(executor => executor.executorId === 'host-session-1'))
   assert.equal(h.storage.getExecutor('host-session-1'), null)
 }
@@ -1547,6 +1549,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-fwd-arch', title: '归档执行者', archived: true })
   h.driver.addSession({ executorId: 'host-fwd', title: '未纳管会话', cwd })
   h.driver.addSession({ executorId: 'chat-session', title: 'Chat 会话', cwd })
+  h.driver.getSession('host-fwd').seq = 9
   const acpHost = {
     driverId: 'acp:fwd',
     capabilities: { rawForward: false, supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
@@ -1581,6 +1584,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(unmanaged.resolvedPlan.observeExecutor.createdBy, 'user')
   assert.equal(unmanaged.resolvedPlan.observeExecutor.driverId, 'dsh')
   assert.equal(unmanaged.resolvedPlan.observeExecutor.cwd, cwd)
+  assert.equal(unmanaged.resolvedPlan.observeExecutor.lastObservedSeq, 9)
   assert.equal(unmanaged.resolvedPlan.expectedExecutorSnapshots.get('host-fwd').present, false)
 
   const unfollowed = await resolveForwardIntent(baseInput(h, { tool: 'ria_chat_forward', target: 'exec-fwd-unfollow', content: '重新关注' }, human(), s, env))

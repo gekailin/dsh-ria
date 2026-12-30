@@ -95,14 +95,36 @@ const ctx = {
 }
 mod.apply(ctx)
 
-const mainReg = registrations.find(entry => entry.options.name === 'main')
-const sideReg = registrations.find(entry => entry.options.name === 'sidebar.panellist')
+const mainRegs = registrations.filter(entry => entry.options.name === 'main')
+const sideRegs = registrations.filter(entry => entry.options.name === 'sidebar.panellist')
+assert.equal(mainRegs.length, 3, 'chat, dashboard and settings main panels must be registered')
+assert.equal(sideRegs.length, 3, 'chat, dashboard and settings sidebar entries must be registered')
+assert.deepEqual(mainRegs.map(entry => entry.options.key).sort(), ['ria', 'ria-dashboard', 'ria-settings'])
+const mainReg = mainRegs.find(entry => entry.options.key === 'ria')
+const sideReg = sideRegs.find(entry => entry.options.id === 'ria')
+const dashboardSideReg = sideRegs.find(entry => entry.options.id === 'ria-dashboard')
+const settingsSideReg = sideRegs.find(entry => entry.options.id === 'ria-settings')
 assert.ok(mainReg, 'the Ria main panel must be registered')
 assert.equal(mainReg.options.key, 'ria')
 assert.ok(sideReg, 'the Ria sidebar entry must be registered')
 assert.equal(sideReg.options.id, 'ria')
 assert.equal(sideReg.options.order, 100)
 assert.equal(sideReg.options.label(), '阿汐・Ria')
+assert.ok(dashboardSideReg, 'the Ria dashboard sidebar entry must be registered')
+assert.equal(dashboardSideReg.options.order, 101)
+assert.equal(dashboardSideReg.options.label(), 'Ria 看板')
+assert.ok(settingsSideReg, 'the Ria settings sidebar entry must be registered')
+assert.equal(settingsSideReg.options.order, 102)
+assert.equal(settingsSideReg.options.label(), 'Ria 设置')
+for (const entry of [dashboardSideReg, settingsSideReg]) {
+  const tree = entry.component({ size: 18, active: false })
+  const content = tree.type(tree.props)
+  assert.equal(content.type, 'span')
+  const iconTree = content.children[0]
+  const icon = iconTree.type(iconTree.props)
+  assert.equal(icon.type, 'svg')
+  assert.equal(icon.props.width, 18)
+}
 
 // The sidebar entry renders the legacy Ria icon inside the slot's square.
 const sideTree = sideReg.component({ size: 18, active: false })

@@ -2,14 +2,21 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type {
   Cognition,
   CognitionEvent,
+  CognitionKind,
   CognitionScope,
+  CognitionSource,
+  CognitionStatus,
   Executor,
   ExecutorMode,
   PlanItem,
+  PlanStatus,
   Ticket,
   TicketEvent,
+  TicketResolution,
+  TicketStatus,
   Topic,
   Workspace,
+  WorkspaceKind,
 } from '../../storage/types.ts'
 import { firstLinePreview, needsReview, normalizeCwd, workspaceProfileStatus } from '../../storage/rules.ts'
 
@@ -91,8 +98,98 @@ export interface QueryBatchResult {
   results: QueryViewResult[]
 }
 
+export interface DashboardWorkspaceItem {
+  workspaceId: string
+  name: string
+  driverId: string
+  cwd: string
+  kind: WorkspaceKind
+  profileStatus: 'unprofiled' | 'profiling' | 'ready'
+  activeProfileTicketId: string | null
+  onboardedAt: number | null
+  updatedAt: number
+  overviewPreview: string | null
+}
+
+export interface DashboardSessionItem {
+  executorId: string
+  driverId: string
+  title: string
+  cwd: string
+  mode: ExecutorMode
+  archived: boolean
+  enrolled: boolean
+  workspaceId: string | null
+  profiledAt: number | null
+  tags: string[]
+  updatedAt: number
+}
+
+export interface DashboardTicketItem {
+  ticketId: string
+  topicId: string
+  goalPreview: string
+  status: TicketStatus
+  inspector: boolean
+  executorId: string | null
+  needsReview: boolean
+  resolutionOutcome: TicketResolution['outcome'] | null
+  createdAt: number
+  updatedAt: number
+}
+
+export interface DashboardTopicItem {
+  topicId: string
+  title: string
+  ticketCount: number
+  updatedAt: number
+}
+
+export interface DashboardPlanItem {
+  planId: string
+  displayTitle: string
+  notesPreview: string
+  status: PlanStatus
+  triggerKind: string | null
+  ticketCount: number
+  updatedAt: number
+}
+
+export interface DashboardCognitionItem {
+  cognitionId: string
+  scope: CognitionScope
+  kind: CognitionKind
+  source: CognitionSource
+  status: CognitionStatus
+  important: boolean
+  title: string
+  updatedAt: number
+}
+
+export interface DashboardSummary {
+  workspaces: { total: number; items: DashboardWorkspaceItem[] }
+  sessions: { total: number; enrolled: number; items: DashboardSessionItem[] }
+  tickets: {
+    total: number
+    counts: Record<TicketStatus, number>
+    recent: DashboardTicketItem[]
+  }
+  topics: { total: number; items: DashboardTopicItem[] }
+  plans: { total: number; items: DashboardPlanItem[] }
+  cognitions: {
+    total: number
+    active: number
+    pendingReview: number
+    important: number
+    items: DashboardCognitionItem[]
+  }
+}
+
 const DEFAULT_LIMIT = 200
 const MAX_LIMIT = 1000
+const DASHBOARD_LIST_LIMIT = 50
+const DASHBOARD_RECENT_TICKET_LIMIT = 20
+const DASHBOARD_COGNITION_LIMIT = 30
 
 function containsIgnoreCase(value: string, needle: string | undefined): boolean {
   if (!needle) return true
@@ -125,6 +222,154 @@ export class SupervisorQueryService {
       case 'plans': return this.queryPlans(filter, limit)
       case 'cognitions': return this.queryCognitions(filter, limit, request)
       default: throw new Error(`unknown query view: ${String(request.view)}`)
+    }
+  }
+
+  /**
+   * Read-only dashboard projection. Deliberately omits bodies, ticket replies,
+   * acceptance text, attachments and credential-adjacent executor configuration.
+   */
+  dashboardSummary(): DashboardSummary {
+    const workspaces = this.storage.listWorkspaces()
+    const executors = this.storage.listExecutors()
+    const tickets = this.storage.listTickets()
+    const topics = this.storage.listTopics()
+    const plans = this.storage.listPlans()
+    const cognitions = this.storage.listCognitions()
+    const workspaceIdByKey = new Map<string, string>()
+    for (const workspace of workspaces) {
+      try {
+        workspaceIdByKey.set(workspace.driverId + '|' + normalizeCwd(workspace.driverId, workspace.cwd), workspace.workspaceId)
+      } catch { /* malformed legacy locator still shows on the workspace list */ }
+    }
+    const workspaceIdOf = (driverId: string, cwd: string): string | null => {
+      try {
+        return workspaceIdByKey.get(driverId + '|' + normalizeCwd(driverId, cwd)) ?? null
+      } catch {
+        return null
+      }
+    }
+    const previewOf = (text: string | null | undefined, maxLength: number): string | null => {
+      if (text === undefined || text === null) return null
+      const preview = firstLinePreview(text, maxLength)
+      return preview.length > 0 ? preview : null
+    }
+    const workspaceItems = workspaces.slice()
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, DASHBOARD_LIST_LIMIT)
+      .map(workspace => ({
+        workspaceId: workspace.workspaceId,
+        name: workspace.name,
+        driverId: workspace.driverId,
+        cwd: workspace.cwd,
+        kind: workspace.kind,
+        profileStatus: workspaceProfileStatus(workspace),
+        activeProfileTicketId: workspace.activeProfileTicketId,
+        onboardedAt: workspace.onboardedAt,
+        updatedAt: workspace.updatedAt,
+        overviewPreview: previewOf(workspace.overview, 160),
+      }))
+    const sessionItems = executors.map(executor => ({
+      executorId: executor.executorId,
+      driverId: executor.driverId,
+      title: executor.title,
+      cwd: executor.cwd,
+      mode: executor.mode,
+      archived: executor.archived,
+      enrolled: executor.mode !== 'unfollowed' && !executor.archived,
+      workspaceId: workspaceIdOf(executor.driverId, executor.cwd),
+      profiledAt: executor.profiledAt,
+      tags: [...executor.tags],
+      updatedAt: executor.updatedAt,
+    }))
+    sessionItems.sort((left, right) =>
+      Number(right.enrolled) - Number(left.enrolled) || right.updatedAt - left.updatedAt)
+    const ticketCounts: Record<TicketStatus, number> = {
+      open: 0, running: 0, blocked: 0, done: 0, failed: 0, cancelled: 0,
+    }
+    const topicTicketCounts = new Map<string, number>()
+    const planTicketCounts = new Map<string, number>()
+    for (const ticket of tickets) {
+      ticketCounts[ticket.status] += 1
+      topicTicketCounts.set(ticket.topicId, (topicTicketCounts.get(ticket.topicId) ?? 0) + 1)
+      if (ticket.planId !== null) {
+        planTicketCounts.set(ticket.planId, (planTicketCounts.get(ticket.planId) ?? 0) + 1)
+      }
+    }
+    const recentTickets = tickets.slice()
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, DASHBOARD_RECENT_TICKET_LIMIT)
+      .map(ticket => ({
+        ticketId: ticket.ticketId,
+        topicId: ticket.topicId,
+        goalPreview: firstLinePreview(ticket.goal, 140),
+        status: ticket.status,
+        inspector: ticket.inspector,
+        executorId: ticket.executorId,
+        needsReview: needsReview(ticket, tickets),
+        resolutionOutcome: ticket.resolution?.outcome ?? null,
+        createdAt: ticket.createdAt,
+        updatedAt: ticket.updatedAt,
+      }))
+    const topicItems = topics.slice()
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, DASHBOARD_LIST_LIMIT)
+      .map(topic => ({
+        topicId: topic.topicId,
+        title: topic.title,
+        ticketCount: topicTicketCounts.get(topic.topicId) ?? 0,
+        updatedAt: topic.updatedAt,
+      }))
+    const planItems = plans.slice()
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, DASHBOARD_LIST_LIMIT)
+      .map(plan => ({
+        planId: plan.planId,
+        displayTitle: this.planDisplayTitle(plan),
+        notesPreview: firstLinePreview(plan.notes, 100),
+        status: plan.status,
+        triggerKind: plan.trigger?.kind ?? null,
+        ticketCount: planTicketCounts.get(plan.planId) ?? 0,
+        updatedAt: plan.updatedAt,
+      }))
+    const activeCognitions = cognitions.filter(cognition => cognition.status === 'active').length
+    const pendingCognitions = cognitions.filter(cognition => cognition.status === 'pending_review').length
+    const importantCognitions = cognitions.filter(cognition => cognition.important).length
+    const statusRank = (status: CognitionStatus): number =>
+      status === 'active' ? 0 : status === 'pending_review' ? 1 : 2
+    const cognitionItems = cognitions.slice()
+      .sort((left, right) =>
+        Number(right.important) - Number(left.important)
+        || statusRank(left.status) - statusRank(right.status)
+        || right.updatedAt - left.updatedAt)
+      .slice(0, DASHBOARD_COGNITION_LIMIT)
+      .map(cognition => ({
+        cognitionId: cognition.cognitionId,
+        scope: cognition.scope,
+        kind: cognition.kind,
+        source: cognition.source,
+        status: cognition.status,
+        important: cognition.important,
+        title: cognition.title,
+        updatedAt: cognition.updatedAt,
+      }))
+    return {
+      workspaces: { total: workspaces.length, items: workspaceItems },
+      sessions: {
+        total: executors.length,
+        enrolled: sessionItems.filter(item => item.enrolled).length,
+        items: sessionItems.slice(0, DASHBOARD_LIST_LIMIT),
+      },
+      tickets: { total: tickets.length, counts: ticketCounts, recent: recentTickets },
+      topics: { total: topics.length, items: topicItems },
+      plans: { total: plans.length, items: planItems },
+      cognitions: {
+        total: cognitions.length,
+        active: activeCognitions,
+        pendingReview: pendingCognitions,
+        important: importantCognitions,
+        items: cognitionItems,
+      },
     }
   }
 

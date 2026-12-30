@@ -1,7 +1,7 @@
 import type { BootReconcileResult, CoreRuntime } from './core-runtime.ts'
 import { ReconManager } from './recon-manager.ts'
 import { SupervisorQueryService } from './query-service.ts'
-import type { QueryBatchResult, QueryFilter } from './query-service.ts'
+import type { DashboardSummary, QueryBatchResult, QueryFilter } from './query-service.ts'
 import { ScopeCoordinator } from './scope-coordinator.ts'
 import { PlanCoordinator } from './plan-coordinator.ts'
 import { SessionOpsCoordinator } from './session-ops-coordinator.ts'
@@ -212,6 +212,11 @@ export class SupervisorService {
       ...(query.includeReply !== undefined ? { includeReply: query.includeReply } : {}),
       ...(query.includeLog !== undefined ? { includeLog: query.includeLog } : {}),
     })))
+  }
+
+  /** Read-only aggregate for the Web dashboard. */
+  dashboard(): DashboardSummary {
+    return this.queryService.dashboardSummary()
   }
 
   async submit(intent: ChatToolIntent, snapshot: RecentUserSnapshot): Promise<SupervisorOutcome> {

@@ -8,16 +8,16 @@
 
 ## 1. 第三步范围、阶段边界与工程红线
 
-本步在不破坏 Step 1 / Step 2 任何既有接口与 27 套核心测试的前提下，先将 **Chat 控制面、Inspector 渐进式会话复盘工具、微信 Claw / QQ 机器人双通道、以及 Cordis 插件装配与精简无头控制 HTTP 路由** 打通为可运行的 DSH `0.4.0-rc.1` 插件。Web GUI 完整看板与设置页 UI 延至 **阶段 4（`lib/board/`）**，外部 ACP 驱动延至 **阶段 5（`lib/executor/acp/`）**。
+本步在不破坏 Step 1 / Step 2 任何既有接口与既有核心测试的前提下，先将 **Chat 控制面、Inspector 渐进式会话复盘工具、微信 Claw / QQ 机器人双通道、以及 Cordis 插件装配与精简无头控制 HTTP 路由** 打通为可运行的 DSH `0.4.0-rc.1` 插件。完整 Thread / SSE 看板延至 **阶段 4（`lib/board/`）**，外部 ACP 驱动延至 **阶段 5（`lib/executor/acp/`）**；极简看板、设置页与通道管理已先行落入 `lib/client.js`（三个原生 DSH slots 入口）与 `GET /dashboard`。
 
 - **本步包含**：
   1. **底座最小增量扩展**：`LiveDecisionSlotManager` 槽位打开/结算事件订阅（`onSlotChanged`）供通道侧同步推卡与撤卡；`SupervisorStorage` / `CoreRuntime` 补齐 `commitCognitionBatch` 提交后钩子（`onCognitionsChanged`）及 `StateConfigStore.subscribe` 补齐配置变更订阅，统一驱动 `<riaRoot>/AGENTS.md` 同步；`test/core/01-static-guards.test.mjs` 补齐阶段 3 层级依赖守卫；
   2. **模块一 `lib/chat/`**：`RecentUserBuffer`（内存热更新 + 重启一次性冷回填 + `agent/pre-step` 因果唤醒集派生 + `turn/end` 复位）、`ChatOutboundAdapter`（`ChatOutboundPort` 实现 + 有界 500 条出站唤醒映射 + 活跃计划上下文自动附带）、**静/动分离 Prompt 架构**——`prompt.ts` 仅保留 100% 静态不变的系统提示词（保活 KV-cache），**`ChatAgentsMdSyncer` 将全部低中频易变提示（说话风格 `settings.style`、当前运行时策略开关摘要、长期记忆 `cognitions` 与待审草稿计数）统一原子同步至 `<riaRoot>/AGENTS.md`，靠 DSH `standard` preset 内置的 `@deepseek-ai/dsh-agent-instructions` 自动基线加载与增量刷新注入**、收敛后的 **8 核心领域工具 + 1 会话运维工具 + 1 宿主只读工具 `ria_host_query`**（外加按需挂载的强敏感黑名单外发工具 `ria_channel_send`）、以及 `ChatSessionController`（全局唯一 Chat 会话创建/复用与 `[RIA_REFLECTION]` 定时消息拦截）；
   3. **模块二 `lib/supervisor/inspector/session-review/`**：将本机已实现且验证过的 **`dsh-ria-session-review`** 完整移植为 Inspector 专属只读会话复盘工具集（按需改名为 **`ria_inspector_*` 前缀的 6 个渐进式复盘工具**，避免与独立安装的 `dsh-ria-session-review` 发生工具名冲突），与 Step 2 已有的 `ria_inspector_storage_read` 统一经 `onInspectorCreated` 挂载到非降级一次性只读 Inspector 会话；`ria_session_list / ria_session_events` 仅保留给 `degraded_transcript` 降级分支；
   4. **模块三 `lib/channels/`**：**仅实现微信 Claw（`wechat-claw`，iLink Bot 协议）与 QQ 机器人（`qq-bot`，复用 `@tencent-connect/qqbot-nodejs`），彻底移除旧版微信网页版「文件传输助手（`wxweb`）」通道**；含敏感路径/软链逃逸强制拦截 `path-guard.ts`、无定时器背压合并队列 `ChannelOutboundQueue`、快失败熔断防空转，以及配合 `LiveDecisionSlot` `'unavailable'` 的无浏览器手机远程审批保活；
-  5. **模块四 `lib/bootstrap.ts` 与精简无头控制 HTTP 路由**：Cordis `apply(ctx, config)` 插件入口、`role: 'master' | 'relay'` 启动分流、`onInspectorCreated` 闭环装配、零定时器启动对账与反序优雅卸载，外加极薄无头 REST 路由 `/plugins/dsh-ria/api/{meta,chat/ensure,settings,reflection/run,channels/*}`（支撑 Step 3 通道扫码登录、设置修改与手动触发反思，Step 4 `lib/board/` 直接在同一前缀平滑扩展）。
+  5. **模块四 `lib/bootstrap.ts` 与精简无头控制 HTTP 路由**：Cordis `apply(ctx, config)` 插件入口、`role: 'master' | 'relay'` 启动分流、`onInspectorCreated` 闭环装配、零定时器启动对账与反序优雅卸载，外加极薄无头 REST 路由 `/plugins/dsh-ria/api/{meta,chat/ensure,settings,reflection/run,channels/*,dashboard}`（支撑通道扫码登录、设置修改、手动触发反思与极简只读看板，完整 SSE 路由可继续在同一前缀扩展）。
 - **本步不包含**：
-  - **阶段 4**：`lib/board/` 全 TypeScript Web GUI 看板与设置页（`protocol.ts`、`BoardProjectionBuilder`、SSE `BoardEventHub`、`tsconfig.client.json` 与 `dist/client.js` 5 个原生 DSH Client 槽位）；
+  - **阶段 4**：`lib/board/` 完整 Thread / SSE Web 看板（`protocol.ts`、`BoardProjectionBuilder`、SSE `BoardEventHub`、`tsconfig.client.json` 与 `dist/client.js` 5 个原生 DSH Client 槽位）；极简只读看板 + 设置/通道管理已先以 `lib/client.js` 的 3 个 slots 入口落地；
   - **阶段 5 / 后续**：`lib/executor/acp/`（外部 ACP 进程驱动）与 `lib/executor/remote-dsh/`（完整反向 WSS 远程 DSH Relay 代理；本步仅保留 `role === 'relay'` 启动分流守卫）；
   - **已废弃**：微信网页版文件传输助手（`wxweb` / `filehelper`）。
 
@@ -227,11 +227,11 @@ Chat 工作目录即 `riaRoot`。`state.sqlite`（`cognition_events + cognitions
 
 | 文件 | 职责与变更 |
 |---|---|
-| `lib/control-http.ts` | 极薄无头控制 HTTP 路由（前缀 `/plugins/dsh-ria/api`，`auth: 'required'`，非 GET 强校 `x-dsh-ria: 1`，零 `lib/executor/` 与 `storage/sqlite/` 依赖），提供 Step 3 所需的最小运维与通道扫码登录接口；Step 4 `lib/board/` 直接在同一路由前缀上叠加看板快照、SSE 与交互卡片路由。 |
+| `lib/control-http.ts` | 极薄无头控制 HTTP 路由（前缀 `/plugins/dsh-ria/api`，`auth: 'required'`，非 GET 强校 `x-dsh-ria: 1`，零 `lib/executor/` 与 `storage/sqlite/` 依赖），提供 `/meta`、`/settings`、`/channels/*`、`/chat/ensure`、`/reflection/run` 与只读 `/dashboard` 摘要；完整 SSE / 交互卡片路由仍可由阶段 4 `lib/board/` 在同一前缀上叠加。 |
 | `lib/bootstrap.ts` | 完整顶层装配器 `RiaBootstrap` + `createRiaBootstrap(ctx, config)` + `applyRiaPlugin(ctx, config)`，串联 `storage`、`executor/dsh`、`supervisor`（含 Inspector 会话复盘工具）、`chat`、`channels`、`control-http`。 |
 | `lib/index.ts` | 保留全部 Step 1/2 命名导出、补充 Step 3 导出，并暴露 Cordis 插件标准入口：`export const name = 'dsh-ria'`、`export const inject = [...]`、`export function apply(ctx, config)`（无 `default` 类导出）。 |
 | `cordis.patch.yml` | 保持 `- id: ria / name: dsh-ria` 插入行，注释同步 `stateDir / role / chatPreset` 配置说明。 |
-| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；已按上一版 Ria 入口补最小 `dsh.client` 与 `lib/client.js`（`sidebar.panellist` + `main` Launcher，入口名 `阿汐・Ria`、图标取 `docs/icon.svg`，点击进入 Chat 会话），完整看板与设置页仍留至 Step 4 `lib/board/`。 |
+| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；`dsh.client` + `lib/client.js` 现提供三个 `sidebar.panellist` + `main` 入口：`阿汐・Ria`（Chat Launcher，图标取 `docs/icon.svg`）、`Ria 看板`（只读 `/dashboard`）、`Ria 设置`（`/settings` 表单与 `/channels` 通道管理）；完整 Thread / SSE 看板仍留待 `lib/board/`。 |
 
 **`inject` 声明策略**：
 - 硬依赖 `inject`：`['webServer', 'sessionController', 'sessions', 'agents', 'llm', 'workspaceRegistry']`；

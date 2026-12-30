@@ -12,6 +12,7 @@
 ### 1.1 投影与前端工程边界
 - 后端 `lib/board/` 仅依赖 `ReadonlyRiaStorage` 与 `Supervisor` 投影/审批槽入口，**严格禁止依赖 `lib/executor/`**；
 - 看板前端与后端统一使用全 TypeScript 构建（通过 `npm run build` 产出至 `dist/`，`npm run typecheck` 0 错误），通过 HTTP + SSE 实时订阅工单、Topic、Executor 与挂起审批/提问变化。
+- **当前已落地的极简 Web 管理界面**（`lib/client.js`，原生 DSH client 插件 slots）：在「阿汐・Ria」Chat 入口旁新增「Ria 看板」「Ria 设置」两个 `sidebar.panellist` + `main` 面板。看板读取只读 `GET /plugins/dsh-ria/api/dashboard`（`SupervisorQueryService.dashboardSummary()`，只返回 workspaces / sessions / tickets 状态计数与最近列表 / topics / plans / cognitions 的精简摘要，不返回 `latestReply`、`acceptance`、`attachments`、认知 `body` 等完整/敏感字段）；设置页通过 `GET/PATCH /settings` 渲染并保存现有全部设置字段（保存使用字段级 PATCH diff，错误可感知）；通道管理区块接入 `GET /channels` 与 `POST /channels/:id/{login,login/poll,pause,logout,reconnect}`，支持状态展示、暂停/恢复、扫码登录与二维码轮询、登出和重连。完整 Thread / SSE / 审批卡等高级看板目标仍留待后续 `lib/board/`。
 
 ### 1.2 Topic Thread 线程视图与仅末端待阅
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：

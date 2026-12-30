@@ -4,6 +4,7 @@ import type {
   ChannelStatusSnapshot,
   ExternalChannelId,
 } from './channels/types.ts'
+import type { DashboardSummary } from './supervisor/runtime/query-service.ts'
 import type { StateConfig } from './storage/types.ts'
 
 export const CONTROL_HTTP_PREFIX = '/plugins/dsh-ria/api'
@@ -18,6 +19,7 @@ export interface ControlHttpSettingsStore {
 export interface ControlHttpSupervisorPort {
   runReflection(options?: { force?: boolean; forDate?: string }): Promise<unknown>
   syncReflectionSchedule(): Promise<unknown>
+  dashboard(): DashboardSummary
 }
 
 export interface ControlHttpChannelPort {
@@ -335,6 +337,10 @@ export class ControlHttpRouter {
       if (relative === '/chat/ensure' && method === 'POST') {
         const chatSessionId = await this.deps.ensureChatSession()
         writeJson(res, 200, { chatSessionId })
+        return
+      }
+      if (relative === '/dashboard' && method === 'GET') {
+        writeJson(res, 200, this.deps.supervisor.dashboard())
         return
       }
       if (relative === '/settings' && method === 'GET') {

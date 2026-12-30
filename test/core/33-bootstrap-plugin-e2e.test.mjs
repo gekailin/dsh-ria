@@ -242,6 +242,10 @@ try {
   const settings = await invoke(apiRoute, 'GET', '/settings')
   assert.equal(settings.status, 200)
   assert.equal(settings.body.style.preset, 'formal')
+  const invalidSettings = await invoke(apiRoute, 'PATCH', '/settings', { logRetentionDays: 0 }, { 'x-dsh-ria': '1' })
+  assert.equal(invalidSettings.status, 400)
+  assert.match(invalidSettings.body.error, /logRetentionDays/)
+  assert.equal((await invoke(apiRoute, 'GET', '/settings')).body.logRetentionDays, settings.body.logRetentionDays)
 
   let reflectionRunCalls = 0
   let lastReflectionOptions = null
@@ -355,6 +359,41 @@ try {
   })
   await boot.core.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-boot-inspector-ptc'] })
   await boot.core.drain()
+
+  // Read-only dashboard API: compact state.sqlite projection with no full reply/body payloads.
+  const dashNow = Date.now()
+  boot.storage.insertWorkspace({
+    workspaceId: 'W-dashboard', name: 'Dashboard Workspace', driverId: 'dsh',
+    cwd: '/tmp/dashboard-workspace', kind: 'project', activeProfileTicketId: null,
+    onboardedAt: dashNow, onboardedHead: 'dashboard-head', overview: 'Dashboard overview line',
+    createdAt: dashNow, updatedAt: dashNow,
+  })
+  boot.storage.insertPlan({
+    planId: 'P-dashboard', status: 'active', notes: 'Dashboard plan line\nsecond line',
+    statusReason: null, trigger: null, createdAt: dashNow, updatedAt: dashNow,
+  })
+  const dashboard = await invoke(apiRoute, 'GET', '/dashboard')
+  assert.equal(dashboard.status, 200)
+  assert.ok(dashboard.body.workspaces.total >= 1)
+  const dashWorkspace = dashboard.body.workspaces.items.find(item => item.workspaceId === 'W-dashboard')
+  assert.ok(dashWorkspace)
+  assert.equal(dashWorkspace.name, 'Dashboard Workspace')
+  assert.equal(dashWorkspace.profileStatus, 'ready')
+  assert.equal(dashWorkspace.overviewPreview, 'Dashboard overview line')
+  assert.ok(dashboard.body.sessions.items.some(item => item.executorId === inspectorTicket.executorId))
+  assert.ok(dashboard.body.tickets.total >= 1)
+  assert.ok(dashboard.body.tickets.counts.cancelled >= 1)
+  const recentDashTicket = dashboard.body.tickets.recent.find(item => item.ticketId === 'T-boot-inspector-ptc')
+  assert.ok(recentDashTicket)
+  assert.equal('latestReply' in recentDashTicket, false)
+  assert.equal('acceptance' in recentDashTicket, false)
+  assert.equal('attachments' in recentDashTicket, false)
+  assert.ok(dashboard.body.topics.total >= 1)
+  assert.ok(dashboard.body.plans.items.some(item => item.planId === 'P-dashboard' && item.displayTitle === 'Dashboard plan line'))
+  assert.ok(dashboard.body.cognitions.total >= 1)
+  const dashCognition = dashboard.body.cognitions.items.find(item => item.title === 'Boot rule')
+  assert.ok(dashCognition)
+  assert.equal('body' in dashCognition, false)
 
   const coldCtx = {
     agents: { get: () => undefined },

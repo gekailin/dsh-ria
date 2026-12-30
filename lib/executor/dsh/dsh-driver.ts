@@ -212,15 +212,30 @@ function normalizedAnswersFromUnknown(answers: unknown): DshAskUserQuestionAnswe
 function withIsolatedSignal<T>(target: { signal?: AbortSignal }, signal: AbortSignal, call: () => Promise<T>): Promise<T> {
   const descriptor = Object.getOwnPropertyDescriptor(target, 'signal')
   Object.defineProperty(target, 'signal', { value: signal, configurable: true, writable: true })
+  const restore = (): void => {
+    try {
+      if (descriptor === undefined) Reflect.deleteProperty(target, 'signal')
+      else Object.defineProperty(target, 'signal', descriptor)
+    } catch { /* target became non-configurable; nothing else we can do */ }
+  }
   let promise: Promise<T> | undefined
   try {
     promise = call()
-  } finally {
-    if (descriptor === undefined) Reflect.deleteProperty(target, 'signal')
-    else Object.defineProperty(target, 'signal', descriptor)
+  } catch (error) {
+    restore()
+    throw error
   }
-  if (promise === undefined) throw new Error('waterfall next() did not return a promise')
-  return promise
+  if (promise === undefined) {
+    restore()
+    throw new Error('waterfall next() did not return a promise')
+  }
+  // Keep the isolated signal on the shared waterfall request until the
+  // downstream chain actually settles. DSH's api-remotes queues that same
+  // request object and api-gateway reads request.signal asynchronously after
+  // next() has returned; restoring immediately would bind the native gateway
+  // to the upstream signal, so a Chat-side win could never cancel the native
+  // approval/question dialog.
+  return Promise.resolve(promise).finally(restore)
 }
 
 function gitHead(cwd: string): Promise<string | null> {

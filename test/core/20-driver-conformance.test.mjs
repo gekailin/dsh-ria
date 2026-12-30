@@ -203,6 +203,151 @@ async function interactionSetup() {
   fake.finishTurn(executorId, { finalText: 'done' })
 }
 {
+  // Async native waterfall: dsh-api-remotes queues the shared request object
+  // and api-gateway reads request.signal only after next() returned. Chat
+  // winning must still cancel the exact native request (modal closes).
+  const { fake, driver, executorId } = await interactionSetup()
+  const upstream = new AbortController()
+  let nativeRequest
+  let nativeSignal
+  let nativeCancelled = false
+  fake.on('approval/request', req => {
+    nativeRequest = req
+    return new Promise((_resolve, reject) => {
+      queueMicrotask(() => {
+        nativeSignal = req.signal
+        const cancel = () => {
+          nativeCancelled = true
+          reject(new Error('native approval cancelled'))
+        }
+        if (req.signal?.aborted) cancel()
+        else req.signal?.addEventListener('abort', cancel, { once: true })
+      })
+    })
+  })
+  let fallbackPromise
+  driver.setInteractionBridge({
+    isManaged: id => id === executorId,
+    onInteraction: async request => {
+      const downstream = new AbortController()
+      fallbackPromise = request.fallbackToNativeUi({ signal: downstream.signal })
+      for (let i = 0; i < 8; i += 1) await Promise.resolve()
+      assert.equal(nativeSignal, downstream.signal, 'native gateway must bind the isolated downstream signal')
+      downstream.abort(new Error('chat approved'))
+      return { kind: 'allow_once' }
+    },
+  })
+  const outcome = await fake.requestApproval(executorId, { toolName: 'bash', callId: 'call-async-signal', signal: upstream.signal })
+  assert.equal(outcome, 'allowed-once')
+  for (let i = 0; i < 20 && !nativeCancelled; i += 1) await Promise.resolve()
+  assert.equal(nativeCancelled, true, 'Chat win must cancel the native approval via the downstream signal')
+  assert.deepEqual(await fallbackPromise, { kind: 'unavailable' })
+  assert.equal(nativeRequest.signal, upstream.signal, 'shared request signal must be restored after the downstream settles')
+  assert.equal(upstream.signal.aborted, false)
+  fake.finishTurn(executorId, { finalText: 'done' })
+}
+{
+  // Native GUI wins after an asynchronous signal read; Ria must accept the
+  // native decision once and restore the shared request's upstream signal.
+  const { fake, driver, executorId } = await interactionSetup()
+  const upstream = new AbortController()
+  let nativeRequest
+  let observedSignal
+  let bridgeCalls = 0
+  let downstreamSignal
+  fake.on('approval/request', req => {
+    nativeRequest = req
+    return (async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+      observedSignal = req.signal
+      return 'rejected'
+    })()
+  })
+  driver.setInteractionBridge({
+    isManaged: id => id === executorId,
+    onInteraction: async request => {
+      bridgeCalls += 1
+      const downstream = new AbortController()
+      downstreamSignal = downstream.signal
+      return await request.fallbackToNativeUi({ signal: downstream.signal })
+    },
+  })
+  const outcome = await fake.requestApproval(executorId, { toolName: 'bash', callId: 'call-native-wins', signal: upstream.signal })
+  assert.equal(outcome, 'rejected')
+  assert.equal(bridgeCalls, 1, 'native winner must not re-enter the bridge')
+  assert.equal(observedSignal, downstreamSignal)
+  assert.notEqual(observedSignal, upstream.signal)
+  assert.equal(nativeRequest.signal, upstream.signal)
+  assert.equal(upstream.signal.aborted, false)
+  fake.finishTurn(executorId, { finalText: 'done' })
+}
+{
+  // Parallel approvals must be isolated per request: aborting A's downstream
+  // signal cancels only A; B stays open until its own decision.
+  const { fake, driver, executorId } = await interactionSetup()
+  const upstreamA = new AbortController()
+  const upstreamB = new AbortController()
+  const nativeRequests = new Map()
+  const nativeSignals = new Map()
+  const nativeCancelled = new Set()
+  fake.on('approval/request', req => new Promise((_resolve, reject) => {
+    queueMicrotask(() => {
+      nativeRequests.set(req.toolName, req)
+      nativeSignals.set(req.toolName, req.signal)
+      const cancel = () => {
+        nativeCancelled.add(req.toolName)
+        reject(new Error(`native cancelled ${req.toolName}`))
+      }
+      if (req.signal?.aborted) cancel()
+      else req.signal?.addEventListener('abort', cancel, { once: true })
+    })
+  }))
+  const bridges = new Map()
+  driver.setInteractionBridge({
+    isManaged: id => id === executorId,
+    onInteraction: request => {
+      const downstream = new AbortController()
+      let resolveBridge
+      const deferred = new Promise(resolve => { resolveBridge = resolve })
+      const fallback = request.fallbackToNativeUi({ signal: downstream.signal })
+      fallback.catch(() => undefined)
+      bridges.set(request.toolName, { request, downstream, fallback, resolve: resolveBridge })
+      if (request.toolName === 'bash-a') {
+        return (async () => {
+          for (let i = 0; i < 8; i += 1) await Promise.resolve()
+          downstream.abort(new Error('chat approved A'))
+          return { kind: 'allow_once' }
+        })()
+      }
+      return deferred
+    },
+  })
+  const first = fake.requestApproval(executorId, { toolName: 'bash-a', callId: 'parallel-a', signal: upstreamA.signal })
+  const second = fake.requestApproval(executorId, { toolName: 'bash-b', callId: 'parallel-b', signal: upstreamB.signal })
+  for (let i = 0; i < 80 && (bridges.size < 2 || nativeSignals.size < 2); i += 1) await Promise.resolve()
+  assert.equal(bridges.size, 2, 'both parallel approvals must reach the bridge')
+  assert.equal(nativeSignals.size, 2, 'both native approvals must be forwarded')
+  assert.equal(await first, 'allowed-once')
+  for (let i = 0; i < 20 && !nativeCancelled.has('bash-a'); i += 1) await Promise.resolve()
+  assert.equal(nativeCancelled.has('bash-a'), true)
+  assert.equal(nativeSignals.get('bash-a')?.aborted, true)
+  assert.equal(nativeCancelled.has('bash-b'), false, 'parallel approval B must stay open')
+  assert.equal(nativeSignals.get('bash-b')?.aborted, false)
+  const bridgeB = bridges.get('bash-b')
+  bridgeB.downstream.abort(new Error('chat rejected B'))
+  bridgeB.resolve({ kind: 'reject' })
+  assert.equal(await second, 'rejected')
+  for (let i = 0; i < 20 && !nativeCancelled.has('bash-b'); i += 1) await Promise.resolve()
+  assert.equal(nativeCancelled.has('bash-b'), true)
+  assert.equal(upstreamA.signal.aborted, false)
+  assert.equal(upstreamB.signal.aborted, false)
+  await Promise.allSettled([bridges.get('bash-a').fallback, bridgeB.fallback])
+  assert.equal(nativeRequests.get('bash-a').signal, upstreamA.signal)
+  assert.equal(nativeRequests.get('bash-b').signal, upstreamB.signal)
+  fake.finishTurn(executorId, { finalText: 'done' })
+}
+{
   const { fake, driver, executorId, agent } = await interactionSetup()
   let seenRequest
   driver.setInteractionBridge({

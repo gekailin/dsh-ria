@@ -114,7 +114,7 @@ ria_chat_respond({
   │    · Chat 调 ria_chat_respond({ responses: [{ targetHint: '阿程', decision: 'allow_once' }] })
   │    · Gate 核验 RecentUserBuffer 确有用户明确同意 → approve
   │    · slot.trySettle(winner='chat', outcome='allow_once') 同步 CAS 胜出！
-  │    · 立即执行 downstreamAbort.abort() → 经 Driver 私有 bridge.signal 通知网关下发 cancel 帧，目标会话原生 Web UI 卡片（含审批与提问）瞬间自动撤回且绝不中止已放行工具的原始 exec.signal
+  │    · 立即执行 downstreamAbort.abort() → 经 Driver 私有 bridge.signal 通知网关下发 cancel 帧，目标会话原生 Web UI 卡片（含审批与提问）瞬间自动撤回且绝不中止已放行工具的原始 exec.signal（DSH 0.4.0-rc.1 的 api-remotes 会把共享 request 对象异步入队、api-gateway 稍后才读取 request.signal；Driver 必须把隔离 signal 保持到下游 waterfall Promise settle 后才能还原，否则网关会绑定上游 signal，Ria 胜出时原生弹窗不消失）
   │    · 从内存 LiveDecisionSlot 移除对应 requestId 槽位，向宿主返回 allow_once，记审计 audit.jsonl，Chat 回复「已放行（仅本次）」。
   │
   └─ [Step 3B] 情形 2：用户在阿程原生窗口先点了「允许」，2 秒后又在微信发「允许」（原生 UI 先赢）

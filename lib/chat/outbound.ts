@@ -70,8 +70,10 @@ function ticketLine(ticket: Ticket): string {
 }
 
 /**
- * Formats Supervisor notifications as durable user-role Chat messages and
- * records the bounded messageId -> causal wake mapping consumed at pre-step.
+ * Formats Supervisor notifications as durable user-role Chat messages with
+ * source.kind='notice' (DSH renders these as injected context, not human user
+ * bubbles) and records the bounded messageId -> causal wake mapping consumed
+ * at pre-step.
  */
 export class ChatOutboundAdapter implements ChatOutboundPort {
   private readonly buffer: RecentUserBuffer
@@ -129,7 +131,7 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       id: messageId,
       role: 'user',
       content: [{ type: 'text', text }],
-      source: { kind: 'user', rpcId: encodeSysRpcId(sysKind, messageId) },
+      source: { kind: 'notice', rpcId: encodeSysRpcId(sysKind, messageId) },
     }
     this.buffer.registerOutboundWake(messageId, wake)
     agent.followup(message)

@@ -64,6 +64,8 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 
 ## 4. 通知呈现与防失忆约定
 
+- **通知消息的 DSH 呈现来源**：所有 Supervisor 出站通知统一经 `ChatOutboundAdapter.deliver()` 以 `role: 'user'` + `source.kind: 'notice'` + `rpcId: 'ria:sys:<kind>:<messageId>'` 注入 Chat；DSH Web 将非 `user` 来源的 `user/message` 渲染为 context/注入类消息，而非人类 user 气泡。真实人类输入（`submitHumanMessage` 与 DSH Web 原生消息）仍保持 `source.kind: 'user'`；`RecentUserBuffer` 仍只按 `ria:sys:` 等 rpcId 前缀把通知归为 system/ignore，唤醒映射仍按 `messageId` 正常消费。
+
 > **统一动向完备不变量（让 Chat 掌握已纳管执行者的全部动向）**：
 > - **用户发给执行者的消息（输入侧，三路互斥且完备）**：对已纳管执行者（`mode = 'dispatch' | 'observe'`，`isEnrolled = true`），每一条用户侧消息要么由 **Chat 自己通过派单/`steer`/`ria_chat_forward` 发出**（Chat 已天然知情，不回声通知），要么由用户原生直发经 `observedSlot` 建单/续跑后**通过 Ticket 通知到 Chat**，要么（凡用户原生直发且**未建单 / 未续跑老单**）直接经 **`session_user_message`** 通知到 Chat；
 > - **执行者的回复（输出侧，二路互斥且完备）**：已纳管执行者的每一次 `turn_end` 回复，**要么通过 Ticket 通知到 Chat，要么直接经 `session_reply` 通知到 Chat**（`forward` 本身零状态）。

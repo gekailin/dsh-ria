@@ -290,6 +290,7 @@ try {
   assert.match(deliveredText, /执行者完整回复原文/)
   assert.match(deliveredText, /Plan body unique from storage/)
   assert.ok(delivered.source.rpcId.startsWith('ria:sys:ticket:'))
+  assert.equal(delivered.source.kind, 'notice')
   assert.equal(outbound.wasMessageDelivered(delivered.id), true)
 
   buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
@@ -321,6 +322,7 @@ try {
     reason: 'observed',
   })
   assert.equal(agent.followups.length, followupsBeforeNoise + 1, 'observed ticket.dispatched must still wake Chat')
+  assert.equal(agent.followups[agent.followups.length - 1].source.kind, 'notice')
   await outbound.notifyTicketEvent({
     event: 'ticket.settled',
     ticket: {
@@ -411,6 +413,7 @@ try {
   assert.equal(delivered.id, userMessageId)
   assert.equal(outbound.wasMessageDelivered(userMessageId), true)
   assert.ok(delivered.source.rpcId.startsWith('ria:sys:user_msg:'))
+  assert.equal(delivered.source.kind, 'notice')
   buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
   assert.deepEqual([...buffer.snapshot().activeTurnWakeTicketIds], ['T-chat'])
 
@@ -423,6 +426,7 @@ try {
   deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
   assert.match(deliveredText, /原文超长/)
   assert.match(deliveredText, /ria_host_query/)
+  assert.equal(delivered.source.kind, 'notice')
   assert.ok(!deliveredText.includes('U'.repeat(1600)))
 
   await outbound.notifySessionReply({
@@ -435,6 +439,7 @@ try {
   deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
   assert.match(deliveredText, /原文超长/)
   assert.match(deliveredText, /ria_host_query/)
+  assert.equal(delivered.source.kind, 'notice')
 
   await outbound.notifyInteractionCard({
     requestId: 'req-1',
@@ -450,6 +455,7 @@ try {
   assert.match(deliveredText, /req-1/)
   assert.match(deliveredText, /继续吗？/)
   assert.match(deliveredText, /ria_chat_respond/)
+  assert.equal(delivered.source.kind, 'notice')
 
   await outbound.notifyPlanTrigger({
     plan: h.storage.getPlan('P-chat'),
@@ -461,18 +467,35 @@ try {
   assert.match(deliveredText, /RIA_PLAN_TRIGGER/)
   assert.match(deliveredText, /Plan body unique from storage/)
   assert.ok(delivered.source.rpcId.startsWith('ria:sys:plan_trigger:'))
+  assert.equal(delivered.source.kind, 'notice')
+
+  await outbound.notifyPlanWatchDegraded({
+    plan: h.storage.getPlan('P-chat'),
+    ticket: noticeTicket,
+    reason: 'ticket_failed',
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  assert.ok(delivered.source.rpcId.startsWith('ria:sys:plan_degraded:'))
+  assert.equal(delivered.source.kind, 'notice')
+
+  await outbound.notifySystemAlert({ kind: 'executor_unreachable', message: '执行者不可达', executorId: seeded.executorId })
+  delivered = agent.followups[agent.followups.length - 1]
+  assert.ok(delivered.source.rpcId.startsWith('ria:sys:alert:'))
+  assert.equal(delivered.source.kind, 'notice')
 
   // 5. submitHumanMessage: steer while busy, same requestId fallback to queue.
   const queued = await controller.submitHumanMessage({ channel: 'wechat', text: 'hello from wechat' })
   assert.equal(queued.delivery, 'queue')
   assert.equal(agent.followups[agent.followups.length - 1].id, queued.messageId)
   assert.ok(agent.followups[agent.followups.length - 1].source.rpcId.startsWith('ria:wechat:'))
+  assert.equal(agent.followups[agent.followups.length - 1].source.kind, 'user')
 
   agent.status = 'running'
   const steered = await controller.submitHumanMessage({ channel: 'qq', text: 'busy input' })
   assert.equal(steered.delivery, 'steer')
   assert.equal(agent.steers[agent.steers.length - 1].id, steered.messageId)
   assert.ok(agent.steers[agent.steers.length - 1].source.rpcId.startsWith('ria:qq:'))
+  assert.equal(agent.steers[agent.steers.length - 1].source.kind, 'user')
   agent.steerError = 'steer unavailable'
   const followupsBefore = agent.followups.length
   const fallback = await controller.submitHumanMessage({ channel: 'wechat', text: 'fallback input' })
@@ -480,6 +503,7 @@ try {
   assert.equal(fallback.requestId, fallback.messageId)
   assert.equal(agent.followups.length, followupsBefore + 1)
   assert.equal(agent.followups[agent.followups.length - 1].id, fallback.messageId)
+  assert.equal(agent.followups[agent.followups.length - 1].source.kind, 'user')
   agent.steerError = null
 
   // 6. Optional channel send tool is mounted only when its port + path guard exist.

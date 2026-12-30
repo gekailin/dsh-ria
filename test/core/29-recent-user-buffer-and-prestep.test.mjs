@@ -45,6 +45,13 @@ try {
     source: { kind: 'user', rpcId: 'ria:sys:user_msg:m-2' },
     content: 'notice',
   }).messageId, 'm-2')
+  const noticeSystem = classifyChatMessage({
+    source: { kind: 'notice', rpcId: 'ria:sys:ticket:m-3' },
+    content: '[RIA_TICKET_NOTICE]',
+  })
+  assert.equal(noticeSystem.kind, 'system')
+  assert.equal(noticeSystem.messageId, 'm-3')
+  assert.equal(classifyChatMessage({ source: { kind: 'notice' }, content: 'notice' }).kind, 'ignore')
   assert.equal(classifyChatMessage({
     source: { kind: 'schedule' },
     content: '[RIA_REFLECTION] 定期反思已到',

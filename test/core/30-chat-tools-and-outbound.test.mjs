@@ -293,6 +293,10 @@ try {
   assert.match(deliveredText, /Plan body unique from storage/)
   assert.ok(delivered.source.rpcId.startsWith('ria:sys:ticket:'))
   assert.equal(delivered.source.kind, 'notice')
+  assert.equal(delivered.source.form, 'notice')
+  assert.equal(typeof delivered.source.summary, 'string')
+  assert.ok(delivered.source.summary.length > 0 && delivered.source.summary.length <= 120)
+  assert.equal(/[\r\n]/.test(delivered.source.summary), false)
   assert.equal(outbound.wasMessageDelivered(delivered.id), true)
 
   buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])

@@ -1010,7 +1010,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
   const createExecutors: ResolvedScopeCreateExecutor[] = []
   const userRules: ResolvedScopeRule[] = []
   const touchedWorkspaceIds = new Set<string>()
-  const locatorMap = new Map<string, { driverId: string; cwd: string }>()
+  const locatorMap = new Map<string, { driverId: string; cwd: string; force?: boolean }>()
   const workspaceTargets: ResolvedWorkspaceTarget[] = []
   const preconditions = emptyPreconditions()
   let observeAutoApprove: boolean | null = null
@@ -1021,16 +1021,22 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
     const executor = input.storage.getExecutor(change.executorId)
     return scopeSessionChangeNeedsRecon(change, executor?.profiledAt ?? null)
   }
-  const addLocator = (driverId: string, cwd: string): void => {
+  const addLocator = (driverId: string, cwd: string, force = false): void => {
     const normalized = normalizeLocator(driverId, cwd)
-    locatorMap.set(`${driverId}|${normalized}`, { driverId, cwd: normalized })
+    const key = `${driverId}|${normalized}`
+    const existing = locatorMap.get(key)
+    if (existing !== undefined) {
+      if (force) existing.force = true
+      return
+    }
+    locatorMap.set(key, { driverId, cwd: normalized, ...(force ? { force: true } : {}) })
   }
-  const addWorkspaceTarget = (target: ResolvedWorkspaceTarget): void => {
+  const addWorkspaceTarget = (target: ResolvedWorkspaceTarget, reconOnExisting = true): void => {
     workspaceTargets.push(target)
     const workspace = target.create || target.workspaceId === null
       ? null
       : input.storage.getWorkspace(target.workspaceId)
-    if (target.create || scopeWorkspaceNeedsRecon(workspace)) addLocator(target.driverId, target.cwd)
+    if (target.create || (reconOnExisting && scopeWorkspaceNeedsRecon(workspace))) addLocator(target.driverId, target.cwd)
     if (target.workspaceId !== null) touchedWorkspaceIds.add(target.workspaceId)
     if (target.draft) {
       newWorkspaces.set(target.draft.workspaceId, target.draft)
@@ -1081,8 +1087,9 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
       if (!createRes.ok) return createRes.reject
       const { create, workspaceTarget, workspace } = createRes.value
       addWorkspaceTarget(workspaceTarget)
-      // A new executor always needs its profile even when the workspace is fresh.
-      addLocator(create.driverId, create.cwd)
+      // The new executor is written with profiledAt=now; only an explicit
+      // forceRecon (or a workspace that still needs onboarding) triggers recon.
+      if (op.forceRecon === true) addLocator(create.driverId, create.cwd, true)
       createExecutors.push(create)
       const opRule: ResolvedScopeRule | null = create.ruleTitle !== null && create.ruleBody !== null
         ? {
@@ -1108,7 +1115,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
     if (op.action !== 'takeover' && op.action !== 'observe' && op.action !== 'unfollow') {
       return reject({ code: 'invalid_intent', reason: `未知纳管操作 ${String(op.action)}` })
     }
-    const onForce = op.forceRecon === true
+    const onForce = op.forceRecon === true && op.action !== 'unfollow'
     if (onForce) forceRecon = true
     const opChanges: ResolvedScopeSessionChange[] = []
     const opWorkspaceIds: string[] = []
@@ -1157,7 +1164,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
         const targetRes = await resolveWorkspaceTarget(input, hint, op.driverHint, now)
         if (!targetRes.ok) return targetRes.reject
         const target = targetRes.value
-        addWorkspaceTarget(target)
+        addWorkspaceTarget(target, op.action !== 'unfollow')
         opWorkspaceTargets.push(target)
         if (target.workspaceId !== null) opWorkspaceIds.push(target.workspaceId)
         for (const change of await workspaceSessionChanges(input, target, op.action, cache)) {
@@ -1177,7 +1184,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
         const wsRes = await resolveWorkspaceTarget(input, op.workspaceHint, op.driverHint, now)
         if (!wsRes.ok) return wsRes.reject
         workspaceLocator = { driverId: wsRes.value.driverId, cwd: wsRes.value.cwd }
-        addWorkspaceTarget(wsRes.value)
+        addWorkspaceTarget(wsRes.value, op.action !== 'unfollow')
         opWorkspaceTargets.push(wsRes.value)
         if (wsRes.value.workspaceId !== null) opWorkspaceIds.push(wsRes.value.workspaceId)
       }
@@ -1188,7 +1195,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
             const wsFallback = await resolveWorkspaceTarget(input, target, op.driverHint, now)
             if (wsFallback.ok) {
               const wsTarget = wsFallback.value
-              addWorkspaceTarget(wsTarget)
+              addWorkspaceTarget(wsTarget, op.action !== 'unfollow')
               opWorkspaceTargets.push(wsTarget)
               if (wsTarget.workspaceId !== null) opWorkspaceIds.push(wsTarget.workspaceId)
               for (const change of await workspaceSessionChanges(input, wsTarget, op.action, cache)) {
@@ -1240,8 +1247,8 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
       }
     }
     if (onForce) {
-      for (const workspace of opWorkspaceTargets) addLocator(workspace.driverId, workspace.cwd)
-      for (const session of opSessionLocators) addLocator(session.driverId, session.cwd)
+      for (const workspace of opWorkspaceTargets) addLocator(workspace.driverId, workspace.cwd, true)
+      for (const session of opSessionLocators) addLocator(session.driverId, session.cwd, true)
     }
     resolvedOps.push({
       action: op.action,
@@ -2025,6 +2032,7 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
   let accessModeBatch: 'read' | 'write' | null = null
   let accessModeMixed = false
   const seenActionTickets = new Set<string>()
+  const pendingNewExecutorTitles = new Map<string, string>()
   const bumpExecutorExpected = (executorId: string): void => {
     const executor = input.storage.getExecutor(executorId)
     if (executor) preconditions.expectedExecutorSnapshots.set(executorId, expectedExecutorSnapshot(executor))
@@ -2133,6 +2141,9 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         }
         const support = sandboxSupportIssue(driver, dispatchSpec.sandboxMode)
         if (!support.ok) return support.reject
+        if (phaseA.accessMode === 'write' && dispatchSpec.sandboxMode === 'read-only') {
+          return reject({ code: 'invalid_intent', reason: '写工单新建的执行者不能使用 read-only 沙箱模式' })
+        }
         normalizedSpec.sandboxMode = dispatchSpec.sandboxMode
       }
       dispatchSpec = Object.keys(normalizedSpec).length > 0 ? normalizedSpec : null
@@ -2171,6 +2182,14 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
             candidates: [...new Set(collisionIds)].sort(),
           })
         }
+        const titleKey = choice.driverId + '|' + normalizeLocator(choice.driverId, choice.cwd) + '|' + title
+        if (pendingNewExecutorTitles.has(titleKey)) {
+          return reject({
+            code: 'need_user_confirm',
+            reason: `同一批建单重复使用新执行者标题「${title}」，请更换标题`,
+          })
+        }
+        pendingNewExecutorTitles.set(titleKey, title)
         newSpec.title = title
       }
       if (explicit.sandboxMode !== undefined) {
@@ -2208,7 +2227,9 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       }
     }
     let executorCandidates = input.storage.listExecutors()
-    let preferredForResolve: string | null = phaseA.preferredExecutorId ?? null
+    let preferredForResolve: string | null = create.newExecutor === undefined
+      ? (phaseA.preferredExecutorId ?? null)
+      : null
     let observeExecutor: Executor | null = null
     const hostPreferred = preferredForResolve !== null && input.storage.getExecutor(preferredForResolve) === null
       ? preferredForResolve
@@ -2562,6 +2583,12 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         patch.preferredExecutorId = null
       }
     }
+    if (preferred !== undefined) {
+      if (patch.dispatchSpec !== undefined && patch.dispatchSpec !== null) {
+        return reject({ code: 'invalid_intent', reason: '改派已有执行者时不能同时指定新的 dispatchSpec' })
+      }
+      patch.dispatchSpec = null
+    }
     const changedRouting = hintExecutorId !== null || action.preferredExecutorId !== undefined || patch.preferredExecutorId !== undefined
       || action.accessMode !== undefined || action.attachments !== undefined || patch.accessMode !== undefined || patch.attachments !== undefined
     if (changedRouting) {
@@ -2602,6 +2629,9 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         }
         const support = sandboxSupportIssue(driver, spec.sandboxMode)
         if (!support.ok) return support.reject
+        if (effectiveAccess === 'write' && spec.sandboxMode === 'read-only') {
+          return reject({ code: 'invalid_intent', reason: '写工单新建的执行者不能使用 read-only 沙箱模式' })
+        }
         normalized.sandboxMode = spec.sandboxMode
       }
       patch.dispatchSpec = Object.keys(normalized).length > 0 ? normalized : null

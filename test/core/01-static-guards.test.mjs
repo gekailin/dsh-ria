@@ -11,7 +11,7 @@ function walk(dir) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name)
     if (statSync(full).isDirectory()) files.push(...walk(full))
-    else if (name.endsWith('.ts')) files.push(full)
+    else if (name.endsWith('.ts') || name === 'client.js') files.push(full)
   }
   return files
 }

@@ -565,6 +565,104 @@ try {
     assert.ok(snapshot.messages.some(message => message.origin === 'question_answer'))
   }
 
+  // 7. Timed card replies, hydration-pending call ids, and failed/surface-replaced tool results.
+  {
+    const h = fresh()
+    const timedReply = {
+      id: 'timed-answer-1',
+      source: { kind: 'user-question-reply', callId: 'call-timed', outcome: 'answered' },
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          kind: 'answer_to_pending_question',
+          tool: 'ask_user_question',
+          callId: 'call-timed',
+          questions: [{ id: 'q-timed', question: '怎么派？' }],
+          answers: [{ id: 'q-timed', selected: ['新建独立执行者立即派'] }],
+        }),
+      }],
+    }
+    const classified = classifyChatMessage({ source: timedReply.source, content: timedReply.content })
+    assert.equal(classified.kind, 'human')
+    assert.equal(classified.origin, 'question_answer')
+    assert.match(classified.text, /新建独立执行者立即派/)
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+    })
+    buffer.onPreStepClaimed(5, [timedReply])
+    let snapshot = buffer.snapshot()
+    assert.equal(snapshot.currentTurnHumanMessages.length, 1)
+    assert.equal(snapshot.currentTurnHumanMessages[0].origin, 'question_answer')
+    assert.match(snapshot.currentTurnHumanMessages[0].text, /新建独立执行者立即派/)
+
+    // A pending question call survives hydration and then accepts the live tool/result.
+    const hydrated = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      host: {
+        async readSessionEvents() {
+          return [
+            { type: 'turn/start', seq: 1, time: 100, data: { turn: 2 } },
+            {
+              type: 'tool/call',
+              seq: 2,
+              time: 101,
+              data: {
+                turn: 2,
+                step: 1,
+                callId: 'call-pending',
+                name: 'ask_user_question',
+                arguments: JSON.stringify({ questions: [{ id: 'q-pending', question: '怎么派？' }] }),
+              },
+            },
+          ]
+        },
+        async createSession() { throw new Error('unused') },
+        async resolveAgent() { return undefined },
+        getAgent() { return undefined },
+        async listSessions() { return [] },
+        async renameSession() {},
+        async flushSession() {},
+      },
+      clock: h.clock,
+    })
+    await hydrated.ensureHydrated()
+    const resultMessage = {
+      role: 'tool',
+      source: { kind: 'tool', callId: 'call-pending' },
+      toolCallId: 'call-pending',
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'q-pending', selected: ['新建独立执行者立即派'] }] }) }],
+      isError: false,
+    }
+    hydrated.onSessionEvent('S-chat', {
+      type: 'tool/result',
+      seq: 3,
+      time: 102,
+      data: { turn: 2, step: 1, message: resultMessage },
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+    })
+    assert.equal(hydrated.snapshot().messages.some(message => message.origin === 'question_answer'), false)
+    hydrated.onSessionEvent('S-chat', {
+      type: 'tool/result',
+      seq: 4,
+      time: 103,
+      data: { turn: 2, step: 1, message: resultMessage, error: { message: 'failed' } },
+      surfaceOp: 'append',
+    })
+    assert.equal(hydrated.snapshot().messages.some(message => message.origin === 'question_answer'), false)
+    hydrated.onSessionEvent('S-chat', {
+      type: 'tool/result',
+      seq: 5,
+      time: 104,
+      data: { turn: 2, step: 1, message: resultMessage },
+      surfaceOp: 'append',
+    })
+    snapshot = hydrated.snapshot()
+    assert.ok(snapshot.messages.some(message =>
+      message.origin === 'question_answer' && message.text.includes('新建独立执行者立即派'),
+    ))
+  }
+
   console.log('29-recent-user-buffer-and-prestep ok')
 } finally {
   for (const h of harnesses) h.cleanup()

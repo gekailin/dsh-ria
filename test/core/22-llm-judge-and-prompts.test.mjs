@@ -461,6 +461,11 @@ function baseFixture() {
   assert.equal((await guard.assessQuestion(questionInput)).kind, 'reference_request')
   fake.enqueue({ kind: 'reference_request', cognitionIds: [ruleCollection.collectionId] })
   assert.equal((await guard.assessQuestion({ ...questionInput, deliveredRefKeys: [referenceCollectionKey(ruleCollection)] })).kind, 'ask_human')
+  // A collection and one of its members in the same batch is idempotently deduplicated, in either order.
+  fake.enqueue({ kind: 'reference_request', cognitionIds: [ruleCollection.collectionId, allowed.cognitionId] })
+  assert.equal((await guard.assessQuestion(questionInput)).kind, 'reference_request')
+  fake.enqueue({ kind: 'reference_request', cognitionIds: [allowed.cognitionId, ruleCollection.collectionId] })
+  assert.equal((await guard.assessQuestion(questionInput)).kind, 'reference_request')
 
   // 5.5 selectExecutorP6
   const p6Input = {

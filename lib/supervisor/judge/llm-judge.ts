@@ -21,6 +21,7 @@ import type { JudgeLlmClient } from './llm-client.ts'
 import { JudgeLlmError } from './llm-client.ts'
 import {
   buildReferenceCollections,
+  collectionCoveredMemberIds,
   isReferenceCollectionId,
   referenceCollectionDelivered,
   referenceCollectionKey,
@@ -189,6 +190,7 @@ export class LlmJudgePort implements JudgePort {
       if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string')) {
         return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
       }
+      const coveredByBatchCollection = collectionCoveredMemberIds(ids, collections)
       for (const id of ids) {
         if (isReferenceCollectionId(id)) {
           const collection = collections.get(id)
@@ -201,6 +203,7 @@ export class LlmJudgePort implements JudgePort {
         }
         const cognition = allowedIndividuals.get(id)
         if (!cognition) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
+        if (coveredByBatchCollection.has(id)) continue
         const key = referenceKey(cognition)
         if (seen.has(key)) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
         seen.add(key)

@@ -1028,11 +1028,18 @@ export class DshSessionDriver implements ExecutorDriver {
           }
         }
         const rawAsOfSeq = cached?.asOfSeq ?? anyCached?.asOfSeq
-        const cachedLastSeq = typeof statSnapshot.eventCount === 'number' && Number.isFinite(statSnapshot.eventCount)
+        const cachedAsOfSeq = typeof rawAsOfSeq === 'number' && Number.isFinite(rawAsOfSeq) ? rawAsOfSeq : undefined
+        const statEventCount = typeof statSnapshot.eventCount === 'number' && Number.isFinite(statSnapshot.eventCount)
           ? Math.max(0, statSnapshot.eventCount)
-          : (typeof rawAsOfSeq === 'number' && Number.isFinite(rawAsOfSeq) ? Math.max(0, rawAsOfSeq + 1) : undefined)
+          : undefined
+        const cachedLastSeq = statEventCount
+          ?? (cachedAsOfSeq !== undefined ? Math.max(0, cachedAsOfSeq + 1) : undefined)
+        const cacheFreshForFull = cachedAsOfSeq !== undefined
+          && statEventCount !== undefined
+          && cachedAsOfSeq + 1 >= statEventCount
+        const mayUseCached = mode !== 'full' || cacheFreshForFull
         const continuedQuestions = this.extractContinuedQuestions(cached?.values)
-        if (cached !== undefined && cached.values.inbox !== undefined) {
+        if (cached !== undefined && cached.values.inbox !== undefined && mayUseCached) {
           return {
             ...(cachedLastSeq === undefined ? {} : { lastSeq: cachedLastSeq }),
             pendingInputIds: this.extractPendingInputIdsFromInbox(cached.values.inbox),

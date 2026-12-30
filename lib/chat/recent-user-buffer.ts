@@ -11,7 +11,7 @@ import {
 } from './types.ts'
 
 export type ChatMessageClassification =
-  | { kind: 'human'; channel: ChatChannel; text: string; attachments?: ChatInboundAttachment[] }
+  | { kind: 'human'; channel: ChatChannel; text: string; attachments?: ChatInboundAttachment[]; origin?: 'question_answer' }
   | { kind: 'system'; text: string; messageId?: string; sysKind?: string }
   | { kind: 'schedule'; text: string; marker: 'reflection' | 'plan_schedule' | 'plan_context' | 'schedule_change' | 'schedule'; planId?: string }
   | { kind: 'ignore' }
@@ -75,14 +75,8 @@ function resultCallId(data: unknown): string | undefined {
   return asString(message.toolCallId) ?? (source === undefined ? undefined : asString(source.callId))
 }
 
-/** Parse only the host-produced output of a successful ask_user_question tool call. */
-function parseAskQuestionAnswers(message: unknown): AskQuestionAnswer[] | null {
-  if (!isRecord(message) || message.isError === true) return null
-  const text = chatMessageText(message.content)
-  if (text.trim().length === 0) return null
-  let parsed: unknown
-  try { parsed = JSON.parse(text) } catch { return null }
-  if (!isRecord(parsed) || !Array.isArray(parsed.answers)) return null
+function extractAskAnswers(parsed: Record<string, unknown>): AskQuestionAnswer[] | null {
+  if (!Array.isArray(parsed.answers)) return null
   const answers: AskQuestionAnswer[] = []
   for (const item of parsed.answers) {
     if (!isRecord(item)) continue
@@ -96,6 +90,32 @@ function parseAskQuestionAnswers(message: unknown): AskQuestionAnswer[] | null {
     answers.push({ id, selected, custom })
   }
   return answers.length === 0 ? null : answers
+}
+
+/** Parse only the host-produced output of a successful ask_user_question tool call. */
+function parseAskQuestionAnswers(message: unknown): AskQuestionAnswer[] | null {
+  if (!isRecord(message) || message.isError === true) return null
+  const text = chatMessageText(message.content)
+  if (text.trim().length === 0) return null
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { return null }
+  if (!isRecord(parsed)) return null
+  return extractAskAnswers(parsed)
+}
+
+/** Parse a timed ask_user_question reply carried by a user-question-reply message. */
+function parseQuestionReplyText(content: unknown): string | null {
+  const text = chatMessageText(content)
+  if (text.trim().length === 0) return null
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { return null }
+  if (!isRecord(parsed)) return null
+  if (parsed.kind !== 'answer_to_pending_question' || parsed.tool !== 'ask_user_question') return null
+  if (typeof parsed.callId !== 'string' || parsed.callId.length === 0) return null
+  const answers = extractAskAnswers(parsed)
+  if (answers === null) return null
+  const formatted = formatAskQuestionAnswers(parseAskQuestionIds(parsed), answers)
+  return formatted.length === 0 ? null : formatted
 }
 
 function formatAskQuestionAnswers(
@@ -169,6 +189,11 @@ export function classifyChatMessage(input: {
     || sourceKind === 'developer'
   ) {
     return { kind: 'ignore' }
+  }
+  if (sourceKind === 'user-question-reply') {
+    const replyText = parseQuestionReplyText(input.content)
+    if (replyText === null) return { kind: 'ignore' }
+    return { kind: 'human', channel: 'web', text: replyText, origin: 'question_answer' }
   }
   if (sourceKind === 'schedule') {
     if (text.includes('[RIA_REFLECTION]')) return { kind: 'schedule', text, marker: 'reflection' }
@@ -346,6 +371,8 @@ export class RecentUserBuffer {
         continue
       }
       if (event.type === 'tool/result') {
+        if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
+        if (data.error !== undefined && data.error !== null) continue
         const callId = resultCallId(data)
         if (callId === undefined) continue
         const pending = pendingQuestions.get(callId)
@@ -380,8 +407,12 @@ export class RecentUserBuffer {
         at: typeof event.time === 'number' ? event.time : this.clock.now(),
         channel: classified.channel,
         text: classified.text,
+        ...(classified.origin === undefined ? {} : { origin: classified.origin }),
         ...(attachments === undefined ? {} : { attachments }),
       })
+    }
+    for (const [callId, pending] of pendingQuestions) {
+      if (!this.pendingQuestionCalls.has(callId)) this.rememberQuestionCall(callId, pending)
     }
     if (turn > 0) {
       this.activeTurn = Math.max(this.activeTurn, turn)
@@ -393,6 +424,16 @@ export class RecentUserBuffer {
     }
     this.messages.sort((a, b) => a.seq - b.seq)
     this.trimMessages()
+  }
+
+  private rememberQuestionCall(callId: string, call: AskQuestionCall): void {
+    this.pendingQuestionCalls.delete(callId)
+    this.pendingQuestionCalls.set(callId, call)
+    while (this.pendingQuestionCalls.size > 200) {
+      const oldest = this.pendingQuestionCalls.keys().next()
+      if (oldest.done) break
+      this.pendingQuestionCalls.delete(oldest.value)
+    }
   }
 
   onSessionEvent(sessionId: string, event: DshSessionEvent): void {
@@ -410,20 +451,16 @@ export class RecentUserBuffer {
       const name = asString(data.name)
       const callId = asString(data.callId)
       if (name === 'ask_user_question' && callId !== undefined) {
-        this.pendingQuestionCalls.delete(callId)
-        this.pendingQuestionCalls.set(callId, {
+        this.rememberQuestionCall(callId, {
           turn: typeof data.turn === 'number' ? data.turn : this.sessionTurn,
           questionIds: parseAskQuestionIds(data.arguments),
         })
-        while (this.pendingQuestionCalls.size > 200) {
-          const oldest = this.pendingQuestionCalls.keys().next()
-          if (oldest.done) break
-          this.pendingQuestionCalls.delete(oldest.value)
-        }
       }
       return
     }
     if (event.type === 'tool/result') {
+      if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return
+      if (data.error !== undefined && data.error !== null) return
       const callId = resultCallId(data)
       if (callId === undefined) return
       const pending = this.pendingQuestionCalls.get(callId)
@@ -467,6 +504,7 @@ export class RecentUserBuffer {
       at: typeof event.time === 'number' ? event.time : this.clock.now(),
       channel: classified.channel,
       text: classified.text,
+      ...(classified.origin === undefined ? {} : { origin: classified.origin }),
       ...(attachments === undefined ? {} : { attachments }),
     })
     this.trimMessages()
@@ -511,6 +549,7 @@ export class RecentUserBuffer {
         at: this.clock.now(),
         channel: classified.channel,
         text: classified.text,
+        ...(classified.origin === undefined ? {} : { origin: classified.origin }),
         ...(attachments === undefined ? {} : { attachments }),
       }
       this.currentTurnHumanMessages.push(entry)

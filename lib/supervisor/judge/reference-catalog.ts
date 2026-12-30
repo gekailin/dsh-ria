@@ -216,6 +216,24 @@ export function referenceCollectionDelivered(
 }
 
 /**
+ * Member cognition ids covered by any collection in the same request batch.
+ * Listing one of them alongside its collection is idempotently deduplicated.
+ */
+export function collectionCoveredMemberIds(
+  referenceIds: readonly unknown[],
+  collectionsById: ReadonlyMap<string, ReferenceCollection>,
+): ReadonlySet<string> {
+  const covered = new Set<string>()
+  for (const referenceId of referenceIds) {
+    if (typeof referenceId !== 'string' || !isReferenceCollectionId(referenceId)) continue
+    const collection = collectionsById.get(referenceId)
+    if (collection === undefined) continue
+    for (const member of collection.members) covered.add(member.cognitionId)
+  }
+  return covered
+}
+
+/**
  * Build a virtual project-scoped active Cognition for `workspace.overview`.
  * Returns null when the workspace is missing or has no non-empty overview.
  * Never sets `important: true` (user-sovereign field) and never touches SQLite.

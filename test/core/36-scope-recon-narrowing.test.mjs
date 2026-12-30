@@ -45,7 +45,10 @@ async function createScopeEnv(options = {}) {
   const workspaceId = 'W-scope-recon'
   storage.insertWorkspace({
     workspaceId, name: 'Scope Recon', driverId: 'dsh', cwd, kind: 'project',
-    activeProfileTicketId: null, onboardedAt: now, onboardedHead: 'head-0', overview: 'Already onboarded',
+    activeProfileTicketId: null,
+    onboardedAt: options.workspaceOnboardedAt !== undefined ? options.workspaceOnboardedAt : now,
+    onboardedHead: options.workspaceOnboardedHead !== undefined ? options.workspaceOnboardedHead : 'head-0',
+    overview: options.workspaceOverview !== undefined ? options.workspaceOverview : 'Already onboarded',
     createdAt: now, updatedAt: now,
   })
   storage.upsertExecutor({
@@ -162,6 +165,100 @@ async function createScopeEnv(options = {}) {
     assert.match(tickets[0].goal, /mode=full/)
     assert.equal(storage.getWorkspace(workspaceId).activeProfileTicketId, tickets[0].ticketId)
     assert.ok(env.probes() >= 1)
+  } finally {
+    env.cleanup()
+  }
+}
+
+// 4. Pure unfollow of an unonboarded workspace/session must never trigger recon.
+{
+  const env = await createScopeEnv({ workspaceOnboardedAt: null, workspaceOverview: null })
+  try {
+    const { runtime, storage, workspaceId } = env
+    const unfollowedWorkspace = await env.submitScope({
+      action: 'unfollow', targetType: 'workspaces', targets: [workspaceId],
+    }, '取关未完成摸底的工作区')
+    assert.equal(unfollowedWorkspace.result.reconScheduled, undefined)
+    assert.equal(storage.getExecutor(env.host.executorId).mode, 'unfollowed')
+    assert.equal(env.probes(), 0)
+    await settle(runtime)
+    assert.equal(storage.listTickets().filter(ticket => ticket.inspector).length, 0)
+    assert.equal(storage.getWorkspace(workspaceId).activeProfileTicketId, null)
+  } finally {
+    env.cleanup()
+  }
+
+  const env2 = await createScopeEnv({ workspaceOnboardedAt: null, workspaceOverview: null })
+  try {
+    const { runtime, storage } = env2
+    const unfollowedSession = await env2.submitScope({
+      action: 'unfollow', targetType: 'sessions', targets: [env2.host.executorId],
+    }, '取关未完成摸底工作区的会话')
+    assert.equal(unfollowedSession.result.reconScheduled, undefined)
+    assert.equal(env2.probes(), 0)
+    await settle(runtime)
+    assert.equal(storage.listTickets().filter(ticket => ticket.inspector).length, 0)
+  } finally {
+    env2.cleanup()
+  }
+}
+
+// 5. Mixed forceRecon applies only to its own non-unfollow target workspace.
+{
+  const env = await createScopeEnv({ workspaceOnboardedAt: null, workspaceOverview: null })
+  try {
+    const { runtime, storage, workspaceId } = env
+    const cwd2 = '/home/dev/proj/scope-recon-forced'
+    const otherHost = await env.driver.create({ cwd: cwd2, title: 'Forced Target', sandboxMode: 'workspace-write' })
+    const workspaceId2 = 'W-scope-recon-forced'
+    storage.insertWorkspace({
+      workspaceId: workspaceId2, name: 'Forced Target', driverId: 'dsh', cwd: cwd2, kind: 'project',
+      activeProfileTicketId: null, onboardedAt: 1000, onboardedHead: 'head-0', overview: 'Forced target overview',
+      createdAt: 1000, updatedAt: 1000,
+    })
+    storage.upsertExecutor({
+      executorId: otherHost.executorId, driverId: 'dsh', title: otherHost.title, cwd: cwd2, mode: 'dispatch',
+      sandboxMode: otherHost.sandboxMode ?? 'workspace-write', permissionPreset: otherHost.permissionPreset ?? null,
+      createdBy: 'user', posTags: [], negTags: [], tags: [], profiledAt: 1000, lastObservedSeq: 0,
+      model: otherHost.model ?? null, archived: false, createdAt: 1000, updatedAt: 1000,
+    })
+    const outcome = await env.service.submit({
+      tool: 'ria_chat_scope',
+      ops: [
+        { action: 'unfollow', targetType: 'workspaces', targets: [workspaceId] },
+        { action: 'takeover', targetType: 'workspaces', targets: [workspaceId2], forceRecon: true },
+      ],
+    }, humanTurnSnapshot('取关旧工作区，并强制重新摸底新工作区'))
+    assert.equal(outcome.ok, true, JSON.stringify(outcome))
+    assert.equal(outcome.result.reconScheduled, true)
+    await settle(runtime)
+    const tickets = storage.listTickets().filter(ticket => ticket.inspector)
+    assert.equal(tickets.length, 1)
+    assert.ok(tickets[0].goal.includes(cwd2))
+    assert.equal(storage.getWorkspace(workspaceId2).activeProfileTicketId, tickets[0].ticketId)
+    assert.equal(storage.getWorkspace(workspaceId).activeProfileTicketId, null)
+  } finally {
+    env.cleanup()
+  }
+}
+
+// 6. A blank create_executor in an onboarded workspace must not force recon on HEAD drift.
+{
+  const env = await createScopeEnv()
+  try {
+    const { runtime, storage } = env
+    const created = await env.submitScope({
+      action: 'create_executor',
+      workspaceHint: 'Scope Recon',
+      title: 'Blank New Executor',
+      mode: 'dispatch',
+      sandboxMode: 'workspace-write',
+    }, '新建空白执行者')
+    assert.equal(created.result.reconScheduled, undefined)
+    assert.equal(created.result.createdExecutorIds.length, 1)
+    assert.equal(env.probes(), 0)
+    await settle(runtime)
+    assert.equal(storage.listTickets().filter(ticket => ticket.inspector).length, 0)
   } finally {
     env.cleanup()
   }

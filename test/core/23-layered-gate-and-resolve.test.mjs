@@ -125,6 +125,7 @@ function createTicket(h, spec) {
   if (spec.topicTitle !== undefined) input.topicTitle = spec.topicTitle
   if (spec.attachments !== undefined) input.attachments = spec.attachments
   if (spec.acceptance !== undefined) input.acceptance = spec.acceptance
+  if (spec.dispatchSpec !== undefined) input.dispatchSpec = spec.dispatchSpec
   h.storage.commitTicketBatch({ tickets: [input] })
   return h.storage.getTicket(spec.ticketId)
 }
@@ -1047,6 +1048,22 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
     title: 'Ria 开发2',
     sandboxMode: 'workspace-write',
   })
+  // Phase A may still hallucinate a preferred executor; newExecutor must hard-clear it
+  // before host-session validation or observe registration.
+  const newExecutorIgnoresPreferred = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '不存在的优先执行者不应阻塞新执行者建单',
+      workspaceHint: '工单工作区',
+      newExecutor: { sandboxMode: 'workspace-write' },
+    }],
+  }, human(), s, env, {
+    semanticGate: makeGate(),
+    phaseA: phaseAExisting(workspaceId, null, { preferredExecutorId: 'session-not-present' }),
+  }))
+  assert.equal(newExecutorIgnoresPreferred.ok, true)
+  assert.equal(newExecutorIgnoresPreferred.resolvedPlan.creates[0].executorDecision.kind, 'create')
+  assert.equal(newExecutorIgnoresPreferred.resolvedPlan.creates[0].preferredExecutorId, null)
   const badSpec = await gateIntent(baseInput(h, { tool: 'ria_chat_tickets', create: [{ goal: '坏 spec' }] }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId, null, { dispatchSpec: { preset: 'missing-preset' } }) }))
   assert.equal(badSpec.ok, false)
   assert.equal(badSpec.code, 'need_user_confirm')
@@ -1082,6 +1099,25 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId) }))
   assert.equal(readOnlyNewExecutorForWrite.ok, false)
   assert.equal(readOnlyNewExecutorForWrite.code, 'invalid_intent')
+  const readOnlyPhaseADispatchSpec = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '写工单但 Phase A 给出只读 dispatchSpec', workspaceHint: '工单工作区' }],
+  }, human(), s, env, {
+    semanticGate: noGate,
+    phaseA: phaseAExisting(workspaceId, null, { dispatchSpec: { sandboxMode: 'read-only' } }),
+  }))
+  assert.equal(readOnlyPhaseADispatchSpec.ok, false)
+  assert.equal(readOnlyPhaseADispatchSpec.code, 'invalid_intent')
+  const duplicateBatchNewExecutorTitle = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [
+      { goal: '同批新执行者甲', workspaceHint: '工单工作区', newExecutor: { title: 'Ria 开发3' } },
+      { goal: '同批新执行者乙', workspaceHint: '工单工作区', newExecutor: { title: 'Ria 开发3' } },
+    ],
+  }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId) }))
+  assert.equal(duplicateBatchNewExecutorTitle.ok, false)
+  assert.equal(duplicateBatchNewExecutorTitle.code, 'need_user_confirm')
+  assert.ok(duplicateBatchNewExecutorTitle.reason.includes('同一批'))
   assert.equal(noGate.calls.length, 0)
 
   // update (including executorHint preflight), reopen, cancel, steer
@@ -1097,6 +1133,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(updateAction.patch.acceptance, '新验收标准')
   assert.equal(updateAction.patch.accessMode, 'write')
   assert.equal(updateAction.patch.preferredExecutorId, 'exec-tk')
+  assert.equal(updateAction.patch.dispatchSpec, null)
   assert.equal('executorHint' in updateAction.patch, false)
   assert.equal(updateAction.restore, true)
   assert.equal(updateAction.reason, '恢复并改派')
@@ -1108,6 +1145,44 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   }, human(), s, env, { semanticGate: noGate }))
   assert.equal(incompatible.ok, false)
   assert.equal(incompatible.code, 'need_user_confirm')
+
+  // Rerouting a newExecutor ticket to an existing executor must clear the old dispatchSpec.
+  createTicket(h, {
+    ticketId: 'T-TK-NEWSPEC',
+    cwd,
+    at: 1146,
+    dispatchSpec: { title: '旧的新执行者', sandboxMode: 'workspace-write' },
+  })
+  settleTicket(h, 'T-TK-NEWSPEC', 'blocked', { blockerCode: 'user_paused', blockerMessage: 'paused' })
+  const rerouted = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-TK-NEWSPEC', patch: { executorHint: 'exec-tk', accessMode: 'write' } }],
+  }, human(), s, env, { semanticGate: makeGate() }))
+  assert.equal(rerouted.ok, true)
+  const rerouteAction = rerouted.resolvedPlan.actions[0]
+  assert.equal(rerouteAction.type, 'update')
+  assert.equal(rerouteAction.patch.preferredExecutorId, 'exec-tk')
+  assert.equal(rerouteAction.patch.dispatchSpec, null)
+
+  const conflictingUpdateSpec = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{
+      action: 'update',
+      ticketId: 'T-TK-NEWSPEC',
+      patch: { executorHint: 'exec-tk', dispatchSpec: { title: '冲突的新执行者' } },
+    }],
+  }, human(), s, env, { semanticGate: noGate }))
+  assert.equal(conflictingUpdateSpec.ok, false)
+  assert.equal(conflictingUpdateSpec.code, 'invalid_intent')
+
+  createTicket(h, { ticketId: 'T-TK-SPEC-RO', cwd, at: 1150 })
+  settleTicket(h, 'T-TK-SPEC-RO', 'blocked', { blockerCode: 'user_paused', blockerMessage: 'paused' })
+  const readOnlyUpdateSpec = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-TK-SPEC-RO', patch: { dispatchSpec: { sandboxMode: 'read-only' } } }],
+  }, human(), s, env, { semanticGate: noGate }))
+  assert.equal(readOnlyUpdateSpec.ok, false)
+  assert.equal(readOnlyUpdateSpec.code, 'invalid_intent')
 
   createTicket(h, { ticketId: 'T-TK-FAIL', cwd, at: 1300 })
   settleTicket(h, 'T-TK-FAIL', 'failed', { at: 1310 })

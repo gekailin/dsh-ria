@@ -165,7 +165,7 @@ export class ScopeCoordinator {
       unfollowedExecutorIds: string[]
       rulesCreated: number
       driverIds: Set<string>
-      reconLocators: Array<{ driverId: string; cwd: string }>
+      reconLocators: Array<{ driverId: string; cwd: string; force?: boolean }>
     }
     try {
       outcome = this.deps.storage.transaction(() => {
@@ -362,20 +362,25 @@ export class ScopeCoordinator {
     if (this.deps.recon && outcome.reconLocators.length > 0) {
       const reconPort = this.deps.recon
       const locators = outcome.reconLocators
-      const force = plan.forceRecon
+      const anyExplicitForce = locators.some(locator => locator.force === true)
+      const fallbackForce = plan.forceRecon && !anyExplicitForce
       if (this.deps.backgroundTasks !== undefined) {
         reconScheduled = true
         this.deps.backgroundTasks.track((async () => {
           for (const locator of locators) {
+            const target = { driverId: locator.driverId, cwd: locator.cwd }
+            const force = locator.force === true || fallbackForce
             try {
-              await reconPort.ensureWorkspaceRecon({ locator, force })
+              await reconPort.ensureWorkspaceRecon({ locator: target, force })
             } catch { /* recon failures are audited/reported inside ReconManager */ }
           }
         })())
       } else {
         for (const locator of locators) {
+          const target = { driverId: locator.driverId, cwd: locator.cwd }
+          const force = locator.force === true || fallbackForce
           try {
-            reconResults.push(await reconPort.ensureWorkspaceRecon({ locator, force }))
+            reconResults.push(await reconPort.ensureWorkspaceRecon({ locator: target, force }))
           } catch (error) {
             reconResults.push({ ok: false, error: error instanceof Error ? error.message : String(error) })
           }
@@ -399,7 +404,7 @@ export class ScopeCoordinator {
     return this.deps.storage.getWorkspaceByLocator(executor.driverId, executor.cwd)?.workspaceId ?? null
   }
 
-  private deriveReconLocators(plan: ResolvedScopePlan, insertedWorkspaceIds: ReadonlySet<string>): Array<{ driverId: string; cwd: string }> {
+  private deriveReconLocators(plan: ResolvedScopePlan, insertedWorkspaceIds: ReadonlySet<string>): Array<{ driverId: string; cwd: string; force?: boolean }> {
     const seen = new Set<string>()
     const locators: Array<{ driverId: string; cwd: string }> = []
     const push = (driverId: string, cwd: string): void => {
@@ -411,12 +416,16 @@ export class ScopeCoordinator {
     for (const workspace of plan.newWorkspaces) {
       if (insertedWorkspaceIds.has(workspace.workspaceId)) push(workspace.driverId, workspace.cwd)
     }
-    for (const create of plan.createExecutors) {
-      push(create.driverId, create.cwd)
+    const nonUnfollowWorkspaceIds = new Set<string>()
+    for (const op of plan.ops) {
+      if (op.action === 'unfollow') continue
+      for (const workspaceId of op.workspaceIds) nonUnfollowWorkspaceIds.add(workspaceId)
     }
     for (const workspaceId of plan.touchedWorkspaceIds) {
       const workspace = this.deps.storage.getWorkspace(workspaceId)
-      if (workspace !== null && scopeWorkspaceNeedsRecon(workspace)) push(workspace.driverId, workspace.cwd)
+      if (workspace === null || !scopeWorkspaceNeedsRecon(workspace)) continue
+      if (plan.ops.length > 0 && !nonUnfollowWorkspaceIds.has(workspaceId)) continue
+      push(workspace.driverId, workspace.cwd)
     }
     for (const change of plan.sessionChanges) {
       if (change.toMode === 'unfollowed') continue
@@ -424,16 +433,6 @@ export class ScopeCoordinator {
       if (!scopeSessionChangeNeedsRecon(change, executor?.profiledAt ?? null)) continue
       const cwd = executor?.cwd ?? change.cwd
       push(change.driverId, cwd)
-    }
-    if (plan.forceRecon) {
-      for (const workspaceId of plan.touchedWorkspaceIds) {
-        const workspace = this.deps.storage.getWorkspace(workspaceId)
-        if (workspace !== null) push(workspace.driverId, workspace.cwd)
-      }
-      for (const change of plan.sessionChanges) {
-        const executor = this.deps.storage.getExecutor(change.executorId)
-        push(change.driverId, executor?.cwd ?? change.cwd)
-      }
     }
     return locators
   }

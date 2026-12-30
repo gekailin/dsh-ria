@@ -3,6 +3,7 @@ import type { Cognition, Executor } from '../../storage/types.ts'
 import {
   WORKSPACE_OVERVIEW_REF_PREFIX,
   buildReferenceCollections,
+  collectionCoveredMemberIds,
   collectAvailableReferences,
   isReferenceCollectionId,
   isWorkspaceOverviewRefId,
@@ -69,6 +70,7 @@ export function selectReferenceDeliveries(input: {
   const collectionsById = input.collectionsById ?? new Map(
     buildReferenceCollections([...input.allowedById.values()]).map(collection => [collection.collectionId, collection]),
   )
+  const coveredByBatchCollection = collectionCoveredMemberIds(input.cognitionIds, collectionsById)
   const chosen: SelectedReference[] = []
   const keys: string[] = []
   for (const referenceId of input.cognitionIds) {
@@ -91,6 +93,7 @@ export function selectReferenceDeliveries(input: {
       if (replacedBy) return { kind: 'retired', cognitionId: referenceId, replacedBy }
       return { kind: 'rejected', referenceId, reason: 'unknown' }
     }
+    if (coveredByBatchCollection.has(referenceId)) continue
     const key = referenceKey(cognition)
     if (input.delivered.has(key)) return { kind: 'rejected', referenceId, reason: 'duplicate', duplicateKey: key }
     input.delivered.add(key)

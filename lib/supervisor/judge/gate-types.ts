@@ -813,7 +813,7 @@ export interface ResolvedScopePlan extends ResolvedPreconditions {
   userRules: ResolvedScopeRule[]
   observeAutoApprove: boolean | null
   touchedWorkspaceIds: string[]
-  reconWorkspaceLocators: Array<{ driverId: string; cwd: string }>
+  reconWorkspaceLocators: Array<{ driverId: string; cwd: string; force?: boolean }>
   forceRecon: boolean
 }
 
@@ -1277,6 +1277,10 @@ export function normalizePhaseAResult(value: unknown): PhaseAResult | null {
     const spec = record.dispatchSpec as Record<string, unknown>
     const out: DispatchSpec = {}
     if (typeof spec.preset === 'string' && spec.preset.trim().length > 0) out.preset = spec.preset
+    if (typeof spec.title === 'string' && spec.title.trim().length > 0) out.title = spec.title
+    if (spec.sandboxMode === 'read-only' || spec.sandboxMode === 'workspace-write' || spec.sandboxMode === 'danger-full-access') {
+      out.sandboxMode = spec.sandboxMode
+    }
     if (spec.model !== undefined && spec.model !== null && typeof spec.model === 'object' && !Array.isArray(spec.model)) {
       const m = spec.model as Record<string, unknown>
       const model: ModelRef = {}

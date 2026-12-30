@@ -40,6 +40,17 @@ function firstLine(text: string, limit = 80): string {
   return line.length > limit ? line.slice(0, limit) : line
 }
 
+function noticeSummary(text: string, limit = 120): string {
+  const single = text.replace(/\s+/g, ' ').trim()
+  if (single.length <= limit) return single
+  let out = ''
+  for (const char of single) {
+    if (out.length + char.length > limit - 1) break
+    out += char
+  }
+  return out + '…'
+}
+
 const ONBOARD_MARKER = '[RIA_ONBOARD]'
 const REFLECTION_AUDIT_MARKER = '[RIA_REFLECTION_AUDIT]'
 
@@ -131,7 +142,12 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       id: messageId,
       role: 'user',
       content: [{ type: 'text', text }],
-      source: { kind: 'notice', rpcId: encodeSysRpcId(sysKind, messageId) },
+      source: {
+        kind: 'notice',
+        rpcId: encodeSysRpcId(sysKind, messageId),
+        form: 'notice',
+        summary: noticeSummary(text),
+      },
     }
     this.buffer.registerOutboundWake(messageId, wake)
     agent.followup(message)

@@ -826,6 +826,15 @@ try {
     const foreignBlocked = h.storage.getTicket('T-collection-single')
     assert.equal(foreignBlocked.status, 'blocked')
     assert.ok(foreignBlocked.blockerMessage.includes('超出允许范围'))
+
+    // 7) A collection plus one of its own member ids in the same request is delivered idempotently.
+    await runningTicket(h, executorId, 'T-collection-mixed')
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [projectRuleCollection, 'C-col-rule-1'] })
+    const mixedAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-mixed' }))
+    assert.equal(mixedAnswer.kind, 'answer')
+    assert.ok(mixedAnswer.answers.includes('[' + projectRuleCollection + '] 项目规则合集（成员 2）'))
+    assert.ok(mixedAnswer.answers.includes('RULE-ONE-BODY-V2'))
+    assert.ok(mixedAnswer.answers.includes('RULE-TWO-BODY'))
   }
 
   console.log('interaction, racing, abort, continued and reference tests passed')

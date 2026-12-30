@@ -123,6 +123,8 @@ export interface ChatUserMessage {
   readonly source: {
     readonly kind: string
     readonly rpcId?: string
+    readonly form?: 'notice'
+    readonly summary?: string
   }
 }
 

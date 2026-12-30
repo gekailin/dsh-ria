@@ -415,6 +415,7 @@ try {
 {
   const coldId = 'session-giant-cold'
   const uncachedId = 'session-uncached-cold'
+  const staleId = 'session-stale-cold'
   let readSessionCalls = 0
   let stateCalls = 0
   let readTitleCalls = 0
@@ -422,6 +423,7 @@ try {
   const headers = new Map([
     [coldId, { id: coldId, createdAt: 100, cwd: '/tmp/giant' }],
     [uncachedId, { id: uncachedId, createdAt: 200, cwd: '/tmp/giant' }],
+    [staleId, { id: staleId, createdAt: 300, cwd: '/tmp/giant' }],
   ])
   const host = {
     on: () => () => {},
@@ -438,14 +440,33 @@ try {
     sessionPersistence: {
       stat: async id => {
         const header = headers.get(id)
-        return header ? { header, revision: 'rev-1' } : undefined
+        if (!header) return undefined
+        return {
+          header,
+          revision: 'rev-1',
+          eventCount: id === coldId ? 125255 : id === staleId ? 10 : 1,
+        }
       },
       open: async id => {
         openCalls += 1
         return {
           id,
           header: headers.get(id),
-          read: async () => ({ events: [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } }] }),
+          read: async () => ({
+            events: id === staleId
+              ? [{
+                  type: 'agent/inbox/spliced',
+                  seq: 0,
+                  time: 10,
+                  data: {
+                    target: 'next-turn',
+                    start: 0,
+                    removedCount: 0,
+                    inserted: [{ id: 'msg-fresh', source: { kind: 'user', rpcId: 'ria:dispatch:D-fresh' } }],
+                  },
+                }]
+              : [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } }],
+          }),
           close: async () => {},
         }
       },
@@ -453,6 +474,17 @@ try {
     sessionProjections: {
       getProjections: () => ({ values: {} }),
       getProjectionsFromCache: (header, keys) => {
+        if (header.id === staleId) {
+          const staleValues = {}
+          if (!keys || keys.includes('inbox')) {
+            staleValues.inbox = {
+              'next-turn': [{ id: 'msg-stale', role: 'user', content: [], source: { kind: 'user', rpcId: 'ria:dispatch:D-stale' } }],
+              'next-step': [],
+            }
+          }
+          if (!keys || keys.includes('userQuestions')) staleValues.userQuestions = { active: [] }
+          return { asOfSeq: 3, values: staleValues }
+        }
         if (header.id !== coldId) return undefined
         const values = {}
         if (!keys || keys.includes('inbox')) {
@@ -494,15 +526,22 @@ try {
   assert.equal(missingProbe.status, 'unreachable')
   assert.equal(openCalls, 0)
 
+  const staleProbe = await driver.probe(staleId, { mode: 'full' })
+  assert.equal(staleProbe.status, 'busy')
+  assert.equal(staleProbe.lastSeq, 10)
+  assert.deepEqual(staleProbe.pendingInputIds, ['D-fresh'])
+  assert.equal(openCalls, 1, 'full probe must not trust a projection cache behind the log watermark')
+
+  const openCallsBeforeFullMiss = openCalls
   const fullMiss = await driver.probe(uncachedId, { mode: 'full' })
   assert.equal(fullMiss.status, 'idle')
   assert.equal(fullMiss.lastSeq, 1)
-  assert.equal(openCalls, 1, 'full probe on cache miss must read the log at most once via persistence.open')
+  assert.equal(openCalls, openCallsBeforeFullMiss + 1, 'full probe on cache miss must read the log at most once via persistence.open')
   assert.equal(readSessionCalls, 0)
   assert.equal(stateCalls, 0)
 
   const listed = await driver.listSessions()
-  assert.equal(listed.length, 2)
+  assert.equal(listed.length, 3)
   assert.equal(readTitleCalls, 0, 'listSessions must not decompress untitled cold sessions when sessionProjections is mounted')
   driver.dispose()
 }

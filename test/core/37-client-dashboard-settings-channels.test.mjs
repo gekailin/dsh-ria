@@ -134,6 +134,20 @@ function loadClient() {
   let fetchImpl = async () => { throw new Error("fetch not stubbed") }
   const timers = new Map()
   let timerSeq = 1
+  const keyListeners = new Map()
+  const document = {
+    addEventListener(type, listener) {
+      const list = keyListeners.get(type) ?? []
+      list.push(listener)
+      keyListeners.set(type, list)
+    },
+    removeEventListener(type, listener) {
+      const list = keyListeners.get(type)
+      if (!list) return
+      const index = list.indexOf(listener)
+      if (index >= 0) list.splice(index, 1)
+    },
+  }
   const sandbox = {
     window: {
       __ModuleLoader__: { load(entry) { loaded = entry } },
@@ -147,6 +161,7 @@ function loadClient() {
     },
     console: { error() {} },
     fetch: (...args) => fetchImpl(...args),
+    document,
   }
   vm.runInNewContext(source, sandbox, { filename: "dist/client.js" })
   const mini = createMiniReact()
@@ -174,6 +189,9 @@ function loadClient() {
     mini,
     timers,
     setFetch(impl) { fetchImpl = impl },
+    dispatchKey(key) {
+      for (const listener of [...(keyListeners.get("keydown") ?? [])]) listener({ key })
+    },
     async flush() {
       for (let index = 0; index < 3; index += 1) await new Promise(resolve => setImmediate(resolve))
     },
@@ -365,6 +383,23 @@ function makeSettingsFetch(state) {
   assert.equal(dashboardPage.props.style.height, "100%")
   assert.equal(dashboardPage.props.style.width, "100%")
   assert.equal(dashboardPage.props.style.boxSizing, "border-box")
+  let resolveRefresh
+  client.setFetch(async url => {
+    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
+    if (url.endsWith("/dashboard")) {
+      return new Promise(resolve => {
+        resolveRefresh = () => resolve(response(sampleDashboard()))
+      })
+    }
+    throw new Error("unexpected fetch " + url)
+  })
+  button(mounted.tree(), "refresh-dashboard").props.onClick()
+  await client.flush()
+  assert.match(textOf(mounted.tree()), /最近工单/, "refresh must keep the previous dashboard visible")
+  assert.ok(resolveRefresh)
+  resolveRefresh()
+  await client.flush()
+  assert.match(textOf(mounted.tree()), /Sample Ticket/)
   mounted.unmount()
 }
 
@@ -420,6 +455,8 @@ function makeSettingsFetch(state) {
   assert.equal(patchCall.headers["content-type"], "application/json")
   assert.equal(field(mounted.tree(), "observeAutoApprove").props.checked, true)
   assert.match(textOf(mounted.tree()), /设置已保存/)
+  field(mounted.tree(), "logRetentionDays").props.onChange({ target: { value: "" } })
+  assert.equal(field(mounted.tree(), "logRetentionDays").props.value, 120, "clearing a number input must not coerce it to 0")
 
   state.failSettingsSave = true
   field(mounted.tree(), "style.custom").props.onChange({ target: { value: "失败" } })
@@ -441,10 +478,8 @@ function makeSettingsFetch(state) {
   const qr = findElement(mounted.tree(), element => element.type === "img" && element.props.alt === "登录二维码")
   assert.ok(qr)
   assert.equal(qr.props.src, "data:image/png;base64,AA")
-  assert.equal(client.timers.size, 1)
-  const [timerId, timer] = [...client.timers.entries()][0]
-  client.timers.delete(timerId)
-  timer.callback()
+  assert.equal(client.timers.size, 0, "waiting login must not schedule automatic polling")
+  button(mounted.tree(), "poll-login", "wechat-claw").props.onClick()
   await client.flush()
   assert.ok(state.calls.some(call => call.path === "/channels/wechat-claw/login/poll" && call.method === "POST"))
   assert.match(textOf(mounted.tree()), /通道登录成功/)
@@ -504,6 +539,99 @@ function makeSettingsFetch(state) {
   await client.flush()
   assert.equal(textOf(dashboardMounted.tree()), "")
   dashboardMounted.unmount()
+
+  const reopenedHeader = header.component({ sessionId: "session-ria-test" })
+  const reopenedHeaderMounted = client.mini.mount(reopenedHeader.type, reopenedHeader.props)
+  await client.flush()
+  button(reopenedHeaderMounted.tree(), "open-dashboard").props.onClick()
+  reopenedHeaderMounted.unmount()
+  const reopenedOverlay = overlay.component({})
+  const reopenedDashboard = client.mini.mount(reopenedOverlay.type, reopenedOverlay.props)
+  await client.flush()
+  assert.match(textOf(reopenedDashboard.tree()), /Sample Ticket/)
+  client.dispatchKey("Escape")
+  await client.flush()
+  assert.equal(textOf(reopenedDashboard.tree()), "")
+  reopenedDashboard.unmount()
+}
+
+// 5. Concurrent channel actions keep independent busy keys instead of overwriting one string.
+{
+  const client = loadClient()
+  let resolvePause
+  let resolveReconnect
+  client.setFetch(async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase()
+    const path = url.slice(API.length)
+    if (path === "/settings" && method === "GET") return response(clone(sampleSettings()))
+    if (path === "/channels" && method === "GET") return response({ channels: clone(sampleChannels()) })
+    if (path === "/channels/wechat-claw/pause" && method === "POST") {
+      return new Promise(resolve => { resolvePause = () => resolve(response({ ok: true })) })
+    }
+    if (path === "/channels/qq-bot/reconnect" && method === "POST") {
+      return new Promise(resolve => { resolveReconnect = () => resolve(response({ ok: true })) })
+    }
+    throw new Error("unexpected fetch " + method + " " + path)
+  })
+  const page = settingsPage(client)
+  const mounted = client.mini.mount(page.Page, page.props)
+  await client.flush()
+  button(mounted.tree(), "pause", "wechat-claw").props.onClick()
+  await client.flush()
+  assert.equal(button(mounted.tree(), "pause", "wechat-claw").props.disabled, true)
+  button(mounted.tree(), "reconnect", "qq-bot").props.onClick()
+  await client.flush()
+  assert.equal(button(mounted.tree(), "pause", "wechat-claw").props.disabled, true, "QQ action must not unlock in-flight WeChat action")
+  assert.equal(button(mounted.tree(), "reconnect", "qq-bot").props.disabled, true)
+  assert.ok(resolveReconnect)
+  resolveReconnect()
+  await client.flush()
+  assert.equal(button(mounted.tree(), "pause", "wechat-claw").props.disabled, true, "finishing QQ must not unlock WeChat")
+  assert.ok(resolvePause)
+  resolvePause()
+  await client.flush()
+  assert.equal(button(mounted.tree(), "pause", "wechat-claw").props.disabled, false)
+  mounted.unmount()
+}
+
+// 6. A late login poll response cannot overwrite logout or restart automatic polling.
+{
+  const client = loadClient()
+  let resolvePoll
+  client.setFetch(async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase()
+    const path = url.slice(API.length)
+    if (path === "/settings" && method === "GET") return response(clone(sampleSettings()))
+    if (path === "/channels" && method === "GET") return response({ channels: clone(sampleChannels()) })
+    if (path === "/channels/wechat-claw/login" && method === "POST") {
+      return response({ channelId: "wechat-claw", phase: "pending", qrDataUrl: "data:image/png;base64,AA", message: "请扫码" })
+    }
+    if (path === "/channels/wechat-claw/login/poll" && method === "POST") {
+      return new Promise(resolve => {
+        resolvePoll = () => resolve(response({ channelId: "wechat-claw", phase: "pending", qrDataUrl: "data:image/png;base64,BB", message: "仍待扫码" }))
+      })
+    }
+    if (path === "/channels/wechat-claw/logout" && method === "POST") return response({ ok: true })
+    throw new Error("unexpected fetch " + method + " " + path)
+  })
+  const page = settingsPage(client)
+  const mounted = client.mini.mount(page.Page, page.props)
+  await client.flush()
+  button(mounted.tree(), "login", "wechat-claw").props.onClick()
+  await client.flush()
+  assert.equal(client.timers.size, 0)
+  button(mounted.tree(), "poll-login", "wechat-claw").props.onClick()
+  await client.flush()
+  assert.ok(resolvePoll)
+  assert.equal(button(mounted.tree(), "logout", "wechat-claw").props.disabled, false, "poll must not block logout")
+  button(mounted.tree(), "logout", "wechat-claw").props.onClick()
+  await client.flush()
+  assert.equal(findElement(mounted.tree(), element => element.type === "img" && element.props.alt === "登录二维码"), null)
+  resolvePoll()
+  await client.flush()
+  assert.equal(findElement(mounted.tree(), element => element.type === "img" && element.props.alt === "登录二维码"), null)
+  assert.equal(client.timers.size, 0, "late poll response must not restart polling")
+  mounted.unmount()
 }
 
 console.log("client dashboard/settings/channels ok")

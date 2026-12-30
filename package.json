@@ -22,6 +22,7 @@
     "router:test": "node test/router.mjs",
     "test": "npm run typecheck && npm run build && node scripts/run-tests.mjs",
     "test:joint": "node scripts/joint-dsh-test.mjs",
+    "smoke:opencode-acp": "RUN_OPENCODE_ACP_SMOKE=1 node test/optional/opencode-acp-smoke.mjs",
     "prepare": "npm run build"
   },
   "exports": {

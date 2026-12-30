@@ -11,6 +11,7 @@ export * from './storage/sqlite/db.ts'
 
 export * from './executor/registry.ts'
 export * from './executor/dsh/index.ts'
+export * from './executor/acp/index.ts'
 export type {
   ExecutorDriverKind,
   WorkspaceLocator,

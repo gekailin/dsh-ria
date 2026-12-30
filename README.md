@@ -50,6 +50,25 @@ dsh plugin --profile web add github:gekailin/dsh-ria
 
 重启 dsh web 生效。
 
+## 接入外部 ACP 执行者（可选）
+
+在插件配置中声明 `acpDrivers`（或写入 `state.json` 的 `drivers.acp`），即可把外部 ACP v1 Agent 注册为 `acp:<name>` 执行者：
+
+```json
+{
+  "acpDrivers": [
+    {
+      "name": "opencode",
+      "command": "/usr/share/opencode/opencode-cli",
+      "args": ["acp"],
+      "env": { "HOME": "/tmp/opencode-home" }
+    }
+  ]
+}
+```
+
+最小闭环支持 `initialize / session/new / session/list / session/prompt / session/cancel / session/request_permission` 等；配置合并规则、真实 opencode 协议实测差异与当前限制见 [ACP 扩展设计](docs/peripheral/board-channels-acp.md)。
+
 ## 致谢
 
 感谢 dsh（DeepSeek Harness）框架：阿汐运行在它之上，插件形态、会话和审批能力都来自它。

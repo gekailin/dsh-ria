@@ -7,6 +7,8 @@ import { RiaStorage } from './storage/storage.ts'
 import { StateConfigStore, cleanupStateTmp } from './storage/state-config.ts'
 import { ExecutorRegistry } from './executor/registry.ts'
 import { DshHostSchedulePort, DshSessionDriver } from './executor/dsh/index.ts'
+import { AcpDriver } from './executor/acp/index.ts'
+import type { AcpDriverOptions } from './executor/acp/index.ts'
 import { inspectorRootFor } from './executor/dsh/inspector-root.ts'
 import type {
   DshAgent,
@@ -42,10 +44,22 @@ import type { SessionReviewHost, SessionSnapshotItem } from './supervisor/inspec
 import type { InspectorReadonlyTool, InspectorReadonlyToolset } from './supervisor/inspector/readonly-tools.ts'
 import type { InspectorSessionReviewToolset } from './supervisor/inspector/session-review/toolset.ts'
 
+export interface AcpDriverDeclaration {
+  name: string
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+}
+
 export interface RiaPluginConfig {
   stateDir?: string
   role?: 'master' | 'relay'
   chatPreset?: string
+  /**
+   * Additional ACP v1 drivers registered as `acp:<name>`. Merged with
+   * `state.json` `drivers.acp`; when both declare the same name, this list wins.
+   */
+  acpDrivers?: AcpDriverDeclaration[]
 }
 
 export interface RiaPluginContext extends DshHostContext {
@@ -122,6 +136,57 @@ function createSafeHostContext(ctx: RiaPluginContext): DshHostContext {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeAcpDriverOption(name: string, raw: unknown): AcpDriverOptions | null {
+  if (!isRecord(raw)) return null
+  if (name.trim().length === 0 || name !== name.trim() || /[\s:]/.test(name)) return null
+  const command = raw.command
+  if (typeof command !== 'string' || command.trim().length === 0) return null
+  let args: string[] | undefined
+  if (raw.args !== undefined) {
+    if (!Array.isArray(raw.args) || !raw.args.every(item => typeof item === 'string')) return null
+    args = [...raw.args]
+  }
+  let env: Record<string, string> | undefined
+  if (raw.env !== undefined) {
+    if (!isRecord(raw.env)) return null
+    env = {}
+    for (const [key, value] of Object.entries(raw.env)) {
+      if (typeof value !== 'string') return null
+      env[key] = value
+    }
+  }
+  return {
+    name,
+    command,
+    ...(args === undefined ? {} : { args }),
+    ...(env === undefined ? {} : { env }),
+  }
+}
+
+function collectAcpDriverOptions(
+  configDrivers: readonly AcpDriverDeclaration[] | undefined,
+  stateDrivers: Readonly<Record<string, { command: string; args?: string[]; env?: Record<string, string> }>> | undefined,
+): { options: AcpDriverOptions[]; issues: string[] } {
+  const options = new Map<string, AcpDriverOptions>()
+  const issues: string[] = []
+  for (const [name, raw] of Object.entries(stateDrivers ?? {})) {
+    const option = normalizeAcpDriverOption(name, raw)
+    if (option === null) issues.push(`state drivers.acp.${name}: invalid name, command, args or env`)
+    else options.set(option.name, option)
+  }
+  for (const rawDriver of configDrivers ?? []) {
+    const raw = isRecord(rawDriver) ? rawDriver : undefined
+    const name = typeof raw?.name === 'string' ? raw.name : ''
+    const option = normalizeAcpDriverOption(name, raw)
+    if (option === null) {
+      issues.push(`config.acpDrivers entry ${JSON.stringify(name)}: invalid name, command, args or env`)
+      continue
+    }
+    options.set(option.name, option)
+  }
+  return { options: [...options.values()], issues }
 }
 
 function routeOf(selection: unknown): JudgeLlmRoute | undefined {
@@ -407,6 +472,7 @@ export class RiaBootstrap {
   storage: RiaStorage | undefined
   registry: ExecutorRegistry | undefined
   driver: DshSessionDriver | undefined
+  readonly acpDrivers: AcpDriver[] = []
   core: CoreRuntime | undefined
   supervisor: SupervisorService | undefined
   recentUserBuffer: RecentUserBuffer | undefined
@@ -479,6 +545,21 @@ export class RiaBootstrap {
     })
     this.driver = driver
     registry.registerDriver(driver)
+    const acpConfig = collectAcpDriverOptions(this.config.acpDrivers, this.stateConfig.read().drivers.acp)
+    for (const issue of acpConfig.issues) {
+      this.log('warn', `dsh-ria: skipped ACP driver config: ${issue}`)
+    }
+    for (const option of acpConfig.options) {
+      let acpDriver: AcpDriver | undefined
+      try {
+        acpDriver = new AcpDriver(option)
+        registry.registerDriver(acpDriver)
+        this.acpDrivers.push(acpDriver)
+      } catch (error) {
+        try { acpDriver?.dispose() } catch { /* ignore cleanup failure */ }
+        this.log('warn', `dsh-ria: failed to register ACP driver ${option.name}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
     const hostSchedule = new DshHostSchedulePort(host)
     const chatHost = createChatHostPort(ctx)
     const buffer = new RecentUserBuffer({
@@ -810,6 +891,9 @@ export class RiaBootstrap {
     this.inspectorDisposers.clear()
     try { this.supervisor?.dispose() } catch { /* ignore */ }
     try { this.driver?.dispose() } catch { /* ignore */ }
+    for (const acpDriver of this.acpDrivers.splice(0)) {
+      try { acpDriver.dispose() } catch { /* ignore */ }
+    }
     try { this.core?.dispose() } catch { /* ignore */ }
   }
 }

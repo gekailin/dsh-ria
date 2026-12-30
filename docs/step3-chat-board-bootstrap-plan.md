@@ -8,7 +8,7 @@
 
 ## 1. 第三步范围、阶段边界与工程红线
 
-本步在不破坏 Step 1 / Step 2 任何既有接口与既有核心测试的前提下，先将 **Chat 控制面、Inspector 渐进式会话复盘工具、微信 Claw / QQ 机器人双通道、以及 Cordis 插件装配与精简无头控制 HTTP 路由** 打通为可运行的 DSH `0.4.0-rc.1` 插件。完整 Thread / SSE 看板延至 **阶段 4（`lib/board/`）**，外部 ACP 驱动延至 **阶段 5（`lib/executor/acp/`）**；极简看板、设置页与通道管理已先行落入 `lib/client.js`（单侧栏 Chat 入口 + 侧边栏「阿汐・Ria」行右侧 chips + `shell.overlay` 滚动看板 + DSH `settings.section`）与 `GET /dashboard`。
+本步在不破坏 Step 1 / Step 2 任何既有接口与既有核心测试的前提下，先将 **Chat 控制面、Inspector 渐进式会话复盘工具、微信 Claw / QQ 机器人双通道、以及 Cordis 插件装配与精简无头控制 HTTP 路由** 打通为可运行的 DSH `0.4.0-rc.1` 插件。完整 Thread / SSE 看板延至 **阶段 4（`lib/board/`）**，外部 ACP 驱动延至 **阶段 5（`lib/executor/acp/`）**；极简看板、设置页与通道管理已先行落入 `lib/client.js`（侧边栏「阿汐・Ria」主入口 + 行右侧 chat/settings chips + main 内容区满宽滚动看板 + DSH `settings.section`）与 `GET /dashboard`。
 
 - **本步包含**：
   1. **底座最小增量扩展**：`LiveDecisionSlotManager` 槽位打开/结算事件订阅（`onSlotChanged`）供通道侧同步推卡与撤卡；`SupervisorStorage` / `CoreRuntime` 补齐 `commitCognitionBatch` 提交后钩子（`onCognitionsChanged`）及 `StateConfigStore.subscribe` 补齐配置变更订阅，统一驱动 `<riaRoot>/AGENTS.md` 同步；`test/core/01-static-guards.test.mjs` 补齐阶段 3 层级依赖守卫；
@@ -231,7 +231,7 @@ Chat 工作目录即 `riaRoot`。`state.sqlite`（`cognition_events + cognitions
 | `lib/bootstrap.ts` | 完整顶层装配器 `RiaBootstrap` + `createRiaBootstrap(ctx, config)` + `applyRiaPlugin(ctx, config)`，串联 `storage`、`executor/dsh`、`supervisor`（含 Inspector 会话复盘工具）、`chat`、`channels`、`control-http`。 |
 | `lib/index.ts` | 保留全部 Step 1/2 命名导出、补充 Step 3 导出，并暴露 Cordis 插件标准入口：`export const name = 'dsh-ria'`、`export const inject = [...]`、`export function apply(ctx, config)`（无 `default` 类导出）。 |
 | `cordis.patch.yml` | 保持 `- id: ria / name: dsh-ria` 插入行，注释同步 `stateDir / role / chatPreset` 配置说明。 |
-| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；`dsh.client` + `lib/client.js` 只保留一个 `sidebar.panellist` + `main` 入口「阿汐・Ria」（Chat Launcher，图标取 `docs/icon.svg`）；看板与设置入口以 DOM 注入方式插到侧边栏「阿汐・Ria」行 trailing 槽之前（`data-ria-chip-group`，避开 DSH 取消固定按钮并为两者留出空间；展开时显示、折叠时隐藏，不依赖当前 Chat 会话；Chat 头部不再注册重复 chips）：看板 chip 经 `shell.overlay` 打开可滚动看板（只读 `/dashboard`），设置 chip 经无注入访问 `ctx.get('settingsNavigation').open({ section: 'ria' })` 定位到 DSH `settings.section`（`id='ria'`、`label='阿汐・Ria'`）呈现的 `/settings` 表单与 `/channels` 通道管理；完整 Thread / SSE 看板仍留待 `lib/board/`。 |
+| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；`dsh.client` + `lib/client.js` 只保留一个 `sidebar.panellist` + `main` 入口「阿汐・Ria」（主入口在 `/dashboard` 只读数据上于 main 内容区铺满可滚动看板，不再注册 `shell.overlay`；图标取 `docs/icon.svg`）；侧边栏行 trailing 槽之前以 DOM 注入 `data-ria-chip-group` 的 chat/settings 两个 chips（避开 DSH 取消固定按钮并留出空间；展开显示、折叠隐藏；Chat 头部不再注册重复 chips）：气泡 chip 缓存 `chatSessionId`、必要时仅调用一次 `/chat/ensure`，再经 `openKnown/openSession` 跳转 Ria Chat（仅未知/已回收 session 触发一次 `sessions.refresh` 重试），设置 chip 经无注入访问 `ctx.get('settingsNavigation').open({ section: 'ria' })` 定位到 DSH `settings.section`（`id='ria'`、`label='阿汐・Ria'`）呈现的 `/settings` 表单与 `/channels` 通道管理；完整 Thread / SSE 看板仍留待 `lib/board/`。 |
 
 **`inject` 声明策略**：
 - 硬依赖 `inject`：`['webServer', 'sessionController', 'sessions', 'agents', 'llm', 'workspaceRegistry']`；

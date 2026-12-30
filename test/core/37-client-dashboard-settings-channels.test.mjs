@@ -341,6 +341,8 @@ function loadClient(options = {}) {
   })
   const registrations = []
   const settingsNavCalls = []
+  const sessionOpened = []
+  const sessionRefreshCalls = []
   const settingsNavigation = {
     open(target) { settingsNavCalls.push(target) },
   }
@@ -349,8 +351,13 @@ function loadClient(options = {}) {
       inject(_name, register) { return register() },
       register(options, component) { registrations.push({ options, component }); return () => {} },
     },
-    sessions: {},
-    uiWorkspace: {},
+    sessions: {
+      list: { getSnapshot: () => ({ phase: "ready", byId: { "session-ria-test": { id: "session-ria-test" } } }) },
+      async refresh() { sessionRefreshCalls.push("refresh") },
+    },
+    uiWorkspace: {
+      openSession(sessionId) { sessionOpened.push(sessionId) },
+    },
     // Cordis rejects a direct property read without declaring it in inject;
     // the inject-free accessor is ctx.get(). Keep the mock equally strict so a
     // regression back to ctx.settingsNavigation fails here.
@@ -364,8 +371,11 @@ function loadClient(options = {}) {
   }
   mod.apply(ctx)
   return {
+    ctx,
     registrations,
     settingsNavCalls,
+    sessionOpened,
+    sessionRefreshCalls,
     mini,
     timers,
     sidebar,
@@ -396,12 +406,9 @@ function settingsPage(client) {
 }
 
 async function mountRiaDashboard(client) {
-  const sidebarMounted = mountSidebarEntry(client)
-  clickSidebarChip(client, "open-dashboard")
-  sidebarMounted.unmount()
-  const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
-  const overlayElement = overlay.component({})
-  return client.mini.mount(overlayElement.type, overlayElement.props)
+  const main = registrationOf(client, "main", undefined)
+  const element = main.component({})
+  return client.mini.mount(element.type, element.props)
 }
 
 function mountSidebarEntry(client) {
@@ -572,6 +579,10 @@ function makeSettingsFetch(state) {
   assert.match(text, /重要/)
   assert.equal(calls.some(call => call.url === API + "/chat/session"), false,
     "sidebar chips must not depend on the current Chat session")
+  assert.equal(calls.some(call => call.url === API + "/chat/ensure"), false,
+    "opening the dashboard main panel must not ensure or open the Chat session")
+  assert.equal(client.sessionOpened.length, 0)
+  assert.equal(client.sessionRefreshCalls.length, 0)
   const dashboardCall = calls.find(call => call.url === API + "/dashboard")
   assert.ok(dashboardCall)
   assert.equal(dashboardCall.method, "GET")
@@ -582,6 +593,12 @@ function makeSettingsFetch(state) {
   assert.equal(dashboardPage.props.style.height, "100%")
   assert.equal(dashboardPage.props.style.width, "100%")
   assert.equal(dashboardPage.props.style.boxSizing, "border-box")
+  assert.equal(dashboardPage.props.style.maxWidth, undefined, "dashboard must fill the main content area")
+  assert.equal(
+    findElement(mounted.tree(), element => element.props && element.props["data-ria-dashboard-overlay"] === "1"),
+    null,
+    "dashboard must render in the main panel without a shell overlay",
+  )
   let resolveRefresh
   client.setFetch(async url => {
     if (url.endsWith("/dashboard")) {
@@ -693,19 +710,34 @@ function makeSettingsFetch(state) {
   mounted.unmount()
 }
 
-// 4. The "阿汐・Ria" sidebar row exposes the dashboard/settings chips while
-// expanded, hides them on collapse, and opens the same overlay/settings section.
+// 4. The "阿汐・Ria" main entry mounts the dashboard; its sidebar row exposes
+// chat/settings chips while expanded and hides them on collapse.
 {
   const client = loadClient({ sidebar: true })
   const calls = []
+  let ensureCalls = 0
   client.setFetch(async (url, init = {}) => {
     const method = (init.method || "GET").toUpperCase()
     calls.push({ url, method })
     if (url.endsWith("/dashboard")) return response(sampleDashboard())
+    if (url.endsWith("/chat/ensure") && method === "POST") {
+      ensureCalls += 1
+      return response({ chatSessionId: "session-ria-test" })
+    }
     throw new Error("unexpected fetch " + method + " " + url)
   })
   assert.equal(client.registrations.some(entry => entry.options.name === "conversation.session.header.actions"), false,
-    "dashboard/settings chips must not be registered as Chat header actions")
+    "chips must not be registered as Chat header actions")
+  assert.equal(client.registrations.some(entry => entry.options.name === "shell.overlay" && entry.options.id === "ria-dashboard"), false,
+    "dashboard must be a main panel, not a shell overlay")
+
+  const dashboardMounted = await mountRiaDashboard(client)
+  assert.match(textOf(dashboardMounted.tree()), /正在加载看板/)
+  await client.flush()
+  assert.match(textOf(dashboardMounted.tree()), /Ria 看板/)
+  assert.equal(calls.some(call => call.url === API + "/dashboard" && call.method === "GET"), true)
+  assert.equal(calls.some(call => call.url === API + "/chat/ensure"), false)
+  dashboardMounted.unmount()
 
   const sidebarMounted = mountSidebarEntry(client)
   const group = client.sidebar.group()
@@ -741,7 +773,10 @@ function makeSettingsFetch(state) {
     client.sidebar.row.children.indexOf(client.sidebar.trailing) - 1,
     "observer must put chips back before the unpin-reserving trailing slot",
   )
-  assert.equal(client.sidebar.chip("open-dashboard").getAttribute("aria-label"), "打开任务看板")
+  assert.equal(client.sidebar.chip("open-dashboard"), null)
+  assert.equal(group.children[0].getAttribute("data-action"), "open-chat")
+  assert.equal(group.children[1].getAttribute("data-action"), "open-settings")
+  assert.equal(client.sidebar.chip("open-chat").getAttribute("aria-label"), "打开 Ria 聊天")
   assert.equal(client.sidebar.chip("open-settings").getAttribute("aria-label"), "打开 Ria 设置")
 
   // Collapsed sidebar has no row title: remove the group, then restore it.
@@ -767,39 +802,41 @@ function makeSettingsFetch(state) {
   assert.equal(settingsEvent.stopped, true, "clicking a chip must not select the sidebar row")
   assert.equal(client.settingsNavCalls.length, 1)
   assert.equal(client.settingsNavCalls[0].section, "ria")
-  const boardEvent = clickSidebarChip(client, "open-dashboard")
-  assert.equal(boardEvent.prevented, true)
-  assert.equal(boardEvent.stopped, true)
+
+  // First chat click ensures the Chat id, then the unknown-session open path
+  // refreshes once and retries. A concurrent click shares the in-flight open;
+  // later clicks reuse the cached id without another ensure or catalog refresh.
+  let sessionsKnown = false
+  let refreshCalls = 0
+  const sessionOpened = []
+  client.ctx.sessions.refresh = async () => {
+    refreshCalls += 1
+    sessionsKnown = true
+  }
+  client.ctx.uiWorkspace.openSession = sessionId => {
+    if (!sessionsKnown) throw new Error("sessions.retain: unknown session " + sessionId)
+    sessionOpened.push(sessionId)
+  }
+  const chatEvent = clickSidebarChip(client, "open-chat")
+  assert.equal(chatEvent.prevented, true)
+  assert.equal(chatEvent.stopped, true)
+  clickSidebarChip(client, "open-chat")
+  await client.flush()
+  assert.equal(ensureCalls, 1, "concurrent chat chip clicks must share one /chat/ensure")
+  assert.equal(refreshCalls, 1, "only an unknown session may trigger one catalog refresh")
+  assert.equal(sessionOpened.length, 1)
+  assert.equal(sessionOpened[0], "session-ria-test")
+  clickSidebarChip(client, "open-chat")
+  await client.flush()
+  assert.equal(ensureCalls, 1, "the cached chatSessionId must avoid another /chat/ensure")
+  assert.equal(refreshCalls, 1, "opening a known session must not refresh the catalog again")
+  assert.equal(sessionOpened.length, 2)
+  assert.equal(calls.some(call => call.url === API + "/chat/session"), false)
+
   sidebarMounted.unmount()
   assert.equal(client.sidebar.group(), null, "unmounting the sidebar entry must clean up injected chips")
   assert.equal(client.sidebar.trailing.style.marginLeft, "auto")
-
-  const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
-  const overlayElement = overlay.component({})
-  const dashboardMounted = client.mini.mount(overlayElement.type, overlayElement.props)
-  assert.match(textOf(dashboardMounted.tree()), /正在加载看板/)
-  await client.flush()
-  assert.match(textOf(dashboardMounted.tree()), /Ria 看板/)
-  assert.ok(calls.some(call => call.url === API + "/dashboard" && call.method === "GET"))
-  assert.equal(calls.some(call => call.url === API + "/chat/session"), false,
-    "sidebar chips must not depend on the current Chat session")
-  button(dashboardMounted.tree(), "close-dashboard").props.onClick()
-  await client.flush()
-  assert.equal(textOf(dashboardMounted.tree()), "")
-  dashboardMounted.unmount()
-
-  const reopenedSidebar = mountSidebarEntry(client)
-  clickSidebarChip(client, "open-dashboard")
-  reopenedSidebar.unmount()
-  const reopenedOverlay = overlay.component({})
-  const reopenedDashboard = client.mini.mount(reopenedOverlay.type, reopenedOverlay.props)
-  await client.flush()
-  assert.match(textOf(reopenedDashboard.tree()), /Sample Ticket/)
-  client.dispatchKey("Escape")
-  await client.flush()
-  assert.equal(textOf(reopenedDashboard.tree()), "")
-  reopenedDashboard.unmount()
-  assert.ok(client.observers.length >= 2)
+  assert.ok(client.observers.length >= 1)
   assert.ok(client.observers.every(observer => observer.disconnected), "sidebar observers must be disconnected on unmount")
 }
 

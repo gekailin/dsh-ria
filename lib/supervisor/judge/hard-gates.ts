@@ -64,6 +64,34 @@ function hasBroadDispatchCue(text: string): boolean {
   return BROAD_DISPATCH_CUE.test(text.replace(NEGATED_DISPATCH, ''))
 }
 
+const HOUSEKEEPING_CUE = /清理|取消|删除|归档|移除/
+const HOUSEKEEPING_TARGET = /工单|摸底|任务/
+const NEW_WORK_CUE = /派单|派发|派活|建单|新建|创建|开单|做|实现|开发|修|改|处理|检查|验证|排查|复核|复查|跟进|推进|跑|执行|写|加|删|优化|重构|测试|部署|提交|继续|开始|安排|交给|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|看看|查看|调研|分析|确认|同意|追加|按上述|整理|清理|补|完成|解决|上线|发布|回滚|审阅|审核|handle|fix|implement|run|check|test|review|verify|write|add|update|modify|continue|start|dispatch|execute|create|build|develop|process/i
+
+function stripHousekeepingWords(text: string): string {
+  return text.replace(/(?:清理|取消|删除|归档|移除|工单|摸底|任务|两张|这些|这个|那个|请|帮我|把|一下|掉|了|的)/g, '')
+}
+
+function isTicketHousekeepingOnly(snapshot: RecentUserSnapshot): boolean {
+  const messages = currentTurnHumanMessages(snapshot)
+  if (messages.length === 0) return false
+  const combined = messages.map(message => message.text).join('\n')
+  if (!HOUSEKEEPING_CUE.test(combined) || !HOUSEKEEPING_TARGET.test(combined)) return false
+  return !messages.some(message =>
+    hasExplicitDispatchCue(dispatchInstructionText(message.text))
+    || NEW_WORK_CUE.test(stripHousekeepingWords(message.text)))
+}
+
+function hasHumanCreateAuthorization(snapshot: RecentUserSnapshot): boolean {
+  const messages = currentTurnHumanMessages(snapshot)
+  if (messages.some(message =>
+    hasExplicitDispatchCue(dispatchInstructionText(message.text))
+    || NEW_WORK_CUE.test(message.text))) return true
+  const optionReply = resolvePreviousOptionReply(snapshot)
+  return optionReply !== null
+    && (hasExplicitDispatchCue(optionReply.text) || NEW_WORK_CUE.test(optionReply.text))
+}
+
 /** Has this turn's human input explicitly authorized creating/dispatching a ticket? */
 export function hasExplicitDispatchAuthorization(snapshot: RecentUserSnapshot): boolean {
   const messages = currentTurnHumanMessages(snapshot)
@@ -111,7 +139,7 @@ export function detectHighRiskSessionSteps(notes: string, storage: ReadonlyRiaSt
   const reasons: string[] = []
   if (notes.trim().length === 0) return { highRisk: false, reasons }
   const permissionCue = /sandboxMode|permission(?:Preset)?|danger-full-access|workspace-write|完全访问|提权|降权|临时权限|恢复.{0,6}权限|权限.{0,6}(?:改|调|恢复|变更|设为|切换)|(?:改|调|恢复|变更|设|切换).{0,6}权限/i
-  const readOnlyCue = /(?:恢复|切(?:换|到|为)|改(?:成|为)|设为|调整(?:为)?|临时|降为|锁为).{0,12}(?:只读|read-only)|(?:只读|read-only).{0,8}(?:权限|沙箱)|(?:权限|沙箱).{0,8}(?:只读|read-only)/i
+  const readOnlyCue = /(?:恢复|切(?:换|到|为|回)|改(?:成|为|回)|设(?:为|成|回)|调整(?:为|成)?|降为|锁为|临时).{0,12}(?:只读|read-only)(?:权限|沙箱|模式|档位|访问)|(?:只读|read-only)(?:权限|沙箱|模式|档位|访问)|(?:权限|沙箱).{0,8}(?:只读|read-only)/i
   if (permissionCue.test(notes)) reasons.push('计划 notes 包含变更既有会话 sandboxMode/permission 的步骤')
   else if (readOnlyCue.test(notes)) reasons.push('计划 notes 包含切换既有会话只读/沙箱权限的步骤')
   const archiveCue = /归档|archive/i.test(notes)
@@ -201,6 +229,24 @@ function preGate(input: HardGateInput): GateRejectDetails | null {
           }
         }
       }
+      if (snapshot.isHumanTurn === true && creates.length > 0) {
+        if (isTicketHousekeepingOnly(snapshot)) {
+          return reject({
+            code: 'need_user_confirm',
+            reason: '本轮用户仅要求清理/取消工单，未授权新建或派发工单，禁止借无关人类回合夹带派单',
+            question: '是否要新建并派发工单？',
+            options: ['只清理现有工单，不新建', '明确授权新建工单'],
+          })
+        }
+        if (!hasHumanCreateAuthorization(snapshot)) {
+          return reject({
+            code: 'need_user_confirm',
+            reason: '本轮人类原话未授权新建或派发工单，禁止借无关人类回合夹带派单',
+            question: '是否授权新建并派发工单？',
+            options: ['不新建工单', '明确授权新建工单'],
+          })
+        }
+      }
       return null
     }
     case 'ria_chat_plan': {
@@ -213,10 +259,11 @@ function preGate(input: HardGateInput): GateRejectDetails | null {
           const scheduleTurn = snapshot.isScheduleTurn === true && snapshot.isScheduleChange !== true
           if (op.action === 'create') {
             const status = op.status ?? (op.trigger !== undefined ? 'active' : 'pending')
-            if (!scheduleTurn) {
-              return reject({ code: 'invalid_intent', reason: '系统回调回合禁止新建计划；仅 DSH 原生周期 scheduler 触发回合可新建一次性 active 计划' })
-            }
-            if (status !== 'active') {
+            if (status === 'pending' && op.trigger === undefined) {
+              // A pending TODO without a trigger has zero execution side effects.
+            } else if (!scheduleTurn) {
+              return reject({ code: 'invalid_intent', reason: '系统回调回合禁止新建 active 计划；可记录无触发器的 pending TODO，或仅 DSH 原生周期 scheduler 触发回合可新建一次性 active 计划' })
+            } else if (status !== 'active') {
               return reject({ code: 'invalid_intent', reason: 'scheduler 触发回合仅允许新建 active 的一次性计划' })
             }
           } else {

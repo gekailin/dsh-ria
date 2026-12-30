@@ -24,7 +24,7 @@
   - **折叠策略**：已阅过程节点默认单行紧凑折叠（可点击展开），在跑 / 阻塞 / 末端待阅节点展开完整目标、结论与交互区；
   - **仅末端待阅**：直接采用 [rules.ts](../core/storage-and-model.md#4-纯规则不变量与派生函数libstoragerulests) 的纯投影 `needsReview(T)`。
   - **执行者画像卡片**：直接投影 `executors` 的 `mode / sandboxMode`（如 `只读` 徽标）、`posTags`（用户正向专长标签）、`negTags`（用户负向禁区标签，如「不接 review」）与 `tags`（自动打标），让分工与禁区一目了然、绝非黑盒隐藏规则。
-  - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），已产单计划自动派生其最后一张关联工单所属的 `Topic.title`（不单独维护），尚未产单计划展示 `notes` 首行摘要（零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`14:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: PL-01]` 锚点走 Chat 标准流程）。
+  - **统一「计划与待办（Plans）」面板**：直接读取 `state.sqlite` 的轻量 `plans` 表（统一承载 `pending / active / paused`，随时可改；`done / cancelled` 终结即删行不占空间），所有计划（含已产单）稳定展示 `notes` 首行作为 `displayTitle`（不跟随最后一张关联工单 Topic 跳动，零空 Topic 污染与双轨标题），按 `active`（分为「执行中」与「等待触发：`14:00 定时` / `下次重启` / `等待 T-xxx 完成` / `等待主机重连`」胶囊）、`paused`（已暂停）、`pending`（待办 Todo，不混入在跑统计）分组呈现，全部条目支持一键「送入 Chat 开工 / 调整」（附 `[来自计划: PL-01]` 锚点走 Chat 标准流程）。
   - **「认知（Cognitions）」面板**：投影展示 `cognitions` 物化表，支持按 `scope`（`global / user / project:<id>`）、`kind`（`preference / rule / fact / experience`）、`status`（`pending_review / active / retired`）与 **`important`（用户可控「重要」内联标记）**筛选展示，并支持展开查看单条认知的 `cognition_events` 只追加演进时间线（含每次增/改/合并/审查/软废弃的 `source / source_ref / reason`）；与 Plans 面板及 §1.3 看板交互红线保持一致，写操作不绕过 Gate，提供一键「送入 Chat 调整 / 标记重要 / 审查草稿」（附 `[来自认知: C-xxx]` 锚点走 Chat → `ria_chat_memory` → Gate 标准流程）。
 
 ### 1.3 看板交互边界（不做免 LLM Gate 快通道）

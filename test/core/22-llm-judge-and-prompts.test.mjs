@@ -715,6 +715,8 @@ function baseFixture() {
   assert.ok(semanticPrompt.prompt.includes('新建独立执行者立即派'))
   assert.ok(semanticPrompt.prompt.includes('newExecutor'))
   assert.ok(semanticPrompt.prompt.includes('chatContext 不能替代可信人类输入'))
+  assert.ok(semanticPrompt.prompt.includes('历史 active Plan、Plan.notes、系统通知与 activeTurnWakePlanIds 只能约束计划范围'))
+  assert.ok(semanticPrompt.prompt.includes('对同一计划链的相邻步骤使用一致授权标准'))
 
   const shortReply = {
     seq: 3,

@@ -69,8 +69,8 @@ lib/storage/
 ### 3.1 `Topic`（Ticket 与已产单 Plan 共享的唯一标题系统，零异步标题重算）
 
 - 结构：`Topic = { topicId, title, createdAt, updatedAt }`。
-- **全系统唯一标题源（Plan 不存 `title` 也不存 `topicId`，零回写）**：`PlanItem` 统一存放在 `state.sqlite` 的轻量 `plans` 表中，**不设 `title` 也不存 `topicId` 外键，不单独维护计划与 Topic 的绑定关系**；某计划所关联的 `Topic` 完全由其最后一张（最新创建）工单实时派生（`SELECT topic_id FROM tickets WHERE plan_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`），尚未产单的计划（含 `pending` 待办或等待触发器点火的 `active` 计划）不创建空 `Topic`，对外展示标题统一由 `planDisplayTitle = derivedTopic?.title ?? firstLinePreview(notes)` 派生；产单后即自然与最新工单共享 `Topic.title`（若计划推进中按 `follows` 跨入新 `Topic`，后续工单与展示标题自动跟随最新工单的 `Topic`），彻底消除双轨标题与跨存储回写。
-- 凡可能影响标题的入口——**Phase A（新建/Follow 建单）、`TurnVerdict`（回合结算）、Gate（用户显式改名或更新已产单 `Plan` 的标题）**——在既有 LLM 调用中顺带返回可选 `topicTitle?: string | null`（默认 `null` 不改），在同一同步事务内原子更新 `topics.title`（若该 Topic 关联了已绑定 DSH `scheduleId` 的计划，事后异步同步其宿主定时任务标题）。
+- **Plan 展示标题稳定取 `notes` 首行**：`PlanItem` 不存 `title` / `topicId`；某计划关联的 `Topic` 仍由最后一张工单派生用于工单归属，但对外展示标题（`displayTitle`、通知中的计划标题、定时任务标题）统一取 `firstLinePreview(notes)`，不再跟随最后一张工单的 `Topic.title` 跳动；计划阶段推进时应先更新 `notes`（首行保持稳定目标/标题），彻底消除双轨标题与跨存储回写。
+- 凡可能影响 **Topic 标题**的入口——**Phase A（新建/Follow 建单）、`TurnVerdict`（回合结算）、Gate（用户显式改名 Topic）**——在既有 LLM 调用中顺带返回可选 `topicTitle?: string | null`（默认 `null` 不改），在同一同步事务内原子更新 `topics.title`；Plan 的 `displayTitle` 不再跟随 Topic 标题，稳定取 `notes` 首行。
 - **确定性 Topic 归属（杜绝自由乱合并）**：
   - **新建 `PlanItem`**（写入 `plans` 表）：不创建也不绑定 `Topic`；
   - **新建 `Ticket`**（在 `commitTicketBatch` 同步事务内落盘，**0 写 `plans` 表**；令 `planTopicId = findLastTicketTopicId(planId)`，直接取该 `planId` 最后一张工单的 `topicId`，不单独维护）：
@@ -125,7 +125,7 @@ lib/storage/
   - 表结构：`ticket_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, actor TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(ticket_id, version))`，配 `BEFORE UPDATE / BEFORE DELETE` 触发器强制只追加；
   - 完整 12 类纯领域事件（彻底剔除易失运行态与 WAL 意图噪音，确保 `replayTicket(events)` 逐字段等价于物化表 `tickets`）：
     1. `ticket.created`（完整初始字段，含 `topicId / driverId / workspaceCwd / goal / acceptance / attachments / inspector / dispatchSpec`、软关联 `planId` 与建单期一次性固化的不可变 `planNotes`、`retryNote=null`；`origin='observed'` 直入 `running` 含首条带 `claimedAt / claimedSeq` 的 `attempt`）
-    2. `ticket.updated`（修改需求/验收/附件/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；当已排队 `open(executorId=E1)` 工单经 `update` 改派执行者或因 `patch` 与原排队执行者不再兼容时，同事件清空 `executorId = null` 解绑出队以重新进入派发判定；禁止改绑 `planId / planNotes`）
+    2. `ticket.updated`（修改需求/验收/附件/偏好/未生效 `follows`/`topicId`，或 `blocked → open` 原地恢复并可选记 `retryNote`；当已排队 `open(executorId=E1)` 工单经 `update` 改派执行者或因 `patch` 与原排队执行者不再兼容时，同事件清空 `executorId = null` 解绑出队以重新进入派发判定；**既有工单可由未绑定状态补绑到一个 active `planId`**，storage 同事务补齐 `planNotes`，已绑其他计划则禁止改绑）
     3. `ticket.queued`（排入 `E` 的 FIFO 队列，`status='open', executorId=E`）
     4. `ticket.dispatched`（统一承接 `open → running`、`running` 0ms 原槽瞬态重试、`running` 原槽参考资料按需下发（`trigger='reference_delivery'`，收口前序尝试为 `outcome='reference_requested'` 并合并记录本次及本轮 `turnDeliveredRefKeys` 的 `deliveredRefKeys: ['<cognitionId>@<version>', ...]`）、以及 `blocked → running`（`observedSlot.resume_existing` 与 `continued_reply` 续跑，`trigger='human_direct'`）：置 `status='running'`、清 `retryNote / blockerCode / blockerMessage / reviewed* / backgroundWorkIds`、写 `executorId / pendingMessageIds`、追加新 `AttemptRecord`（含可选 `dispatchMessageId`、`deliveredRefKeys` 与即时领取时的 `claimedAt / claimedSeq`）；当由原槽瞬态重试或参考资料下发衔接前序尝试时，载荷同步携带 `prevOutcome`、`prevEndSeq?`、`prevSummary?`、`prevError?` 以确定性收口前序 `AttemptRecord`；若携带未生效 `follows` 则置 `followAppliedAt=event.at`；同事务清除 `pending_dispatches` 意图行）
     5. `ticket.claimed`（单调匹配 `currentAttempt(T).dispatchMessageId`，从 `pendingMessageIds` 移除该 ID 并写入 `attempts.at(-1).claimedAt = event.at, claimedSeq = seq`）
@@ -185,7 +185,7 @@ lib/storage/
   ```
 - **核心契约与边界**：
   - **`pending`（Todo 待办）与 `active` 一体流转**：Todo 无需跨存储迁移；`pending` 严禁挂载 `trigger`，绝不向 DSH `ctx.schedule` 注册任务、绝不在 `reconcileOnBoot` 中误触发；人类回合（`isHumanTurn === true`）发令开工或预约触发器时，直接原地将 `status` 切换为 `'active'`（并按需写入 `trigger`）；系统回调回合仅当该 pending Plan 的 notes 以独立 token 引用本回合 `ticket.settled` 工单、从而被出站通知加入 `activeTurnWakePlanIds` 时，才允许激活它（仍受既有高风险会话步骤校验），其余 pending 不会被自动触发；
-  - **无独立 `title` 与 `topicId`（不单独维护，零表间回写）**：对外展示标题与 DSH 定时任务名统一由 **`planDisplayTitle = derivedTopic?.title ?? firstLinePreview(plan.notes)`** 派生（`derivedTopic` 直接查 `tickets` 中该 `planId` 最后一张工单所属 `Topic`，不单独维护绑定）；建单 `commitTicketBatch` 在同一次 SQLite 同步事务内直读 `plans.notes` 写入 `Ticket.planNotes`，对 `plans` 表 **0 写入**；
+  - **无独立 `title` 与 `topicId`（不单独维护，零表间回写）**：对外展示标题与 DSH 定时任务名统一稳定取 **`planDisplayTitle = firstLinePreview(plan.notes)`**（不再按最后一张工单 `Topic.title` 变化）；建单 `commitTicketBatch` 在同一次 SQLite 同步事务内直读 `plans.notes` 写入 `Ticket.planNotes`，对 `plans` 表 **0 写入**；
   - **`status = 'active'` 即用户授权生效的一次性计划（不做周期 Plan）**：仅允许在人类回合（`isHumanTurn === true`）或 DSH 原生周期 `scheduler` 触发回合创建为 `'active'`（人类回合亦可由 `'pending' / 'paused'` 切入 `'active'`）：
     - 当 `trigger == null`：立即生效的动态多步计划（靠关联工单 `tickets.plan_id` 结算回调持续推进）；
     - 当 `trigger != null && trigger.firedAt === null`（armed）：已授权但**正在等待一次性触发条件达成**（尚未点火前**严禁**被无关系统回调提前建单）；

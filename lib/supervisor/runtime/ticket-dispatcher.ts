@@ -313,6 +313,21 @@ export class TicketDispatcher {
     await this.blockOpenUnassigned(ticketId, 'choose_executor', decision.reason)
   }
 
+  /** Wake open Follow tickets whose upstream has just settled/cancelled. */
+  async wakeFollowersOf(ticketId: string): Promise<void> {
+    const followers = this.deps.storage.listTickets().filter(ticket =>
+      ticket.status === 'open'
+      && ticket.follows.includes(ticketId)
+      && ticket.followAppliedAt === null)
+    for (const follower of followers) {
+      try {
+        await this.tryAutoDispatch(follower.ticketId)
+      } catch {
+        // Individual dispatch failures are audited/settled inside the dispatcher.
+      }
+    }
+  }
+
   /**
    * Resolve the model for a newly created Inspector session.
    * Future Settings page can layer `inspectorConfig.model ?? getChatModel()`;
@@ -556,16 +571,22 @@ export class TicketDispatcher {
           .map(upstreamId => this.deps.storage.getTicket(upstreamId))
           .find(upstream => upstream !== null && (upstream.status === 'open' || upstream.status === 'running'))
         if (activeUpstream) {
-          const message = `前置工单 ${activeUpstream.ticketId} 当前仍处于 ${activeUpstream.status}，请先等待其结束或显式取消后再推进 Follow 工单`
-          const blocked = this.deps.storage.settleTicket(
-            ticketId,
-            'blocked',
-            { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
-            'system:dispatch',
-            Math.max(at, activeTicket.updatedAt),
-            activeTicket.version,
-          )
-          outcome = { kind: 'blocked', ticket: blocked }
+          // Keep the follow ticket waiting in the open queue instead of
+          // blocking it. The upstream settlement wakes waiting followers so
+          // the chain advances without requiring a human restore of blocked.
+          if (latestAfterProbe.executorId !== executorId) {
+            const queued = this.deps.storage.appendTicketEvent({
+              ticketId,
+              type: 'ticket.queued',
+              payload: { executorId },
+              actor: 'system:dispatch',
+              at: Math.max(at, latestAfterProbe.updatedAt),
+            }, latestAfterProbe.version)
+            outcome = { kind: 'queued', ticket: queued }
+            effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+          } else {
+            outcome = { kind: 'queued', ticket: latestAfterProbe }
+          }
           return
         }
       }

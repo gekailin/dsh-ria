@@ -1668,7 +1668,8 @@ export async function resolvePlanIntent(input: ResolvePlanInput): Promise<GateOu
       return reject({ code: 'invalid_intent', reason: '将 pending/paused 计划切换为 active 必须由人类回合发起（系统回调仅可激活本回合因果唤醒的 pending Plan）' })
     }
 
-    const topicId = existing !== null ? input.storage.findLastTopicIdForPlan(planId) : null
+    const firstPlanTicket = existing !== null ? input.storage.listTicketsByPlan(planId)[0] : undefined
+    const topicId = firstPlanTicket?.topicId ?? null
     const requestedTopicTitle = op.topicTitle !== undefined ? asTrimmed(op.topicTitle) : null
     if (requestedTopicTitle !== null && requestedTopicTitle.length === 0) {
       return reject({ code: 'invalid_intent', reason: 'topicTitle 不能为空字符串' })
@@ -1676,8 +1677,7 @@ export async function resolvePlanIntent(input: ResolvePlanInput): Promise<GateOu
     if (requestedTopicTitle !== null && topicId === null) {
       return reject({ code: 'invalid_intent', reason: '目标计划尚未产单并派生 Topic，无法通过 topicTitle 改名' })
     }
-    const existingTopic = topicId !== null ? input.storage.getTopic(topicId) : null
-    const displayTitle = requestedTopicTitle ?? existingTopic?.title ?? (firstLinePreview(notes) || '未命名计划')
+    const displayTitle = firstLinePreview(notes) || '未命名计划'
 
     let triggerResult: { trigger: ResolvedPlanTrigger | null; scheduleCreate: ResolvedPlanScheduleCreate | null; scheduleEdit: ResolvedPlanScheduleEdit | null } = {
       trigger: null,
@@ -2641,9 +2641,29 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
     }
     const rawPatch = action.patch ?? {}
     const rawExecutorHint = typeof rawPatch.executorHint === 'string' ? rawPatch.executorHint.trim() : ''
-    const { executorHint: _ignoredExecutorHint, ...restPatch } = rawPatch
+    const { executorHint: _ignoredExecutorHint, planNotes: _ignoredPlanNotes, ...restPatch } = rawPatch
     void _ignoredExecutorHint
+    void _ignoredPlanNotes
     const patch: TicketUpdatePatch = { ...restPatch }
+    if (rawPatch.planId !== undefined) {
+      if (rawPatch.planId === null) {
+        patch.planId = null
+      } else if (typeof rawPatch.planId !== 'string' || rawPatch.planId.trim().length === 0) {
+        return reject({ code: 'invalid_intent', reason: 'patch.planId 必须是非空字符串或 null' })
+      } else {
+        const targetPlan = input.storage.getPlan(rawPatch.planId.trim())
+        if (targetPlan === null) {
+          return reject({ code: 'need_user_confirm', reason: `目标计划 ${rawPatch.planId} 不存在，无法给既有工单补绑` })
+        }
+        if (targetPlan.status !== 'active') {
+          return reject({ code: 'need_user_confirm', reason: `目标计划 ${targetPlan.planId} 当前为 ${targetPlan.status}，只有 active 计划可补绑既有工单` })
+        }
+        if (ticket.planId !== null && ticket.planId !== targetPlan.planId) {
+          return reject({ code: 'invalid_intent', reason: `工单 ${ticketId} 已绑定计划 ${ticket.planId}，不得改绑到 ${targetPlan.planId}` })
+        }
+        patch.planId = targetPlan.planId
+      }
+    }
     if (action.accessMode !== undefined) patch.accessMode = action.accessMode
     if (action.attachments !== undefined) patch.attachments = [...action.attachments]
     if (action.follows !== undefined) patch.follows = [...action.follows]

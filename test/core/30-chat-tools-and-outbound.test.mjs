@@ -134,6 +134,9 @@ try {
   assert.equal(promptBefore, buildChatSystemPrompt())
   assert.match(promptBefore, /Chat 不继承 read \/ glob \/ grep 等文件读取与搜索工具，仅保留 read_image 查看图片/)
   assert.match(promptBefore, /多步骤、步骤间有依赖.*先用 ria_chat_plan 建立并维护计划/)
+  assert.match(promptBefore, /notes 是阶段记忆/)
+  assert.match(promptBefore, /系统回调回合只允许记录无触发器的 pending TODO/)
+  assert.match(promptBefore, /不要借无关人类回合夹带派单/)
   assert.match(promptBefore, /只要求转发原文.*严禁自行改用 ria_chat_tickets 建单或派单/)
   assert.match(promptBefore, /向处于仅关注（observe）模式的会话派单必须得到用户本轮明确指令/)
   assert.match(promptBefore, /必须传 executorHint/)
@@ -410,6 +413,56 @@ try {
     plan: h.storage.getPlan('P-chat'),
   })
   assert.equal(agent.followups.length, beforePlanWake + 1, 'active/related plan wake must not be suppressed')
+
+  // Active Plan notes referencing an existing (unbound) ticket gets causal wake too.
+  {
+    h.storage.insertPlan({
+      planId: 'P-active-link',
+      status: 'active',
+      notes: '等待 T-active-link 完成后继续推进',
+      trigger: null,
+      createdAt: 20,
+      updatedAt: 20,
+    })
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-active-link',
+        goal: 'active plan link',
+        driverId: 'dsh',
+        workspaceCwd: '/tmp/chat-outbound',
+        accessMode: 'write',
+        at: 20,
+      }],
+    })
+    const linkTicket = h.storage.getTicket('T-active-link')
+    const linkBuffer = new RecentUserBuffer({ getChatSessionId: () => sessionId, host, clock: h.clock })
+    const linkOutbound = new ChatOutboundAdapter({
+      buffer: linkBuffer,
+      host,
+      storage: h.storage,
+      getChatSessionId: () => sessionId,
+      clock: h.clock,
+      ids: h.ids,
+    })
+    const beforeLink = agent.followups.length
+    await linkOutbound.notifyTicketEvent({
+      event: 'ticket.settled',
+      ticket: {
+        ...linkTicket,
+        status: 'done',
+        resolution: { outcome: 'done', summary: 'link done' },
+        latestReply: 'link reply',
+      },
+      at: h.clock.now(),
+      reason: 'settled',
+    })
+    assert.equal(agent.followups.length, beforeLink + 1)
+    const linkMessage = agent.followups.at(-1)
+    const linkText = linkMessage.content.map(block => block.text ?? '').join('\n')
+    assert.match(linkText, /\[RIA_PLAN_CONTEXT planId=P-active-link status=active\]/)
+    linkBuffer.onPreStepClaimed(51, [{ id: linkMessage.id, source: linkMessage.source, content: linkMessage.content }])
+    assert.deepEqual([...linkBuffer.snapshot().activeTurnWakePlanIds], ['P-active-link'])
+  }
 
   // Lossless JSON tool output contract: domain tools strip internal resolvedPlan (which carries Map)
   // and normalize non-JSON values (undefined, Map, Set, -0, NaN, cycles).

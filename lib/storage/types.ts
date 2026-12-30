@@ -140,6 +140,10 @@ export interface TicketUpdatePatch {
   accessMode?: 'read' | 'write'
   dispatchSpec?: DispatchSpec | null
   retryNote?: string | null
+  /** Bind an existing ticket to an active Plan (null clears the binding). */
+  planId?: string | null
+  /** Internal: filled by storage from the target Plan when planId changes. */
+  planNotes?: string | null
 }
 
 export interface TicketUpdatedPayload {

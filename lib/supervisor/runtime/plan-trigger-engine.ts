@@ -247,11 +247,6 @@ export class PlanTriggerEngine {
   }
 
   planDisplayTitle(plan: PlanItem): string {
-    const lastTopicId = this.deps.storage.findLastTopicIdForPlan(plan.planId)
-    if (lastTopicId) {
-      const topic = this.deps.storage.getTopic(lastTopicId)
-      if (topic) return topic.title
-    }
     const first = plan.notes.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0)
     return first ? first.slice(0, 80) : '未命名计划'
   }

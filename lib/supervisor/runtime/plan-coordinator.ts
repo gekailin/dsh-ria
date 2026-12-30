@@ -341,11 +341,7 @@ function isRuntimeContextMessage(message: PlanPreStepMessage): boolean {
 }
 
 function planContextTitle(storage: SupervisorStorage, plan: PlanItem): string {
-  const topicId = storage.findLastTopicIdForPlan(plan.planId)
-  if (topicId !== null) {
-    const topic = storage.getTopic(topicId)
-    if (topic) return topic.title
-  }
+  void storage
   const line = plan.notes.split(/\r?\n/).map(item => item.trim()).find(item => item.length > 0)
   return line ? line.slice(0, 80) : '未命名计划'
 }
@@ -357,6 +353,7 @@ function renderPlanContext(storage: SupervisorStorage, plan: PlanItem): string {
     `标题：${planContextTitle(storage, plan)}`,
     '计划全文：',
     plan.notes,
+    'notes 更新提示：阶段推进或工单结算后请先用 ria_chat_plan(update notes=...) 同步进度；首行保持稳定标题/目标。',
     `触发器：${plan.trigger ? JSON.stringify(plan.trigger) : '无'}`,
     '关联工单：',
   ]

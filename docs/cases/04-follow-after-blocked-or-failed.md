@@ -8,7 +8,7 @@
 > - **在跑老单中途弃做换方案**：「停掉阿程正在跑的鉴权单，改成无状态 JWT 鉴权」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：`blocked` 老单上「补充恢复原单（`actions.update`，复用原存活执行者前置优先于 Phase B P1..P6）」与「另开 Follow 新单（`create + followsHint`）」的清晰分界及 Gate 防误判、`failed` 软终态上「原单 `reopen`（保留 `attempts[]` 与上一轮 `latestReply`）」与「开 Follow 新单（保留 `failed` 审计事实 + 关闭 `reopen`）」的精确语义、**执行期原子 Follow（先写 `pending_dispatches` 再 `driver.dispatch` 投递成功 → 同事务删意图、置 `followAppliedAt = now` + 收口 `blocked → cancelled(superseded_by_follow)` 保留原 `latestReply` + 核销 `continued_questions` + 上游自动已阅）**、建单期/排队期/投递失败期的「对老单零提前副作用」护栏、与关联 `Plan`（SQLite 轻量 `plans` 表 + 建单期不可变 `planNotes` + 派生 `planTopicId`）动态后续步骤的零级联无缝衔接、以及跨执行者接棒的现场上下文现采与残留代码提示。
+> **涉及要点**：`blocked` 老单上「补充恢复原单（`actions.update`，复用原存活执行者前置优先于 Phase B P1..P6）」与「另开 Follow 新单（`create + followsHint`）」的清晰分界及 Gate 防误判、`failed` 软终态上「原单 `reopen`（保留 `attempts[]` 与上一轮 `latestReply`）」与「开 Follow 新单（保留 `failed` 审计事实 + 关闭 `reopen`）」的精确语义、**执行期原子 Follow（先写 `pending_dispatches` 再 `driver.dispatch` 投递成功 → 同事务删意图、置 `followAppliedAt = now` + 收口 `blocked → cancelled(superseded_by_follow)` 保留原 `latestReply` + 核销 `continued_questions` + 上游自动已阅）**、**上游仍在 `open / running` 时 Follow 单保持 open 等待队列而非 `blocked`，上游结算/取消自动唤醒**、建单期/排队期/投递失败期的「对老单零提前副作用」护栏、与关联 `Plan`（SQLite 轻量 `plans` 表 + 建单期不可变 `planNotes` + 派生 `planTopicId`）动态后续步骤的零级联无缝衔接、以及跨执行者接棒的现场上下文现采与残留代码提示。
 
 ---
 

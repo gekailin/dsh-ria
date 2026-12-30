@@ -231,7 +231,7 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
     const plans = results[4]
     assert.equal(plans.view, 'plans')
     assert.equal(plans.items.length, 1)
-    assert.equal(plans.items[0].displayTitle, 'Query Topic')
+    assert.equal(plans.items[0].displayTitle, 'Query plan')
     assert.deepEqual(plans.items[0].tickets.map(t => t.ticketId), ['T-q'])
     assert.equal(plans.items[0].trigger, null)
     const cognitions = results[5]
@@ -266,7 +266,7 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
     assert.equal('attachments' in dashboard.tickets.recent[0], false)
     assert.equal(dashboard.topics.items[0].title, 'Query Topic')
     assert.equal(dashboard.topics.items[0].ticketCount, 1)
-    assert.equal(dashboard.plans.items[0].displayTitle, 'Query Topic')
+    assert.equal(dashboard.plans.items[0].displayTitle, 'Query plan')
     assert.equal(dashboard.plans.items[0].ticketCount, 1)
     assert.equal(dashboard.cognitions.total, 1)
     assert.equal(dashboard.cognitions.active, 1)
@@ -278,6 +278,25 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
     assert.equal(h.storage.allCognitionEvents().length, beforeCognitionEvents)
     // Unknown view is rejected rather than silently returning nothing.
     assert.throws(() => service.queryOne({ view: 'unknown' }), /view|switch|undefined/)
+    // Adding another ticket/topic must not make the Plan displayTitle jump.
+    await h.runtime.createTicket({
+      ticketId: 'T-q2',
+      topicTitle: 'Later Topic',
+      goal: 'later ticket',
+      driverId: 'dsh',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+      planId: 'PL-q',
+      at: 1003,
+    })
+    await h.runtime.drain()
+    const serviceAfter = new SupervisorQueryService(h.runtime.runtimeStorage)
+    const planAfter = serviceAfter.queryOne({ view: 'plans', filter: { planId: 'PL-q' } })
+    assert.equal(planAfter.items[0].displayTitle, 'Query plan', 'plan title stays on the stable notes first line')
+    assert.equal(
+      serviceAfter.dashboardSummary().plans.items.find(plan => plan.planId === 'PL-q').displayTitle,
+      'Query plan',
+    )
   } finally {
     h.cleanup()
   }

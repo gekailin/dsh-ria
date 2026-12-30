@@ -71,8 +71,10 @@ export class TicketEffectExit {
     for (const event of events) {
       if (event.type === 'ticket.settled') {
         await this.deps.notifier.emitSettled(event.ticket, event.reason, event.actor)
+        await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
       } else if (event.type === 'follow.cancelled') {
         await this.deps.notifier.emitSettled(event.ticket, 'superseded_by_follow')
+        await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
       }
     }
   }

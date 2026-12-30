@@ -211,11 +211,6 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
   }
 
   private planDisplayTitle(plan: PlanItem): string {
-    const topicId = this.storage.findLastTopicIdForPlan(plan.planId)
-    if (topicId !== null) {
-      const topic = this.storage.getTopic(topicId)
-      if (topic) return topic.title
-    }
     return firstLine(plan.notes) || '未命名计划'
   }
 
@@ -227,6 +222,7 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       `trigger: ${plan.trigger ? JSON.stringify(plan.trigger) : '无'}`,
       'notes（实时全文）:',
       plan.notes,
+      'notes 更新提示：阶段推进或工单结算后请先用 ria_chat_plan(update notes=...) 同步进度；首行保持稳定标题/目标。',
       '关联工单:',
     ]
     if (tickets.length === 0) lines.push('- 暂无')
@@ -251,18 +247,22 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
     }
     const plan = notice.plan
       ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
-    // A settled ticket causally wakes pending Plans that explicitly reference
-    // its ticket id in notes. This gives the system-callback Gate a bounded,
-    // inspectable authorization to activate only those related Plans.
-    const relatedPendingPlans = notice.event === 'ticket.settled'
+    // A settled ticket causally wakes related pending/active Plans that
+    // explicitly reference its ticket id in notes. This gives the
+    // system-callback Gate a bounded, inspectable authorization for both
+    // pending activation and active-plan advancement.
+    const relatedPlans = notice.event === 'ticket.settled'
       ? this.storage.listPlans()
-          .filter(candidate => candidate.status === 'pending' && planReferencesTicket(candidate, ticket.ticketId))
+          .filter(candidate =>
+            (candidate.status === 'pending' || candidate.status === 'active')
+            && planReferencesTicket(candidate, ticket.ticketId)
+            && candidate.planId !== plan?.planId)
           .sort((left, right) => left.planId.localeCompare(right.planId))
       : []
     const wakePlanIds: string[] = []
     if (plan !== null && plan.status === 'active') wakePlanIds.push(plan.planId)
-    for (const pending of relatedPendingPlans) {
-      if (!wakePlanIds.includes(pending.planId)) wakePlanIds.push(pending.planId)
+    for (const related of relatedPlans) {
+      if (!wakePlanIds.includes(related.planId)) wakePlanIds.push(related.planId)
     }
     if (settlementKey !== null) {
       const observed = this.buffer.getObservedTicketVersion(ticket.ticketId)
@@ -297,7 +297,7 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
     if (plan !== null && (plan.status === 'active' || plan.status === 'paused')) {
       lines.push('', this.renderPlan(plan))
     }
-    for (const pending of relatedPendingPlans) lines.push('', this.renderPlan(pending))
+    for (const related of relatedPlans) lines.push('', this.renderPlan(related))
     const wakeTicketIds = notice.reason === 'observed' || notice.reason === 'observed_resume'
       || notice.event === 'ticket.settled'
       ? [ticket.ticketId]

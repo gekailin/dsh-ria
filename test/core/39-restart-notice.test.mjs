@@ -222,6 +222,29 @@ try {
     host = makeHostContext()
     boot = createRiaBootstrap(host.fake, { stateDir: root })
     seedRestartTickets(boot, cwd)
+    boot.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-restart-existing-blocked',
+        goal: 'existing blocked before boot',
+        driverId: 'dsh',
+        workspaceCwd: cwd,
+        accessMode: 'write',
+        at: 900,
+      }],
+    })
+    const existingBlocked = boot.storage.getTicket('T-restart-existing-blocked')
+    boot.storage.appendTicketEvent({
+      ticketId: 'T-restart-existing-blocked',
+      type: 'ticket.settled',
+      payload: {
+        status: 'blocked',
+        blockerCode: 'need_clarification',
+        blockerMessage: 'await human',
+        attemptMode: 'none',
+      },
+      actor: 'test',
+      at: 950,
+    }, existingBlocked.version)
     patchReconcileProbes(boot)
     let capturedAlert = null
     const originalNotifySystemAlert = boot.chatOutbound.notifySystemAlert.bind(boot.chatOutbound)
@@ -247,11 +270,13 @@ try {
     assert.match(text, new RegExp(`bootId ${boot.bootId}`))
     assert.match(text, /启动耗时 \d+\.\d s/)
     assert.match(text, /恢复工单 0 张/)
-    assert.match(text, /需关注（2）/)
+    assert.match(text, /需关注（3）/)
     assert.equal(text.includes('T-restart-normal [blocked] 重启中断'), true)
     assert.equal(text.includes('T-restart-cold [blocked] 待确认（冷日志）'), true)
+    assert.equal(text.includes('T-restart-existing-blocked [blocked] 重启中断'), true)
     assert.ok(capturedAlert && capturedAlert.ticketIds.includes('T-restart-normal'))
     assert.ok(capturedAlert.ticketIds.includes('T-restart-cold'))
+    assert.ok(capturedAlert.ticketIds.includes('T-restart-existing-blocked'))
     const allNotices = [...chatAgent.inbox.nextTurn, ...chatAgent.inbox.nextStep]
       .map(message => messageText(message))
       .filter(text => text.startsWith('[RIA_TICKET_NOTICE]') || text.includes('[RIA_TICKET_NOTICE]'))

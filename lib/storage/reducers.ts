@@ -94,6 +94,8 @@ function applyPatch(ticket: Ticket, patch: TicketUpdatePatch): void {
     ticket.dispatchSpec = cloneDispatchSpec(patch.dispatchSpec)
   }
   if (patch.retryNote !== undefined) ticket.retryNote = patch.retryNote
+  if (patch.planId !== undefined) ticket.planId = patch.planId
+  if (patch.planNotes !== undefined) ticket.planNotes = patch.planNotes
 }
 
 function normalizeAddedAttempts(ticket: Ticket, attempts: AttemptRecord[]): void {

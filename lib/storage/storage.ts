@@ -852,6 +852,21 @@ export class RiaStorage implements ReadonlyRiaStorage {
     }
     const restored = action.restore ?? current.status === 'blocked'
     const patch: TicketUpdatePatch = { ...action.patch }
+    if (patch.planId !== undefined) {
+      if (patch.planId === null) {
+        patch.planNotes = null
+      } else {
+        if (current.planId !== null && current.planId !== patch.planId) {
+          throw new RiaInvariantError(`ticket ${action.ticketId}: cannot rebind plan ${current.planId} to ${patch.planId}`)
+        }
+        const plan = this.plans.get(patch.planId)
+        if (plan === null) throw new RiaInvariantError(`ticket ${action.ticketId}: plan ${patch.planId} not found`)
+        if (plan.status !== 'active') {
+          throw new RiaInvariantError(`ticket ${action.ticketId}: plan ${patch.planId} must be active`)
+        }
+        patch.planNotes = plan.notes
+      }
+    }
     if (current.status === 'open' && current.executorId !== null && patch.executorId === undefined) {
       const preferredChanged = patch.preferredExecutorId !== undefined && patch.preferredExecutorId !== current.executorId
       const executor = this.executors.get(current.executorId)

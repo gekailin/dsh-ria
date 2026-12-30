@@ -177,6 +177,38 @@ try {
     assert.equal(h.storage.getTicket('T-follow-busy-base').reviewedBy, 'auto_thread')
   }
 
+  // A cross-executor follow with a still-running upstream waits open (not blocked)
+  // and advances automatically once the upstream settles.
+  {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const second = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-follow-cross',
+      title: 'Follow Cross',
+      workspaceId,
+    })
+    await createTicket(h, upstreamExecutor, 'T-follow-upstream-running')
+    h.driver.claimNext(upstreamExecutor, h.clock.now())
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-follow-upstream-running').status, 'running')
+    await createTicket(h, second.executorId, 'T-follow-cross-child', {
+      follows: ['T-follow-upstream-running'],
+    })
+    const waiting = h.storage.getTicket('T-follow-cross-child')
+    assert.equal(waiting.status, 'open', 'follow ticket must wait, not block, while upstream runs')
+    assert.equal(waiting.blockerCode, null)
+    assert.equal(waiting.followAppliedAt, null)
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(upstreamExecutor, { finalText: 'upstream done', at: h.clock.now() })
+    await h.runtime.drain()
+    const child = h.storage.getTicket('T-follow-cross-child')
+    assert.equal(child.status, 'running', 'upstream settlement must wake the waiting follow ticket')
+    assert.equal(child.executorId, second.executorId)
+    assert.notEqual(child.followAppliedAt, null)
+    await claimAndTurnEnd(h, second.executorId, 'child done')
+    assert.equal(h.storage.getTicket('T-follow-cross-child').status, 'done')
+  }
+
   // stop(pause, scope=executor) freezes open queue, pauses an active plan, and disables its schedule.
   {
     const { h, executorId } = fresh()

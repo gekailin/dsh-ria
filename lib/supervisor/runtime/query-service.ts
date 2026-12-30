@@ -549,11 +549,6 @@ export class SupervisorQueryService {
   }
 
   private planDisplayTitle(plan: PlanItem): string {
-    const lastTopicId = this.storage.findLastTopicIdForPlan(plan.planId)
-    if (lastTopicId !== null) {
-      const topic = this.storage.getTopic(lastTopicId)
-      if (topic) return topic.title
-    }
     const firstLine = plan.notes.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0)
     return firstLine ? firstLine.slice(0, 80) : '未命名计划'
   }

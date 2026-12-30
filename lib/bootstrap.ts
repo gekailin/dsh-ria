@@ -942,7 +942,15 @@ export class RiaBootstrap {
     if (storage === undefined || outbound === undefined) return
     const drivers = reports.drivers
     const recoveredIds = uniqueTicketIds(drivers.flatMap(report => report.recoveredPending))
-    const blockedIds = uniqueTicketIds(drivers.flatMap(report => report.blockedTicketIds))
+    const existingBlockedIds = uniqueTicketIds(
+      storage.listTickets()
+        .filter(ticket => ticket.status === 'blocked')
+        .map(ticket => ticket.ticketId),
+    )
+    const blockedIds = uniqueTicketIds([
+      ...drivers.flatMap(report => report.blockedTicketIds),
+      ...existingBlockedIds,
+    ])
     const deferredIds = uniqueTicketIds(drivers.flatMap(report => report.deferredTicketIds ?? []))
     const recoveredSet = new Set(recoveredIds)
     const blockedSet = new Set(blockedIds)

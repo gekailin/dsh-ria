@@ -873,7 +873,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   const topicOp = topicRename.resolvedPlan.ops[0]
   assert.ok(topicOp.topicId)
   assert.equal(topicOp.topicTitle, '新主题名')
-  assert.equal(topicOp.displayTitle, '新主题名')
+  assert.equal(topicOp.displayTitle, '主题计划', 'plan displayTitle stays on the stable notes first line')
   const noTopic = await resolvePlanIntent(baseInput(h, { tool: 'ria_chat_plan', ops: [{ action: 'update', planId: 'P-ACTIVE-TRIG', topicTitle: '无处可改' }] }, human(), s, env))
   assert.equal(noTopic.ok, false)
   assert.equal(noTopic.code, 'invalid_intent')
@@ -920,6 +920,18 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(highRiskAllowed.ok, true)
   assert.equal(highRiskAllowed.resolvedPlan.ops[0].requiresHighRiskOps, true)
   assert.ok(highRiskAllowed.resolvedPlan.ops[0].highRiskReasons.length > 0)
+  const reviewPlan = await resolvePlanIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'active', notes: '待修复完成后恢复复查单，由 Ria 顾问只读复查' }],
+  }, human(), s, env))
+  assert.equal(reviewPlan.ok, true, JSON.stringify(reviewPlan))
+  assert.equal(reviewPlan.resolvedPlan.ops[0].requiresHighRiskOps, false)
+  const restoreReadOnly = await resolvePlanIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'active', notes: '完成后恢复只读权限' }],
+  }, human(), s, env))
+  assert.equal(restoreReadOnly.ok, false)
+  assert.equal(restoreReadOnly.code, 'need_user_confirm')
   void workspaceId
 }
 
@@ -2484,6 +2496,85 @@ function diskSnapshot(root) {
   }, human('请让这个执行者复核'), s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
   assert.equal(missing.ok, false)
   assert.equal(missing.code, 'need_user_confirm')
+}
+// 10. Active Plan causal wake / existing-ticket planId binding / unrelated human dispatch.
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-plan-link'
+  const { executorId, workspaceId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-plan-link', title: 'Plan Link' })
+  insertPlan(h, { planId: 'P-ACTIVE-LINK', status: 'active', notes: '等待 T-link 完成后继续推进', trigger: null })
+  const ticket = createTicket(h, { ticketId: 'T-link', cwd, executorId, at: 1000 })
+  const bind = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-link', patch: { planId: 'P-ACTIVE-LINK' } }],
+  }, human('把 T-link 工单补绑到计划'), settings(), makeEnv(h), { semanticGate: makeGate({ decision: 'approve' }) }))
+  assert.equal(bind.ok, true, JSON.stringify(bind))
+  assert.equal(bind.resolvedPlan.actions[0].patch.planId, 'P-ACTIVE-LINK')
+  h.storage.commitTicketBatch({
+    ticketActions: [{
+      type: 'update',
+      ticketId: 'T-link',
+      patch: bind.resolvedPlan.actions[0].patch,
+      expectedVersion: ticket.version,
+      at: h.clock.now(),
+    }],
+  })
+  const bound = h.storage.getTicket('T-link')
+  assert.equal(bound.planId, 'P-ACTIVE-LINK')
+  assert.equal(bound.planNotes, '等待 T-link 完成后继续推进')
+  const missingPlan = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-link', patch: { planId: 'P-NOPE' } }],
+  }, human('把工单补绑到计划'), settings(), makeEnv(h), { semanticGate: makeGate({ decision: 'approve' }) }))
+  assert.equal(missingPlan.ok, false)
+  assert.equal(missingPlan.code, 'need_user_confirm')
+  const housekeeping = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复登录', workspaceHint: workspaceId }],
+  }, human('清理两张摸底工单'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(housekeeping.ok, false)
+  assert.equal(housekeeping.code, 'need_user_confirm')
+  assert.match(housekeeping.reason, /仅要求清理/)
+  const unrelated = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复登录', workspaceHint: workspaceId }],
+  }, human('现在几点了'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(unrelated.ok, false)
+  assert.equal(unrelated.code, 'need_user_confirm')
+  const mixed = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复登录', workspaceHint: workspaceId }],
+  }, human('清理两张摸底工单后修一下登录'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(mixed.ok, true, JSON.stringify(mixed))
+}
+// 11. System callbacks may record trigger-less pending TODO plans.
+{
+  const h = fresh()
+  const s = settings()
+  const env = makeEnv(h)
+  const gate = makeGate({ decision: 'approve' })
+  const pending = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'pending', notes: '系统回调记录待办：后续确认后再做' }],
+  }, system(), s, env, { semanticGate: gate }))
+  assert.equal(pending.ok, true, JSON.stringify(pending))
+  assert.equal(pending.resolvedPlan.ops[0].status, 'pending')
+  assert.equal(pending.resolvedPlan.ops[0].trigger, null)
+  const pendingTrigger = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'pending', notes: '带 trigger 的 pending 不允许', trigger: { kind: 'on_boot' } }],
+  }, system(), s, env, { semanticGate: makeGate({ decision: 'approve' }) }))
+  assert.equal(pendingTrigger.ok, false)
+  assert.equal(pendingTrigger.code, 'invalid_intent')
 }
 
 for (const h of harnesses) h.cleanup()

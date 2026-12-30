@@ -15,6 +15,7 @@ export interface ReconcileReport {
   driverId: string
   recoveredPending: string[]
   blockedTicketIds: string[]
+  deferredTicketIds: string[]
   inspectorCleaned: string[]
   continuedAdded: string[]
   continuedRemoved: string[]
@@ -326,6 +327,7 @@ export class TicketReconciler {
       driverId,
       recoveredPending: [],
       blockedTicketIds: [],
+      deferredTicketIds: [],
       inspectorCleaned: [],
       continuedAdded: [],
       continuedRemoved: [],
@@ -447,6 +449,26 @@ export class TicketReconciler {
             ticket.ticketId,
             executor.executorId,
             '重启对账发现执行者已空闲但回合未正常收口',
+            at,
+            'block_queued',
+          )
+          if (blocked) report.blockedTicketIds.push(blocked.ticketId)
+        }
+      }
+
+      // A deferred oversized cold log cannot be replayed or inspected without
+      // risking the restart OOM; never leave its running tickets silently
+      // running forever. Fail closed to blocked(environment_lost) and mark them
+      // as deferred attention so the restart notice surfaces them for human
+      // confirmation. Pending WAL intents stay preserved for a later audit.
+      if (initialProbe.coldReadDeferred === true || freshProbe.coldReadDeferred === true) {
+        const remainingRunning = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
+        for (const ticket of remainingRunning) {
+          report.deferredTicketIds.push(ticket.ticketId)
+          const blocked = await this.settleBlockedLocked(
+            ticket.ticketId,
+            executor.executorId,
+            '重启对账因冷日志过大（deferred）无法确认执行者状态，已标记为待确认',
             at,
             'block_queued',
           )

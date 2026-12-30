@@ -112,6 +112,12 @@ export function apply(ctx) {
         })
       } else if (MODE === 'bootstrap') {
         ctx.llm.registerAdapter(['fake'], new FakeAdapter())
+        // The startup restart notice now starts a Chat turn as soon as the Chat
+        // agent is created, so select the scripted fake model at that point
+        // (rather than only after boot.start()) to keep the fixture deterministic.
+        ctx.on('agent/created', ({ agent }) => {
+          try { agent.model.select({ provider: 'fake', model: 'fake-model' }) } catch { /* best effort */ }
+        })
         const riaRoot = process.env.RIA_JOINT_BOOTSTRAP_ROOT
         mkdirSync(riaRoot, { recursive: true })
         const originalCreate = ctx.sessionController.create.bind(ctx.sessionController)

@@ -235,3 +235,17 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
     - 无论来自 `ria_chat_respond` 还是原生 UI 补答事件 `input_committed(origin='continued_reply', callId)`，均核销 `continued_questions` 对应 `callId`；
     - 严格遵守单向锁序 **`withTicketLock(row.ticketId) → withExecutorLock(E)`**（`row.ticketId === null` 时仅持 `withExecutorLock(E)`；原生 `onExecutorEvent` 收到 `continued_reply` 时先核销 `continued_questions`，仅当 `E` 无在跑单且 `row.ticketId != null` 时跳出 `executorLock(E)` 按正序双锁复核拉回）按执行者当前占位精确分流：① `E` 正在跑原单 `T`（或原为 `ticketId === null` 无工单回合且 `E` 无在跑工单）→ 直接补答并继续观测本轮；② `E` 无在跑单且原单 `T` 处于 `blocked(blockerOwner='user')` → 确定性直接将 `T` 原地拉回 `running`（追加 `AttemptRecord(trigger='human_direct')`，0 LLM 分类）追踪补答回合；③ **`E` 此刻正在跑另一张无关工单 `T2`（`T2.ticketId !== row.ticketId`）** → **双端防串台**：`ria_chat_respond` 拒绝直接调 `answerContinuedQuestion`（防底层 `agent.steer` 把无关续答硬插进 `T2` 串台）并提示待 `T2` 完结或暂停后再补答，原生 UI `continued_reply` 亦严禁拉回 `T`（保持 `T` 为 `blocked`、告警通知 Chat，绝不违背单执行者单在途单不变量）；
   - **`pause / cancel` vs `unfollow` 分流**：工单 `pause / cancel` 主动拒绝并撤弹窗中止 Turn；会话 `unfollow` 仅撤 Ria 侧卡片并返回 `'passthrough_to_native'` 将槽位静默交给原生 UI，**绝不误拒**。
+
+## 6. 启动完成通知（Restart Notice）
+
+- **唯一触发点**：master 角色的 `RiaBootstrap.start()` 在 `await ensureChatSession()` 与 `await supervisor.reconcileOnBoot()` 完成后，构造一条重启通知并通过现有 `ChatOutboundPort.notifySystemAlert({ kind: 'reconcile', ... })` 发送；`relay` 在 `start()` 提前返回、没有 Chat/Supervisor，绝不发送。
+- **内容**：`formatRestartNotice`（`lib/supervisor/runtime/restart-notice.ts`）输出一行：`Ria 已重启（PID <pid>，bootId <bootId>，启动耗时 X.X s，恢复工单 N 张）。需关注（M）：T-... [blocked] 重启中断；...`。
+  - `恢复工单 N` 来自本轮 `ReconcileReport.recoveredPending` 去重结果；
+  - `blocked` 列出本轮启动对账结算为 blocked 的工单；
+  - 冷日志 deferred 的 running 工单按 Fail-closed 结算为 `blocked(environment_lost)`（结算会清理其过时 pending WAL），在通知中只渲染一次并标记 `[blocked] 待确认（冷日志）`；
+  - 对账后仍处于 running 的工单（如远端驱动离线保留、等后台工作）以 `[running] 需关注` 列出；
+  - 最多列 8 张，超出显示 `…另有 K 张`；无关注工单时写 `需关注：无。`。
+- **只发一次、不阻塞、零定时器**：内存状态 `restartNoticePending / Sending / Sent` 保证每进程至多一次；通知投递是 fire-and-forget，不阻塞 `start()`；不引入 `setTimeout / setInterval`。`start()` 已先 `await ensureChatSession()`（Chat 未就绪时不会先发）；若 `chatSessionId` 仍为空则保留 pending 而不抛错。
+- **运行中消息不丢**：通知经现有 `notifySystemAlert`（`agent.followup`）进入 Chat，可能启动一个通知回合；投递完成后若 Chat 回到 idle 且 inbox 仍有非 notice / 非 `ria-chat-lock` 消息（例如通知回合期间到达的用户消息），会调用一次 `agent.wake()` 续跑，避免用户消息滞留在 `nextTurn`。
+- **测试**：`test/core/39-restart-notice.test.mjs` 覆盖通知内容、单次去重、延迟 ensure、非阻塞启动、relay 不发；`test/core/12-crash-recovery-reconcile.test.mjs` 覆盖冷日志 deferred 工单 fail-closed 为 blocked；`test/joint` fixture 在 Chat agent 创建时即选择 fake 模型，以适配启动通知产生的 Chat 回合。
+- **审计**：成功投递写 `audit.jsonl` 的 `restart.notice`（含 `bootId`、`pid`、`message`）；投递失败记 `restart.notice_failed` 并保留 pending，不影响启动。

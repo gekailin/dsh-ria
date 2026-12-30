@@ -19,6 +19,9 @@ import type {
 import type { DshInspectorCreatedResult } from './executor/dsh/dsh-driver.ts'
 import { CoreRuntime } from './supervisor/runtime/core-runtime.ts'
 import { SupervisorService } from './supervisor/runtime/supervisor-service.ts'
+import type { SupervisorBootReconcileResult } from './supervisor/runtime/supervisor-service.ts'
+import { formatRestartNotice } from './supervisor/runtime/restart-notice.ts'
+import type { RestartNoticeTicketRef } from './supervisor/runtime/restart-notice.ts'
 import type { PlanPreStepDecision, PlanPreStepNext, PlanPreStepPayload } from './supervisor/runtime/plan-coordinator.ts'
 import {
   LlmJudgePort,
@@ -187,6 +190,10 @@ function collectAcpDriverOptions(
     options.set(option.name, option)
   }
   return { options: [...options.values()], issues }
+}
+
+function uniqueTicketIds(ids: readonly string[]): string[] {
+  return [...new Set(ids)]
 }
 
 function routeOf(selection: unknown): JudgeLlmRoute | undefined {
@@ -484,6 +491,9 @@ export class RiaBootstrap {
   private readonly disposers: Array<() => void> = []
   private readonly inspectorDisposers = new Map<string, () => void>()
   private startPromise: Promise<void> | null = null
+  private restartNoticePending: string | null = null
+  private restartNoticeSending: Promise<void> | null = null
+  private restartNoticeSent = false
   private disposed = false
 
   constructor(ctx: RiaPluginContext, config: RiaPluginConfig = {}) {
@@ -842,12 +852,18 @@ export class RiaBootstrap {
     }
     const promise = (async () => {
       if (this.disposed) return
+      const startupStartedAt = Date.now()
       this.agentsMdSyncer?.sync()
       if (this.disposed) return
       await this.chatController?.ensureChatSession()
       if (this.disposed) return
-      await this.supervisor?.reconcileOnBoot()
+      const reconcileResult = await this.supervisor?.reconcileOnBoot()
       if (this.disposed) return
+      if (reconcileResult !== undefined) {
+        try { this.armRestartNotice(reconcileResult, startupStartedAt) } catch (error) {
+          this.log('warn', `dsh-ria: could not arm restart notice: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       await this.migrateLegacyInspectorTitles()
       if (this.disposed) return
       this.agentsMdSyncer?.sync()
@@ -856,6 +872,122 @@ export class RiaBootstrap {
     })()
     this.startPromise = promise
     return promise
+  }
+
+  /**
+   * Build the one-time startup notice from this boot's reconcile reports and
+   * start delivering it without awaiting (a slow Chat must never block startup).
+   */
+  private armRestartNotice(reports: SupervisorBootReconcileResult, startedAt: number): void {
+    if (this.role !== 'master' || this.disposed || this.restartNoticeSent) return
+    if (this.restartNoticePending !== null || this.restartNoticeSending !== null) return
+    const storage = this.storage
+    const outbound = this.chatOutbound
+    if (storage === undefined || outbound === undefined) return
+    const drivers = reports.drivers
+    const recoveredIds = uniqueTicketIds(drivers.flatMap(report => report.recoveredPending))
+    const blockedIds = uniqueTicketIds(drivers.flatMap(report => report.blockedTicketIds))
+    const deferredIds = uniqueTicketIds(drivers.flatMap(report => report.deferredTicketIds ?? []))
+    const recoveredSet = new Set(recoveredIds)
+    const blockedSet = new Set(blockedIds)
+    const deferredSet = new Set(deferredIds)
+    const ticketRef = (ticketId: string): RestartNoticeTicketRef => ({
+      ticketId,
+      status: storage.getTicket(ticketId)?.status ?? 'unknown',
+    })
+    const runningIds = uniqueTicketIds(
+      storage.listTickets()
+        .filter(ticket => ticket.status === 'running')
+        .map(ticket => ticket.ticketId)
+        .filter(ticketId => !recoveredSet.has(ticketId) && !blockedSet.has(ticketId) && !deferredSet.has(ticketId)),
+    )
+    const message = formatRestartNotice({
+      pid: process.pid,
+      bootId: this.bootId,
+      startupMs: Math.max(0, Date.now() - startedAt),
+      recoveredCount: recoveredIds.length,
+      blocked: blockedIds.filter(ticketId => !deferredSet.has(ticketId)).map(ticketRef),
+      deferred: deferredIds.map(ticketRef),
+      running: runningIds.map(ticketRef),
+    })
+    this.restartNoticePending = message
+    void this.flushRestartNotice()
+  }
+
+  /**
+   * Deliver the pending restart notice at most once. `start()` always awaits
+   * ensureChatSession before arming the notice; a missing session id is left
+   * pending rather than treated as a failed delivery, and delivery itself is
+   * fire-and-forget for startup. Zero timers are involved.
+   */
+  private async flushRestartNotice(): Promise<void> {
+    if (this.role !== 'master' || this.disposed || this.restartNoticeSent) return
+    if (this.restartNoticePending === null) return
+    if (this.restartNoticeSending !== null) {
+      await this.restartNoticeSending
+      return
+    }
+    const outbound = this.chatOutbound
+    if (outbound === undefined) return
+    if (this.stateConfig.read().chatSessionId === null) return
+    const message = this.restartNoticePending
+    this.restartNoticeSending = (async () => {
+      try {
+        await outbound.notifySystemAlert({ kind: 'reconcile', message })
+        if (this.restartNoticePending === message) {
+          this.restartNoticePending = null
+          this.restartNoticeSent = true
+          this.writeAudit({
+            event: 'restart.notice',
+            scope: 'startup',
+            bootId: this.bootId,
+            pid: process.pid,
+            message,
+          })
+        }
+        await this.resumeQueuedChatMessages().catch(() => undefined)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        this.log('warn', `dsh-ria: restart notice could not be delivered: ${detail}`)
+        this.writeAudit({
+          event: 'restart.notice_failed',
+          scope: 'startup',
+          bootId: this.bootId,
+          pid: process.pid,
+          error: detail,
+        })
+      } finally {
+        this.restartNoticeSending = null
+      }
+    })()
+    await this.restartNoticeSending
+  }
+
+  /**
+   * A system notice can start a Chat turn while the user submits a real
+   * message. DSH may then leave that new message in nextTurn with the agent
+   * idle after the notice turn ends. Once the notice turn is idle, wake any
+   * remaining actionable message so a boot notice never strands user input.
+   * Notices and the internal lock wake are excluded, so a host that does not
+   * auto-run (e.g. tests) is unaffected.
+   */
+  private async resumeQueuedChatMessages(): Promise<void> {
+    if (this.disposed) return
+    const sessionId = this.stateConfig.read().chatSessionId
+    if (sessionId === null) return
+    const agent = this.ctx.agents.get(sessionId)
+    if (agent === undefined) return
+    const whenIdle = agent.whenIdle
+    if (typeof whenIdle !== 'function') return
+    try { await whenIdle.call(agent) } catch { return }
+    if (agent.status !== 'idle') return
+    const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep]
+    const actionable = pending.some(message => {
+      const kind = message.source.kind
+      return kind !== 'notice' && kind !== 'ria-chat-lock'
+    })
+    if (!actionable) return
+    try { agent.wake() } catch { /* best effort; the host may be shutting down */ }
   }
 
   private async migrateLegacyInspectorTitles(): Promise<void> {
@@ -880,6 +1012,7 @@ export class RiaBootstrap {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.restartNoticePending = null
     try { await this.startPromise?.catch(() => undefined) } catch { /* ignore */ }
     try { this.channelManager?.dispose() } catch { /* ignore */ }
     for (const dispose of this.disposers.splice(0).reverse()) {

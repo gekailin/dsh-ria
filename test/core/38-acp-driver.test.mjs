@@ -78,7 +78,6 @@ try {
     const collector = collect(driver)
 
     assert.deepEqual(driver.capabilities, {
-      rawForward: false,
       supportsMidTurnSteer: false,
       supportsImages: false,
       supportsReadOnlyInspector: false,
@@ -240,6 +239,94 @@ try {
       afterDelete.some(entry => entry.method === 'session/delete' && entry.sessionId === permanentRaw),
       'Ria-created permanent ACP archive uses session/delete',
     )
+  }
+
+  // 1c. Raw forward sends plain content to the existing ACP session through
+  //     session/prompt. It emits input_committed(origin='ria_forward') and a
+  //     normal turn_end without recreating the session or changing its model or
+  //     configuration. Busy sessions queue forwards; cancel can remove them.
+  {
+    const cwd = makeRoot('acp-forward-cwd-')
+    const traceRoot = makeRoot('acp-forward-trace-')
+    const traceFile = join(traceRoot, 'trace.jsonl')
+    const driver = createDriver('forward', {
+      FAKE_ACP_PRELOAD: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    const collector = collect(driver)
+    const target = 'acp:forward:ses_preloaded'
+    await driver.listSessions()
+    await driver.probe(target)
+    const before = (await driver.listSessions()).find(item => item.executorId === target)
+    assert.ok(before)
+    assert.deepEqual(before.model, { provider: 'opencode', model: 'model-a' })
+    const beforeMode = before.permissionPreset
+    const beforeSandbox = before.sandboxMode
+
+    const forwarded = await driver.forward(target, 'raw-forward text', { requestId: 'fwd-1' })
+    assert.deepEqual(forwarded, { messageId: 'fwd-1' })
+    const input = collector.events.find(event => event.type === 'input_committed')
+    assert.ok(input, 'forward must emit input_committed')
+    assert.equal(input.origin, 'ria_forward')
+    assert.equal(input.messageId, 'fwd-1')
+    assert.equal(input.text, 'raw-forward text')
+    const end = await waitForCount(collector, 'turn_end', 0, 'forward turn_end')
+    assert.equal(end.stopReason, 'completed')
+    assert.equal(end.finalText, 'echo:raw-forward text|images=0')
+    assert.equal(end.seq, input.seq + 1)
+    assert.equal((await driver.readTranscript(target)).text, 'echo:raw-forward text|images=0')
+
+    const after = (await driver.listSessions()).find(item => item.executorId === target)
+    assert.deepEqual(after.model, before.model)
+    assert.equal(after.permissionPreset, beforeMode)
+    assert.equal(after.sandboxMode, beforeSandbox)
+    const traceAfterForward = readTrace(traceFile)
+    assert.equal(traceAfterForward.filter(entry => entry.method === 'session/prompt').length, 1)
+    assert.equal(traceAfterForward.some(entry => entry.method === 'session/new'), false)
+    assert.equal(
+      traceAfterForward.some(entry => entry.method === 'session/set_config_option' || entry.method === 'session/set_mode'),
+      false,
+      'forward must not rewrite the existing session configuration',
+    )
+
+    await assert.rejects(
+      () => driver.forward('acp:forward:ses_missing', 'x', { requestId: 'fwd-missing' }),
+      /unknown ACP session|unreachable/,
+    )
+
+    // A forward queued behind a running prompt is removed when cancel names it.
+    const promptsBeforeBusy = readTrace(traceFile).filter(entry => entry.method === 'session/prompt').length
+    const turnsBeforeQueuedRemoval = count(collector, 'turn_end')
+    await driver.dispatch(target, { messageId: 'fwd-busy', text: 'HANG' })
+    const removed = await driver.forward(target, 'forward queued behind hang', { requestId: 'fwd-queued' })
+    assert.deepEqual(removed, { messageId: 'fwd-queued' })
+    assert.equal(count(collector, 'input_committed', event => event.messageId === 'fwd-queued'), 0)
+    const cancelled = await driver.cancel(target, { removeMessageIds: ['fwd-queued'], abortTurn: true })
+    assert.equal(cancelled.signalSent, true)
+    assert.ok(cancelled.removedMessageIds.includes('fwd-queued'))
+    const aborted = await waitForCount(collector, 'turn_end', turnsBeforeQueuedRemoval, 'cancel queued forward turn_end')
+    assert.equal(aborted.stopReason, 'aborted')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(count(collector, 'input_committed', event => event.messageId === 'fwd-queued'), 0)
+    assert.equal(readTrace(traceFile).filter(entry => entry.method === 'session/prompt').length, promptsBeforeBusy + 1)
+
+    // A queued forward that is not removed is delivered after the running turn.
+    const turnsBeforeQueuedDelivery = count(collector, 'turn_end')
+    await driver.dispatch(target, { messageId: 'fwd-busy-2', text: 'HANG' })
+    const queued = await driver.forward(target, 'forward after hang', { requestId: 'fwd-after' })
+    assert.deepEqual(queued, { messageId: 'fwd-after' })
+    assert.equal(count(collector, 'input_committed', event => event.messageId === 'fwd-after'), 0)
+    const cancelRunning = await driver.cancel(target, { abortTurn: true })
+    assert.equal(cancelRunning.signalSent, true)
+    const runningEnd = await waitForCount(collector, 'turn_end', turnsBeforeQueuedDelivery, 'busy cancel turn_end')
+    assert.equal(runningEnd.stopReason, 'aborted')
+    const queuedEnd = await waitForCount(collector, 'turn_end', turnsBeforeQueuedDelivery + 1, 'queued forward turn_end')
+    assert.equal(queuedEnd.stopReason, 'completed')
+    assert.equal(queuedEnd.finalText, 'echo:forward after hang|images=0')
+    const queuedInput = collector.events.find(event => event.type === 'input_committed' && event.messageId === 'fwd-after')
+    assert.ok(queuedInput)
+    assert.equal(queuedInput.origin, 'ria_forward')
   }
 
   // 2. Permission requests go through the interaction bridge; allow-once is the

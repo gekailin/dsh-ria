@@ -627,7 +627,7 @@ async function setupTicketState(state) {
         const cwd = `/tmp/bind-${mode}-${path}`
         const acp = new SimExecutorDriver({
           driverId: 'acp:noimg',
-          capabilities: { supportsImages: false, supportsMidTurnSteer: false, rawForward: false, supportsReadOnlyInspector: false },
+          capabilities: { supportsImages: false, supportsMidTurnSteer: false, supportsReadOnlyInspector: false },
         })
         h.registry.registerDriver(acp)
 

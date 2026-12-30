@@ -34,7 +34,6 @@ const driver = new AcpDriver({
 
 try {
   const before = await driver.listSessions()
-  assert.equal(driver.capabilities.rawForward, false)
   assert.equal(driver.capabilities.supportsMidTurnSteer, false, 'ACP v1 baseline keeps supportsMidTurnSteer=false')
   const snapshot = await driver.create({
     cwd,

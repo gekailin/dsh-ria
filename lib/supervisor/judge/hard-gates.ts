@@ -408,9 +408,6 @@ function postGate(input: HardGateInput): HardGateDecision {
     if (executor?.archived === true) {
       return { kind: 'reject', reject: reject({ code: 'invalid_intent', reason: `目标会话已归档：${plan.executorId}` }) }
     }
-    if (!plan.rawForward) {
-      return { kind: 'reject', reject: reject({ code: 'invalid_intent', reason: '目标执行者驱动不支持原始转发（rawForward=false）' }) }
-    }
     return { kind: 'semantic' }
   }
   if (intent.tool === 'ria_chat_respond') return { kind: 'semantic' }

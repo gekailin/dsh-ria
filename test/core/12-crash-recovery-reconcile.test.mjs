@@ -137,7 +137,7 @@ try {
   {
     const { h, executorId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     h.storage.commitTicketBatch({ tickets: [testTicket(h, executorId, 'T-acp-pending', { at: 1000 })] })
     await h.driver.dispatch(executorId, { messageId: 'M-acp-crash', text: 'hello' })

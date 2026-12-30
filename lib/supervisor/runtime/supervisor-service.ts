@@ -644,12 +644,8 @@ export class SupervisorService {
   private async applyForward(plan: ResolvedForwardPlan): Promise<SupervisorOutcome> {
     const pre = verifyResolvedPreconditions(this.core.storage, plan)
     if (pre) return pre
-    const driver = this.core.registry.getDriver(plan.driverId)
-    if (!driver) {
+    if (this.core.registry.getDriver(plan.driverId) === undefined) {
       return reject({ code: 'need_user_confirm', reason: `目标驱动 ${plan.driverId} 未注册` })
-    }
-    if (!plan.rawForward || !driver.capabilities.rawForward) {
-      return reject({ code: 'invalid_intent', reason: '目标驱动不支持原文直转' })
     }
     if (plan.enrollObserve && plan.observeExecutor !== null) {
       try {

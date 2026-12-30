@@ -50,7 +50,7 @@ async function runDstSeed(seed) {
   const rawDsh = new SimExecutorDriver({ driverId: 'dsh' })
   const rawAcp = new SimExecutorDriver({
     driverId: 'acp:dst',
-    capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+    capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
   })
 
   const cwds = {

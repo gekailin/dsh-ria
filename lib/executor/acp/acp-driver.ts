@@ -89,13 +89,19 @@ interface AcpInterruptSteer {
 }
 
 interface AcpActiveTurn {
-  kind: 'ria_dispatch' | 'ria_steer'
+  kind: 'ria_dispatch' | 'ria_steer' | 'ria_forward'
   messageId: string
   text: string
   chunks: string[]
   baseSeq: number
   steer?: AcpInterruptSteer
   abandoned: boolean
+}
+
+interface AcpPendingForward {
+  messageId: string
+  text: string
+  blocks: unknown[]
 }
 
 interface AcpTranscriptSegment {
@@ -118,6 +124,7 @@ interface AcpSessionState {
   seq: number
   activeTurn: AcpActiveTurn | null
   interruptSteer: AcpInterruptSteer | null
+  pendingForwards: AcpPendingForward[]
   model?: ModelRef
   sandboxMode?: SandboxMode
   permissionPreset: string | null
@@ -255,7 +262,6 @@ export class AcpDriver implements ExecutorDriver {
   private readonly env: Record<string, string> | undefined
   private readonly nowFn: () => number
   private readonly capabilityState: ExecutorCapabilities = {
-    rawForward: false,
     supportsMidTurnSteer: false,
     supportsImages: false,
     supportsReadOnlyInspector: false,
@@ -273,6 +279,7 @@ export class AcpDriver implements ExecutorDriver {
   private agentCapabilities: Record<string, unknown> = {}
   private sessionCapabilities: Record<string, unknown> = {}
   private interactionCounter = 0
+  private forwardCounter = 0
 
   constructor(options: AcpDriverOptions) {
     const name = options.name.trim()
@@ -360,6 +367,7 @@ export class AcpDriver implements ExecutorDriver {
       seq: 0,
       activeTurn: null,
       interruptSteer: null,
+      pendingForwards: [],
       permissionPreset: null,
       configOptions: [],
       events: [],
@@ -463,6 +471,7 @@ export class AcpDriver implements ExecutorDriver {
         state.activeTurn = null
       }
       state.interruptSteer = null
+      state.pendingForwards = []
       state.attached = false
       state.connection = null
       const event: ExecutorEvent = {
@@ -627,7 +636,7 @@ export class AcpDriver implements ExecutorDriver {
       return
     }
     const finalText = turn.chunks.join('')
-    if (turn.kind === 'ria_dispatch') {
+    if (turn.kind !== 'ria_steer') {
       const steer = state.interruptSteer
       if (steer !== null && !steer.started) {
         this.appendTranscript(state, turn.baseSeq, state.seq, finalText)
@@ -663,11 +672,13 @@ export class AcpDriver implements ExecutorDriver {
           at,
         }))
         this.emitTurnEnd(state, 'error', finalText, `ACP prompt ended with ${stopReason} while interrupt was pending`)
+        this.startNextForward(state)
         return
       }
       state.activeTurn = null
       const endSeq = this.emitTurnEnd(state, mapStopReason(stopReason), finalText)
       this.appendTranscript(state, turn.baseSeq, endSeq, finalText)
+      this.startNextForward(state)
       return
     }
     const steer = turn.steer
@@ -691,13 +702,14 @@ export class AcpDriver implements ExecutorDriver {
     }
     const endSeq = this.emitTurnEnd(state, mapStopReason(stopReason), finalText)
     this.appendTranscript(state, inputSeq, endSeq, finalText)
+    this.startNextForward(state)
   }
 
   private handlePromptError(state: AcpSessionState, turn: AcpActiveTurn, error: unknown): void {
     if (turn.abandoned || state.activeTurn !== turn) return
     const message = errorMessage(error)
     const finalText = turn.chunks.join('')
-    if (turn.kind === 'ria_dispatch') {
+    if (turn.kind !== 'ria_steer') {
       const steer = state.interruptSteer
       this.appendTranscript(state, turn.baseSeq, state.seq, finalText)
       state.activeTurn = null
@@ -713,6 +725,7 @@ export class AcpDriver implements ExecutorDriver {
         }))
       }
       this.emitTurnEnd(state, 'error', finalText, message)
+      this.startNextForward(state)
       return
     }
     const steer = turn.steer
@@ -730,6 +743,7 @@ export class AcpDriver implements ExecutorDriver {
     }
     const endSeq = this.emitTurnEnd(state, 'error', finalText, message)
     this.appendTranscript(state, turn.baseSeq, endSeq, finalText)
+    this.startNextForward(state)
   }
 
   private handleSessionUpdate(params: unknown): void {
@@ -1291,13 +1305,80 @@ export class AcpDriver implements ExecutorDriver {
     return { delivered: true }
   }
 
-  async forward(_executorId: string, _rawContent: string, _opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }> {
-    throw new AcpDriverError('ACP driver does not support rawForward (rawForward=false)')
+  async forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }> {
+    const { state, conn } = await this.ensureAttachedSession(executorId)
+    if (state.archived) throw new AcpDriverError(`ACP session ${executorId} is archived`)
+    if (!state.attached || this.connection !== conn || conn.isClosed) {
+      throw new AcpDriverError(`ACP session ${executorId} is unreachable`)
+    }
+    const blocks = await this.buildPromptBlocks(rawContent, opts?.attachments)
+    if (state.archived) throw new AcpDriverError(`ACP session ${executorId} is archived`)
+    if (!state.attached || this.connection !== conn || conn.isClosed) {
+      throw new AcpDriverError(`ACP session ${executorId} is unreachable`)
+    }
+    const messageId = opts?.requestId ?? `F-${++this.forwardCounter}`
+    const pending: AcpPendingForward = { messageId, text: rawContent, blocks }
+    if (state.activeTurn === null && state.pendingForwards.length === 0) {
+      this.startForwardTurn(state, conn, pending)
+    } else {
+      // ACP v1 has no mid-turn steer. Keep the plain message untouched and
+      // deliver it, in order, as the next session/prompt once the current turn
+      // settles. This also avoids changing the session model or configuration.
+      state.pendingForwards.push(pending)
+      if (state.activeTurn === null) this.startNextForward(state)
+    }
+    return { messageId }
+  }
+
+  private startForwardTurn(state: AcpSessionState, conn: AcpStdioConnection, pending: AcpPendingForward): void {
+    const inputSeq = state.seq + 1
+    const turn: AcpActiveTurn = {
+      kind: 'ria_forward',
+      messageId: pending.messageId,
+      text: pending.text,
+      chunks: [],
+      baseSeq: inputSeq,
+      abandoned: false,
+    }
+    state.activeTurn = turn
+    state.updatedAt = this.now()
+    this.emitSequenced(state, (seq, at) => ({
+      seq,
+      type: 'input_committed',
+      executorId: state.executorId,
+      origin: 'ria_forward',
+      messageId: pending.messageId,
+      text: pending.text,
+      at,
+    }))
+    this.startPrompt(state, conn, turn, pending.blocks)
+  }
+
+  private startNextForward(state: AcpSessionState): void {
+    if (state.activeTurn !== null || state.archived || state.pendingForwards.length === 0) return
+    if (!state.attached) return
+    const conn = this.connection
+    if (!conn || conn.isClosed || state.connection !== conn) return
+    const pending = state.pendingForwards.shift()
+    if (pending) this.startForwardTurn(state, conn, pending)
+  }
+
+  private removePendingForwards(state: AcpSessionState, messageIds?: readonly string[]): string[] {
+    if (messageIds === undefined || messageIds.length === 0) return []
+    const remove = new Set(messageIds)
+    const removed: string[] = []
+    state.pendingForwards = state.pendingForwards.filter(item => {
+      if (!remove.has(item.messageId)) return true
+      removed.push(item.messageId)
+      return false
+    })
+    return removed
   }
 
   async cancel(executorId: string, opts?: CancelOptions): Promise<{ signalSent: boolean; removedMessageIds: string[] }> {
     const state = this.requireState(executorId)
-    if (opts?.abortTurn === false) return { signalSent: false, removedMessageIds: [] }
+    const removedMessageIds = this.removePendingForwards(state, opts?.removeMessageIds)
+    if (opts?.abortTurn === false) return { signalSent: false, removedMessageIds }
     state.interruptSteer = null
     for (const pending of this.pendingPermissions.values()) {
       if (pending.rawSessionId !== state.rawSessionId) continue
@@ -1306,18 +1387,19 @@ export class AcpDriver implements ExecutorDriver {
     }
     const conn = this.connection
     if (!conn || conn.isClosed || state.activeTurn === null || !state.attached || state.connection !== conn) {
-      return { signalSent: false, removedMessageIds: [] }
+      return { signalSent: false, removedMessageIds }
     }
     try {
       conn.notify('session/cancel', { sessionId: state.rawSessionId })
-      return { signalSent: true, removedMessageIds: [] }
+      return { signalSent: true, removedMessageIds }
     } catch {
-      return { signalSent: false, removedMessageIds: [] }
+      return { signalSent: false, removedMessageIds }
     }
   }
 
   async archive(executorId: string, opts?: ArchiveOptions): Promise<void> {
     const state = this.requireState(executorId)
+    state.pendingForwards = []
     const conn = this.connection
     const permanent = opts?.permanent === true
     for (const pending of this.pendingPermissions.values()) {

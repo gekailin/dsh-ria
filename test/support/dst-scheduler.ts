@@ -395,6 +395,10 @@ export class AdversarialDriverProxy implements ExecutorDriver {
     await this.scheduler.gate(`driver:steer:${executorId}`)
     return this.inner.steer(executorId, text, opts)
   }
+  async forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }> {
+    await this.scheduler.gate(`driver:forward:${executorId}`)
+    return this.inner.forward(executorId, rawContent, opts)
+  }
   async cancel(executorId: string, opts?: CancelOptions): Promise<void> {
     await this.scheduler.gate(`driver:cancel:${executorId}`)
     return this.inner.cancel(executorId, opts)

@@ -3094,12 +3094,8 @@ export async function resolveForwardIntent(input: ResolveForwardInput): Promise<
   if (input.env.chatSessionId != null && input.env.chatSessionId === resolved.executorId) {
     return reject({ code: 'invalid_intent', reason: '禁止向阿汐内部角色会话转发原文' })
   }
-  const driver = input.env.getDriver(resolved.driverId)
-  if (!driver) {
+  if (input.env.getDriver(resolved.driverId) === undefined) {
     return reject({ code: 'need_user_confirm', reason: `目标会话驱动 ${resolved.driverId} 未注册`, candidates: [resolved.driverId] })
-  }
-  if (driver.capabilities.rawForward !== true) {
-    return reject({ code: 'invalid_intent', reason: `目标执行者驱动不支持原始转发（rawForward=false）` })
   }
   const now = nowMs(input)
   const cwd = normalizeLocator(resolved.driverId, resolved.cwd)
@@ -3146,7 +3142,6 @@ export async function resolveForwardIntent(input: ResolveForwardInput): Promise<
     attachments: [...(intent.attachments ?? [])],
     enrollObserve,
     observeExecutor,
-    rawForward: true,
   }
   return approve(plan)
 }

@@ -46,7 +46,7 @@ const primary = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-fuzz-w1' })
 const secondary = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-fuzz-w2' })
 const acp = new SimExecutorDriver({
   driverId: 'acp:sim',
-  capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+  capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
 })
 h.registry.registerDriver(acp)
 const third = seedWorkspaceAndExecutor(h, {

@@ -203,7 +203,7 @@ try {
   {
     const { h, executorId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
       settings: { contextAssist: true },
     })
     await dispatchAndClaim(h, executorId, 'T-assist-acp')
@@ -244,7 +244,7 @@ try {
   {
     const { h, executorId, driverId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     await dispatchAndClaim(h, executorId, 'T-acp')
     const acpTicket = h.storage.getTicket('T-acp')
@@ -289,7 +289,7 @@ try {
   {
     const { h, executorId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     await dispatchAndClaim(h, executorId, 'T-acp-fail')
     const steered = await h.runtime.steerTicket({
@@ -310,7 +310,7 @@ try {
   {
     const { h, executorId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     await dispatchAndClaim(h, executorId, 'T-acp-cancel')
     const steered = await h.runtime.steerTicket({
@@ -427,7 +427,7 @@ try {
   {
     const { h, executorId } = fresh({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     await dispatchAndClaim(h, executorId, 'T-acp-audit')
     const steered = await h.runtime.steerTicket({

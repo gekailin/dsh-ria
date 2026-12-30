@@ -76,7 +76,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 ### 3.2 `DshSessionDriver` 对接 DSH `0.4.0-rc.1` 精确实现细则
 
 #### A. 能力声明与只读目录
-- `capabilities = { rawForward: true, supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }`。
+- `capabilities = { supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }`。
 - **必传有效 `AbortSignal`**：DSH `sessionController.list / state / events / prompt / projections` 均无条件调用 `signal.throwIfAborted()`，任何调用都必须显式传入 `new AbortController().signal`（或调用方 `signal`），绝不可省略。
 - `listSessions()`：优先调 `ctx.sessionQuery.listSessions()`（或 `sessionController.list({}, signal)`），结合 `ctx.workspaceRegistry.archivedSessionIds`、`ctx.sessions.get(id)` 与冷会话 `ctx.sessionProjections?.getProjectionsFromCache(header)` / `sessionQuery.readTitle()` 构建 `SessionSnapshot[]`（在线会话 `sandboxMode` 读自 `ctx.sandboxPolicy?.overrideOf(session) ?? ctx.sandboxPolicy?.defaultMode`、`permissionPreset` 读自 `ctx.permissionPresets?.current(session)`；冷会话读缓存投影或 `observeSession`），过滤 `origin === 'subagent'`（子代理不作为顶级执行者）。
 - `listModels()`：调用 `ctx.modelController.catalog()`（或逐 provider 调 `ctx.llm.listProviders() + ctx.llm.listModels(provider)`），展开为 `Array<{ provider, model, label?, reasoningEfforts? }>`。

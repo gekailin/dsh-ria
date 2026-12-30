@@ -160,7 +160,7 @@ try {
     const { h, executorId } = fresh()
     const acp = new SimExecutorDriver({
       driverId: 'acp:sim',
-      capabilities: { supportsMidTurnSteer: false, rawForward: false, supportsImages: false, supportsReadOnlyInspector: false },
+      capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     })
     h.registry.registerDriver(acp)
     const acpSeed = seedWorkspaceAndExecutor(h, {

@@ -133,7 +133,6 @@ export class SimExecutorDriver implements ExecutorDriver {
     this.kind = options.kind ?? (options.driverId === 'dsh' || options.driverId.startsWith('dsh:') ? 'dsh' : 'acp')
     const dsh = this.kind === 'dsh'
     this.capabilities = {
-      rawForward: options.capabilities?.rawForward ?? dsh,
       supportsMidTurnSteer: options.capabilities?.supportsMidTurnSteer ?? dsh,
       supportsImages: options.capabilities?.supportsImages ?? dsh,
       supportsReadOnlyInspector: options.capabilities?.supportsReadOnlyInspector ?? dsh,

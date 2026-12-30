@@ -14,7 +14,6 @@ export interface WorkspaceLocator {
 }
 
 export interface ExecutorCapabilities {
-  rawForward: boolean
   supportsMidTurnSteer: boolean
   supportsImages: boolean
   supportsReadOnlyInspector: boolean
@@ -249,6 +248,7 @@ export interface ExecutorDriver {
 
   dispatch(executorId: string, payload: DispatchPayload): Promise<{ messageId: string; baseSeq: number }>
   steer(executorId: string, message: string, meta: SteerOptions): Promise<{ delivered: boolean; reason?: string }>
+  /** Deliver raw user content without ticket creation or model/session recreation; every driver must support it. */
   forward(executorId: string, rawContent: string, opts?: { requestId: string; attachments?: Array<{ path: string; mime: string; name?: string }> }): Promise<{ messageId: string }>
   cancel(executorId: string, opts?: CancelOptions): Promise<{ signalSent: boolean; removedMessageIds: string[] }>
   archive(executorId: string, opts?: ArchiveOptions): Promise<void>

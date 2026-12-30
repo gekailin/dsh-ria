@@ -463,7 +463,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   const acpDriver = new SimExecutorDriver({
     driverId: 'acp:gate',
     kind: 'acp',
-    capabilities: { rawForward: false, supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
+    capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
   })
   h.registry.registerDriver(acpDriver)
   const acpSeed = seedWorkspaceAndExecutor(h, { driver: acpDriver, driverId: 'acp:gate', cwd: acpCwd, executorId: 'exec-acp', title: 'ACP执行者' })
@@ -697,7 +697,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   const acpDriver = new SimExecutorDriver({
     driverId: 'acp:scope',
     kind: 'acp',
-    capabilities: { rawForward: false, supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
+    capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
   })
   h.registry.registerDriver(acpDriver)
   const acpCwd = '/tmp/scope-acp'
@@ -1727,7 +1727,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   h.driver.getSession('host-fwd').seq = 9
   const acpHost = {
     driverId: 'acp:fwd',
-    capabilities: { rawForward: false, supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
+    capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
     listSessions: async () => [{ executorId: 'acp-host', driverId: 'acp:fwd', title: 'ACP 宿主', cwd: '/tmp/acp-fwd', archived: false }],
     listModels: async () => [],
     listPresets: async () => [],
@@ -1746,7 +1746,6 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.deepEqual(plan.attachments, attachments)
   assert.equal(plan.enrollObserve, false)
   assert.equal(plan.observeExecutor, null)
-  assert.equal(plan.rawForward, true)
   assert.equal(plan.expectedExecutorSnapshots.get('exec-fwd').present, true)
   assert.equal(gate.calls.length, 1)
 
@@ -1774,9 +1773,10 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   const internal = await gateIntent(baseInput(h, { tool: 'ria_chat_forward', target: 'chat-session', content: 'x' }, human(), s, env, { semanticGate: makeGate() }))
   assert.equal(internal.ok, false)
   assert.equal(internal.code, 'invalid_intent')
-  const rawDisabled = await gateIntent(baseInput(h, { tool: 'ria_chat_forward', target: 'acp-host', content: 'x' }, human(), s, env, { semanticGate: makeGate() }))
-  assert.equal(rawDisabled.ok, false)
-  assert.equal(rawDisabled.code, 'invalid_intent')
+  const acpForward = await resolveForwardIntent(baseInput(h, { tool: 'ria_chat_forward', target: 'acp-host', content: '转发给 ACP 会话' }, human(), s, env))
+  assert.equal(acpForward.ok, true)
+  assert.equal(acpForward.resolvedPlan.driverId, 'acp:fwd')
+  assert.equal(acpForward.resolvedPlan.enrollObserve, true)
   const systemTurn = await gateIntent(baseInput(h, { tool: 'ria_chat_forward', target: 'exec-fwd', content: 'x' }, system(), s, env, { semanticGate: makeGate() }))
   assert.equal(systemTurn.ok, false)
   assert.equal(systemTurn.code, 'invalid_intent')

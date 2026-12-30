@@ -1026,7 +1026,6 @@ export interface ResolvedForwardPlan extends ResolvedPreconditions {
   attachments: AttachmentRef[]
   enrollObserve: boolean
   observeExecutor: Executor | null
-  rawForward: boolean
 }
 
 export type ResolvedRespondTargetKind = 'approval' | 'question' | 'continued_question'

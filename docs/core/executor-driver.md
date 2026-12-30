@@ -26,7 +26,7 @@
 |---|---|---|---|
 | **Phase B 自动派活** | ✅ 参与候选池 | ❌ 永不参与 | ❌ 不可见 |
 | **用户显式点名派工单**（`ria_chat_tickets`） | ✅ 直接派发 | ✅ **允许直接派发**（不自动升级为 `dispatch`，仍维持 `mode='observe'`，完整走 Ticket 生命周期） | ✅ **唯一命中未归档普通会话时自动轻量登记为 `observe` 后直接派发**（不升 `dispatch`、不触发摸底；找不到/重名/已归档/跨仓才 `reject(need_user_confirm)`） |
-| **原文直转**（`ria_chat_forward`） | ✅ 允许（`steer` 模式，尽快送达） | ✅ 允许（`steer` 模式，不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后以 `steer` 模式转发（不触发摸底） |
+| **原文直转**（`ria_chat_forward`） | ✅ 允许（`driver.forward()`；DSH `steer`，ACP 既有会话 `session/prompt`，忙时排队） | ✅ 允许（不升 `dispatch`） | ✅ 唯一命中未归档普通会话时自动轻量登记 `observe` 后转发（不触发摸底） |
 | **原生直发建单与动向回传** | ✅ `observedSlot` 实时建 `origin='observed'` 单或续跑老单（走 Ticket 通知）；未建单的用户原生直发（`input_committed(origin='human')`，不含 `ria_forward`）即时经 `session_user_message` 通知 Chat；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致** | ❌ 零监听、零建单、零通知 |
 | **审批 / 问答桥接**（`LiveDecisionSlot`） | ✅ 轻量 LLM 低风险代批 + 多端竞速 | ✅ 默认不代批，受单一全局开关 `settings.observeAutoApprove` 控制（默认 `false`，不做单会话独立开关；用户开启后对全部 `observe` 会话统一启用轻量 LLM 低风险代批）+ 多端竞速 | ❌ 无在途工单时 `isBridgeActive(id)` O(1) 返回 `false`，waterfall 首行直接 `return next()`，零干扰（**有在途工单时统一保持桥接直至完结，不按 `origin` 分叉；延长监听期间仅处理归属已有工单的审批/问答，无关回合直接透传 `next()`**） |
 | **工作区 Lazy 摸底**（`ensureWorkspaceRecon`） | ✅ 仅新工作区/未画像会话/显式 `forceRecon` 时由 `ria_chat_scope` 触发 | ✅ 同上（已画像会话的 `observe` / `takeover` 等纯模式变更不触发摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
@@ -51,7 +51,7 @@ export interface WorkspaceLocator {
 }
 
 export interface ExecutorCapabilities {
-  rawForward: boolean                // DSH: true, ACP v1: false（其余传输差异如后台工作 / 归档均封装在驱动内部）
+  // 原文转发不设 capability 门槛；所有驱动都必须实现 forward()
   supportsMidTurnSteer: boolean      // DSH（本机与远程 Relay）: true；ACP 按 initialize capabilities 动态协商（v1 基线为 false）；为 false 时不支持 context_assist 弱插话，显式 steer 须经用户确认后走 interruptAndContinue
   supportsImages: boolean            // 供 Phase B 与 wakeExecutorQueue 对携带图片附件的工单做确定性过滤 / 需用户确认
   supportsReadOnlyInspector: boolean // DSH（本机与远程 Relay）: true；ACP 按 mode='plan' 能力动态协商

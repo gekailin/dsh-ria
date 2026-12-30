@@ -259,7 +259,6 @@ export class DshSessionDriver implements ExecutorDriver {
   readonly kind: ExecutorDriverKind = 'dsh'
   readonly driverId: string
   readonly capabilities: ExecutorCapabilities = {
-    rawForward: true,
     supportsMidTurnSteer: true,
     supportsImages: true,
     supportsReadOnlyInspector: true,

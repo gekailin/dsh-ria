@@ -79,7 +79,6 @@ function makeExecutor(executorId, overrides = {}) {
 
 function capabilities(overrides = {}) {
   return {
-    rawForward: true,
     supportsMidTurnSteer: true,
     supportsImages: true,
     supportsReadOnlyInspector: true,

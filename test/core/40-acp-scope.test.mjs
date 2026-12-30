@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AcpDriver, createRegistryResolveEnvironment, gateIntent } from '../../dist/index.js'
 import { ScopeCoordinator } from '../../dist/supervisor/runtime/scope-coordinator.js'
+import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
 import { makeHarness } from '../support/harness.ts'
 
 const fakeAcp = fileURLToPath(new URL('../support/fake-acp-server.mjs', import.meta.url))
@@ -236,6 +237,70 @@ try {
     await h.registry.archive(executorId, { permanent: true })
     assert.deepEqual(readTrace(traceFile), [], 'archiving a discovered user ACP session must stay local-only')
     assert.equal((await h.registry.probe(executorId)).status, 'archived')
+  }
+
+  // 3. ria_chat_forward reaches a managed ACP session through the real
+  //    Supervisor path. There is no per-driver forward gate; the driver uses
+  //    the existing session, preserves model/mode, and creates no extra
+  //    executor or ticket.
+  {
+    const { h, submitScope } = createScopeHarness()
+    const cwd = makeRoot('acp-forward-supervisor-cwd-')
+    const traceFile = join(makeRoot('acp-forward-supervisor-trace-'), 'trace.jsonl')
+    const driver = makeDriver('fwd', {
+      FAKE_ACP_PRELOAD: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    h.registry.registerDriver(driver)
+    const collector = collect(driver)
+    const target = 'acp:fwd:ses_preloaded'
+    const scope = await submitScope({
+      action: 'takeover',
+      targetType: 'sessions',
+      targets: [target],
+    }, '接管 ACP 会话后转发')
+    assert.equal(scope.applied.ok, true, JSON.stringify(scope.applied))
+    const beforeExecutor = h.storage.getExecutor(target)
+    assert.ok(beforeExecutor)
+
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      hostSchedule: h.schedule,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+      timeZone: 'UTC',
+    })
+    const outcome = await service.submit({
+      tool: 'ria_chat_forward',
+      target,
+      content: 'forward through supervisor',
+    }, humanTurnSnapshot('把这句话原样转给 ACP 会话'))
+    assert.equal(outcome.ok, true, JSON.stringify(outcome))
+    assert.equal(outcome.tool, 'ria_chat_forward')
+    assert.equal(outcome.result.executorId, target)
+    assert.equal(typeof outcome.result.messageId, 'string')
+
+    const input = collector.events.find(event => event.type === 'input_committed')
+    assert.ok(input)
+    assert.equal(input.origin, 'ria_forward')
+    assert.equal(input.text, 'forward through supervisor')
+    const end = await waitForCount(collector, 'turn_end', 0, 'supervisor forward turn_end')
+    assert.equal(end.stopReason, 'completed')
+    assert.equal(end.finalText, 'echo:forward through supervisor|images=0')
+    await h.runtime.tasks.drain()
+    await h.runtime.drain()
+
+    const afterExecutor = h.storage.getExecutor(target)
+    assert.deepEqual(afterExecutor.model, beforeExecutor.model)
+    assert.equal(afterExecutor.permissionPreset, beforeExecutor.permissionPreset)
+    assert.equal(afterExecutor.mode, 'dispatch')
+    assert.equal(h.storage.listExecutors().length, 1, 'forward must not create another executor')
+    assert.equal(h.storage.listTickets().length, 0, 'forward must not create a ticket by itself')
+    const trace = readTrace(traceFile)
+    assert.equal(trace.filter(entry => entry.method === 'session/prompt').length, 1)
+    assert.equal(trace.some(entry => entry.method === 'session/new'), false)
+    assert.equal(trace.some(entry => entry.method === 'session/set_config_option' || entry.method === 'session/set_mode'), false)
   }
 
   console.log('40-acp-scope ok')

@@ -542,7 +542,7 @@ check('daily log read must tolerate the rename/unlink crash window', async () =>
 })
 
 check('P6 create selection must not switch the ticket to a different driver', async () => {
-  const capabilities = { rawForward: true, supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }
+  const capabilities = { supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }
   const makeExecutor = executorId => ({
     executorId,
     driverId: 'dsh',
@@ -808,7 +808,7 @@ check('daily log crash window tolerates additional appended entries (partial suf
 })
 
 check('P6 cross-driver create ask uses choose_executor code and real executor candidates', async () => {
-  const capabilities = { rawForward: true, supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }
+  const capabilities = { supportsMidTurnSteer: true, supportsImages: true, supportsReadOnlyInspector: true }
   const makeExecutor = executorId => ({
     executorId,
     driverId: 'dsh',

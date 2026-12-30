@@ -107,7 +107,7 @@ export interface DshSession {
   readonly header: DshSessionHeader
   readonly seq: number
   snapshotEvents(fromSeq?: number, toSeqExclusive?: number): readonly DshSessionEvent[]
-  append(type: string, data: unknown): DshSessionEvent
+  append(type: string, data: unknown, options?: { readonly surfaceOp?: DshSurfaceOp }): DshSessionEvent
 }
 
 export interface DshModelSelection {

@@ -74,6 +74,13 @@ export function apply(ctx) {
         const session = ctx.sessions.get(chatSessionId)
         const chatAgent = ctx.agents.get(chatSessionId)
         if (!session || !chatAgent) throw new Error('Chat session/agent missing after bootstrap')
+        const summaryBeforeHello = (await ctx.sessionController.list({}, new AbortController().signal))
+          .items.find(item => item.sessionId === chatSessionId)
+        const chatTitleFromList = summaryBeforeHello?.projections?.values?.title ?? null
+        const metadataBeforeHello = summaryBeforeHello?.projections?.values?.sessionListMetadata
+        const chatLastPromptAtBeforeHello = metadataBeforeHello && Object.hasOwn(metadataBeforeHello, 'lastPromptAt')
+          ? metadataBeforeHello.lastPromptAt
+          : 'missing'
         const agentPreset = session.header.agentPreset ?? null
         const sandboxMode = ctx.sandboxPolicy?.overrideOf(session) ?? null
         chatAgent.model.select({ provider: 'fake', model: 'fake-model' })
@@ -106,6 +113,31 @@ export function apply(ctx) {
         })
         if (typeof chatAgent.whenIdle === 'function') await chatAgent.whenIdle()
         const events = ctx.sessions.get(chatSessionId).snapshotEvents()
+        const greeting = events.find(event =>
+          event.type === 'assistant/message'
+          && event.data
+          && event.data.message
+          && event.data.message.id === 'ria:chat-greeting:' + chatSessionId,
+        )
+        const greetingText = greeting
+          ? (greeting.data.message.content ?? []).filter(block => block && block.type === 'text').map(block => block.text).join('\n')
+          : ''
+        const greetingStepStarted = greeting !== undefined && events.some(event =>
+          event.type === 'step/start'
+          && event.data
+          && event.data.turn === greeting.data.turn
+          && event.data.step === greeting.data.step,
+        )
+        const greetingTurnEnded = greeting !== undefined && events.some(event =>
+          event.type === 'turn/end' && event.data && event.data.turn === greeting.data.turn,
+        )
+        const lockMessageVisible = events.some(event =>
+          event.type === 'user/message' && JSON.stringify(event.data).includes('RIA_CHAT_LOCK'),
+        )
+        let sessionTitle = null
+        for (const event of events) {
+          if (event.type === 'session/title' && event.data && typeof event.data.title === 'string') sessionTitle = event.data.title
+        }
         const baseline = events.find(event =>
           event.type === 'user/message'
           && event.data
@@ -154,6 +186,13 @@ export function apply(ctx) {
           agentPreset,
           sandboxMode,
           modelRoute,
+          sessionTitle,
+          chatTitleFromList,
+          chatLastPromptAtBeforeHello,
+          greetingText,
+          greetingStepStarted,
+          greetingTurnEnded,
+          lockMessageVisible,
           agentsMdPath,
           agentsMdContainsMarker,
           baselineInjected: baseline !== undefined,

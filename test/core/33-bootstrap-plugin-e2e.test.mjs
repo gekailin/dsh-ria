@@ -109,6 +109,7 @@ try {
   const chatSession = fake.sessions.get(chatSessionId)
   assert.ok(chatSession)
   assert.equal(chatSession.header.agentPreset, 'standard')
+  assert.equal(chatSession.events.findLast(event => event.type === 'session/title')?.data?.title, '阿汐・Ria')
   assert.ok(chatSession.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
   const chatAgent = fake.getAgent(chatSessionId)
   assert.ok(chatAgent)

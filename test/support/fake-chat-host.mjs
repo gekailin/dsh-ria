@@ -101,6 +101,7 @@ export class FakeChatHost {
     this.eventReads = []
     this.sessions = new Map()
     this.agents = new Map()
+    this.titles = new Map()
     this.archived = new Set()
     this.nextId = 1
     this.preset = options.preset ?? 'standard'
@@ -141,16 +142,22 @@ export class FakeChatHost {
   async listSessions() {
     return [...this.sessions.values()].map(session => {
       const agent = this.agents.get(session.sessionId)
+      const lastPrompt = [...(agent?.session.events ?? [])].reverse().find(event =>
+        event.type === 'user/message' && event.data?.source?.kind === 'user',
+      )
       return {
         sessionId: session.sessionId,
         archived: session.archived || this.archived.has(session.sessionId),
         blank: !(agent?.session.events.some(event => event.type === 'turn/start') ?? false),
+        ...(this.titles.has(session.sessionId) ? { title: this.titles.get(session.sessionId) } : {}),
+        lastPromptAt: lastPrompt ? lastPrompt.time : null,
       }
     })
   }
 
   async renameSession(sessionId, title) {
     this.renameCalls.push({ sessionId, title })
+    this.titles.set(sessionId, title)
   }
 
   async flushSession() {

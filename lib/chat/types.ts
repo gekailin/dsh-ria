@@ -36,6 +36,8 @@ export interface ChatHostSessionSummary {
   sessionId: string
   archived: boolean
   blank?: boolean
+  title?: string
+  lastPromptAt?: number | null
 }
 
 /**

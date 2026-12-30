@@ -4,6 +4,7 @@ import type {
   DshContentBlock,
   DshImageAttachmentRef,
   DshImageMediaType,
+  DshSession,
   DshUserMessage,
 } from '../executor/dsh/host-types.ts'
 import type { RiaSettings } from '../storage/types.ts'
@@ -36,6 +37,10 @@ import {
 import type { ChannelSendPort } from '../channels/types.ts'
 
 const IMAGE_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const CHAT_TITLE = '阿汐・Ria'
+const LEGACY_CHAT_TITLE = '阿汐 (Ria)'
+const CHAT_GREETING_PREFIX = 'ria:chat-greeting:'
+const CHAT_GREETING = '你好，我是阿汐。有什么想聊的或需要我帮忙的，直接说就好。'
 const CHAT_LOCK_MESSAGE_PREFIX = 'ria:chat-lock:'
 const CHAT_LOCK_SOURCE_KIND = 'ria-chat-lock'
 
@@ -129,6 +134,60 @@ export class ChatSessionController {
     return claimed.length > 0 && claimed.every(isChatLockMessage)
   }
 
+  /** Append the deterministic assistant greeting inside the internal lock turn. */
+  appendLockGreeting(agent: DshAgent, turn: number, step: number): void {
+    if (!Number.isInteger(turn) || turn <= 0 || !Number.isInteger(step) || step <= 0) return
+    const session = agent.session
+    const greetingId = CHAT_GREETING_PREFIX + agent.id
+    try {
+      const exists = session.snapshotEvents().some(event => {
+        if (event.type !== 'assistant/message' || !isRecord(event.data)) return false
+        const message = event.data.message
+        return isRecord(message) && message.id === greetingId
+      })
+      if (exists) return
+    } catch { return }
+    let provider = 'ria'
+    let model = 'greeting'
+    try {
+      const selection = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
+      if (selection !== undefined && selection.provider.length > 0 && selection.model.length > 0) {
+        provider = selection.provider
+        model = selection.model
+      }
+    } catch { /* fall back to a synthetic model source */ }
+    let opened = false
+    try {
+      session.append('step/start', { turn, step })
+      opened = true
+      session.append('assistant/message', {
+        turn,
+        step,
+        message: {
+          id: greetingId,
+          role: 'assistant',
+          content: [{ type: 'text', text: CHAT_GREETING }],
+          source: { kind: 'model', provider, model },
+        },
+        stream: [],
+      }, { surfaceOp: 'append' })
+    } catch { /* greeting injection is best-effort; the lock turn must still complete */ }
+    if (opened) {
+      try { session.append('step/end', { turn, step }) } catch { /* keep the turn closable */ }
+    }
+  }
+
+  /** A legacy lock turn with no user/assistant message still deserves the initial greeting. */
+  needsInitialGreeting(session: DshSession): boolean {
+    try {
+      const events = session.snapshotEvents()
+      if (!events.some(event => event.type === 'turn/start')) return false
+      return !events.some(event => event.type === 'assistant/message' || event.type === 'user/message')
+    } catch {
+      return false
+    }
+  }
+
   private async findSession(sessionId: string): Promise<ChatHostSessionSummary | undefined> {
     const signal = new AbortController().signal
     const sessions = await this.deps.host.listSessions(signal)
@@ -144,15 +203,24 @@ export class ChatSessionController {
     } catch { /* workspace membership is best-effort; keeping the session usable comes first */ }
   }
 
+  /** Rename the old default title once; a user-chosen title is never overwritten. */
+  private async migrateLegacyTitle(sessionId: string, summary: ChatHostSessionSummary): Promise<void> {
+    if (summary.title !== LEGACY_CHAT_TITLE) return
+    try {
+      await this.deps.host.renameSession(sessionId, CHAT_TITLE)
+    } catch { /* title migration is best-effort; the user can rename later */ }
+  }
+
   /**
-   * Make a brand-new or still-blank Chat session non-blank so the UI cannot
-   * re-target its preset or workspace. The synthetic message is removed by a
-   * prepended agent/pre-step short-circuit, so it never becomes visible input
-   * or reaches the model; only the real turn boundary remains. An empty first
-   * turn ends without draining later queued input, so resume any concurrent
-   * human message once the lock wake settles.
+   * Add the one-time initial turn. A blank session gets a real turn/start so
+   * the UI can no longer re-target its preset or workspace; a legacy session
+   * that already has an empty lock turn gets the greeting backfilled. The
+   * synthetic message is removed by the prepended agent/pre-step
+   * short-circuit, so it never becomes visible input or reaches the model.
+   * An empty first turn ends without draining later queued input, so resume
+   * any concurrent human message once this turn settles.
    */
-  private async lockBlankChat(sessionId: string, agent: DshAgent | undefined): Promise<void> {
+  private async injectInitialTurn(sessionId: string, agent: DshAgent | undefined): Promise<void> {
     if (agent === undefined || agent.status === 'running') return
     if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) return
     const message: DshUserMessage = {
@@ -198,12 +266,15 @@ export class ChatSessionController {
     const existingSummary = existing === null ? undefined : await this.findSession(existing)
     if (existing !== null && existingSummary !== undefined) {
       let agent = this.deps.host.getAgent(existing)
-      if (agent === undefined && existingSummary.blank === true) {
+      if (agent === undefined && (existingSummary.blank === true || existingSummary.lastPromptAt === null)) {
         agent = await this.deps.host.resolveAgent(existing)
       }
       if (agent !== undefined) this.onAgentCreated(agent)
       await this.attachWorkspace(existing)
-      if (existingSummary.blank === true) await this.lockBlankChat(existing, agent)
+      await this.migrateLegacyTitle(existing, existingSummary)
+      const needsGreeting = existingSummary.blank === true
+        || (existingSummary.lastPromptAt === null && agent !== undefined && this.needsInitialGreeting(agent.session))
+      if (needsGreeting) await this.injectInitialTurn(existing, agent)
       return existing
     }
     const created = await this.deps.host.createSession({
@@ -213,7 +284,7 @@ export class ChatSessionController {
     const sessionId = created.sessionId
     const agent = await this.deps.host.resolveAgent(sessionId)
     if (agent === undefined) throw new Error(`Chat agent ${sessionId} is unavailable after creation`)
-    await this.deps.host.renameSession(sessionId, '阿汐 (Ria)')
+    await this.deps.host.renameSession(sessionId, CHAT_TITLE)
     agent.session.append('sandbox/mode', { mode: 'read-only' })
     await this.deps.host.flushSession(agent.session)
     await this.attachWorkspace(sessionId)
@@ -222,7 +293,7 @@ export class ChatSessionController {
     })
     this.deps.buffer.reset()
     this.onAgentCreated(agent)
-    await this.lockBlankChat(sessionId, agent)
+    await this.injectInitialTurn(sessionId, agent)
     return sessionId
   }
 

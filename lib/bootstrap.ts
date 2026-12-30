@@ -281,11 +281,21 @@ function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
       const archived = new Set(
         (workspaceRegistry?.archivedSessionIds ?? []).map(item => String(item)),
       )
-      return listed.items.map(item => ({
-        sessionId: item.sessionId,
-        archived: archived.has(item.sessionId) || item.projections?.values?.archived === true,
-        ...(item.blank === undefined ? {} : { blank: item.blank }),
-      }))
+      return listed.items.map(item => {
+        const metadata = item.projections?.values?.sessionListMetadata
+        let lastPromptAt: number | null | undefined
+        if (isRecord(metadata)) {
+          if (metadata.lastPromptAt === null) lastPromptAt = null
+          else if (typeof metadata.lastPromptAt === 'number') lastPromptAt = metadata.lastPromptAt
+        }
+        return {
+          sessionId: item.sessionId,
+          archived: archived.has(item.sessionId) || item.projections?.values?.archived === true,
+          ...(item.blank === undefined ? {} : { blank: item.blank }),
+          ...(typeof item.projections?.values?.title === 'string' ? { title: item.projections.values.title } : {}),
+          ...(lastPromptAt === undefined ? {} : { lastPromptAt }),
+        }
+      })
     },
     async renameSession(sessionId, title) {
       await ctx.sessionController.rename({ sessionId, title })
@@ -570,6 +580,7 @@ export class RiaBootstrap {
       listeners.push(ctx.on('agent/pre-step', (payload, next) => {
         const controller = this.chatController
         if (controller !== undefined && controller.isLockOnlyPreStep(payload as unknown as PlanPreStepPayload)) {
+          controller.appendLockGreeting(payload.agent, payload.turn ?? 0, payload.step ?? 0)
           return Promise.resolve({ kind: 'enter', messages: [] } as PlanPreStepDecision)
         }
         return next()

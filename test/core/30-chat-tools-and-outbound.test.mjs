@@ -59,16 +59,39 @@ try {
   const sessionId = await controller.ensureChatSession()
   assert.match(sessionId, /^session-chat-/)
   assert.deepEqual(host.createCalls[0], { cwd: h.root, agentPreset: 'standard' })
-  assert.deepEqual(host.renameCalls[0], { sessionId, title: '阿汐 (Ria)' })
+  assert.deepEqual(host.renameCalls[0], { sessionId, title: '阿汐・Ria' })
   const agent = host.getAgent(sessionId)
   assert.ok(agent)
   const lockMessage = agent.inbox.nextTurn[0]
   assert.ok(lockMessage, 'a blank Chat session must queue a lock wake')
   assert.equal(lockMessage.id, 'ria:chat-lock:' + sessionId)
   assert.equal(lockMessage.source.kind, 'ria-chat-lock')
+  controller.appendLockGreeting(agent, 1, 1)
+  controller.appendLockGreeting(agent, 1, 1)
+  const greetingEvents = agent.session.events.filter(event =>
+    event.type === 'assistant/message' && event.data.message.id === 'ria:chat-greeting:' + sessionId,
+  )
+  assert.equal(greetingEvents.length, 1, 'the initial greeting must be appended exactly once')
+  assert.equal(greetingEvents[0].data.message.role, 'assistant')
+  assert.match(greetingEvents[0].data.message.content[0].text, /阿汐/)
+  assert.equal(greetingEvents[0].data.message.source.kind, 'model')
+  assert.ok(agent.session.events.some(event => event.type === 'step/start' && event.data.turn === 1 && event.data.step === 1))
+  assert.ok(agent.session.events.some(event => event.type === 'step/end' && event.data.turn === 1 && event.data.step === 1))
+  assert.equal(controller.needsInitialGreeting({ snapshotEvents: () => [{ type: 'turn/start' }, { type: 'turn/end' }] }), true)
+  assert.equal(controller.needsInitialGreeting({ snapshotEvents: () => [{ type: 'turn/start' }, { type: 'assistant/message', data: {} }] }), false)
+  assert.equal(controller.needsInitialGreeting({ snapshotEvents: () => [{ type: 'turn/start' }, { type: 'user/message', data: {} }] }), false)
   assert.ok(agent.session.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
   assert.ok(host.flushCalls >= 1)
   assert.equal(h.runtime.stateConfig.read().chatSessionId, sessionId)
+
+  // The old default title migrates once; a user-chosen title is never overwritten.
+  host.titles.set(sessionId, '阿汐 (Ria)')
+  await controller.ensureChatSession()
+  assert.equal(host.renameCalls[host.renameCalls.length - 1].title, '阿汐・Ria')
+  host.titles.set(sessionId, '我的阿汐')
+  const renamesBefore = host.renameCalls.length
+  await controller.ensureChatSession()
+  assert.equal(host.renameCalls.length, renamesBefore)
 
   // Converged 8 core + session ops + host query surface, static prompt section.
   const toolNames = agent.registeredTools.map(tool => tool.name).sort()
@@ -435,6 +458,41 @@ try {
     )
     controller2.dispose()
     supervisor2.dispose()
+  }
+
+  // 10. A legacy locked session (turn without messages) gets the greeting on restart; custom titles stay.
+  {
+    const h3 = fresh()
+    const host3 = new FakeChatHost()
+    const created = await host3.createSession({ cwd: h3.root, agentPreset: 'standard' })
+    const legacyId = created.sessionId
+    const legacyAgent = host3.getAgent(legacyId)
+    legacyAgent.session.append('turn/start', { turn: 1 })
+    legacyAgent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    host3.titles.set(legacyId, '阿汐 (Ria)')
+    h3.runtime.stateConfig.updateStateConfig(state => { state.chatSessionId = legacyId })
+    const supervisor3 = new SupervisorService({ core: h3.runtime, chat: h3.chat, hostSchedule: h3.schedule })
+    const buffer3 = new RecentUserBuffer({
+      getChatSessionId: () => h3.runtime.stateConfig.read().chatSessionId,
+      host: host3,
+      clock: h3.clock,
+    })
+    const controller3 = new ChatSessionController({
+      host: host3,
+      supervisor: supervisor3,
+      buffer: buffer3,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h3.root,
+    })
+    await controller3.ensureChatSession()
+    assert.equal(host3.renameCalls[host3.renameCalls.length - 1].title, '阿汐・Ria')
+    assert.equal(
+      legacyAgent.inbox.nextTurn.filter(message => message.source.kind === 'ria-chat-lock').length,
+      1,
+      'a legacy locked Chat session must queue one greeting turn',
+    )
+    controller3.dispose()
+    supervisor3.dispose()
   }
   console.log('30-chat-tools-and-outbound ok')
 } finally {

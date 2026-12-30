@@ -329,6 +329,65 @@ try {
     assert.equal(queuedInput.origin, 'ria_forward')
   }
 
+  // 1d. ACP model selection is best-effort: a missing model option, an
+  //     unsupported model, or a placeholder must never fail create/update or
+  //     replace the session's current model. Forwarding still works on an ACP
+  //     session that exposes no model config option.
+  {
+    const cwd = makeRoot('acp-model-skip-cwd-')
+    const chatModel = { provider: 'mccodex', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+
+    const noModelTraceFile = join(makeRoot('acp-no-model-trace-'), 'trace.jsonl')
+    const noModel = createDriver('nomodel', {
+      FAKE_ACP_NO_MODEL: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: noModelTraceFile,
+    })
+    const noModelCollector = collect(noModel)
+    const noModelSession = await noModel.create({
+      cwd,
+      title: 'No model option',
+      model: chatModel,
+      sandboxMode: 'workspace-write',
+    })
+    assert.equal(noModelSession.model, undefined, 'agent without model option keeps its default model state')
+    await noModel.updateSession(noModelSession.executorId, {
+      model: { provider: 'mccodex', model: 'MODEL_PLACEHOLDER_M532' },
+    })
+    await noModel.forward(noModelSession.executorId, 'forward without model config', { requestId: 'nm-fwd' })
+    const noModelEnd = await waitForCount(noModelCollector, 'turn_end', 0, 'no-model forward turn_end')
+    assert.equal(noModelEnd.stopReason, 'completed')
+    assert.equal(noModelEnd.finalText, 'echo:forward without model config|images=0')
+    assert.equal((await noModel.listSessions()).find(item => item.executorId === noModelSession.executorId).model, undefined)
+    assert.equal(
+      readTrace(noModelTraceFile).some(entry => entry.method === 'session/set_config_option'),
+      false,
+      'missing model option must skip model selection without calling ACP',
+    )
+
+    const offeredTraceFile = join(makeRoot('acp-offered-model-trace-'), 'trace.jsonl')
+    const offered = createDriver('offered', {
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: offeredTraceFile,
+    })
+    const offeredSession = await offered.create({ cwd, title: 'Offered model', model: chatModel })
+    assert.deepEqual(offeredSession.model, { provider: 'opencode', model: 'model-a' }, 'unsupported Chat model must not replace the ACP default')
+    const placeholderSession = await offered.create({
+      cwd,
+      title: 'Placeholder model',
+      model: { provider: 'mccodex', model: 'MODEL_PLACEHOLDER_M532' },
+    })
+    assert.deepEqual(placeholderSession.model, { provider: 'opencode', model: 'model-a' })
+    await offered.updateSession(placeholderSession.executorId, { model: chatModel })
+    const current = (await offered.listSessions()).find(item => item.executorId === placeholderSession.executorId)
+    assert.deepEqual(current.model, { provider: 'opencode', model: 'model-a' })
+    assert.equal(
+      readTrace(offeredTraceFile).some(entry => entry.method === 'session/set_config_option'),
+      false,
+      'unsupported and placeholder models must be skipped without touching session configuration',
+    )
+  }
+
   // 2. Permission requests go through the interaction bridge; allow-once is the
   //    only allow kind selected, and missing/unmanaged bridges default to cancel.
   {

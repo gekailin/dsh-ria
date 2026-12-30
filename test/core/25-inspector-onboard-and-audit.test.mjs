@@ -1135,6 +1135,15 @@ try {
     assert.equal(nullModelCall.spec.model, undefined)
     await claimAndEnd(h, executorOfTicket(h, nullModelRun.ticketId), '```json\n{"summary":"ok","experiences":[],"cognitionSuggestions":[],"systemHealth":[],"devSuggestions":[]}\n```')
 
+    // Placeholder Chat model routes are not valid Inspector models either.
+    currentRoute = { provider: 'mccodex', model: 'MODEL_PLACEHOLDER_M532', reasoningEffort: 'high' }
+    h.clock.advance(24 * 60 * 60 * 1000)
+    const placeholderRun = await audit.startAudit({ force: true })
+    assert.equal(placeholderRun.started, true)
+    const placeholderCall = h.driver.createCalls.at(-1)
+    assert.equal('model' in placeholderCall.spec, false, 'placeholder Chat model must be omitted')
+    await claimAndEnd(h, executorOfTicket(h, placeholderRun.ticketId), '```json\n{"summary":"ok","experiences":[],"cognitionSuggestions":[],"systemHealth":[],"devSuggestions":[]}\n```')
+
     const hThrow = fresh({ getChatModel: async () => { throw new Error('chat route unavailable') } })
     const auditThrow = new InspectorAuditController({
       core: hThrow.runtime,
@@ -1151,6 +1160,44 @@ try {
     assert.equal('model' in throwCall.spec, false, 'throwing getChatModel must omit model without blocking creation')
     void seeded
   }
+  // 11. ACP Inspector sessions must not inherit Chat's model; the ACP agent is
+  //     created with its own default model, and ACP recon completes without the
+  //     "does not offer/advertise model" failure.
+  {
+    const chatModel = { provider: 'mccodex', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+    const h = fresh({ getChatModel: async () => chatModel })
+    const acpDriver = new SimExecutorDriver({
+      driverId: 'acp:inspector-model',
+      kind: 'acp',
+      capabilities: { supportsReadOnlyInspector: true },
+    })
+    h.registry.registerDriver(acpDriver)
+    const cwd = '/remote/acp-inspector-model'
+    seedWorkspaceAndExecutor(h, { driver: acpDriver, cwd, executorId: 'acp:inspector-model:seed' })
+    const recon = makeRecon(h)
+    const result = await recon.ensureWorkspaceRecon({ locator: { driverId: 'acp:inspector-model', cwd } })
+    assert.equal(result.action, 'created')
+    assert.equal(result.decision, 'full')
+    const ticket = h.storage.getTicket(result.ticketId)
+    assert.ok(ticket)
+    const inspectorExecutorId = executorOfTicket(h, result.ticketId)
+    const createCall = acpDriver.createCalls.find(call => call.executorId === inspectorExecutorId)
+    assert.ok(createCall)
+    assert.equal(createCall.spec.inspector, true)
+    assert.equal('model' in createCall.spec, false, 'ACP Inspector must not inherit Chat model')
+    assert.equal(createCall.spec.model, undefined)
+    assert.equal(ticket.inspector, true)
+    assert.equal(ticket.driverId, 'acp:inspector-model')
+    await h.runtime.drain()
+    h.clock.advance(10)
+    acpDriver.emitTurnEnd(inspectorExecutorId, {
+      finalText: '\`\`\`json\n{"overview":"ACP-INSPECTED","onboardedHead":"sim-head-0","sessionTags":{},"cognitions":[]}\n\`\`\`',
+      at: h.clock.now(),
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket(result.ticketId).status, 'done')
+  }
+
   console.log('inspector onboarding, audit controller and reflection applier tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

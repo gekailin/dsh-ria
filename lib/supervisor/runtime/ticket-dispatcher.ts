@@ -317,8 +317,13 @@ export class TicketDispatcher {
    * Resolve the model for a newly created Inspector session.
    * Future Settings page can layer `inspectorConfig.model ?? getChatModel()`;
    * when Chat's model is temporarily unavailable, omit model without blocking creation.
+   * ACP agents own their model selection: never inject Chat's model into an ACP
+   * Inspector (local_oc offers a different catalog and some ACP agents expose no
+   * model config option at all).
    */
-  private async resolveInspectorModel(): Promise<ModelRef | undefined> {
+  private async resolveInspectorModel(driverId: string): Promise<ModelRef | undefined> {
+    const driver = this.deps.registry.getDriver(driverId)
+    if (driver?.kind === 'acp') return undefined
     const getter = this.deps.getChatModel
     if (getter === undefined) return undefined
     try {
@@ -330,6 +335,7 @@ export class TicketDispatcher {
         || route.provider.length === 0
         || typeof route.model !== 'string'
         || route.model.length === 0
+        || route.model.includes('MODEL_PLACEHOLDER_')
       ) {
         return undefined
       }
@@ -356,7 +362,7 @@ export class TicketDispatcher {
       // resolver (`inspectorConfig ?? chatConfig`); today local DSH Inspectors default to 'ptc'
       // and fall back to Chat's current model route.
       const preset = decision.spec?.preset ?? (ticket.inspector && decision.driverId === 'dsh' ? INSPECTOR_DSH_PRESET : undefined)
-      const model = decision.spec?.model ?? (ticket.inspector ? await this.resolveInspectorModel() : undefined)
+      const model = decision.spec?.model ?? (ticket.inspector ? await this.resolveInspectorModel(decision.driverId) : undefined)
       const sandboxMode = ticket.inspector
         ? 'read-only' as const
         : decision.spec?.sandboxMode

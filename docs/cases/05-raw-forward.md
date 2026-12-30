@@ -136,6 +136,7 @@ ria_chat_forward({
   2. 如果用户实质上是想给正在跑的 `T-204` 纠偏，Gate 在审核时仍能看到 `sess_cheng` 正跑着相关工单 `T-204`——
      - 若用户只是说「告诉阿程别动数据库」（未要求原文直转）→ Gate 判为工单纠偏，`reject(code='invalid_intent', reason='阿程正在跑相关工单 T-204，请使用 ria_chat_tickets(actions:[steer])')`；
      - 若用户明确强调「**原话直转**」→ 放行 `driver.forward`；DSH 以 `steer` 模式原样尽快送达，ACP 以 `session/prompt` 在当前回合结束后发送。
+- **ACP 模型边界**：`AcpDriver.forward` 不传 Chat 模型、不调用 `session/set_config_option` / `session/set_mode`，直接使用既有会话当前模型与配置；若远端会话自身模型不可用（如保存了 `MODEL_PLACEHOLDER_*`），Ria 不会覆盖它，远端执行器错误文本会按普通 ACP 回合文本返回。
 
 ### 4.4 转发后的回复回传（`forward` 零状态，复用已纳管执行者统一规则）
 

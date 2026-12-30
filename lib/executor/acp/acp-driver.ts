@@ -995,19 +995,21 @@ export class AcpDriver implements ExecutorDriver {
     return true
   }
 
-  private async setModelSelection(state: AcpSessionState, conn: AcpStdioConnection, model: ModelRef): Promise<void> {
+  private async setModelSelection(state: AcpSessionState, conn: AcpStdioConnection, model: ModelRef): Promise<boolean> {
+    const rawModel = typeof model.model === 'string' ? model.model.trim() : ''
+    if (rawModel.length === 0 || rawModel.includes('MODEL_PLACEHOLDER_')) return false
+    const wanted = model.provider === undefined ? rawModel : `${model.provider}/${rawModel}`
+    if (wanted.includes('MODEL_PLACEHOLDER_')) return false
     const option = this.findModelOption(state)
-    if (!option) throw new AcpDriverError('ACP agent does not advertise a model config option')
+    if (!option) return false
     const values = option.values.filter((item): item is AcpConfigValue & { value: string } => typeof item.value === 'string')
     const selected = values.find(item => modelMatchesValue(item.value, model))
-    if (!selected) {
-      const wanted = model.provider === undefined ? String(model.model) : `${model.provider}/${String(model.model)}`
-      throw new AcpDriverError(`ACP agent does not offer model ${wanted}`)
-    }
+    if (!selected) return false
     await this.setConfigOption(state, conn, option, selected.value)
     const next = parseModelRef(selected.value)
     if (model.reasoningEffort !== undefined) next.reasoningEffort = model.reasoningEffort
     state.model = next
+    return true
   }
 
   private async closeRemoteSession(conn: AcpStdioConnection, rawSessionId: string): Promise<void> {
@@ -1441,8 +1443,8 @@ export class AcpDriver implements ExecutorDriver {
       out.title = patch.title
     }
     if (patch.model !== undefined) {
-      await this.setModelSelection(state, conn, patch.model)
-      if (state.model !== undefined) out.model = { ...state.model }
+      const applied = await this.setModelSelection(state, conn, patch.model)
+      if (applied && state.model !== undefined) out.model = { ...state.model }
     }
     if (patch.sandboxMode !== undefined) {
       const wantReadOnly = patch.sandboxMode === 'read-only'

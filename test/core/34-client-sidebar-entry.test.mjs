@@ -22,6 +22,9 @@ assert.match(source, /id: "dsh-ria"/)
 assert.match(source, /sidebar\.panellist/)
 assert.match(source, /key: PANEL_ID/)
 assert.match(source, /\/chat\/ensure/)
+assert.match(source, /data-ria-chip-group/)
+assert.match(source, /data-action/, 'sidebar chips must expose actions for tests and keyboard users')
+assert.doesNotMatch(source, /conversation\.session\.header\.actions/)
 
 function makeReact() {
   const hooks = []
@@ -35,9 +38,15 @@ function makeReact() {
       if (!(index in hooks)) hooks[index] = typeof initial === 'function' ? initial() : initial
       return [hooks[index], next => { hooks[index] = typeof next === 'function' ? next(hooks[index]) : next }]
     },
+    useRef(initial) {
+      const index = hookIndex++
+      if (!(index in hooks)) hooks[index] = { current: initial }
+      return hooks[index]
+    },
     useEffect(effect) {
+      const index = hookIndex++
       const cleanup = effect()
-      if (typeof cleanup === 'function') hooks.push(cleanup)
+      if (typeof cleanup === 'function') hooks[index] = cleanup
     },
     resetHooks() { hookIndex = 0 },
   }
@@ -75,7 +84,7 @@ const ctx = {
   slots: {
     inject(name, register) {
       assert.ok(
-        ['main', 'sidebar.panellist', 'conversation.session.header.actions', 'shell.overlay', 'settings.section'].includes(name),
+        ['main', 'sidebar.panellist', 'shell.overlay', 'settings.section'].includes(name),
         'unexpected slot ' + name,
       )
       return register()
@@ -104,7 +113,6 @@ mod.apply(ctx)
 const mainRegs = registrations.filter(entry => entry.options.name === 'main')
 const sideRegs = registrations.filter(entry => entry.options.name === 'sidebar.panellist')
 const settingsSectionRegs = registrations.filter(entry => entry.options.name === 'settings.section')
-const headerActionRegs = registrations.filter(entry => entry.options.name === 'conversation.session.header.actions')
 const overlayRegs = registrations.filter(entry => entry.options.name === 'shell.overlay')
 assert.equal(mainRegs.length, 1, 'only the Ria chat main panel may remain')
 assert.equal(sideRegs.length, 1, 'only the Ria chat sidebar entry may remain')
@@ -121,9 +129,8 @@ assert.equal(settingsSectionRegs.length, 1, 'Ria settings must register one DSH 
 assert.equal(settingsSectionRegs[0].options.id, 'ria')
 assert.equal(settingsSectionRegs[0].options.order, 25)
 assert.equal(settingsSectionRegs[0].options.label(), '阿汐・Ria')
-assert.equal(headerActionRegs.length, 1, 'Ria Chat must register one session header actions entry')
-assert.equal(headerActionRegs[0].options.id, 'ria-chat-actions')
-assert.equal(headerActionRegs[0].options.order, 20)
+assert.equal(registrations.some(entry => entry.options.name === 'conversation.session.header.actions'), false,
+  'dashboard/settings chips must not be registered as Chat header actions')
 assert.equal(overlayRegs.length, 1, 'the Ria dashboard must register its shell overlay')
 assert.equal(overlayRegs[0].options.id, 'ria-dashboard')
 

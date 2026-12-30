@@ -21,7 +21,123 @@ function sameDeps(left, right) {
   return true
 }
 
-function createMiniReact() {
+// Minimal DOM for the sidebar-row chip injection. It supports the exact
+// selectors/operations client.js uses: querySelector/closest for the row
+// title/trailing spans, append/insert/remove, event listeners and observers.
+function createFakeDom() {
+  const observers = []
+
+  function matches(element, selector) {
+    if (selector === "button") return element.tagName === "BUTTON"
+    const contains = /^\[([a-zA-Z0-9_-]+)\*=(?:"([^"]*)"|'([^']*)'|([^\]]+))\]$/.exec(selector)
+    if (contains) {
+      const value = contains[2] ?? contains[3] ?? contains[4]
+      return String(element.getAttribute(contains[1]) ?? "").includes(value)
+    }
+    const equals = /^\[([a-zA-Z0-9_-]+)=(?:"([^"]*)"|'([^']*)'|([^\]]+))\]$/.exec(selector)
+    if (equals) {
+      const value = equals[2] ?? equals[3] ?? equals[4]
+      return String(element.getAttribute(equals[1]) ?? "") === value
+    }
+    return false
+  }
+
+  class FakeElement {
+    constructor(tag, namespaceURI = null) {
+      this.tagName = String(tag).toUpperCase()
+      this.namespaceURI = namespaceURI
+      this.attributes = new Map()
+      this.children = []
+      this.parentElement = null
+      this.style = {}
+      this.listeners = new Map()
+      this.textContent = ""
+      this.title = ""
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)) }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
+    appendChild(child) {
+      if (child.parentElement) child.parentElement.removeChild(child)
+      child.parentElement = this
+      this.children.push(child)
+      return child
+    }
+    insertBefore(child, before) {
+      if (child.parentElement) child.parentElement.removeChild(child)
+      child.parentElement = this
+      const index = before === null ? -1 : this.children.indexOf(before)
+      if (index < 0) this.children.push(child)
+      else this.children.splice(index, 0, child)
+      return child
+    }
+    removeChild(child) {
+      const index = this.children.indexOf(child)
+      if (index >= 0) {
+        this.children.splice(index, 1)
+        child.parentElement = null
+      }
+      return child
+    }
+    remove() {
+      if (this.parentElement) this.parentElement.removeChild(this)
+    }
+    addEventListener(type, listener) {
+      const list = this.listeners.get(type) ?? []
+      list.push(listener)
+      this.listeners.set(type, list)
+    }
+    removeEventListener(type, listener) {
+      const list = this.listeners.get(type)
+      if (!list) return
+      const index = list.indexOf(listener)
+      if (index >= 0) list.splice(index, 1)
+    }
+    dispatch(type, event = {}) {
+      for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event)
+    }
+    matches(selector) { return matches(this, selector) }
+    closest(selector) {
+      let node = this
+      while (node) {
+        if (node.matches(selector)) return node
+        node = node.parentElement
+      }
+      return null
+    }
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (child.matches(selector)) return child
+        const found = child.querySelector(selector)
+        if (found) return found
+      }
+      return null
+    }
+  }
+
+  class FakeMutationObserver {
+    constructor(callback) {
+      this.callback = callback
+      this.target = null
+      this.disconnected = false
+      observers.push(this)
+    }
+    observe(target, options) {
+      this.target = target
+      this.options = options
+    }
+    disconnect() { this.disconnected = true }
+    trigger() { if (!this.disconnected) this.callback([]) }
+  }
+
+  const document = {
+    createElement(tag) { return new FakeElement(tag) },
+    createElementNS(namespaceURI, tag) { return new FakeElement(tag, namespaceURI) },
+  }
+
+  return { document, MutationObserver: FakeMutationObserver, observers }
+}
+
+function createMiniReact(options = {}) {
   const stateSlots = []
   const refSlots = []
   const effectSlots = []
@@ -72,6 +188,7 @@ function createMiniReact() {
     hookIndex = 0
     effectCandidates = []
     tree = Component(props)
+    if (typeof options.bindRefs === "function") options.bindRefs(tree)
     const candidates = effectCandidates.slice()
     for (const candidate of candidates) {
       const previous = effectSlots[candidate.index]
@@ -129,25 +246,55 @@ function createMiniReact() {
   }
 }
 
-function loadClient() {
+function createFakeSidebar(document) {
+  const row = document.createElement("button")
+  row.setAttribute("class", "aa_panelRow")
+  const glyph = document.createElement("span")
+  glyph.setAttribute("class", "aa_panelGlyph")
+  row.appendChild(glyph)
+  const title = document.createElement("span")
+  title.setAttribute("class", "aa_panelTitle")
+  title.textContent = "阿汐・Ria"
+  row.appendChild(title)
+  const trailing = document.createElement("span")
+  trailing.setAttribute("class", "aa_panelTrailing")
+  row.appendChild(trailing)
+  return {
+    row,
+    glyph,
+    title,
+    trailing,
+    group() {
+      return row.children.find(child => child.getAttribute("data-ria-chip-group") === "1") ?? null
+    },
+    chip(action) {
+      const group = this.group()
+      if (!group) return null
+      return group.children.find(child => child.getAttribute("data-action") === action) ?? null
+    },
+  }
+}
+
+function loadClient(options = {}) {
   let loaded
   let fetchImpl = async () => { throw new Error("fetch not stubbed") }
   const timers = new Map()
   let timerSeq = 1
   const keyListeners = new Map()
-  const document = {
-    addEventListener(type, listener) {
-      const list = keyListeners.get(type) ?? []
-      list.push(listener)
-      keyListeners.set(type, list)
-    },
-    removeEventListener(type, listener) {
-      const list = keyListeners.get(type)
-      if (!list) return
-      const index = list.indexOf(listener)
-      if (index >= 0) list.splice(index, 1)
-    },
+  const fakeDom = createFakeDom()
+  const document = fakeDom.document
+  document.addEventListener = function (type, listener) {
+    const list = keyListeners.get(type) ?? []
+    list.push(listener)
+    keyListeners.set(type, list)
   }
+  document.removeEventListener = function (type, listener) {
+    const list = keyListeners.get(type)
+    if (!list) return
+    const index = list.indexOf(listener)
+    if (index >= 0) list.splice(index, 1)
+  }
+  const sidebar = options.sidebar ? createFakeSidebar(document) : null
   const sandbox = {
     window: {
       __ModuleLoader__: { load(entry) { loaded = entry } },
@@ -162,15 +309,26 @@ function loadClient() {
     console: { error() {} },
     fetch: (...args) => fetchImpl(...args),
     document,
+    MutationObserver: fakeDom.MutationObserver,
   }
   vm.runInNewContext(source, sandbox, { filename: "dist/client.js" })
-  const mini = createMiniReact()
+  const mini = createMiniReact({
+    bindRefs(tree) {
+      if (!sidebar) return
+      if (tree && tree.props && tree.props.ref && typeof tree.props.ref === "object") {
+        tree.props.ref.current = sidebar.glyph
+      }
+    },
+  })
   const mod = loaded.factory(id => {
     if (id === "react") return mini.React
     throw new Error("unexpected client import: " + id)
   })
   const registrations = []
   const settingsNavCalls = []
+  const settingsNavigation = {
+    open(target) { settingsNavCalls.push(target) },
+  }
   const ctx = {
     slots: {
       inject(_name, register) { return register() },
@@ -178,8 +336,15 @@ function loadClient() {
     },
     sessions: {},
     uiWorkspace: {},
-    settingsNavigation: {
-      open(target) { settingsNavCalls.push(target) },
+    // Cordis rejects a direct property read without declaring it in inject;
+    // the inject-free accessor is ctx.get(). Keep the mock equally strict so a
+    // regression back to ctx.settingsNavigation fails here.
+    get(name) {
+      if (name === "settingsNavigation") return settingsNavigation
+      return undefined
+    },
+    get settingsNavigation() {
+      throw new Error('cannot get property "settingsNavigation" without inject')
     },
   }
   mod.apply(ctx)
@@ -188,7 +353,12 @@ function loadClient() {
     settingsNavCalls,
     mini,
     timers,
+    sidebar,
+    observers: fakeDom.observers,
     setFetch(impl) { fetchImpl = impl },
+    triggerSidebarMutation() {
+      for (const observer of fakeDom.observers) observer.trigger()
+    },
     dispatchKey(key) {
       for (const listener of [...(keyListeners.get("keydown") ?? [])]) listener({ key })
     },
@@ -211,15 +381,29 @@ function settingsPage(client) {
 }
 
 async function mountRiaDashboard(client) {
-  const header = registrationOf(client, "conversation.session.header.actions", "ria-chat-actions")
-  const headerElement = header.component({ sessionId: "session-ria-test" })
-  const headerMounted = client.mini.mount(headerElement.type, headerElement.props)
-  await client.flush()
-  button(headerMounted.tree(), "open-dashboard").props.onClick()
-  headerMounted.unmount()
+  const sidebarMounted = mountSidebarEntry(client)
+  clickSidebarChip(client, "open-dashboard")
+  sidebarMounted.unmount()
   const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
   const overlayElement = overlay.component({})
   return client.mini.mount(overlayElement.type, overlayElement.props)
+}
+
+function mountSidebarEntry(client) {
+  const side = registrationOf(client, "sidebar.panellist", "ria")
+  const entry = side.component({ size: 18, active: false })
+  return client.mini.mount(entry.type, entry.props)
+}
+
+function clickSidebarChip(client, action) {
+  const chip = client.sidebar.chip(action)
+  assert.ok(chip, "missing sidebar chip " + action)
+  const event = { prevented: false, stopped: false }
+  chip.dispatch("click", {
+    preventDefault() { event.prevented = true },
+    stopPropagation() { event.stopped = true },
+  })
+  return event
 }
 
 function walk(node, visit) {
@@ -352,11 +536,10 @@ function makeSettingsFetch(state) {
 
 // 1. Dashboard renders the read-only aggregate returned by GET /dashboard.
 {
-  const client = loadClient()
+  const client = loadClient({ sidebar: true })
   const calls = []
   client.setFetch(async (url, init = {}) => {
     calls.push({ url, method: (init.method || "GET").toUpperCase() })
-    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
     return response(sampleDashboard())
   })
   const mounted = await mountRiaDashboard(client)
@@ -372,7 +555,8 @@ function makeSettingsFetch(state) {
   assert.match(text, /Sample Plan/)
   assert.match(text, /Sample Memory/)
   assert.match(text, /重要/)
-  assert.ok(calls.some(call => call.url === API + "/chat/session" && call.method === "GET"))
+  assert.equal(calls.some(call => call.url === API + "/chat/session"), false,
+    "sidebar chips must not depend on the current Chat session")
   const dashboardCall = calls.find(call => call.url === API + "/dashboard")
   assert.ok(dashboardCall)
   assert.equal(dashboardCall.method, "GET")
@@ -385,7 +569,6 @@ function makeSettingsFetch(state) {
   assert.equal(dashboardPage.props.style.boxSizing, "border-box")
   let resolveRefresh
   client.setFetch(async url => {
-    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
     if (url.endsWith("/dashboard")) {
       return new Promise(resolve => {
         resolveRefresh = () => resolve(response(sampleDashboard()))
@@ -405,9 +588,8 @@ function makeSettingsFetch(state) {
 
 // 2. Dashboard surfaces fetch errors and offers retry.
 {
-  const client = loadClient()
+  const client = loadClient({ sidebar: true })
   client.setFetch(async url => {
-    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
     return response({ error: "看板加载失败" }, false, 500)
   })
   const mounted = await mountRiaDashboard(client)
@@ -496,37 +678,56 @@ function makeSettingsFetch(state) {
   mounted.unmount()
 }
 
-// 4. Only the Ria Chat header exposes dashboard/settings chips; settings opens
-// the DSH settings section and the dashboard opens/closes through the shell overlay.
+// 4. The "阿汐・Ria" sidebar row exposes the dashboard/settings chips while
+// expanded, hides them on collapse, and opens the same overlay/settings section.
 {
-  const client = loadClient()
+  const client = loadClient({ sidebar: true })
   const calls = []
   client.setFetch(async (url, init = {}) => {
     const method = (init.method || "GET").toUpperCase()
     calls.push({ url, method })
-    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
     if (url.endsWith("/dashboard")) return response(sampleDashboard())
     throw new Error("unexpected fetch " + method + " " + url)
   })
-  const header = registrationOf(client, "conversation.session.header.actions", "ria-chat-actions")
+  assert.equal(client.registrations.some(entry => entry.options.name === "conversation.session.header.actions"), false,
+    "dashboard/settings chips must not be registered as Chat header actions")
 
-  const otherElement = header.component({ sessionId: "session-other" })
-  const otherMounted = client.mini.mount(otherElement.type, otherElement.props)
-  await client.flush()
-  assert.equal(findElement(otherMounted.tree(), element =>
-    element.props && (element.props["data-action"] === "open-dashboard" || element.props["data-action"] === "open-settings")), null)
-  otherMounted.unmount()
+  const sidebarMounted = mountSidebarEntry(client)
+  const group = client.sidebar.group()
+  assert.ok(group, "chips must be injected into the expanded sidebar row")
+  assert.equal(group.parentElement, client.sidebar.row)
+  assert.equal(
+    client.sidebar.row.children.indexOf(group),
+    client.sidebar.row.children.indexOf(client.sidebar.trailing) + 1,
+    "chips must sit after the row trailing slot so DSH's auto margin keeps them right-aligned",
+  )
+  client.triggerSidebarMutation()
+  assert.equal(
+    client.sidebar.row.children.filter(child => child.getAttribute("data-ria-chip-group") === "1").length,
+    1,
+    "repeated mutations must not duplicate the chip group",
+  )
+  assert.equal(client.sidebar.chip("open-dashboard").getAttribute("aria-label"), "打开任务看板")
+  assert.equal(client.sidebar.chip("open-settings").getAttribute("aria-label"), "打开 Ria 设置")
 
-  const riaElement = header.component({ sessionId: "session-ria-test" })
-  const riaMounted = client.mini.mount(riaElement.type, riaElement.props)
-  await client.flush()
-  const actions = findElement(riaMounted.tree(), element => element.props && element.props["data-ria-chat-actions"] === "1")
-  assert.ok(actions)
-  button(riaMounted.tree(), "open-settings").props.onClick()
+  // Collapsed sidebar has no row title: remove the group, then restore it.
+  client.sidebar.title.remove()
+  client.triggerSidebarMutation()
+  assert.equal(client.sidebar.group(), null, "collapsed sidebar must hide the chips")
+  client.sidebar.row.insertBefore(client.sidebar.title, client.sidebar.trailing)
+  client.triggerSidebarMutation()
+  assert.ok(client.sidebar.group(), "chips return when the sidebar expands again")
+
+  const settingsEvent = clickSidebarChip(client, "open-settings")
+  assert.equal(settingsEvent.prevented, true)
+  assert.equal(settingsEvent.stopped, true, "clicking a chip must not select the sidebar row")
   assert.equal(client.settingsNavCalls.length, 1)
   assert.equal(client.settingsNavCalls[0].section, "ria")
-  button(riaMounted.tree(), "open-dashboard").props.onClick()
-  riaMounted.unmount()
+  const boardEvent = clickSidebarChip(client, "open-dashboard")
+  assert.equal(boardEvent.prevented, true)
+  assert.equal(boardEvent.stopped, true)
+  sidebarMounted.unmount()
+  assert.equal(client.sidebar.group(), null, "unmounting the sidebar entry must clean up injected chips")
 
   const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
   const overlayElement = overlay.component({})
@@ -535,16 +736,16 @@ function makeSettingsFetch(state) {
   await client.flush()
   assert.match(textOf(dashboardMounted.tree()), /Ria 看板/)
   assert.ok(calls.some(call => call.url === API + "/dashboard" && call.method === "GET"))
+  assert.equal(calls.some(call => call.url === API + "/chat/session"), false,
+    "sidebar chips must not depend on the current Chat session")
   button(dashboardMounted.tree(), "close-dashboard").props.onClick()
   await client.flush()
   assert.equal(textOf(dashboardMounted.tree()), "")
   dashboardMounted.unmount()
 
-  const reopenedHeader = header.component({ sessionId: "session-ria-test" })
-  const reopenedHeaderMounted = client.mini.mount(reopenedHeader.type, reopenedHeader.props)
-  await client.flush()
-  button(reopenedHeaderMounted.tree(), "open-dashboard").props.onClick()
-  reopenedHeaderMounted.unmount()
+  const reopenedSidebar = mountSidebarEntry(client)
+  clickSidebarChip(client, "open-dashboard")
+  reopenedSidebar.unmount()
   const reopenedOverlay = overlay.component({})
   const reopenedDashboard = client.mini.mount(reopenedOverlay.type, reopenedOverlay.props)
   await client.flush()
@@ -553,6 +754,8 @@ function makeSettingsFetch(state) {
   await client.flush()
   assert.equal(textOf(reopenedDashboard.tree()), "")
   reopenedDashboard.unmount()
+  assert.ok(client.observers.length >= 2)
+  assert.ok(client.observers.every(observer => observer.disconnected), "sidebar observers must be disconnected on unmount")
 }
 
 // 5. Concurrent channel actions keep independent busy keys instead of overwriting one string.

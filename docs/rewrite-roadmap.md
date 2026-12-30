@@ -25,7 +25,7 @@
 - 完成 `lib/bootstrap.ts` + `lib/control-http.ts` Cordis 插件入口装配（Supervisor `DshJudgeLlmClient` 动态跟随 Chat 会话当时模型配置、`role: 'master' | 'relay'` 启动分流、零定时器启动对账、反序优雅卸载，以及支撑扫码登录/设置/手动反思的精简无头控制 HTTP 路由）。
 
 ## 阶段 4：全 TypeScript Web 看板与设置页 —— `lib/board/`
-- **现状**：极简只读看板（`GET /dashboard`）、设置页与微信/QQ 通道管理已先以 `lib/client.js` 原生 DSH client slots 实现：单一侧边栏 Chat 入口、Chat 头部 chips 打开 `shell.overlay` 滚动看板、设置以 `settings.section`（`ria`）集成进 DSH 设置面板；以下为后续完整 Thread / SSE 看板目标。
+- **现状**：极简只读看板（`GET /dashboard`）、设置页与微信/QQ 通道管理已先以 `lib/client.js` 原生 DSH client slots 实现：单一侧边栏 Chat 入口、侧边栏「阿汐・Ria」行右侧 chips（展开显示、折叠隐藏，不依赖当前 Chat 会话）打开 `shell.overlay` 滚动看板与 DSH 设置面板 `ria` section（`settings.section`）；以下为后续完整 Thread / SSE 看板目标。
 - 按 [board-channels-acp.md](peripheral/board-channels-acp.md#1-看板-uilibboard) 重写全 TypeScript 看板与设置页（`protocol.ts`、`BoardProjectionBuilder`、零定时器事件驱动 SSE `BoardEventHub`、原生 DSH 槽位 `sidebar.panellist / sidebar.panellist.trailing / main / conversation.input.dock / settings.section` 与 `--dsw-alias-*` 明暗自适应主题；纵向 Thread 视图、`claimedAt / backgroundWorkIds / activeVerdicts` 阶段展示、工单详情展示 `latestReply` + `ticket_events` 时间线 + 建单期不可变 `planNotes` 快照、仅末端待阅、统一「计划与待办（Plans）」面板含派生 `Topic.title` / 触发胶囊、「认知（Cognitions）」面板含 `global / important` 筛选、`cognition_events` 时间线与一键送入 Chat 锚点、设置页含 `observeAutoApprove / approvalPolicy / contextAssist / allowHighRiskSessionOps` 二次确认 / `reflection.audit.* / logRetentionDays` 与微信 Claw / QQ 扫码配对、审批卡直连 Supervisor `LiveDecisionSlot` 含 `timeout.hold()`、「说」带锚点走 Chat 标准流程）。
 
 ## 阶段 5：外部执行器扩展 —— `lib/executor/acp/`

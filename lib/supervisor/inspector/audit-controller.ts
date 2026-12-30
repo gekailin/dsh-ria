@@ -6,6 +6,7 @@ import type { ClockPort, HostScheduleCreateRequest, HostSchedulePort, HostSchedu
 import type { CoreRuntime } from '../runtime/core-runtime.ts'
 import { isValidDateString } from './report-json.ts'
 import { INSPECTOR_SESSION_REVIEW_WORKFLOW } from './onboard-prompt.ts'
+import { inspectorRootFor } from '../../executor/dsh/inspector-root.ts'
 
 export const REFLECTION_TICKET_MARKER = '[RIA_REFLECTION_AUDIT]'
 export const REFLECTION_SCHEDULE_MARKER = '[RIA_REFLECTION]'
@@ -13,7 +14,7 @@ export const REFLECTION_SCHEDULE_TITLE_PREFIX = '定期反思'
 
 const REFLECTION_SCHEDULE_PROMPT = [
   `${REFLECTION_SCHEDULE_MARKER} 定期反思已到。`,
-  '请为今天创建并派发一张只读 Inspector 反思审计工单（inspector: true，accessMode: \'read\'，driverId: \'dsh\'，workspaceCwd 为 riaRoot），',
+  '请为今天创建并派发一张只读 Inspector 反思审计工单（inspector: true，accessMode: \'read\'，driverId: \'dsh\'，workspaceCwd 为 riaRoot/inspectors），',
   '工单完成后由 ReflectionResultApplier 按 settings.reflection.audit 策略落盘并推送反思简报。',
   '不要启动业务执行者，也不要修改任何用户工作区。',
 ].join('')
@@ -172,7 +173,7 @@ export class InspectorAuditController {
           ticketId,
           goal: buildReflectionAuditPrompt({ forDate, runId, audit: settings.reflection.audit }),
           driverId: 'dsh',
-          workspaceCwd: this.storage.riaRoot,
+          workspaceCwd: inspectorRootFor(this.storage.riaRoot),
           accessMode: 'read',
           inspector: true,
           origin: 'ria',

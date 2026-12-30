@@ -96,6 +96,29 @@ await runDriverConformanceSuite(async () => {
   }
 }
 
+// 2b. DSH-specific: a configured inspectorRoot holds every Inspector session and is its workspace.
+{
+  const fake = new FakeDshHost()
+  const root = mkdtempSync(join(tmpdir(), 'dsh-conformance-inspector-root-'))
+  const inspectorRoot = join(root, 'inspectors')
+  try {
+    const targetWorkspace = fake.workspaceRegistry.addWorkspace(root)
+    const driver = new DshSessionDriver(fake, { inspectorRoot })
+    const inspector = await driver.create({ cwd: root, title: 'Inspector', inspector: true })
+    const session = fake.getSession(inspector.executorId)
+    assert.ok(session)
+    assert.equal(session.header.cwd, inspectorRoot)
+    assert.equal(inspector.cwd, inspectorRoot)
+    const workspace = fake.workspaceRegistry.getWorkspace(inspectorRoot)
+    assert.ok(workspace, 'inspectorRoot must be registered as a workspace')
+    assert.equal(workspace.title, 'Ria Inspectors')
+    assert.ok(workspace.attachCalls.includes(inspector.executorId))
+    assert.equal(targetWorkspace.attachCalls.includes(inspector.executorId), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 // 3. DSH-specific: schedule port create/view/list/edit/delete round-trip.
 {
   const fake = new FakeDshHost()

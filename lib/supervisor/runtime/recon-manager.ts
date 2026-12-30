@@ -7,6 +7,7 @@ import type { CoreRuntime } from './core-runtime.ts'
 import type { WorkspaceLocatorInput, WorkspaceProfileSyncer } from './workspace-syncer.ts'
 import { buildOnboardPrompt } from '../inspector/onboard-prompt.ts'
 import type { OnboardMode } from '../inspector/onboard-prompt.ts'
+import { inspectorRootFor } from '../../executor/dsh/inspector-root.ts'
 
 export const RECON_FRESH_WINDOW_MS = 24 * 60 * 60 * 1000
 export const RECON_STEER_MARKER = '[RIA_RECON_UPDATE]'
@@ -247,11 +248,10 @@ export class ReconManager {
     }
 
     const ticketId = this.nextUniqueTicketId()
-    // Degraded transcript profiling runs on the local DSH inspector with inherited
-    // FS tools masked and anchored at riaRoot so a non-local path is never opened
-    // or created on the Master host.
+    // Every Inspector session runs in the dedicated inspectors workspace so the
+    // target workspace is never opened or polluted by the temporary session.
     const ticketDriverId = decision === 'degraded_transcript' ? 'dsh' : locator.driverId
-    const ticketWorkspaceCwd = decision === 'degraded_transcript' ? this.storage.riaRoot : workspace.cwd
+    const ticketWorkspaceCwd = inspectorRootFor(this.storage.riaRoot)
     if (ticketDriverId === 'dsh' && !this.registry.getDriver('dsh')) {
       return { action: 'skipped', decision, workspace, ticketId: null, reason: 'local_inspector_driver_missing' }
     }

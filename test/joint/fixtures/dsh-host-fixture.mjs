@@ -265,6 +265,17 @@ export function apply(ctx) {
         const metaStatus = response.status
         const metaBody = await response.json()
         await new Promise(resolveClose => server.close(() => resolveClose()))
+        const inspectorRoot = join(riaRoot, 'inspectors')
+        const inspector = await boot.driver.create({ cwd: riaRoot, title: 'Joint Inspector', inspector: true })
+        const inspectorHostSession = ctx.sessions.get(inspector.executorId)
+        let inspectorWorkspace = null
+        try { inspectorWorkspace = await ctx.workspaceRegistry.resolveByPath(inspectorRoot) } catch { inspectorWorkspace = null }
+        const inspectorWorkspaceRegistered = inspectorWorkspace !== undefined
+          && inspectorWorkspace !== null
+          && inspectorWorkspace.sessionIds.includes(inspector.executorId)
+        const inspectorWorkspaceTitle = inspectorWorkspace?.title ?? null
+        const inspectorCwd = inspectorHostSession?.header?.cwd ?? null
+        await boot.driver.archive(inspector.executorId, { permanent: true })
         await boot.dispose()
         let remainingTools = []
         try {
@@ -283,6 +294,10 @@ export function apply(ctx) {
           sessionTitle,
           chatTitleFromList,
           chatLastPromptAtBeforeHello,
+          inspectorRoot,
+          inspectorCwd,
+          inspectorWorkspaceRegistered,
+          inspectorWorkspaceTitle,
           greetingText,
           greetingStepStarted,
           greetingTurnEnded,

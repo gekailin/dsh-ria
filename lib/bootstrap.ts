@@ -7,6 +7,7 @@ import { RiaStorage } from './storage/storage.ts'
 import { StateConfigStore, cleanupStateTmp } from './storage/state-config.ts'
 import { ExecutorRegistry } from './executor/registry.ts'
 import { DshHostSchedulePort, DshSessionDriver } from './executor/dsh/index.ts'
+import { inspectorRootFor } from './executor/dsh/inspector-root.ts'
 import type {
   DshAgent,
   DshHostContext,
@@ -429,7 +430,7 @@ export class RiaBootstrap {
     this.bootId = 'boot-' + randomBytes(4).toString('hex')
     if (this.role === 'relay') {
       try {
-        this.driver = new DshSessionDriver(createSafeHostContext(ctx))
+        this.driver = new DshSessionDriver(createSafeHostContext(ctx), { inspectorRoot: inspectorRootFor(this.riaRoot) })
       } catch { /* relay stays a lightweight placeholder even without full host services */ }
       this.log('info', 'dsh-ria relay mode: state.sqlite, Chat, Supervisor, reflection and channels are disabled')
       return
@@ -471,6 +472,7 @@ export class RiaBootstrap {
     const getChatSessionId = (): string | null => this.stateConfig.read().chatSessionId
     const getSettings = (): ReturnType<StateConfigStore['read']>['settings'] => this.stateConfig.read().settings
     const driver = new DshSessionDriver(host, {
+      inspectorRoot: inspectorRootFor(this.riaRoot),
       onInspectorCreated: (agent, spec) => this.mountInspectorTools(agent, spec),
       onAudit: entry => this.writeAudit(entry),
     })

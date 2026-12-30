@@ -24,7 +24,7 @@
 | `sess_tmp` | 临时压测 | `'dsh'` | `'observe'` | `/home/dev/proj/sandbox-test` | 空闲（不参与自动派活，允许用户显式直转） |
 | `sess_unmanaged` | 前端样式排查 | `'dsh'` | *(未纳管)* | `/home/dev/proj/web-ui` | 宿主已存在且未归档的标准 DSH 会话 |
 | `acp:opencode:ses_1` | OpenCode-重构 | `'acp:opencode'` | `'dispatch'` | `/home/dev/proj/ticket-system` | ACP 外部 Agent（统一连接命令配置，`capabilities.rawForward = false, supportsMidTurnSteer = false`） |
-| `sess_ria_chat` / `sess_inspector` | 阿汐 Chat / Inspector | `'dsh'` | *(内部角色会话)* | `<riaRoot>` | Ria 自身内部专用会话，严禁作为转发目标 |
+| `sess_ria_chat` / `sess_inspector` | 阿汐 Chat / Inspector | `'dsh'` | *(内部角色会话)* | `<riaRoot>` / `<riaRoot>/inspectors` | Ria 自身内部专用会话，严禁作为转发目标 |
 
 运行时配置假设：`settings.contextAssist = false`（默认关闭，用于验证防绕过红线）。
 

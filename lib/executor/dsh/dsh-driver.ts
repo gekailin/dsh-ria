@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import type {
   ArchiveOptions,
   BackgroundWorkRef,
@@ -57,6 +57,8 @@ export interface DshInspectorCreatedResult {
 export interface DshSessionDriverOptions {
   readonly driverId?: string
   readonly now?: () => number
+  /** Dedicated cwd for one-shot Inspector sessions; also registered as their workspace. */
+  readonly inspectorRoot?: string
   readonly onInspectorCreated?: (agent: DshAgent, spec: CreateSpec) => DshInspectorCreatedResult | void | Promise<DshInspectorCreatedResult | void>
   readonly onAudit?: (entry: Record<string, unknown>) => void
 }
@@ -844,15 +846,25 @@ export class DshSessionDriver implements ExecutorDriver {
   }
 
   async create(spec: CreateSpec): Promise<SessionSnapshot> {
+    const inspectorCwd = spec.inspector === true && this.options.inspectorRoot !== undefined
+      ? this.options.inspectorRoot
+      : undefined
+    const cwd = inspectorCwd ?? spec.cwd
+    if (inspectorCwd !== undefined) {
+      try { mkdirSync(inspectorCwd, { recursive: true }) } catch { /* session creation below reports path failures */ }
+    }
     const created = await this.ctx.sessionController.create({
-      cwd: spec.cwd,
+      cwd,
       ...(spec.preset !== undefined && spec.preset.length > 0 ? { agentPreset: spec.preset } : {}),
     })
     const sessionId = created.sessionId
-    if (spec.inspector !== true) {
+    if (spec.inspector !== true || inspectorCwd !== undefined) {
       try {
-        const workspace = await this.ctx.workspaceRegistry?.resolveByPath?.(spec.cwd)
-        if (workspace) await workspace.attachSession(sessionId)
+        const registry = this.ctx.workspaceRegistry
+        const workspace = inspectorCwd !== undefined && typeof registry?.create === 'function'
+          ? await registry.create(inspectorCwd, 'Ria Inspectors')
+          : await registry?.resolveByPath?.(cwd)
+        if (workspace !== undefined) await workspace.attachSession(sessionId)
       } catch { /* best effort workspace attach */ }
     }
     const agent = await this.requireAgent(sessionId)

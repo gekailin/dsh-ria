@@ -83,8 +83,8 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 - `listPresets()`：优先调用 `ctx.agentPresets?.remoteExportList()`（返回 `{ presets: AgentPresetRow[] }` 且**唯一携带 `isDefault`**；无该方法时回退 `ctx.agentPresets?.list()`），**过滤 `preset.broken !== undefined` 项**，映射为 `{ id, name, description, isDefault }`。
 
 #### B. `create(spec)` 与 `inspector: true` 隔离
-1. 调用 `ctx.sessionController.create({ cwd: spec.cwd, ...(spec.preset ? { agentPreset: spec.preset } : {}) })`（不传 `sessionId`、不传 `workspaceId`，保证永远新建会话且 `inspector` 不污染工作区侧栏）；
-2. 若 `!spec.inspector`，查找 `ctx.workspaceRegistry?.resolveByPath?.(spec.cwd)`，命中时调用 `workspace.attachSession(sessionId)`（尽力操作，失败不阻断）；
+1. 调用 `ctx.sessionController.create({ cwd, ...(spec.preset ? { agentPreset: spec.preset } : {}) })`（不传 `sessionId`、不传 `workspaceId`）；`spec.inspector === true` 时 `cwd` 固定为 `<riaRoot>/inspectors` 并先创建该目录；
+2. 非 Inspector 通过 `ctx.workspaceRegistry?.resolveByPath?.(cwd)` 挂到已有工作区；Inspector 通过 `workspaceRegistry.create(<riaRoot>/inspectors, 'Ria Inspectors')` 创建/复用专属工作区并 `attachSession(sessionId)`（不挂到目标业务工作区；尽力操作，失败不阻断）；
 3. `const { agent } = await ctx.sessionController.resolveAgent(sessionId)`（失败抛错）；
 4. 若 `spec.title` 非空，调 `await ctx.sessionController.rename({ sessionId, title: spec.title })`；
 5. 若 `spec.model?.provider && spec.model?.model`：先 `const resolved = await ctx.llm.resolveCallConfig({ provider, model, reasoningEffort })`，再调 `agent.model.select(resolved)` + `await ctx.sessions.flush(agent.session)`（**严禁调 `sessionController.selectModel()`**）；
@@ -275,7 +275,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 |---|---|
 | `lib/supervisor/inspector/onboard-prompt.ts` | 生成 `onboard` 只读摸底工单提示词与结构化 JSON 输出规范（区分 `'full' / 'sessions_only' / 'degraded_transcript'` 三种模式；对非本机或无 `supportsReadOnlyInspector` 驱动明确声明严禁触碰本地 FS，仅做会话回查画像）。 |
 | `lib/supervisor/inspector/readonly-tools.ts` | Inspector 内部专属只读工具实现（仅挂载到 `inspector: true` 临时会话的 `agent.ctx.tools`，**绝不暴露至用户 Chat 工具面**）：<br>· `ria_session_list`：经 `ExecutorRegistry.listSessions()` 列出受管/目标工作区会话元数据；<br>· `ria_session_events`：经 `ExecutorRegistry.readTranscript()` / `replaySince()` 分页只读查看指定会话历史；<br>· `ria_inspector_storage_read`：基于 `ReadonlyRiaStorage` 与 `daily-logs.ts` 透明读 `.jsonl(.zstd)`，提供 `ticket_events / cognition_events / plans / verifyLogProjections() / supervisor-events / judge-context / audit` 只读查询（0 写权限）。 |
-| `lib/supervisor/inspector/audit-controller.ts` | `InspectorAuditController`：按 `forDate` 防止同日/并发双跑（写 `reflection_runs(status='running', ticketId)`），以 `workspaceCwd = storage.riaRoot` 创建一张 `inspector: true, accessMode: 'read'` 系统内部反思工单并经 `CoreRuntime.createTicket` 派发（绝不与用户工作区摸底冲突）；附 `ReflectionScheduler` 通过 `HostSchedulePort.list / create / edit / delete` 将 `settings.reflection`（`enabled / cadence / time / weekday`）幂等同步为 DSH 原生 `ctx.schedule` 唯一看门狗周期任务（`daily / weekly`，严禁 `setInterval`）。 |
+| `lib/supervisor/inspector/audit-controller.ts` | `InspectorAuditController`：按 `forDate` 防止同日/并发双跑（写 `reflection_runs(status='running', ticketId)`），以 `workspaceCwd = <riaRoot>/inspectors` 创建一张 `inspector: true, accessMode: 'read'` 系统内部反思工单并经 `CoreRuntime.createTicket` 派发（绝不与用户工作区摸底冲突）；附 `ReflectionScheduler` 通过 `HostSchedulePort.list / create / edit / delete` 将 `settings.reflection`（`enabled / cadence / time / weekday`）幂等同步为 DSH 原生 `ctx.schedule` 唯一看门狗周期任务（`daily / weekly`，严禁 `setInterval`）。 |
 | `lib/supervisor/inspector/reflection-applier.ts` | `ReflectionResultApplier`：订阅通用 `onTicketSettled(ticket)`（经 `CoreRuntime` 扩展回调挂接，**不侵入 Ticket 事务**），对照 `reflection_runs.ticket_id` 识别反思单，解析并强校验结构化反思报告 JSON 后，严格按 `<riaRoot>/state.json` 中 `settings.reflection.audit.*` 策略确定性落盘与通知。 |
 
 ### 6.2 `ReflectionResultApplier` 落盘与用户主权硬护栏

@@ -1,4 +1,4 @@
-import type { ExecutorCapabilities, TurnStopReason } from '../../executor/types.ts'
+import type { ExecutorCapabilities, SessionSnapshot, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
 import { executorCompatibilityIssue } from './executor-compat.ts'
@@ -310,6 +310,7 @@ export class TicketDispatcher {
     ticket: Ticket,
     decision: { driverId: string; spec?: DispatchSpec },
   ): Promise<void> {
+    let created: SessionSnapshot | null = null
     try {
       const snapshot = await this.deps.registry.create(decision.driverId, {
         cwd: ticket.workspaceCwd,
@@ -321,6 +322,7 @@ export class TicketDispatcher {
           ? { allowInheritedTools: [] as const }
           : {}),
       })
+      created = snapshot
       const now = this.deps.clock.now()
       this.deps.storage.upsertExecutor({
         executorId: snapshot.executorId,
@@ -342,11 +344,21 @@ export class TicketDispatcher {
         updatedAt: now,
       })
       await this.deps.syncManagedForDriver(snapshot.driverId)
-      await this.dispatchOpenTicketToExecutor(ticketId, snapshot.executorId)
+      const outcome = await this.dispatchOpenTicketToExecutor(ticketId, snapshot.executorId)
+      if (outcome.kind === 'blocked' || outcome.kind === 'failed' || outcome.kind === 'skipped') {
+        await this.archiveCreatedExecutor(snapshot.executorId)
+      }
     } catch (error) {
+      if (created !== null) await this.archiveCreatedExecutor(created.executorId)
       const message = `新建执行者失败：${error instanceof Error ? error.message : String(error)}`
       await this.blockOpenUnassigned(ticketId, 'choose_executor', message)
     }
+  }
+
+  /** A newly created executor that immediately failed/skipped dispatch must not remain an orphan. */
+  private async archiveCreatedExecutor(executorId: string): Promise<void> {
+    try { await this.deps.registry.archive(executorId, { permanent: true }) } catch { /* best effort */ }
+    try { this.deps.storage.applyExecutorMetaPatch(executorId, { archived: true }, this.deps.clock.now()) } catch { /* best effort */ }
   }
 
   private async blockOpenUnassigned(ticketId: string, blockerCode: BlockerCode, blockerMessage: string): Promise<void> {

@@ -555,6 +555,7 @@ export class RiaBootstrap {
         acpDriver = new AcpDriver(option)
         registry.registerDriver(acpDriver)
         this.acpDrivers.push(acpDriver)
+        this.writeAudit({ event: 'acp.driver.registered', driverId: acpDriver.driverId, scope: 'startup' })
       } catch (error) {
         try { acpDriver?.dispose() } catch { /* ignore cleanup failure */ }
         this.log('warn', `dsh-ria: failed to register ACP driver ${option.name}: ${error instanceof Error ? error.message : String(error)}`)

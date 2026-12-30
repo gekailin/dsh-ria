@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AcpDriver } from '../../dist/executor/acp/index.js'
 import { applyRiaPlugin } from '../../dist/index.js'
+import { readDailyLogsSync, utcDate } from '../../lib/storage/daily-logs.ts'
 import { FakeDshHost } from '../support/fake-dsh-host.ts'
 import { makeHarness } from '../support/harness.ts'
 
@@ -510,6 +511,13 @@ try {
       'acp:shared',
       'acp:stateOnly',
     ])
+    const audit = readDailyLogsSync(root, 'audit', utcDate(Date.now()))
+    for (const driverId of ['acp:pluginOnly', 'acp:shared', 'acp:stateOnly']) {
+      assert.ok(
+        audit.some(entry => entry.event === 'acp.driver.registered' && entry.driverId === driverId),
+        `expected startup audit for ${driverId}`,
+      )
+    }
     const sessions = await boot.registry.listSessions()
     assert.ok(
       sessions.some(item => item.executorId === 'acp:shared:ses_preloaded'),

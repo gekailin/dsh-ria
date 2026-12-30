@@ -36,10 +36,13 @@ function clip(text: string, max = 1200): string {
 }
 
 const RESUME_NOTE_MAX = 200
+// Generic continuation notes add no information beyond the short resume line
+// itself; Chat often forwards the user's "继续" as retryNote.
+const PURE_CONTINUATION_NOTE = /^(?:请)?(?:继续(?:吧|一下|执行|完成)?\s*(?:(?:刚才|当前|之前|原来|上述|这个|该)(?:的)?(?:任务|工作)|工单\s*[A-Za-z0-9_-]+)?|(?:please\s+)?(?:continue|resume)(?:\s+(?:the\s+)?(?:task|work))?)[。.!！~～\s]*$/i
 
 function buildBlockedResumeBrief(ticket: Ticket): string {
   const note = (ticket.retryNote ?? '').replace(/\s+/g, ' ').trim()
-  if (note.length === 0) return '继续刚才的任务'
+  if (note.length === 0 || PURE_CONTINUATION_NOTE.test(note)) return '继续刚才的任务'
   const shortNote = note.length > RESUME_NOTE_MAX ? note.slice(0, RESUME_NOTE_MAX) + '…' : note
   return `继续刚才的任务
 补充：${shortNote}`

@@ -95,7 +95,7 @@
 ### 3.1 第一层：Phase B 派发前冲突感知（可区分则并行，明显撞车则 `ask`）
 
 当待派工单为 `accessMode = 'write'`，且同 `exact (driverId, cwd)` 下已存在 ≥1 张其他活跃 `write` 工单（`running`）时，**不新增独立重型复核引擎，直接零成本复用既有 LLM 调用**：
-- 建单 Resolve 在 **Gate & Phase A**（输入本身就已带上「同 `cwd` 在跑工单摘要」，零额外 LLM 调用）中顺带输出 `concurrentWriteConflict?: { peerTicketId, reason } | null`；
+- 建单 Resolve 的 **Gate & Phase A**（Phase AInput 现已携带同仓 running write 工单摘要 `concurrentWrites`：ticketId / goal / driverId / workspaceCwd / executorId，无则为空列表，零额外 LLM 调用）让模型据此输出 `concurrentWriteConflict: boolean`；Resolve 再做确定性兜底：目标工作区当前无 running write 工单时忽略误报的 `true`，确有同仓 running write 才按该标记 `reject(need_user_confirm)`；
 - `update / reopen` 复用原存活执行者（或命中 P1–P5 快路径）不额外增调 LLM，直接注入 `concurrentPeers` 派发；仅在回落命中 **P6**（本身已在跑 Phase B LLM）时顺带判断明显撞车。
 
 按顺带识别结果分类处理：

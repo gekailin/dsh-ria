@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { ReadonlyRiaStorage } from '../storage/storage.ts'
+import { planReferencesTicket } from '../storage/rules.ts'
 import type { PlanItem, Ticket } from '../storage/types.ts'
 import type {
   ChatOutboundPort,
@@ -184,6 +185,14 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
     const ticket = notice.ticket
     const plan = notice.plan
       ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
+    // A settled ticket causally wakes pending Plans that explicitly reference
+    // its ticket id in notes. This gives the system-callback Gate a bounded,
+    // inspectable authorization to activate only those related Plans.
+    const relatedPendingPlans = notice.event === 'ticket.settled'
+      ? this.storage.listPlans()
+          .filter(candidate => candidate.status === 'pending' && planReferencesTicket(candidate, ticket.ticketId))
+          .sort((left, right) => left.planId.localeCompare(right.planId))
+      : []
     const displayExecutorId = displayExecutorIdOf(ticket)
     const lines = [
       '[RIA_TICKET_NOTICE]',
@@ -210,7 +219,12 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
     if (plan !== null && (plan.status === 'active' || plan.status === 'paused')) {
       lines.push('', this.renderPlan(plan))
     }
-    const wakePlanIds = plan !== null && plan.status === 'active' ? [plan.planId] : []
+    for (const pending of relatedPendingPlans) lines.push('', this.renderPlan(pending))
+    const wakePlanIds: string[] = []
+    if (plan !== null && plan.status === 'active') wakePlanIds.push(plan.planId)
+    for (const pending of relatedPendingPlans) {
+      if (!wakePlanIds.includes(pending.planId)) wakePlanIds.push(pending.planId)
+    }
     const wakeTicketIds = notice.reason === 'observed' || notice.reason === 'observed_resume'
       ? [ticket.ticketId]
       : []

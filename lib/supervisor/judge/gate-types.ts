@@ -698,6 +698,15 @@ export interface PhaseASettingsSummary {
   allowHighRiskSessionOps: boolean
 }
 
+export interface PhaseAConcurrentWrite {
+  ticketId: string
+  goal: string
+  driverId: string
+  workspaceCwd: string
+  executorId: string | null
+  status: TicketStatus
+}
+
 export interface PhaseAInput {
   create: PhaseATicketCreate
   chatContext: string | null
@@ -706,6 +715,8 @@ export interface PhaseAInput {
   userRules: readonly PhaseACognitionEntry[]
   workspaces: readonly PhaseAWorkspaceProfile[]
   plans: readonly PlanItem[]
+  /** Same-repository running write tickets; the only valid basis for concurrentWriteConflict. */
+  concurrentWrites: readonly PhaseAConcurrentWrite[]
   drivers: readonly string[]
   scratchRoot: string | null
   settings: PhaseASettingsSummary

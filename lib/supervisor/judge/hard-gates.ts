@@ -165,8 +165,16 @@ function preGate(input: HardGateInput): GateRejectDetails | null {
               return reject({ code: 'invalid_intent', reason: '系统回调回合仅可操作本回合因果唤醒的 active Plan，必须提供 planId' })
             }
             const plan = storage.getPlan(op.planId)
-            if (plan === null || plan.status !== 'active') {
-              return reject({ code: 'invalid_intent', reason: `系统回调回合仅可操作 active Plan（${op.planId} 不存在或非 active）` })
+            // Only a pending Plan explicitly woken for this callback (settled-ticket
+            // notes reference via ChatOutboundAdapter) may be activated; unrelated
+            // pending/paused plans stay human-only.
+            const activatingPending = plan !== null
+              && plan.status === 'pending'
+              && op.action === 'set_status'
+              && op.status === 'active'
+              && hasId(snapshot.activeTurnWakePlanIds, plan.planId)
+            if (plan === null || (plan.status !== 'active' && !activatingPending)) {
+              return reject({ code: 'invalid_intent', reason: `系统回调回合仅可操作 active Plan，或激活本回合因果唤醒的 pending Plan（${op.planId} 不存在或状态不允许）` })
             }
             const executable = plan.trigger == null || plan.trigger.firedAt != null
             if (!executable) {
@@ -176,8 +184,8 @@ function preGate(input: HardGateInput): GateRejectDetails | null {
               return reject({ code: 'invalid_intent', reason: `计划 ${plan.planId} 不是本回合因果唤醒源，禁止系统回调修改` })
             }
             if (op.action === 'set_status') {
-              if (op.status !== 'done') {
-                return reject({ code: 'invalid_intent', reason: '系统回调回合仅可将计划标记为 done' })
+              if (op.status !== 'done' && !activatingPending) {
+                return reject({ code: 'invalid_intent', reason: '系统回调回合仅可将计划标记为 done，或激活本回合因果唤醒的 pending 计划' })
               }
             } else if (op.action === 'update' || op.action === 'set_trigger') {
               // allowed

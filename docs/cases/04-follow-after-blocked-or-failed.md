@@ -167,7 +167,7 @@ ria_chat_tickets({
 
 ### 4.3 `blocked` 原单恢复（`actions.update`）的精确规则
 - 适用全部 `blocked` 原因：
-  - `need_clarification` / `turn_aborted` / `verdict_unavailable` / `environment_lost`：用户补充说明放进 `reason`（落盘为 `retryNote`：同执行者 `blocked → open` 时仅作为单行 ≤200 字的极短增量附在「继续刚才的任务」后，不重发完整 `TaskBrief`；`reopen` 仍注入完整 `TaskBrief`；均在 `ticket.dispatched` 消费后归约清 `null`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（复用 `attempts.at(-1).executorId` 原存活且兼容的 Executor 前置优先于 Phase B P1..P6，除非 `patch.executorHint` 明确要求换人或原会话已归档/不兼容）；
+  - `need_clarification` / `turn_aborted` / `verdict_unavailable` / `environment_lost`：用户补充说明放进 `reason`（落盘为 `retryNote`：同执行者 `blocked → open` 时仅作为单行 ≤200 字的极短增量附在「继续刚才的任务」后（纯续跑语义不重复追加），不重发完整 `TaskBrief`；`reopen` 仍注入完整 `TaskBrief`；均在 `ticket.dispatched` 消费后归约清 `null`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（复用 `attempts.at(-1).executorId` 原存活且兼容的 Executor 前置优先于 Phase B P1..P6，除非 `patch.executorHint` 明确要求换人或原会话已归档/不兼容）；
   - `choose_executor`：用户选定执行者放进 `patch.executorHint`，工单 `blocked → open` 并直派；
   - `concurrent_write_conflict`：用户决定改派、排队或强制并行，工单 `blocked → open`；
   - `executor_interrupted`（同执行者前单运行中异常中断）：用户确认继续原执行者（仅传 `action: 'update'` 无 `patch`）或通过 `patch.executorHint` 改派其他执行者，工单 `blocked → open` 立即恢复。

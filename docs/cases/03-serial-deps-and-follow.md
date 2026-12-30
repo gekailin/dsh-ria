@@ -188,7 +188,7 @@ ria_chat_tickets({
 ### 4.2 待办备忘（`plans` 表 `status='pending'`）与后续开工
 1. 用户说「记个 todo：下周重构一下设置页样式，改成多个可折叠的分块」：
    - Chat 调 `ria_chat_plan({ ops: [{ action: 'create', status: 'pending', notes: '下周重构设置页样式，改成多个可折叠的分块' }] })` → 同步事务写入 `state.sqlite` 轻量 **`plans`** 表（分配 `PL-03`，`status='pending'`，**`trigger=null`、不设 `plan_events`、不创建空 `Topic`、绝不向 DSH `ctx.schedule` 建任务**）；
-   - **机制级授权隔离**：`pending` 状态严禁挂载 `trigger`，对外仅以 `firstLinePreview(notes)` 展示，绝不在系统回调回合被当作建单授权，也绝不被 `reconcileOnBoot` 派发；且 `pending → active` 严格要求 `isHumanTurn === true`。
+   - **机制级授权隔离**：`pending` 状态严禁挂载 `trigger`，对外仅以 `firstLinePreview(notes)` 展示，也绝不被 `reconcileOnBoot` 派发；`pending → active` 仅允许人类回合，或系统回调中该 pending Plan 因 notes 以独立 token 引用刚结算工单而被 `ticket.settled` 通知加入本回合 `activeTurnWakePlanIds`（仍需通过高风险会话步骤校验）；无关 pending/paused 计划在系统回调中仍被拒绝。
 2. 几天后用户说「开始做设置页重构那个 todo」：
    - 人类回合（`isHumanTurn = true`）：Chat 调 `ria_chat_plan(set_status: 'active', planId: 'PL-03')` 直接在 `plans` 表原地将 `status` 切换为 `'active'`，随后立即调 `ria_chat_tickets(create, planId: 'PL-03')` 派发真实工单（`commitTicketBatch` 同事务创建 `Topic` 并固化 `planNotes`，`PL-03` 派生标题即自动取该 `Topic.title`）。
 
@@ -228,7 +228,8 @@ ria_chat_tickets({
 ### 5.1 系统回调回合的极简门控（不过度设计）
 - **创建 `active Plan` 或将 `pending / paused → active`**：`pending / paused → active` 严格要求 **`isHumanTurn === true`**；创建全新 `active Plan` 仅允许在 **`isHumanTurn === true`** 或 **DSH 原生周期 `scheduler` 触发回合**（Gate 核验严格忠实于定时提示词）下放行，杜绝普通工单回调回合擅自新开计划或把待办开工；
 - **系统回调回合（`!isHumanTurn`）调用 `ria_chat_tickets(create)`**：
-  - 须满足以下两路之一，否则 **0 LLM 直接拒绝**：① **既有计划推进**：同时满足 `plan.status === 'active'` + `plan.trigger == null || plan.trigger.firedAt != null`（未点火未来计划绝不提前抢跑）+ `planId ∈ activeTurnWakePlanIds`（仅在 `agent/pre-step` 按本回合实际领取消息派生，并在同 `turn` 多 Step 间单调并集累积）；② **DSH 原生周期 `scheduler` 触发回合**直接派发单步单或同回合新建一次性计划的首单；
+  - 须满足以下两路之一，否则 **0 LLM 直接拒绝**：① **既有计划推进**：同时满足 `plan.status === 'active'` + `plan.trigger == null || plan.trigger.firedAt != null`（未点火未来计划绝不提前抢跑）+ `planId ∈ activeTurnWakePlanIds`（仅在 `agent/pre-step` 按本回合实际领取消息派生，并在同 `turn` 多 Step 间单调并集累积；`ticket.settled` 通知会把 notes 引用该结算工单的 pending Plan 及其上下文一并附带并唤醒）；② **DSH 原生周期 `scheduler` 触发回合**直接派发单步单或同回合新建一次性计划的首单；
+  - **相关 pending Plan 的激活与建单闭环**：系统回调回合可对上述被 `ticket.settled` 因果唤醒、且 status 仍为 `pending` 的 Plan 执行 `set_status: 'active'`（仍校验高风险会话步骤），激活后同一 `activeTurnWakePlanIds` 授权即可在该 Plan 下 `create` 工单；未命中的 pending 或任何 paused Plan 仍拒绝自动激活；
   - 满足后照常走现有二元 Gate（结合该 `Plan` 全文 / 定时提示词、`trigger.condition` 与刚结算工单 `latestReply` 核验条件与计划范围，**不引入人为步数上限或返工次数硬上限**）。
 - **轻量 `plans` 表 + 建单期不可变 `planNotes` 快照**：`plans` 存于 `state.sqlite` 却不设 `plan_events`（不设冗余 `title / topicId`）；任何通过 `commitTicketBatch` 创建且关联 `planId` 的工单，存储层在同一次同步 SQLite 事务内直读 `plans.notes` 并一次性固化写入不可变 **`Ticket.planNotes`**（写进 `ticket.created` 日志事件与 `tickets.plan_notes`，对 `plans` 表 0 写入）；即使后续改稿或计划完结删行，历史工单仍永久保留建单期计划全文快照。
 - **与在途关联工单的冲突门控及 `ria_chat_stop(mode='pause')` 分工**：
@@ -270,7 +271,7 @@ needsReview(T) =
 | **4. 推进中途用户临时改主意（「模块 3 改做日志脱敏，而且模块 2 拆成两步」）** | Chat 直接在人类回合调 `ria_chat_plan(update)` 修改 `notes`；因只建当下就绪工单、从未预建后续空单，**零 `cancel`、零脏单** |
 | **5. `T-202` 派发时目标执行者正忙（跑着另一张 Ria 单）** | `T-202` 记 `executorId = E` 稳态留 `open` 进入纯净 SQLite FIFO 排队（`followAppliedAt = null`，不提前标上游已阅）；待前单 `done` 后由 `wakeExecutorQueue(E)` 现采最新上下文派发 |
 | **6. 无 `active Plan` 时某张独立工单 `done` 通知到 Chat，Chat 想顺手再派一张优化单** | 系统回调回合（`!isHumanTurn`）未命中关联 `active Plan` → 硬规则 0 LLM 直接拒绝 `ria_chat_tickets(create)`，严守不擅自加码底线 |
-| **7. `plans` 表中存在 `pending` 待办 Todo 时，其他工单结算唤醒 Chat** | `pending` 严禁挂 `trigger` 且非 `'active'` 授权，系统回调回合硬规则禁止自行将其切入 `'active'` 或建单 |
+| **7. `plans` 表中存在 `pending` 待办 Todo 时，一张与该待办无关的工单结算唤醒 Chat** | `pending` 的 notes 未引用本次结算工单，不会被加入 `activeTurnWakePlanIds`；系统回调仍禁止将其切入 `'active'` 或建单 |
 | **8. 跨工作区 / 跨主机多步推进（如本机写代码 → 远程 GPU DSH/ACP 跑实验 → 本机写报告）** | 同一个 `Plan` 下每张动态建出的工单各自绑定自身 `WorkspaceLocator = (driverId, cwd)` 与 `followsHint`，允许跨驱动/跨仓 `follows` 传递上游交付摘要 |
 | **9. 存在未点火未来计划（`trigger.firedAt === null`：「下午 2 点重构导出接口」/「等缓存实验验证跑通后合入新策略」），但另一张无关工单先结算唤醒 Chat** | 虽为 `status='active'`，但因 `trigger.firedAt === null` 且未命中 `activeTurnWakePlanIds`，0 LLM 硬规则拦截 `ria_chat_tickets(create)`，绝不提前抢跑 |
 | **10. `schedule` 定时到点错失、DSH 崩溃重投或收据后停机丢收件箱** | 关机错失由 DSH `ctx.schedule` 启动补投；`agent/pre-step` 先 `await next()` 再按 `triggerVersion + deliveryMessageId` 精准区分 `returnClaims()` 未提交重试与真重复（真重复清空含 `runtime-context` 的消息返回 `{ ...decision, messages: [] }` 零消耗跳过，并在 `agent/status('idle')` 续唤醒 `inbox` 后续真实人类消息）；若 DSH 已标 `'ended'` 但收件箱消息在停机时丢失，`reconcileOnBoot` 凭 `lastDelivery` 同步事务置 `firedAt = now, deliveryMessageId` 闭合丢单窗 |

@@ -193,6 +193,39 @@ try {
     assert.equal(inbox[0].text.includes('BLOCKED-BARE-FULL-GOAL'), false)
   }
 
+  // A generic "继续..." retryNote is swallowed instead of duplicated as an increment.
+  {
+    const { h, executorId } = fresh()
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'need info' })
+    await h.runtime.createTicket({
+      ticketId: 'T-block-generic',
+      goal: 'BLOCKED-GENERIC-FULL-GOAL',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-basic',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+    h.clock.set(1200)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need info', at: 1200 })
+    await h.runtime.drain()
+    h.clock.set(1300)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{
+        type: 'update',
+        ticketId: 'T-block-generic',
+        patch: {},
+        retryNote: '继续刚才的任务',
+      }],
+    })
+    await h.runtime.drain()
+    const inbox = h.driver.getSession(executorId).inbox
+    assert.equal(inbox.length, 1)
+    assert.equal(inbox[0].text, '继续刚才的任务')
+    assert.equal(inbox[0].text.includes('补充：'), false)
+  }
+
   // Restoring a blocked ticket onto a different executor keeps the full TaskBrief.
   {
     const { h, executorId } = fresh()

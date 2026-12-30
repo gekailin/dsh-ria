@@ -507,6 +507,49 @@ try {
       releaseRecon?.()
     }
   }
+
+  // A system callback woken by a settled ticket may activate its related pending
+  // Plan and create the follow-up ticket under that Plan (the wake id comes from
+  // ChatOutboundAdapter's pending-plan mapping, covered in test/core/30).
+  {
+    const wakePlanId = 'P-pending-callback-e2e'
+    runtime.storage.insertPlan({
+      planId: wakePlanId,
+      status: 'pending',
+      notes: '待 T-done 完成后派发后续工作',
+      statusReason: null,
+      trigger: null,
+      createdAt: env.clock.now(),
+      updatedAt: env.clock.now(),
+    })
+    const callbackSnapshot = {
+      messages: [],
+      activeTurn: 999,
+      isHumanTurn: false,
+      activeTurnWakePlanIds: new Set([wakePlanId]),
+      activeTurnWakeTicketIds: new Set(),
+      usedContextAssistTicketIds: new Set(),
+      currentTurnHumanMessages: [],
+      isScheduleTurn: false,
+      isScheduleChange: false,
+    }
+    const activation = okOrFail(await service.submit({
+      tool: 'ria_chat_plan',
+      ops: [{ action: 'set_status', planId: wakePlanId, status: 'active', reason: 'T-done 已完结，激活待办计划' }],
+    }, callbackSnapshot), 'system callback pending plan activation')
+    assert.equal(activation.result.ok, true)
+    assert.equal(storage.getPlan(wakePlanId).status, 'active')
+    const followup = okOrFail(await service.submit({
+      tool: 'ria_chat_tickets',
+      create: [{ goal: 'System callback follow-up under activated plan', workspaceHint: 'E2E Workspace', executorHint: 'Executor One', planId: wakePlanId }],
+    }, callbackSnapshot), 'system callback create under activated plan')
+    const followupTicketId = followup.result.ticketIds[0]
+    assert.ok(followupTicketId)
+    await runtime.drain()
+    const followupTicket = storage.getTicket(followupTicketId)
+    assert.equal(followupTicket.status, 'running')
+    assert.equal(followupTicket.planId, wakePlanId)
+  }
 } finally {
   try { env.runtime.dispose() } catch { /* ignore */ }
   try { rmSync(env.root, { recursive: true, force: true }) } catch { /* ignore */ }

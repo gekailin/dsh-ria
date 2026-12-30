@@ -264,6 +264,24 @@ try {
     createdAt: 10,
     updatedAt: 10,
   })
+  h.storage.insertPlan({
+    planId: 'P-chat-pending',
+    status: 'pending',
+    notes: '待 T-chat 完成后派发后续工作',
+    statusReason: null,
+    trigger: null,
+    createdAt: 11,
+    updatedAt: 11,
+  })
+  h.storage.insertPlan({
+    planId: 'P-chat-unrelated',
+    status: 'pending',
+    notes: '待 T-other 完成后派发',
+    statusReason: null,
+    trigger: null,
+    createdAt: 12,
+    updatedAt: 12,
+  })
   await h.runtime.createTicket({
     ticketId: 'T-chat',
     goal: 'Goal for chat outbound',
@@ -294,6 +312,8 @@ try {
   assert.match(deliveredText, /已完成核心修改/)
   assert.match(deliveredText, /执行者完整回复原文/)
   assert.match(deliveredText, /Plan body unique from storage/)
+  assert.match(deliveredText, /\[RIA_PLAN_CONTEXT planId=P-chat-pending status=pending\]/)
+  assert.equal(deliveredText.includes('P-chat-unrelated'), false)
   assert.ok(delivered.source.rpcId.startsWith('ria:sys:ticket:'))
   assert.equal(delivered.source.kind, 'notice')
   assert.equal(delivered.source.form, 'notice')
@@ -303,7 +323,7 @@ try {
   assert.equal(outbound.wasMessageDelivered(delivered.id), true)
 
   buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
-  assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-chat'])
+  assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-chat', 'P-chat-pending'])
 
   // Noisy intermediate ticket events and completed inspector onboard/reflection tickets must not wake Chat;
   // settled tickets with cleared executorId must display the last attempt's executorId.

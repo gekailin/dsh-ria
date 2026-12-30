@@ -657,6 +657,11 @@ export function buildPhaseAPrompt(input: PhaseAInput): JudgePrompt {
       ? '（无）'
       : input.plans.map(plan => `- [${plan.planId}] status=${plan.status} updatedAt=${plan.updatedAt} notes=${clip(plan.notes, 1000)}`).join('\n'),
     '',
+    '## 同仓正在运行的写工单（判断并发写的唯一依据）',
+    (input.concurrentWrites ?? []).length === 0
+      ? '（无）'
+      : (input.concurrentWrites ?? []).map(ticket => `- [${ticket.ticketId}] driverId=${ticket.driverId} cwd=${ticket.workspaceCwd} executor=${ticket.executorId ?? '未派发'} goal=${clip(ticket.goal, 300)}`).join('\n'),
+    '',
     '## 环境',
     json({
       drivers: input.drivers,
@@ -673,7 +678,7 @@ export function buildPhaseAPrompt(input: PhaseAInput): JudgePrompt {
     '- 若请求 create 已携带 newExecutor，preferredExecutorId 保持 null，dispatchSpec 可留空；Resolve 会按显式 newExecutor 新建专用执行者并派发，不要要求用户重新提供标题或沙箱。',
     '- ruleTargetExecutorId 由项目项目规则中的分工规则推导，且必须来自画像或为 null；excludedExecutorIds 仅用于语义负向禁区（negTags / 规则），必须来自画像。',
     '- dispatchSpec 仅当规则或用户原话明确要求新建执行者并指定 model / preset 时给出；否则为 null。model 必须来自已知目录时由外部校验；不确定时留空。若请求已携带 newExecutor，preferredExecutorId 保持 null、dispatchSpec 可留空，Resolve 会采用显式 newExecutor 创建新执行者。',
-    '- concurrentWriteConflict 仅当本单与同仓在跑写工单存在明显同文件/同核心撞车时为 true。',
+    '- concurrentWriteConflict 仅在目标工作区与上方“同仓正在运行的写工单”中某张工单的 driverId + cwd 完全相同，且本单与该工单明显同文件/同核心撞车时为 true；上方列表为空，或没有同仓在跑写工单时，必须为 false。',
     '- 若项目规则约定工单完成后还要归档/压缩/恢复权限等收尾步骤，且本次请求未提供 planId，则 requiresPlanForWrapUp=true 并说明原因。',
     '- topicTitle 可给简短标题或 null；planId 仅可沿用请求中已给出的 active planId，不得编造。',
     '',

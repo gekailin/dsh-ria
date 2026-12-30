@@ -266,6 +266,27 @@ const plainResumeBrief = buildDispatchBrief({
   cognitions,
 })
 assert.equal(plainResumeBrief, '继续刚才的任务')
+for (const genericNote of [
+  '继续',
+  '继续刚才的任务',
+  '继续完成工单 T-blocked-resume',
+  '请继续当前任务。',
+  '继续吧',
+  'continue',
+  'please resume the task',
+]) {
+  const brief = buildDispatchBrief({
+    ticket: makeTicket({
+      ...blockedResumeTicket,
+      ticketId: 'T-blocked-generic',
+      retryNote: genericNote,
+    }),
+    workspace,
+    executorId: 'exec-1',
+    cognitions,
+  })
+  assert.equal(brief, '继续刚才的任务', `generic retryNote must not duplicate: ${genericNote}`)
+}
 const longResumeNote = '用户补充：' + 'X'.repeat(600)
 const longResumeBrief = buildDispatchBrief({
   ticket: makeTicket({ ...blockedResumeTicket, ticketId: 'T-blocked-long', retryNote: longResumeNote }),

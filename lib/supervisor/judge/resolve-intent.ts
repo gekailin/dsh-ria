@@ -1608,8 +1608,12 @@ export async function resolvePlanIntent(input: ResolvePlanInput): Promise<GateOu
         return reject({ code: 'invalid_intent', reason: '仅人类回合或 DSH 原生周期 scheduler 触发回合可新建 active 计划' })
       }
     }
-    if (op.action === 'set_status' && desired === 'active' && existing !== null && existing.status !== 'active' && !input.snapshot.isHumanTurn) {
-      return reject({ code: 'invalid_intent', reason: '将 pending/paused 计划切换为 active 必须由人类回合发起' })
+    const systemCallbackActivation = !input.snapshot.isHumanTurn
+      && existing !== null
+      && existing.status === 'pending'
+      && hasId(input.snapshot.activeTurnWakePlanIds, existing.planId)
+    if (op.action === 'set_status' && desired === 'active' && existing !== null && existing.status !== 'active' && !input.snapshot.isHumanTurn && !systemCallbackActivation) {
+      return reject({ code: 'invalid_intent', reason: '将 pending/paused 计划切换为 active 必须由人类回合发起（系统回调仅可激活本回合因果唤醒的 pending Plan）' })
     }
 
     const topicId = existing !== null ? input.storage.findLastTopicIdForPlan(planId) : null
@@ -1866,6 +1870,17 @@ function buildPhaseAInput(
     userRules: activeCognitions(input, cognition => cognition.scope === 'user'),
     workspaces,
     plans: input.storage.listActivePlans(),
+    concurrentWrites: input.storage.listRunningTickets()
+      .filter(ticket => ticket.status === 'running' && ticket.accessMode === 'write')
+      .map(ticket => ({
+        ticketId: ticket.ticketId,
+        goal: ticket.goal,
+        driverId: ticket.driverId,
+        workspaceCwd: ticket.workspaceCwd,
+        executorId: ticket.executorId ?? ticket.attempts[ticket.attempts.length - 1]?.executorId ?? null,
+        status: ticket.status,
+      }))
+      .sort((left, right) => left.ticketId.localeCompare(right.ticketId)),
     drivers: [...input.env.listDriverIds()],
     scratchRoot: input.env.riaRoot ?? null,
     settings: {
@@ -2098,16 +2113,20 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         reason: phaseA.requiresPlanReason ?? '项目长期规则要求工单完成后执行收尾会话操作；请先用 ria_chat_plan 建立轻量 Plan 并带 planId 建单',
       })
     }
-    if (phaseA.concurrentWriteConflict === true) {
-      return reject({
-        code: 'need_user_confirm',
-        reason: '检测到同仓库明显并发写冲突，请确认是排到同一执行者队列、记入 Plan 稍后再推，还是仍并行开跑',
-        options: ['排到同一执行者队列', '记入 Plan 稍后再推', '仍并行开跑'],
-      })
-    }
     const workspaceRes = resolvePhaseAWorkspaceChoice(input, phaseA.workspace, now)
     if (!workspaceRes.ok) return workspaceRes.reject
     const { choice, draft, locator } = workspaceRes.value
+    if (phaseA.concurrentWriteConflict === true) {
+      const sameRepoWrites = input.storage.listRunningTicketsByLocator(locator.driverId, locator.cwd)
+        .filter(ticket => ticket.accessMode === 'write')
+      if (sameRepoWrites.length > 0) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: '检测到同仓库明显并发写冲突，请确认是排到同一执行者队列、记入 Plan 稍后再推，还是仍并行开跑',
+          options: ['排到同一执行者队列', '记入 Plan 稍后再推', '仍并行开跑'],
+        })
+      }
+    }
     const driver = input.env.getDriver(choice.driverId)
     if (!driver) {
       return reject({ code: 'need_user_confirm', reason: `驱动 ${choice.driverId} 未注册，无法派发工单`, candidates: [choice.driverId] })

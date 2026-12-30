@@ -169,6 +169,14 @@ export function isTriggerFired(trigger: NonNullable<PlanItem['trigger']>): boole
   return trigger.firedAt != null
 }
 
+/** True when a plan's free-form notes mention this ticket id as a standalone token. */
+export function planReferencesTicket(plan: Pick<PlanItem, 'notes'> | string, ticketId: string): boolean {
+  const id = ticketId.trim().toLowerCase()
+  if (id.length === 0) return false
+  const notes = typeof plan === 'string' ? plan : plan.notes
+  return notes.toLowerCase().split(/[^a-z0-9_-]+/).includes(id)
+}
+
 export function hasAppliedFollower(ticketId: string, allTickets: readonly Ticket[]): boolean {
   return allTickets.some(candidate =>
     candidate.followAppliedAt !== null && candidate.follows.includes(ticketId)

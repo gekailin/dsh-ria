@@ -724,6 +724,7 @@ function baseFixture() {
     userRules: [],
     workspaces: [],
     plans: [],
+    concurrentWrites: [],
     drivers: ['dsh'],
     scratchRoot: null,
     settings: { observeAutoApprove: false, contextAssist: false, allowHighRiskSessionOps: false },
@@ -739,6 +740,20 @@ function baseFixture() {
   const phaseAPrompt = buildPhaseAPrompt(phaseAInput)
   assert.ok(phaseAPrompt.prompt.includes('phase_a_ticket_create'))
   assert.ok(phaseAPrompt.prompt.includes('need_user_confirm'))
+  assert.match(phaseAPrompt.prompt, /同仓正在运行的写工单/)
+  assert.match(phaseAPrompt.prompt, /必须为 false/)
+  const phaseAPromptWithWrite = buildPhaseAPrompt({
+    ...phaseAInput,
+    concurrentWrites: [{
+      ticketId: 'T-run',
+      goal: '修改鉴权中间件',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/w',
+      executorId: 'exec-1',
+      status: 'running',
+    }],
+  })
+  assert.match(phaseAPromptWithWrite.prompt, /\[T-run\] driverId=dsh cwd=\/tmp\/w executor=exec-1 goal=修改鉴权中间件/)
 }
 
 for (const h of harnesses) h.cleanup()

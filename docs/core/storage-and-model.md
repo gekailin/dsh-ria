@@ -115,7 +115,7 @@ lib/storage/
   - `inspectorCleanedAt`: `number | null`（仅 `inspector === true` 生效：内部临时只读 Inspector 会话终态归档清理完成后的落盘时间戳，供 `reconcileDriver` 精准补齐重启/断网漏回收的临时 Inspector 会话）
   - `dispatchSpec: { model?: ModelRef; preset?: string } | null`（非空即表示由 Gate & Phase A 结合自然语言 `rule` 产出「在本单 `driverId` 上新建执行者」规格并可选指定 `model` 与 Agent `preset`，供 Phase B P1 零 LLM 照单新建执行者；若规则同时约定做完后归档、压缩或恢复配置，则统一经 `Plan` 收尾步骤执行）
   - `attempts: AttemptRecord[]`（活跃尝试指针 `dispatchMessageId / claimedAt / claimedSeq` 经 `currentAttempt(T)` 派生，当前派发轮次自动重试次数经 `rules.ts` 纯函数 **`autoRetryCount(T)`** 派生，当前连续执行轮次已按需下发的参考资料版本集经 **`deliveredRefKeys(T)`** 派生；轻量 `AttemptRecord = { attemptNo, executorId, dispatchMessageId?: string | null, trigger: 'ria' | 'auto_retry' | 'reopen' | 'human_direct' | 'reference_delivery', deliveredRefKeys?: string[], startedAt, claimedAt?, claimedSeq?, endSeq?, finishedAt?, outcome: AttemptOutcome, error?, summary? }`，其中 `AttemptOutcome = 'running' | 'done' | 'failed' | 'blocked' | 'cancelled' | 'transient_error' | 'reference_requested'`；以 `(executorId, claimedSeq, endSeq)` 作为指向执行者原生会话日志的零拷贝精确区间指针供看板/Chat/反思按需回查中间消息与工具过程，绝不把流式碎片或长篇 `finalReply` 重复塞进 `attempts[]` / `ticket_events`；崩溃防双发意图 `pending_dispatches` 存于 §3.6 运行时控制表、不污染 `Ticket` 与 `ticket_events`）
-  - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明：同执行者 `blocked` 恢复时由 `brief-builder` 仅作单行 ≤200 字的极短增量附在「继续刚才的任务」后，不重发完整 `TaskBrief`；`reopen` 附加说明仍注入完整 `TaskBrief`；在 `ticket.dispatched` 消费投递后归约清 `null`）
+  - `retryNote: string | null`（`blocked → open` 恢复补充或 `reopen` 附加说明：同执行者 `blocked` 恢复时由 `brief-builder` 仅作单行 ≤200 字的极短增量附在「继续刚才的任务」后（纯续跑语义不重复追加），不重发完整 `TaskBrief`；`reopen` 附加说明仍注入完整 `TaskBrief`；在 `ticket.dispatched` 消费投递后归约清 `null`）
   - `resolution: TicketResolution | null`（终态交付/失败/取消结构化结论，非终态恒为 `null`）
   - `latestReply: string | null`：每次 `turn_end` 结算落库时，**同步将本轮执行者的最终回复原文落盘记入 `Ticket.latestReply`**（同时保留在 `ticket.settled` 事件载荷中供历史回查，不在 `attempts[]` 重复双存；**落盘保护上限 64 KiB**，超限时截断并附 `(executorId, claimedSeq, endSeq)` 指针供 `readTranscript` 回查全量原文，防巨量输出撑爆 `state.sqlite` 与 `ticket_events`），供 Chat 如实转告用户与看板工单详情弹板直接展示。
   - `reviewedAt: number | null`、`reviewedBy: 'user' | 'auto_thread' | null`
@@ -184,7 +184,7 @@ lib/storage/
   }
   ```
 - **核心契约与边界**：
-  - **`pending`（Todo 待办）与 `active` 一体流转**：Todo 无需跨存储迁移；`pending` 严禁挂载 `trigger`，绝不向 DSH `ctx.schedule` 注册任务、绝不在系统回调或 `reconcileOnBoot` 中误触发；人类回合（`isHumanTurn === true`）发令开工或预约触发器时，直接原地将 `status` 切换为 `'active'`（并按需写入 `trigger`）；
+  - **`pending`（Todo 待办）与 `active` 一体流转**：Todo 无需跨存储迁移；`pending` 严禁挂载 `trigger`，绝不向 DSH `ctx.schedule` 注册任务、绝不在 `reconcileOnBoot` 中误触发；人类回合（`isHumanTurn === true`）发令开工或预约触发器时，直接原地将 `status` 切换为 `'active'`（并按需写入 `trigger`）；系统回调回合仅当该 pending Plan 的 notes 以独立 token 引用本回合 `ticket.settled` 工单、从而被出站通知加入 `activeTurnWakePlanIds` 时，才允许激活它（仍受既有高风险会话步骤校验），其余 pending 不会被自动触发；
   - **无独立 `title` 与 `topicId`（不单独维护，零表间回写）**：对外展示标题与 DSH 定时任务名统一由 **`planDisplayTitle = derivedTopic?.title ?? firstLinePreview(plan.notes)`** 派生（`derivedTopic` 直接查 `tickets` 中该 `planId` 最后一张工单所属 `Topic`，不单独维护绑定）；建单 `commitTicketBatch` 在同一次 SQLite 同步事务内直读 `plans.notes` 写入 `Ticket.planNotes`，对 `plans` 表 **0 写入**；
   - **`status = 'active'` 即用户授权生效的一次性计划（不做周期 Plan）**：仅允许在人类回合（`isHumanTurn === true`）或 DSH 原生周期 `scheduler` 触发回合创建为 `'active'`（人类回合亦可由 `'pending' / 'paused'` 切入 `'active'`）：
     - 当 `trigger == null`：立即生效的动态多步计划（靠关联工单 `tickets.plan_id` 结算回调持续推进）；

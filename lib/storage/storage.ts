@@ -705,10 +705,13 @@ export class RiaStorage implements ReadonlyRiaStorage {
       const creatingIds = new Set((input.tickets ?? []).map(ticket => ticket.ticketId))
       this.validateBatchExpectedVersions(input.expectedVersions, creatingIds)
       const createdTopics = this.insertBatchRecords(input, fallbackAt)
+      const batchCancelledIds = new Set((input.ticketActions ?? [])
+        .filter(action => action.type === 'cancel')
+        .map(action => action.ticketId))
 
       const touched = new Map<string, Ticket>()
       for (const ticketInput of input.tickets ?? []) {
-        const created = this.createTicketFromBatch(ticketInput, fallbackAt, createdTopics)
+        const created = this.createTicketFromBatch(ticketInput, fallbackAt, createdTopics, batchCancelledIds)
         touched.set(created.ticketId, created)
       }
 
@@ -763,10 +766,20 @@ export class RiaStorage implements ReadonlyRiaStorage {
     return createdTopics
   }
 
-  private createTicketFromBatch(ticketInput: NewTicketInput, fallbackAt: number, createdTopics: Topic[]): Ticket {
+  private createTicketFromBatch(
+    ticketInput: NewTicketInput,
+    fallbackAt: number,
+    createdTopics: Topic[],
+    batchCancelledIds: ReadonlySet<string>,
+  ): Ticket {
     const at = ticketInput.at ?? fallbackAt
     const follows = ticketInput.follows ?? []
     this.assertFollowsAcyclic(ticketInput.ticketId, follows)
+    const waitingUpstream = follows.some(upstreamId => {
+      if (batchCancelledIds.has(upstreamId)) return false
+      const upstream = this.tickets.get(upstreamId)
+      return upstream !== null && (upstream.status === 'open' || upstream.status === 'running')
+    })
     const planId = ticketInput.planId ?? null
     let planNotes: string | null = null
     if (planId !== null) {
@@ -802,6 +815,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
           planNotes,
           preferredExecutorId: ticketInput.preferredExecutorId ?? null,
           follows,
+          ...(waitingUpstream ? { waitingUpstream: true as const } : {}),
           status: ticketInput.status ?? 'open',
           executorId: ticketInput.executorId ?? null,
           attempts: ticketInput.attempts ?? [],

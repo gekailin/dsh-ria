@@ -334,6 +334,7 @@ export class TicketDispatcher {
     let waitingSeq = -1
     let restoredSeq = -1
     for (const event of events) {
+      if (event.type === 'ticket.created' && event.payload.waitingUpstream === true) waitingSeq = event.seq
       if (event.type === 'ticket.queued' && event.payload.waitingUpstream === true) waitingSeq = event.seq
       if (event.type === 'ticket.updated' && event.payload.restore === true) restoredSeq = event.seq
     }
@@ -665,6 +666,30 @@ export class TicketDispatcher {
             outcome = { kind: 'waiting_upstream', ticket: latestAfterProbe }
           }
           return
+        }
+        // A waiting Follow may reach dispatch before its asynchronous
+        // blockWaitingFollowersOf effect runs (startup reconciliation, crash
+        // recovery, or a cross-executor queue wake). Respect the persisted
+        // waiting marker inside the dispatch locks so it parks instead of
+        // dispatching and silently cancelling a blocked/failed/cancelled
+        // upstream. Human restore clears the marker; Case 04 never had one;
+        // a done upstream is not a non-done upstream and still wakes normally.
+        if (this.wasWaitingOnUpstream(ticketId)) {
+          const nonDoneUpstream = upstreamTickets.find(upstream =>
+            upstream.status === 'blocked' || upstream.status === 'failed' || upstream.status === 'cancelled')
+          if (nonDoneUpstream) {
+            const message = `前置工单 ${nonDoneUpstream.ticketId} 已处于 ${nonDoneUpstream.status}，不自动派发或取消，等待人工决策`
+            const blocked = this.deps.storage.settleTicket(
+              ticketId,
+              'blocked',
+              { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
+              'system:dispatch',
+              Math.max(at, latestAfterProbe.updatedAt),
+              latestAfterProbe.version,
+            )
+            outcome = { kind: 'blocked', ticket: blocked }
+            return
+          }
         }
       }
       const effectiveAt = Math.max(at, activeTicket.updatedAt)

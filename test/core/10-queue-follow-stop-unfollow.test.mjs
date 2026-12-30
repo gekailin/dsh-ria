@@ -51,6 +51,23 @@ async function makeBlocked(h, executorId, ticketId) {
   await h.runtime.drain()
   return h.storage.getTicket(ticketId)
 }
+function settleBlockedWithoutEffects(h, ticketId) {
+  const ticket = h.storage.getTicket(ticketId)
+  return h.storage.settleTicket(
+    ticketId,
+    'blocked',
+    {
+      blockerCode: 'environment_lost',
+      blockerMessage: 'simulated reconcile race',
+      attemptMode: 'finalize_current',
+      attemptOutcome: 'blocked',
+      summary: 'simulated reconcile race',
+    },
+    'test:race',
+    h.clock.now(),
+    ticket.version,
+  )
+}
 
 try {
   // FIFO queue and a goal-only update preserve queue position.
@@ -343,6 +360,80 @@ try {
     assert.equal(superseded.resolution?.reason, 'superseded_by_follow')
     await claimAndTurnEnd(h, followerExecutor, 'case04 child done')
     assert.equal(h.storage.getTicket('T-case04-review-child').status, 'done')
+  }
+
+  // Startup reconciliation / crash race: T1 is already blocked while T2 still has
+  // a persisted waiting marker and blockWaitingFollowersOf has not run. A direct
+  // queue wake must park T2 in the lock instead of dispatching and cancelling T1.
+  {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const followerExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-follow-race',
+      title: 'Follow Race',
+      workspaceId,
+    }).executorId
+    await createTicket(h, upstreamExecutor, 'T-follow-race-upstream')
+    h.driver.claimNext(upstreamExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, followerExecutor, 'T-follow-race-child', {
+      follows: ['T-follow-race-upstream'],
+    })
+    const waiting = h.storage.getTicket('T-follow-race-child')
+    assert.equal(waiting.status, 'open')
+    assert.equal(h.storage.listTicketEvents('T-follow-race-child').some(event =>
+      event.type === 'ticket.queued' && event.payload.waitingUpstream === true), true)
+    settleBlockedWithoutEffects(h, 'T-follow-race-upstream')
+    assert.equal(h.storage.getTicket('T-follow-race-upstream').status, 'blocked')
+    await h.runtime.engine.wakeExecutorQueue(followerExecutor)
+    await h.runtime.drain()
+    const upstream = h.storage.getTicket('T-follow-race-upstream')
+    assert.equal(upstream.status, 'blocked')
+    assert.notEqual(upstream.resolution?.reason, 'superseded_by_follow')
+    const child = h.storage.getTicket('T-follow-race-child')
+    assert.equal(child.status, 'blocked')
+    assert.equal(child.blockerCode, 'need_clarification')
+    assert.equal(child.followAppliedAt, null)
+  }
+
+  // Background-creation window: ticket.created already carries the waiting
+  // marker, so even before any ticket.queued event T2 parks if T1 settles first.
+  {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const followerExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-follow-created-window',
+      title: 'Follow Created Window',
+      workspaceId,
+    }).executorId
+    await createTicket(h, upstreamExecutor, 'T-follow-created-window-upstream')
+    h.driver.claimNext(upstreamExecutor, h.clock.now())
+    await h.runtime.drain()
+    h.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-follow-created-window-child',
+        goal: 'goal created window',
+        driverId: h.driver.driverId,
+        workspaceCwd: '/tmp/ticket-queue',
+        preferredExecutorId: followerExecutor,
+        accessMode: 'write',
+        follows: ['T-follow-created-window-upstream'],
+      }],
+    })
+    const events = h.storage.listTicketEvents('T-follow-created-window-child')
+    assert.equal(events.length, 1)
+    assert.equal(events[0].type, 'ticket.created')
+    assert.equal(events[0].payload.waitingUpstream, true)
+    settleBlockedWithoutEffects(h, 'T-follow-created-window-upstream')
+    await h.runtime.engine.tryAutoDispatch('T-follow-created-window-child')
+    await h.runtime.drain()
+    const upstream = h.storage.getTicket('T-follow-created-window-upstream')
+    assert.equal(upstream.status, 'blocked')
+    assert.notEqual(upstream.resolution?.reason, 'superseded_by_follow')
+    const child = h.storage.getTicket('T-follow-created-window-child')
+    assert.equal(child.status, 'blocked')
+    assert.equal(child.blockerCode, 'need_clarification')
+    assert.equal(child.followAppliedAt, null)
   }
 
   // Queue head waiting upstream must not starve independent or ready-follow tickets behind it.

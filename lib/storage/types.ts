@@ -121,6 +121,8 @@ export interface TicketCreatedPayload {
   planNotes?: string | null
   preferredExecutorId?: string | null
   follows?: string[]
+  /** Internal marker: this Follow was created while an upstream was still open/running. */
+  waitingUpstream?: true
   status?: 'open' | 'running'
   executorId?: string | null
   attempts?: AttemptRecord[]

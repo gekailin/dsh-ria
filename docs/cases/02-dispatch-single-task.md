@@ -115,7 +115,7 @@ ria_chat_tickets({
   │        - Topic TP-01（title='工单导出功能'）
   │        - Ticket T-101（status='open', topicId='TP-01', driverId='dsh', workspaceCwd='/home/dev/proj/ticket-system'）
   │    · 锁外经 Supervisor runtime/brief-builder 组装无侵入 DispatchPayload（goal / acceptance / cwd /
-  │      accessMode='write' / important=true 认知内联 + 按 scope+kind 自动分组的可用参考资料合集目录 / concurrentPeers 并发提示）
+  │      accessMode='write' / important=true 认知内联 + 项目概览单条与按 scope+kind 自动分组的可用参考资料目录 / concurrentPeers 并发提示）
   │    · Ticket 子系统直接派发（毫秒级快锁，零 LLM）：
   │        - withTicketLock(T-101) → withExecutorLock(sess_cheng)：
   │            · 若 sess_cheng 已有活跃占位（running 单或 observedSlot）→ 记 T-101.executorId = sess_cheng 稳态留 open（按 createdAt FIFO）
@@ -244,7 +244,7 @@ ria_chat_tickets({
 
 `TaskBrief` 由 Supervisor `runtime/brief-builder` 渲染为一条清晰结构化的标准用户消息投递给执行者，**绝不修改目标会话的系统提示词、工具列表或既有上下文**：
 - 必填：`ticketId`、`goal`、`cwd`、`accessMode`；
-- 分级认知与附件注入：`acceptance`、全部用户标记为 **`important === true`** 的 `active` 条目（`scope ∈ {'global', 'project:<workspaceId>'}`）直接内联（项目 `overview` 不再内联，改由项目概览合集按需提供），同时在末尾附上该范围下按 scope+kind 自动分组的「可用参考资料合集目录」（项目概览独立为 `REF-col-overview-*`，目录只列合集 ID、标题、成员数与最后更新时间，不逐条列成员；执行者按合集 ID 索取时返回组内全部成员最新**完整 `body`**，也兼容按单个 `cognitionId` / `REF-overview-*` 精确索取，详见 [案例 07](07-memory-and-rules.md) 与 [案例 08](08-approvals-and-questions.md)）、以及 `attachments`（Master 侧本地路径，由驱动透明适配上传）；
+- 分级认知与附件注入：`acceptance`、全部用户标记为 **`important === true`** 的 `active` 条目（`scope ∈ {'global', 'project:<workspaceId>'}`）直接内联（项目 `overview` 不再内联，改由项目概览单条按需提供），同时在末尾附上「可用参考资料目录」（项目概览以 `REF-overview-*` 单条先列、不再归入合集，其余按 scope+kind 自动分组为合集；目录列项目概览与合集 ID、标题、成员数与最后更新时间，不逐条列成员；执行者按项目概览 ID 或合集 ID 索取时返回最新**完整 `body`**（项目概览返回 overview 正文，合集返回组内全部成员），也兼容按单个 `cognitionId` / `REF-overview-*` 精确索取，详见 [案例 07](07-memory-and-rules.md) 与 [案例 08](08-approvals-and-questions.md)）、以及 `attachments`（Master 侧本地路径，由驱动透明适配上传）；
 - 若 `accessMode === 'write'`：注入同工作区在跑 `concurrentPeers` 并发协作提示（列出并行工单目标摘要，提醒尽量收敛改动范围、勿 `git checkout -- .` / `git reset --hard`、勿随意切分支、遇冲突及时停下汇报）；
 - 若 `accessMode === 'read'`：在指令中明示「本单为只读调研/评审，禁止修改业务仓库文件与提交改动」。
 
@@ -271,7 +271,7 @@ ria_chat_tickets({
 收到 `turn_end` 后触发 1 次无会话结构化 `TurnVerdict` 裁决：
 - **输入**：工单 `goal / acceptance / accessMode`、`stopReason`、Executor 末轮 `finalText`（过长时首尾+关键工具摘要裁剪）、`[claimedSeq, endSeq]` 内用户中途 `steer` / 转发指令（`origin ∈ {'human', 'ria_steer', 'ria_forward'}`，排除 `context_assist`，以其修正后的最新意图为准；绝不因执行者未采纳可选 `context_assist` 参考判失败；若属连续资料下发链则衔接前序 `outcome='reference_requested'` 尝试摘要）、工具报错/审批被拒信号、Topic 当前 `title`；
 - **输出**：
-  - `outcome`: `'done'` | `'blocked'` | `'failed'` | `'waiting_background(waitIds)'` | `'request_references(cognitionIds[])'`（严格仅当执行者纯粹索取允许范围内参考资料合集目录（或兼容的单条成员/概览 ID）且无夹带需人裁决的业务问题时触发：校验范围白名单与合集/成员键均 `${referenceId}@${version} ∉ (deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E))`，结算窗无人类插话时走原槽保槽 `ticket.dispatched(trigger='reference_delivery')` 交付组内全部成员最新完整 `body`（单条仍兼容）；若窗内人类已介入则落 `blocked(need_clarification)` 释放槽位并回补事件，若投递失败则落 `blocked(environment_lost)`）
+  - `outcome`: `'done'` | `'blocked'` | `'failed'` | `'waiting_background(waitIds)'` | `'request_references(cognitionIds[])'`（严格仅当执行者纯粹索取允许范围内参考资料目录（项目概览单条、合集或兼容的单条成员/概览 ID）且无夹带需人裁决的业务问题时触发：校验范围白名单与项目概览/合集/成员键均 `${referenceId}@${version} ∉ (deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E))`，结算窗无人类插话时走原槽保槽 `ticket.dispatched(trigger='reference_delivery')` 交付最新完整 `body`（项目概览返回 overview 正文，合集返回组内全部成员，单条仍兼容）；若窗内人类已介入则落 `blocked(need_clarification)` 释放槽位并回补事件，若投递失败则落 `blocked(environment_lost)`）
   - `summary`: 面向用户的简洁可交付结论（含产物/验证情况）
   - `blockerCode?` / `blockerMessage?`: 当 `outcome='blocked'` 时必填（`blockerOwner(blockerCode)` 由纯函数派生）
   - `topicTitle?`: `string | null`（默认 `null`；仅当本轮结果明显揭示了原本模糊主题的具体内容时，直接给出更新后的简洁标题，同事务落库，零额外异步重算 LLM）

@@ -726,17 +726,19 @@ try {
         cognitionCreated('C-col-other-rule', { scope: `project:${other.workspaceId}`, kind: 'rule', title: 'Other Rule', body: 'OTHER-COLLECTION-BODY' }),
       ],
     })
-    const overviewCollection = overviewCollectionId(workspaceId)
+    const overviewRefId = workspaceOverviewRefId(workspaceId)
+    const legacyOverviewAlias = overviewCollectionId(workspaceId)
     const projectRuleCollection = referenceCollectionId(`project:${workspaceId}`, 'rule')
     const foreignRuleCollection = referenceCollectionId(`project:${other.workspaceId}`, 'rule')
     await runningTicket(h, executorId, 'T-collection-refs')
 
-    // 1) assessQuestion: overview collection and multi-member collection return all member bodies.
-    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [overviewCollection] })
+    // 1) assessQuestion: the single overview entry and multi-member collections return complete bodies.
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [overviewRefId] })
     const overviewAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-overview' }))
     assert.equal(overviewAnswer.kind, 'answer')
-    assert.ok(overviewAnswer.answers.includes('[' + overviewCollection + '] 项目概览合集'))
+    assert.ok(overviewAnswer.answers.includes('[' + overviewRefId + '] 项目概览（Collections）'))
     assert.ok(overviewAnswer.answers.includes('COLLECTION-OVERVIEW-V1'))
+    assert.equal(overviewAnswer.answers.includes('项目概览合集'), false)
 
     h.judge.questions.push({ kind: 'reference_request', cognitionIds: [projectRuleCollection] })
     const collectionAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-rules' }))
@@ -835,6 +837,15 @@ try {
     assert.ok(mixedAnswer.answers.includes('[' + projectRuleCollection + '] 项目规则合集（成员 2）'))
     assert.ok(mixedAnswer.answers.includes('RULE-ONE-BODY-V2'))
     assert.ok(mixedAnswer.answers.includes('RULE-TWO-BODY'))
+
+    // 8) The legacy overview-collection alias still resolves to the single overview reference.
+    await runningTicket(h, executorId, 'T-collection-alias')
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [legacyOverviewAlias] })
+    const aliasAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-alias' }))
+    assert.equal(aliasAnswer.kind, 'answer')
+    assert.ok(aliasAnswer.answers.includes('[' + overviewRefId + '] 项目概览（Collections）'))
+    assert.ok(aliasAnswer.answers.includes('COLLECTION-OVERVIEW-V1'))
+    assert.equal(aliasAnswer.answers.includes('项目概览合集'), false)
   }
 
   console.log('interaction, racing, abort, continued and reference tests passed')

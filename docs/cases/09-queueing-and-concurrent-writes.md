@@ -109,7 +109,7 @@
 ### 3.2 第二层：`TaskBrief` 并发协作提示 + 共享仓库 Git 安全礼仪
 
 1. **常规共享工作区礼仪（零打扰，免中途 `steer`）**：
-   - 凡目标工作区存在 ≥2 个已纳管会话（或当前存在活跃同伴单），所有 `write` 工单的 `TaskBrief` 在派发时即附带 1 段简明共享工作区约束（结合 `important=true` 内联与按 scope+kind 自动分组的可用参考资料合集目录（项目概览独立合集），**绝不对已在跑的 `T-101` 自动盲发系统 `steer` 打扰其思路**；仅当用户在已纳管监听会话直接新起/插话并开启 `settings.contextAssist === true` 时，才允许 Chat 经 Supervisor 双层门控发出非强制 `ifBusyOnly` 并发写预警）：
+   - 凡目标工作区存在 ≥2 个已纳管会话（或当前存在活跃同伴单），所有 `write` 工单的 `TaskBrief` 在派发时即附带 1 段简明共享工作区约束（结合 `important=true` 内联与项目概览单条 + 按 scope+kind 自动分组的可用参考资料目录，**绝不对已在跑的 `T-101` 自动盲发系统 `steer` 打扰其思路**；仅当用户在已纳管监听会话直接新起/插话并开启 `settings.contextAssist === true` 时，才允许 Chat 经 Supervisor 双层门控发出非强制 `ifBusyOnly` 并发写预警）：
      - 尽量收敛改动范围，仅修改本工单明确需要触及的文件；
      - **严禁**对非本单引起的未暂存改动执行 `git checkout -- .`、`git reset --hard`、`git clean -fd` 或随意切换 Git 分支；
      - 切勿回退或覆写其他 Agent 的并行改动；如遇到直接文件编辑冲突、锁文件/测试相互干扰，立即停下并清晰汇报冲突点，由 Ria 协同处理。

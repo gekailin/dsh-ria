@@ -2,6 +2,7 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Cognition, Executor } from '../../storage/types.ts'
 import {
   WORKSPACE_OVERVIEW_REF_PREFIX,
+  buildReferenceCatalog,
   buildReferenceCollections,
   collectionCoveredMemberIds,
   collectAvailableReferences,
@@ -10,6 +11,7 @@ import {
   orderReferenceCatalog,
   orderReferenceCollections,
   overviewCollectionId,
+  overviewReferenceIdFromCollectionAlias,
   referenceCollectionDelivered,
   referenceCollectionId,
   referenceCollectionKey,
@@ -23,6 +25,7 @@ import {
 
 export {
   WORKSPACE_OVERVIEW_REF_PREFIX,
+  buildReferenceCatalog,
   buildReferenceCollections,
   collectAvailableReferences,
   isReferenceCollectionId,
@@ -30,6 +33,7 @@ export {
   orderReferenceCatalog,
   orderReferenceCollections,
   overviewCollectionId,
+  overviewReferenceIdFromCollectionAlias,
   referenceCollectionDelivered,
   referenceCollectionId,
   referenceCollectionKey,
@@ -73,7 +77,8 @@ export function selectReferenceDeliveries(input: {
   const coveredByBatchCollection = collectionCoveredMemberIds(input.cognitionIds, collectionsById)
   const chosen: SelectedReference[] = []
   const keys: string[] = []
-  for (const referenceId of input.cognitionIds) {
+  for (const rawReferenceId of input.cognitionIds) {
+    const referenceId = overviewReferenceIdFromCollectionAlias(rawReferenceId) ?? rawReferenceId
     if (isReferenceCollectionId(referenceId)) {
       const collection = collectionsById.get(referenceId)
       if (!collection) return { kind: 'rejected', referenceId, reason: 'unknown' }

@@ -147,7 +147,7 @@ lib/storage/
 长期记忆全量自持在 **`cognition_events`（只追加不可变日志） + `cognitions`（同步物化投影）** 中，全部以纯自然语言 `title + body` 存储、不引入模式匹配 DSL（开关型全局配置如 `settings.observeAutoApprove`、`settings.reflection` 直接存放于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置）：
 
 - **物化投影当前态结构（`cognitions` 表，不含 `sourceRef`）**：
-  `Cognition = { cognitionId, version, scope, kind, source, status, important, title, body, replacedBy, createdAt, updatedAt }`（`cognitionId` 统一采用稳定短 ID，如 `C-01`，与工单 `T-101` 对称；`cognitionId` 仍用于精确索取，`brief-builder` 参考资料合集目录按 scope+kind 汇总为合集（项目概览独立为 `REF-col-overview-*`），不逐条列出成员）
+  `Cognition = { cognitionId, version, scope, kind, source, status, important, title, body, replacedBy, createdAt, updatedAt }`（`cognitionId` 统一采用稳定短 ID，如 `C-01`，与工单 `T-101` 对称；`cognitionId` 仍用于精确索取，`brief-builder` 参考资料目录中项目概览为单条 `REF-overview-<workspaceId>` 条目（不再归入合集），其余按 scope+kind 汇总为合集、不逐条列出成员）
   - `scope`: `'global' | 'user' | 'project:<id>'`
     - **`'global'`**：跨用户、跨项目的全局通用认知与经验（如 Agent 常犯的错误、通用工程/工具避坑经验与协作通病）；
     - **`'user'`**：当前用户的个人偏好、快捷口令、沟通习惯与跨项目个人约定；
@@ -155,7 +155,7 @@ lib/storage/
   - `kind`: `'preference' | 'rule' | 'fact' | 'experience'`
   - `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（条目当前权威归属来源；**`source='user'` 与 `posTags / negTags` 优先级严格高于自动产出**，任何自动流程严禁改写、合并或废弃 `source='user'` 条目）
   - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy: string | null`（软废弃/被替代/被合并入的目标 `cognitionId`，单纯删除或驳回草稿时为 `null`；**`Inspector audit` 反思产出的 `experience` 由设置页三态策略 `settings.reflection.audit.experiences`（`'review' | 'auto' | 'off'`，默认 `'review'`）控制：`'review'` 先落 `pending_review` 经用户审查确认后才转 `active`，`'auto'` 直接落 `active` 生效，`'off'` 关闭提炼**）
-  - `important`: `boolean`（默认 `false`，**完全由用户控制**；仅 `event.source === 'user'` 可置 `true` 或修改，任何 Inspector 自动摸底/反思严禁置 `important=true` 或改动用户重要性标记；向执行者渲染 `TaskBrief` 时，`important=true` 的 `active` 条目直接内联，同时全部 `active` 条目（含已内联的重要条目）按 scope+kind 汇总为「可用参考资料合集目录」（项目概览独立为 `项目概览合集`，目录只列合集 ID/标题/成员数/更新时间、不逐条列成员），执行者按合集 ID 索取时返回组内全部成员完整正文，也兼容按单个 `cognitionId` / `REF-overview-*` 精确索取）
+  - `important`: `boolean`（默认 `false`，**完全由用户控制**；仅 `event.source === 'user'` 可置 `true` 或修改，任何 Inspector 自动摸底/反思严禁置 `important=true` 或改动用户重要性标记；向执行者渲染 `TaskBrief` 时，`important=true` 的 `active` 条目直接内联，同时全部 `active` 条目（含已内联的重要条目）渲染为「可用参考资料目录」（项目概览以 `REF-overview-<workspaceId>` 单条独立展示、不再归入合集；其余按 scope+kind 汇总为合集，目录只列项目概览与合集 ID/标题/成员数/更新时间、不逐条列成员），执行者按项目概览 ID 索取返回完整 overview 正文、按合集 ID 索取返回组内全部成员最新完整正文，也兼容按单个 `cognitionId` 精确索取）
   - `title`、`body`（**投影表不存 `sourceRef`**，所有操作的来源、溯源指针与缘由完整保留在 `cognition_events` 日志中，投影保持轻量纯净）
 - **Append-Only 日志表 `cognition_events` 与 5 类归约事件（覆盖增、改、合并、审查转正、软删除/废弃全操作）**：
   - 表结构：`cognition_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, cognition_id TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, source TEXT NOT NULL, source_ref TEXT, reason TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(cognition_id, version))`，配 `BEFORE UPDATE / BEFORE DELETE` 触发器物理禁止改删；

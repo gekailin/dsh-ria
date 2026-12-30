@@ -10,7 +10,7 @@
 > - **非规则的普通对话（边界反例）**：「今天有点累，先这样吧」 / 「这次顺手帮我把结果总结短一点」
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / merge / approve_draft / retire` 与设置 **`important: boolean`** 重要标签，全程对库零副作用预解析 + Gate 防重/冲突裁决 + `ResolvedCognitionPlan(expectedVersions)` 乐观校验 + 经 `commitCognitionBatch` 同步原子直写 `state.sqlite`）、**Append-Only `cognition_events`（5 类不可变事件，记录 `source / source_ref / reason`）+ 同步物化投影 `cognitions`（不含 `sourceRef`，稳定短 ID 如 `C-01`，可 100% 重建，含 `version` 乐观校验与完全由用户控制的 `important` 标记）**、纯自然语言记忆数据模型（统一承载 `global / user / project:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，无模式匹配 DSL，由 Gate & Phase A 既有 LLM 直接产出本单 `dispatchSpec` 供 Phase B P1 零 LLM 执行）、成员分工/禁区 `rule` 归属对应项目 `project:<id>` 并同事务投影到 `executors.pos_tags / neg_tags`（优先级严格高于 `inspector_onboard` 自动 `tags`）、**`brief-builder` 分级渲染（`important=true` 直接内联 + 按 scope+kind 自动分组的可用参考资料合集目录按需索取组内全部成员最新完整 `body`，目录只列合集、兼容单条 ID，由合集/成员键与 `deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)` 防同版本死循环）**、规则与偏好的精准按需注入路径、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（日志默认保留 90 天且设置页可经 `settings.logRetentionDays` 调整、经验审查策略 `settings.reflection.audit.experiences` 默认 `'review'` 先落 `pending_review` 草稿 + `verifyLogProjections()` 一致性核验 + 机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
+> **涉及要点**：正交工具 **`ria_chat_memory({ ops, chatContext? })`**（极简统一结构，支持批量 `upsert / merge / approve_draft / retire` 与设置 **`important: boolean`** 重要标签，全程对库零副作用预解析 + Gate 防重/冲突裁决 + `ResolvedCognitionPlan(expectedVersions)` 乐观校验 + 经 `commitCognitionBatch` 同步原子直写 `state.sqlite`）、**Append-Only `cognition_events`（5 类不可变事件，记录 `source / source_ref / reason`）+ 同步物化投影 `cognitions`（不含 `sourceRef`，稳定短 ID 如 `C-01`，可 100% 重建，含 `version` 乐观校验与完全由用户控制的 `important` 标记）**、纯自然语言记忆数据模型（统一承载 `global / user / project:<id>` 三类 scope + `preference / rule / fact / experience` 四类条目 + `pending_review / active / retired` 三态，无模式匹配 DSL，由 Gate & Phase A 既有 LLM 直接产出本单 `dispatchSpec` 供 Phase B P1 零 LLM 执行）、成员分工/禁区 `rule` 归属对应项目 `project:<id>` 并同事务投影到 `executors.pos_tags / neg_tags`（优先级严格高于 `inspector_onboard` 自动 `tags`）、**`brief-builder` 分级渲染（`important=true` 直接内联 + 项目概览单条与按 scope+kind 自动分组的可用参考资料目录按需索取最新完整 `body`，目录列项目概览与合集、兼容单条 ID，由项目概览键、合集/成员键与 `deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)` 防同版本死循环）**、规则与偏好的精准按需注入路径、以及由 DSH 原生 `scheduler` 驱动的 **Inspector `audit` 定期反思闭环**（日志默认保留 90 天且设置页可经 `settings.logRetentionDays` 调整、经验审查策略 `settings.reflection.audit.experiences` 默认 `'review'` 先落 `pending_review` 草稿 + `verifyLogProjections()` 一致性核验 + 机制异常暴露 + 向 dsh-ria 开发者提改进建议）。
 
 ---
 
@@ -251,7 +251,7 @@ ria_chat_memory({
        · 「已将原快捷口令 `s` 替换为 `status`：以后单发 `status` 汇报工单状态，单发 `s` 不再触发。」
 ```
 
-### 3.5 标记重要认知（`important`）+ 参考资料合集目录按需交付完整正文
+### 3.5 标记重要认知（`important`）+ 参考资料目录按需交付完整正文
 
 ```text
 用户发话：「把 ticket-system 的鉴权规范标为重要，以后派活直接附给执行者看」
@@ -260,14 +260,14 @@ ria_chat_memory({
   ├─ [Step 2] Resolve + Gate 校验 source === 'user'（rules.ts 锁死任何非 'user' / Inspector 严禁置 important=true 或改动用户标记）→ approve
   ├─ [Step 3] Runtime 经 commitCognitionBatch 追加 cognition.updated(C-03, important=true, source='user') 并同步物化 cognitions
   └─ [Step 4] 后续向 ticket-system 派发工单时，brief-builder 分级渲染 TaskBrief（严禁注入 user 隐私或其他项目）：
-       1. 直接内联：所有 scope ∈ {'global', 'project:ticket-system'} 且 important === true 的 active 条目（如 [C-03] 鉴权规范正文；项目 overview 不再内联，改由项目概览合集按需提供）；
-       2. 文末附「可用的参考资料」合集目录（按 scope+kind 自动分组，项目概览独立为合集；目录只列合集 ID、标题、成员数与最后更新时间，不逐条列成员，也兼容按单条 ID 精确索取）：
-            1. [REF-col-overview-ticket-system] 项目概览合集（成员 1，最后更新时间 2026-12-20 14:30）
+       1. 直接内联：所有 scope ∈ {'global', 'project:ticket-system'} 且 important === true 的 active 条目（如 [C-03] 鉴权规范正文；项目 overview 不再内联，改由项目概览单条按需提供）；
+       2. 文末附「可用的参考资料」目录（项目概览作为单条先列，其余按 scope+kind 自动分组为合集；目录列项目概览与合集 ID、标题、成员数与最后更新时间，不逐条列成员，也兼容按单条 ID 精确索取）：
+            1. [REF-overview-ticket-system] 项目概览（ticket-system）（最后更新时间 2026-12-20 14:30）
             2. [REF-col-project-ticket-system-rule] 项目规则合集（成员 2，最后更新时间 2026-12-20 14:30）
-            「如需完整内容，请按合集 ID 向我索取；也兼容按已知单条 cognitionId 精确索取」
-       3. 执行者按需索取合集（或兼容的单条成员，无论通过 ask_user_question / ACP elicitation 还是普通回复 turn_end）：
-            · 中途提问路径 → LiveDecisionSlot(state='assessing') 经 assessQuestion 校验范围白名单与合集/成员键未出现在 deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E) 后无闪烁静默返回组内全部成员最新完整 body（DSH 填 custom 文本，不受 observeAutoApprove 限制；合集版本变化可重新索取）；
-            · 回合结束路径 → TurnVerdict 判 request_references(cognitionIds[])，合集请求展开全部成员并记录合集键与成员键，经原槽保槽 ticket.dispatched(trigger='reference_delivery') 返回组内全部成员最新完整 body，零新表、零硬步数上限（详见案例 08）。
+            「如需完整内容，请按编号或短 ID 向我索取；项目概览与合集均支持，也兼容按已知单条 cognitionId 精确索取」
+       3. 执行者按需索取项目概览单条或合集（或兼容的单条成员，无论通过 ask_user_question / ACP elicitation 还是普通回复 turn_end）：
+            · 中途提问路径 → LiveDecisionSlot(state='assessing') 经 assessQuestion 校验范围白名单与项目概览键、合集/成员键未出现在 deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E) 后无闪烁静默返回最新完整 body（项目概览返回 overview 正文，合集返回组内全部成员；DSH 填 custom 文本，不受 observeAutoApprove 限制；版本变化可重新索取）；
+            · 回合结束路径 → TurnVerdict 判 request_references(cognitionIds[])，项目概览单条记录 REF-overview 键，合集请求展开全部成员并记录合集键与成员键，经原槽保槽 ticket.dispatched(trigger='reference_delivery') 返回最新完整 body，零新表、零硬步数上限（详见案例 08）。
 ```
 
 ---
@@ -281,7 +281,7 @@ ria_chat_memory({
 | **Chat 会话（每轮动态上下文）** | `scope='user' AND kind='preference'` + 高相关 `global` 通用准则与活跃工作区规则 `title` 索引 | 响应快捷口令（如 `status`）、沟通风格、汇报习惯；不把大段项目源码事实塞爆 Chat 上下文 |
 | **Gate & Phase A（建单期）** | `scope IN ('global', 'user') AND kind IN ('rule', 'experience')` + 候选项目 `overview` 与 `project:<id>` `kind IN ('rule','fact')`（含成员分工/禁区路由规则）+ **目标工作区 `dispatch` 执行者精简画像（`sandboxMode / posTags / negTags / tags`）** | 判断新项目默认落盘目录、是否关联已有工作区、补齐项目级验收命令（如 `npm run typecheck && npm test`）与全局避坑约束，并**直接产出本单 `dispatchSpec`（`{ model?, preset? }`，事后归档/压缩/恢复配置统一由关联 `Plan` + `ria_chat_session` 承接）、正向 `ruleTargetExecutorId` 与语义负向排除 `excludedExecutorIds`**（点名撞禁区时拦截确认） |
 | **Phase B（选执行者）** | 同 `(driverId, cwd)` 下候选执行者的 `sandboxMode`、驱动能力（`supportsImages`）、`posTags / negTags / tags` 与目标工作区 `project:<id>` `active rule`（`dispatchSpec / ruleTargetExecutorId / excludedExecutorIds` 已由 Phase A 带入） | 确定性过滤只读沙箱、图片能力不匹配与 `excludedExecutorIds`；P1/P3/P5 零 LLM 快路径（`update / reopen` 先优先复用原存活执行者，回落重选遇 `negTags` 或 `project:<id>` 分工规则交 P6 把关）；P6 在过滤后候选池中遵守专长与禁区 |
-| **`TaskBrief`（派发给 Executor）** | ① **直接内联**：全部用户标为 **`important === true`** 的 `active` 条目（`scope ∈ {'global', 'project:<id>'}`；项目 `overview` 不内联，改由项目概览合集按需提供）；<br>② **合集目录按需索取**：将 `scope ∈ {'global', 'project:<id>'}`（无工作区行时降级仅 `'global'`）下全部 `active` 条目按 scope+kind 自动分组为合集（项目概览独立为 `项目概览合集`），目录只列合集 ID、标题、成员数与最后更新时间，不逐条列成员；执行者按合集 ID 索取返回组内全部成员最新**完整 `body`**，也兼容单个成员/概览 ID 精确索取（受合集/成员键与 `deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)` 同版本防循环保护） | 最大化兼容全部 DSH / ACP 无侵入会话（不注入工具、不改系统提示词），既保证用户指定的硬红线必达，又避免上下文膨胀、绝不泄露 `user` 隐私或无关项目记忆 |
+| **`TaskBrief`（派发给 Executor）** | ① **直接内联**：全部用户标为 **`important === true`** 的 `active` 条目（`scope ∈ {'global', 'project:<id>'}`；项目 `overview` 不内联，改由项目概览单条按需提供）；<br>② **目录按需索取**：项目概览以 `REF-overview-<workspaceId>` 单条独立展示（不再归入合集），其余 `scope ∈ {'global', 'project:<id>'}`（无工作区行时降级仅 `'global'`）下全部 `active` 条目按 scope+kind 自动分组为合集；目录列项目概览与合集 ID、标题、成员数与最后更新时间，不逐条列成员；执行者按项目概览 ID 或合集 ID 索取返回最新**完整 `body`**（项目概览返回 overview 正文，合集返回组内全部成员），也兼容单个成员精确索取（受项目概览键、合集/成员键与 `deliveredRefKeys(T) ∪ turnDeliveredRefKeys(E)` 同版本防循环保护） | 最大化兼容全部 DSH / ACP 无侵入会话（不注入工具、不改系统提示词），既保证用户指定的硬红线必达，又避免上下文膨胀、绝不泄露 `user` 隐私或无关项目记忆 |
 | **审批风险评估 LLM（案例 08）** | `global`、`user` 与目标 `project:<id>` 中审批/权限相关 `rule`（及 `settings` 全局开关） | 遵守用户的审批松紧约定（如「所有关注会话低风险可代批」「绝不自动批准 `git push`」） |
 
 > **总量控制**：正常单用户环境下 `user` 级条目与单项目 `active` 条目通常各在 5~30 条之间，SQLite 索引按 `(scope, status, kind)` 毫秒级直查，零检索黑盒；若某 scope 条目过多（如超 50 条），由定期反思（`Inspector audit`）合并冗余与清理陈旧条目。

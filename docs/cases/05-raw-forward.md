@@ -149,7 +149,7 @@ ria_chat_forward({
 
 当用户在 Web GUI 设置页显式开启全局开关 **`settings.contextAssist = true`**（覆盖全部已纳管 `dispatch + observe` 会话）：
 1. **因果唤醒绑定**：用户在阿程（或 `observe` 会话）原生窗口直发任务（经 `observedSlot` 建 `origin='observed'` 单或原地续跑 `blocked` 老单）或对已领取在跑单中途插话（触发 `session_user_message(..., runningTicketId)`）时，Supervisor 通知附带 `messageId → wakeTicketIds[]`；Chat 在顶层 `agent/pre-step` 精确派生 **`activeTurnWakeTicketIds`**（跨 Step 单调并集，`session/event('turn/end')` 清零）。
-2. **Chat 自主判断 + Supervisor 双层门控**：Chat 结合完整对话历史判断确有高价值缺失背景（例如刚才在另一个会话里刚商定的接口约束、同仓并发写预警或可用参考资料合集目录）才调用 `ria_chat_tickets({ actions: [{ action: 'steer', kind: 'context_assist', ticketId, message }] })`（无需补充则保持克制静默）：
+2. **Chat 自主判断 + Supervisor 双层门控**：Chat 结合完整对话历史判断确有高价值缺失背景（例如刚才在另一个会话里刚商定的接口约束、同仓并发写预警或可用参考资料目录）才调用 `ria_chat_tickets({ actions: [{ action: 'steer', kind: 'context_assist', ticketId, message }] })`（无需补充则保持克制静默）：
    - **Level 1 硬门禁（0 LLM）**：校验 `settings.contextAssist === true`、命中 `activeTurnWakeTicketIds`（无论是否人类回合，人类主动插话走 `kind='user'`）、`isEnrolled(E) === true`、目标工单满足 `status === 'running' && isClaimed(T) && !activeVerdicts.has(T)`，并按本回合 `usedContextAssistTicketIds` 同步占位限每单至多 1 条；
    - **Level 2 语义 Gate（LLM）**：核验内容仅为非强制背景线索、绝不篡改/扩充用户原意且具备明确增量价值；
 3. **无误唤醒投递与验收豁免**：

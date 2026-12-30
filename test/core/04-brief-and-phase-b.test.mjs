@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { buildDispatchBrief, buildFollowsContext, overviewCollectionId, referenceCollectionId, resolveExecutor, workspaceOverviewRefId } from '../../dist/index.js'
+import { buildDispatchBrief, buildFollowsContext, referenceCollectionId, resolveExecutor, workspaceOverviewRefId } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 function makeTicket(overrides = {}) {
@@ -139,11 +139,13 @@ const brief = buildDispatchBrief({
 })
 assert.equal(brief.includes('## 项目概览'), false, 'overview must no longer be inlined as a standalone section')
 assert.equal(brief.includes('OVERVIEW-TEXT'), false, 'overview body must be on-demand rather than inlined')
-assert.ok(brief.includes('1. [' + overviewCollectionId('w1') + '] 项目概览合集（成员 1，最后更新时间'))
+assert.ok(brief.includes('1. [' + workspaceOverviewRefId('w1') + '] 项目概览（W1）（最后更新时间'))
 assert.ok(brief.includes('2. [' + referenceCollectionId('project:w1', 'rule') + '] 项目规则合集（成员 1，最后更新时间 2026-12-20 14:30）'))
 assert.ok(brief.includes('3. [' + referenceCollectionId('project:w1', 'fact') + '] 项目事实合集（成员 1，最后更新时间 2026-12-20 14:30）'))
 assert.ok(brief.includes('4. [' + referenceCollectionId('global', 'rule') + '] 全局规则合集（成员 1，最后更新时间 2026-12-20 14:30）'))
 assert.ok(brief.includes('5. [' + referenceCollectionId('global', 'fact') + '] 全局事实合集（成员 2，最后更新时间 2026-12-20 14:30）'))
+assert.equal(brief.includes('项目概览合集'), false)
+assert.equal(brief.includes('REF-col-overview'), false)
 assert.match(brief, /IMPORTANT-GLOBAL/)
 assert.match(brief, /\[C-01\]/)
 
@@ -173,8 +175,9 @@ const readBrief = buildDispatchBrief({
 })
 assert.match(readBrief, /只读工单，禁止修改代码或文件/)
 assert.match(readBrief, /## 可用的参考资料/)
-assert.ok(readBrief.includes('1. [' + overviewCollectionId('w1') + '] 项目概览合集（成员 1，最后更新时间'))
-assert.equal(readBrief.includes(workspaceOverviewRefId('w1')), false)
+assert.ok(readBrief.includes('1. [' + workspaceOverviewRefId('w1') + '] 项目概览（W1）（最后更新时间'))
+assert.equal(readBrief.includes('项目概览合集'), false)
+assert.equal(readBrief.includes('REF-col-overview'), false)
 assert.equal(readBrief.includes('OVERVIEW-TEXT'), false)
 assert.equal(readBrief.includes('git reset --hard'), false)
 

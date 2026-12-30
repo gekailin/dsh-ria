@@ -23,6 +23,7 @@ import {
   buildReferenceCollections,
   collectionCoveredMemberIds,
   isReferenceCollectionId,
+  overviewReferenceIdFromCollectionAlias,
   referenceCollectionDelivered,
   referenceCollectionKey,
   referenceKey,
@@ -192,8 +193,9 @@ export class LlmJudgePort implements JudgePort {
       }
       const coveredByBatchCollection = collectionCoveredMemberIds(ids, collections)
       for (const id of ids) {
-        if (isReferenceCollectionId(id)) {
-          const collection = collections.get(id)
+        const referenceId = overviewReferenceIdFromCollectionAlias(id) ?? id
+        if (isReferenceCollectionId(referenceId)) {
+          const collection = collections.get(referenceId)
           if (!collection || referenceCollectionDelivered(collection, seen)) {
             return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
           }
@@ -201,9 +203,9 @@ export class LlmJudgePort implements JudgePort {
           for (const member of collection.members) seen.add(referenceKey(member))
           continue
         }
-        const cognition = allowedIndividuals.get(id)
+        const cognition = allowedIndividuals.get(referenceId)
         if (!cognition) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
-        if (coveredByBatchCollection.has(id)) continue
+        if (coveredByBatchCollection.has(referenceId)) continue
         const key = referenceKey(cognition)
         if (seen.has(key)) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
         seen.add(key)

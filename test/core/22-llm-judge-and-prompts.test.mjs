@@ -5,7 +5,7 @@ import { DshJudgeLlmClient, extractJsonValue, JudgeLlmAbortError, JudgeLlmError,
 import { LlmJudgePort, createLlmPhaseAPort, createLlmSemanticGatePort, createReadonlyJudgeContext } from '../../dist/supervisor/judge/llm-judge.js'
 import { GuardedJudgePort, JudgeOutputInvalidError } from '../../dist/supervisor/judge/guarded-judge.js'
 import { buildApprovalRiskPrompt, buildObservedTurnPrompt, buildPhaseAPrompt, buildP6Prompt, buildQuestionAssessmentPrompt, buildSemanticGatePrompt, buildTurnVerdictPrompt } from '../../dist/supervisor/judge/prompts.js'
-import { buildReferenceCollections, createDefaultStateConfig, overviewCollectionId, referenceCollectionId, referenceCollectionKey, workspaceOverviewReference } from '../../dist/index.js'
+import { buildReferenceCatalog, buildReferenceCollections, createDefaultStateConfig, referenceCollectionId, referenceCollectionKey, workspaceOverviewReference, workspaceOverviewRefId } from '../../dist/index.js'
 import { makeHarness, makeRoot, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { FakeJudgeLlmClient, markdownJson } from '../support/fake-judge-llm.ts'
 import { FakeJudgePort } from '../support/fake-ports.ts'
@@ -567,15 +567,17 @@ function baseFixture() {
     allowedCognitions: [allowed, userPriv, pending, overviewRef],
     deliveredRefKeys: [],
   })
-  const overviewCollection = buildReferenceCollections([allowed, overviewRef]).find(collection => collection.overview)
-  const projectRuleCollection = buildReferenceCollections([allowed, overviewRef]).find(collection => !collection.overview)
-  assert.ok(overviewCollection)
+  const overviewReferenceIdValue = overviewRef.cognitionId
+  const projectRuleCollection = buildReferenceCollections([allowed, overviewRef])[0]
   assert.ok(projectRuleCollection)
-  const overviewCollectionIdValue = overviewCollection.collectionId
   const projectRuleCollectionIdValue = projectRuleCollection.collectionId
-  assert.equal(overviewCollectionIdValue, overviewCollectionId('ws-p'))
+  assert.equal(overviewReferenceIdValue, workspaceOverviewRefId('ws-p'))
   assert.equal(projectRuleCollectionIdValue, referenceCollectionId('project:workspace-1', 'rule'))
-  assert.ok(verdictWithCatalog.prompt.includes(`1. [${overviewCollectionIdValue}] 项目概览合集`))
+  const catalog = buildReferenceCatalog([allowed, overviewRef])
+  assert.equal(catalog[0]?.kind, 'overview')
+  assert.equal(catalog[0]?.kind === 'overview' ? catalog[0].reference.cognitionId : null, overviewReferenceIdValue)
+  assert.equal(catalog.some(entry => entry.kind === 'collection' && entry.collection.collectionId === 'REF-col-overview-ws-p'), false)
+  assert.ok(verdictWithCatalog.prompt.includes(`1. [${overviewReferenceIdValue}] 项目概览（ProjP）`))
   assert.ok(verdictWithCatalog.prompt.includes(`2. [${projectRuleCollectionIdValue}] 项目规则合集`))
   assert.ok(verdictWithCatalog.prompt.includes('成员 1'))
   assert.equal(verdictWithCatalog.prompt.includes('SECRET-OVERVIEW-FULL-BODY'), false, 'TurnVerdict catalog must list title/ID only')
@@ -592,27 +594,29 @@ function baseFixture() {
     allowedCognitions: [allowed, overviewRef],
     deliveredRefKeys: [`${overviewRef.cognitionId}@${overviewRef.version}`],
   })
-  assert.equal(verdictAfterDelivered.prompt.includes(overviewCollectionIdValue), false, 'overview collection must be excluded when its only member was delivered')
+  assert.equal(verdictAfterDelivered.prompt.includes(overviewReferenceIdValue), false, 'overview must be excluded when its same version was delivered')
   assert.ok(verdictAfterDelivered.prompt.includes(projectRuleCollectionIdValue))
-  const verdictAfterCollectionDelivered = buildTurnVerdictPrompt({
+  const verdictAfterProjectCollectionDelivered = buildTurnVerdictPrompt({
     ticket,
     executor,
     snapshot,
     humanSteers: [],
     contextAssistSeen: false,
     allowedCognitions: [allowed, overviewRef],
-    deliveredRefKeys: [referenceCollectionKey(overviewCollection)],
+    deliveredRefKeys: [referenceCollectionKey(projectRuleCollection)],
   })
-  assert.equal(verdictAfterCollectionDelivered.prompt.includes(overviewCollectionIdValue), false)
-  assert.ok(verdictAfterCollectionDelivered.prompt.includes(projectRuleCollectionIdValue))
+  assert.equal(verdictAfterProjectCollectionDelivered.prompt.includes(projectRuleCollectionIdValue), false)
+  assert.ok(verdictAfterProjectCollectionDelivered.prompt.includes(overviewReferenceIdValue))
 
   const questionWithOverview = buildQuestionAssessmentPrompt({
     ...questionInput,
     allowedCognitions: [allowed, userPriv, pending, overviewRef],
     deliveredRefKeys: [],
   })
-  assert.ok(questionWithOverview.prompt.includes(`1. [${overviewCollectionIdValue}] 项目概览合集`))
+  assert.ok(questionWithOverview.prompt.includes(`1. [${overviewReferenceIdValue}] 项目概览（ProjP）`))
   assert.ok(questionWithOverview.prompt.includes(`2. [${projectRuleCollectionIdValue}] 项目规则合集`))
+  assert.equal(questionWithOverview.prompt.includes('项目概览合集'), false)
+  assert.equal(questionWithOverview.prompt.includes('REF-col-overview'), false)
   assert.equal(questionWithOverview.prompt.includes('SECRET-OVERVIEW-FULL-BODY'), false)
   assert.equal(questionWithOverview.prompt.includes('目标项目规则'), false)
   assert.equal(questionWithOverview.prompt.includes('修改前先读文件'), false)

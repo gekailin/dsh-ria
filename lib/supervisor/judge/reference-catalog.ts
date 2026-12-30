@@ -28,7 +28,6 @@ export interface ReferenceCollection {
   readonly version: number
   readonly updatedAt: number
   readonly members: readonly Cognition[]
-  readonly overview: boolean
 }
 
 function isReferenceKind(value: string): value is ReferenceKind {
@@ -74,6 +73,13 @@ export function referenceCollectionId(scope: string, kind: ReferenceKind): strin
 
 export function overviewCollectionId(workspaceId: string): string {
   return `${REFERENCE_OVERVIEW_COLLECTION_PREFIX}${workspaceId}`
+}
+
+/** Resolve the legacy overview-collection alias to the current single overview reference id. */
+export function overviewReferenceIdFromCollectionAlias(collectionId: string): string | null {
+  if (!isOverviewCollectionId(collectionId)) return null
+  const workspaceId = collectionId.slice(REFERENCE_OVERVIEW_COLLECTION_PREFIX.length)
+  return workspaceId.length > 0 ? workspaceOverviewRefId(workspaceId) : null
 }
 
 export function isReferenceCollectionId(collectionId: string): boolean {
@@ -129,23 +135,16 @@ function referenceCollectionTitle(scope: string, kind: ReferenceKind): string {
 
 /**
  * Group allowed active references by scope and kind for the compact catalog.
- * Overview references stay in their own project overview collection. Inputs
- * are expected to already be whitelisted (global + target project); user and
- * pending entries are defensively dropped.
+ * Project overview references are deliberately excluded: they are listed as
+ * single entries by buildReferenceCatalog. Inputs are expected to already be
+ * whitelisted (global + target project); user and pending entries are
+ * defensively dropped.
  */
 export function buildReferenceCollections(references: readonly Cognition[]): ReferenceCollection[] {
-  const overviewGroups = new Map<string, Cognition[]>()
   const groups = new Map<string, { scope: string; kind: ReferenceKind; members: Cognition[] }>()
   for (const cognition of references) {
     if (cognition.status !== 'active' || cognition.scope === 'user') continue
-    if (isWorkspaceOverviewRefId(cognition.cognitionId)) {
-      const workspaceId = workspaceIdFromOverviewRefId(cognition.cognitionId)
-      if (workspaceId === null) continue
-      const list = overviewGroups.get(workspaceId) ?? []
-      list.push(cognition)
-      overviewGroups.set(workspaceId, list)
-      continue
-    }
+    if (isWorkspaceOverviewRefId(cognition.cognitionId)) continue
     if (cognition.scope !== 'global' && !cognition.scope.startsWith('project:')) continue
     if (!isReferenceKind(cognition.kind)) continue
     const key = `${cognition.scope}|${cognition.kind}`
@@ -154,19 +153,6 @@ export function buildReferenceCollections(references: readonly Cognition[]): Ref
     groups.set(key, group)
   }
   const collections: ReferenceCollection[] = []
-  for (const [workspaceId, rawMembers] of overviewGroups) {
-    const members = rawMembers.slice().sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
-    collections.push({
-      collectionId: overviewCollectionId(workspaceId),
-      scope: `project:${workspaceId}`,
-      kind: 'fact',
-      title: '项目概览合集',
-      version: referenceCollectionVersion(members),
-      updatedAt: Math.max(...members.map(member => member.updatedAt)),
-      members,
-      overview: true,
-    })
-  }
   for (const group of groups.values()) {
     const members = group.members.slice().sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
     collections.push({
@@ -177,10 +163,38 @@ export function buildReferenceCollections(references: readonly Cognition[]): Ref
       version: referenceCollectionVersion(members),
       updatedAt: Math.max(...members.map(member => member.updatedAt)),
       members,
-      overview: false,
     })
   }
   return orderReferenceCollections(collections)
+}
+
+export type ReferenceCatalogEntry =
+  | { readonly kind: 'overview'; readonly reference: Cognition }
+  | { readonly kind: 'collection'; readonly collection: ReferenceCollection }
+
+/**
+ * Build the executor-visible catalog: project overview as a single entry
+ * first, followed by the remaining scope+kind collections. Optional delivered
+ * keys filter out already-delivered versions.
+ */
+export function buildReferenceCatalog(
+  references: readonly Cognition[],
+  delivered?: ReadonlySet<string>,
+): ReferenceCatalogEntry[] {
+  const overviews: ReferenceCatalogEntry[] = references
+    .filter(cognition =>
+      cognition.status === 'active'
+      && cognition.scope !== 'user'
+      && isWorkspaceOverviewRefId(cognition.cognitionId)
+      && (delivered === undefined || !delivered.has(referenceKey(cognition))),
+    )
+    .slice()
+    .sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
+    .map(reference => ({ kind: 'overview' as const, reference }))
+  const collections: ReferenceCatalogEntry[] = buildReferenceCollections(references)
+    .filter(collection => delivered === undefined || !referenceCollectionDelivered(collection, delivered))
+    .map(collection => ({ kind: 'collection' as const, collection }))
+  return [...overviews, ...collections]
 }
 
 const REFERENCE_KIND_ORDER_INDEX: Record<ReferenceKind, number> = {
@@ -190,11 +204,11 @@ const REFERENCE_KIND_ORDER_INDEX: Record<ReferenceKind, number> = {
   experience: 3,
 }
 
-/** Stable catalog order: overview first, then project groups, then global groups. */
+/** Stable catalog order: project groups first, then global groups. */
 export function orderReferenceCollections(collections: readonly ReferenceCollection[]): ReferenceCollection[] {
   return collections.slice().sort((left, right) => {
-    const leftRank = left.overview ? 0 : left.scope === 'global' ? 2 : 1
-    const rightRank = right.overview ? 0 : right.scope === 'global' ? 2 : 1
+    const leftRank = left.scope === 'global' ? 1 : 0
+    const rightRank = right.scope === 'global' ? 1 : 0
     if (leftRank !== rightRank) return leftRank - rightRank
     const kindDiff = REFERENCE_KIND_ORDER_INDEX[left.kind] - REFERENCE_KIND_ORDER_INDEX[right.kind]
     if (kindDiff !== 0) return kindDiff

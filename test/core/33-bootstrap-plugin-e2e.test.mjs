@@ -342,11 +342,27 @@ try {
   assert.equal(lastPrepare.reasoningEffort, 'high')
 
   // Inspector ticket created through bootstrap CoreRuntime receives preset='ptc' and Chat's model route.
+  const inspectorWorkspaceCwd = join(riaRoot, 'inspectors')
+  assert.equal(boot.storage.getWorkspaceByLocator('dsh', inspectorWorkspaceCwd), null)
+  const inspectorWorkspaceNow = Date.now()
+  boot.storage.insertWorkspace({
+    workspaceId: 'W-boot-inspectors',
+    name: 'Boot Inspectors',
+    driverId: 'dsh',
+    cwd: inspectorWorkspaceCwd,
+    kind: 'project',
+    activeProfileTicketId: null,
+    onboardedAt: inspectorWorkspaceNow,
+    onboardedHead: 'boot-inspectors-head',
+    overview: 'BOOT-INSPECTORS-OVERVIEW',
+    createdAt: inspectorWorkspaceNow,
+    updatedAt: inspectorWorkspaceNow,
+  })
   const inspectorTicket = await boot.core.createTicket({
     ticketId: 'T-boot-inspector-ptc',
     goal: '[RIA_ONBOARD] mode=full driver=dsh cwd=/tmp/boot-ptc\n- workspaceName: BootPTC',
     driverId: 'dsh',
-    workspaceCwd: join(riaRoot, 'inspectors'),
+    workspaceCwd: inspectorWorkspaceCwd,
     accessMode: 'read',
     inspector: true,
     origin: 'ria',
@@ -366,7 +382,10 @@ try {
     .flatMap(message => message.content.map(block => block.type === 'text' ? block.text : ''))
     .join('\n')
   assert.ok(inspectorBriefText.includes('## 可用的参考资料'))
+  assert.ok(inspectorBriefText.includes('[REF-overview-W-boot-inspectors] 项目概览（Boot Inspectors）'))
   assert.ok(inspectorBriefText.includes('[REF-col-global-rule] 全局规则合集'))
+  assert.equal(inspectorBriefText.includes('项目概览合集'), false)
+  assert.equal(inspectorBriefText.includes('REF-col-overview'), false)
   await boot.core.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-boot-inspector-ptc'] })
   await boot.core.drain()
 

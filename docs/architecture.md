@@ -46,7 +46,7 @@
 │  │   · Phase A：Workspace 裁决 + dispatchSpec + Topic + 同仓写冲突识别   │
 │  │   · Phase B：纯函数 resolveExecutor（6 级确定性漏斗）                 │
 │  │   · Turn Verdict：回合结算 + 顺带 Topic 标题 + 事后归因                │
-│  │     + 参考资料合集目录原槽按需下发（request_references）                   │
+│  │     + 参考资料目录原槽按需下发（request_references）                   │
 │  │   · Interaction Assess：审批 4 条硬护栏 + assessApprovalRisk /         │
 │  │     assessQuestion（会话事件一视同仁，含 ask 静默交付参考资料）        │
 │  ├─ runtime/    确定性控制面、TaskBrief 渲染、审批竞速与 6 状态 Ticket    │

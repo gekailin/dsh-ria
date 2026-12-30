@@ -1,6 +1,6 @@
 import type { Cognition, Ticket, Workspace } from '../../storage/types.ts'
 import { currentAttempt, isClaimed } from '../../storage/rules.ts'
-import { buildReferenceCollections, collectAvailableReferences } from './question-reference-policy.ts'
+import { buildReferenceCatalog, collectAvailableReferences } from './question-reference-policy.ts'
 
 export interface BuildDispatchBriefInput {
   ticket: Ticket
@@ -113,7 +113,7 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
   if (executorId) parts.push(`- 当前执行者：${executorId}`)
 
   const availableReferences = collectAvailableReferences(input.cognitions, input.workspace)
-  const availableCollections = buildReferenceCollections(availableReferences)
+  const availableCatalog = buildReferenceCatalog(availableReferences)
 
   const inline = availableReferences.filter(cognition => cognition.important)
   if (inline.length > 0) {
@@ -125,12 +125,16 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
     }
   }
 
-  if (availableCollections.length > 0) {
+  if (availableCatalog.length > 0) {
     parts.push('')
     parts.push('## 可用的参考资料')
-    parts.push('如需完整内容（含项目概览与按 scope/kind 分组的参考合集），请按合集 ID 向我索取；也兼容按已知单条 cognitionId / REF-overview ID 精确索取。以下目录只列合集（包含已内联的重要条目所属合集）。')
-    availableCollections.forEach((collection, index) => {
-      parts.push(`${index + 1}. [${collection.collectionId}] ${collection.title}（成员 ${collection.members.length}，最后更新时间 ${formatTime(collection.updatedAt)}）`)
+    parts.push('如需完整内容（含项目概览单条与按 scope/kind 分组的参考合集），请按编号或短 ID 向我索取；也兼容按已知单条 cognitionId / REF-overview ID 精确索取。以下目录只列项目概览与合集（包含已内联的重要条目所属合集）。')
+    availableCatalog.forEach((entry, index) => {
+      if (entry.kind === 'overview') {
+        parts.push(`${index + 1}. [${entry.reference.cognitionId}] ${entry.reference.title}（最后更新时间 ${formatTime(entry.reference.updatedAt)}）`)
+        return
+      }
+      parts.push(`${index + 1}. [${entry.collection.collectionId}] ${entry.collection.title}（成员 ${entry.collection.members.length}，最后更新时间 ${formatTime(entry.collection.updatedAt)}）`)
     })
   }
 

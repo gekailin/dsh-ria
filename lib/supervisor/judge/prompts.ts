@@ -17,9 +17,8 @@ import type {
   SemanticGateInput,
 } from './gate-types.ts'
 import {
-  buildReferenceCollections,
-  orderReferenceCollections,
-  referenceCollectionDelivered,
+  buildReferenceCatalog,
+  type ReferenceCatalogEntry,
 } from './reference-catalog.ts'
 
 export interface JudgePrompt {
@@ -35,6 +34,13 @@ function clip(text: string, max = 4000): string {
 
 function json(value: unknown): string {
   return JSON.stringify(value, null, 2)
+}
+
+function referenceCatalogLine(entry: ReferenceCatalogEntry, index: number): string {
+  if (entry.kind === 'overview') {
+    return `${index + 1}. [${entry.reference.cognitionId}] ${entry.reference.title}（version=${entry.reference.version}，最后更新 ${new Date(entry.reference.updatedAt).toISOString()}）`
+  }
+  return `${index + 1}. [${entry.collection.collectionId}] ${entry.collection.title}（version=${entry.collection.version}，成员 ${entry.collection.members.length}，最后更新 ${new Date(entry.collection.updatedAt).toISOString()}）`
 }
 
 function activeOnly(cognitions: readonly Cognition[]): Cognition[] {
@@ -75,12 +81,9 @@ export function buildTurnVerdictPrompt(input: TurnVerdictInput): JudgePrompt {
   const humanSteers = input.humanSteers
   const allowWaitingBackground = input.allowWaitingBackground !== false
   const delivered = new Set(input.deliveredRefKeys ?? [])
-  const availableCollections = input.allowedCognitions === undefined
+  const availableCatalog = input.allowedCognitions === undefined
     ? null
-    : orderReferenceCollections(
-        buildReferenceCollections(input.allowedCognitions)
-          .filter(collection => !referenceCollectionDelivered(collection, delivered)),
-      )
+    : buildReferenceCatalog(input.allowedCognitions, delivered)
   const system = [
     '你是阿汐（Ria）监督控制面的回合结算裁决器。',
     '你只依据提供的工单、执行者、回合快照和人类中途消息判断本轮执行结果。',
@@ -142,15 +145,13 @@ export function buildTurnVerdictPrompt(input: TurnVerdictInput): JudgePrompt {
       ? '（无）'
       : humanSteers.map(steer => `- seq=${steer.seq} origin=${steer.origin}${steer.messageId ? ` messageId=${steer.messageId}` : ''}：${clip(steer.text, 2000)}`).join('\n'),
     '',
-    ...(availableCollections === null
+    ...(availableCatalog === null
       ? []
       : [
-          '## 可用参考资料合集目录（含项目概览合集与按 scope/kind 分组的活跃参考合集；仅列合集，已排除本单已交付合集版本或全部成员已交付的合集）',
-          availableCollections.length === 0
-            ? '（无可索取合集）'
-            : availableCollections
-                .map((collection, index) => `${index + 1}. [${collection.collectionId}] ${collection.title}（version=${collection.version}，成员 ${collection.members.length}，最后更新 ${new Date(collection.updatedAt).toISOString()}）`)
-                .join('\n'),
+          '## 可用参考资料目录（含项目概览单条与按 scope/kind 分组的活跃参考合集；仅列项目概览与合集，已排除本单已交付条目）',
+          availableCatalog.length === 0
+            ? '（无可索取条目）'
+            : availableCatalog.map(referenceCatalogLine).join('\n'),
           '',
         ]),
     '## 约束（必须严格遵守）',
@@ -162,7 +163,7 @@ export function buildTurnVerdictPrompt(input: TurnVerdictInput): JudgePrompt {
     '- failed 必须给非空 error。',
     '- done 可给 summary / deliverables（字符串数组）/ resolution（若给则 outcome 必须为 "done"）/ topicTitle。',
     '- waiting_background 必须给非空 backgroundWorkIds（字符串数组，取自 activeBackground）。',
-    '- request_references 必须给非空 cognitionIds（字符串数组），仅当执行者明确向阿汐索取参考资料（含项目概览，可按合集编号/短 ID、标题或已内联单条 ID 指代）时使用；优先精确取自上方合集目录的合集 ID，也兼容单个成员 cognitionId / REF-overview ID 的精确索取；不得请求已交付或范围外条目。',
+    '- request_references 必须给非空 cognitionIds（字符串数组），仅当执行者明确向阿汐索取参考资料（含项目概览单条，可按条目/合集编号、短 ID、标题或已内联单条 ID 指代）时使用；优先精确取自上方目录的项目概览 ID / 合集 ID，也兼容单个成员 cognitionId / REF-overview ID 的精确索取；不得请求已交付或范围外条目。',
     '- unrelated 仅当本轮内容与该工单无关时使用。',
     '',
     '## 输出 JSON 结构',
@@ -335,14 +336,11 @@ export function buildApprovalRiskPrompt(input: ApprovalRiskInput, rules: readonl
 
 export function buildQuestionAssessmentPrompt(input: QuestionAssessmentInput): JudgePrompt {
   const delivered = new Set(input.deliveredRefKeys)
-  const allowedCollections = orderReferenceCollections(
-    buildReferenceCollections(input.allowedCognitions)
-      .filter(collection => !referenceCollectionDelivered(collection, delivered)),
-  )
+  const availableCatalog = buildReferenceCatalog(input.allowedCognitions, delivered)
   const { request, ticket, executor, settings } = input
   const system = [
     '你是阿汐（Ria）的资料索取提问评估器。',
-    '只有当执行者纯粹索取下方“可用参考资料合集目录”中的合集（或兼容的单个成员 ID）、且不夹带任何业务问题时，才可返回 reference_request。',
+    '只有当执行者纯粹索取下方“可用参考资料目录”中的项目概览、合集（或兼容的单个成员/概览 ID）、且不夹带任何业务问题时，才可返回 reference_request。',
     '其他任何情况返回 ask_human。',
     JSON_ONLY_RULE,
   ].join('\n')
@@ -377,19 +375,17 @@ export function buildQuestionAssessmentPrompt(input: QuestionAssessmentInput): J
       mode: executor.mode,
     }),
     '',
-    '## 可用参考资料合集目录（含项目概览合集与按 scope/kind 分组的活跃参考合集；仅列合集，已排除本轮已交付合集版本或全部成员已交付的合集）',
-    allowedCollections.length === 0
-      ? '（无可索取合集）'
-      : allowedCollections
-          .map((collection, index) => `${index + 1}. [${collection.collectionId}] ${collection.title}（version=${collection.version}，成员 ${collection.members.length}，最后更新 ${new Date(collection.updatedAt).toISOString()}）`)
-          .join('\n'),
+    '## 可用参考资料目录（含项目概览单条与按 scope/kind 分组的活跃参考合集；仅列项目概览与合集，已排除本轮已交付条目）',
+    availableCatalog.length === 0
+      ? '（无可索取条目）'
+      : availableCatalog.map(referenceCatalogLine).join('\n'),
     '',
     '## 设置摘要',
     json({ observeAutoApprove: settings.observeAutoApprove, approvalPolicy: settings.approvalPolicy }),
     '',
     '## 约束',
     '- kind 只能是 reference_request 或 ask_human。',
-    '- reference_request 仅在执行者纯粹索取上述目录内合集（含项目概览合集，可按合集编号/标题/短 ID 指代），或精确索取单个成员 cognitionId / REF-overview ID，且不夹带业务问题、确认请求或越权内容时返回；cognitionIds 必须是非空字符串数组，优先为上方目录中的合集 ID，也兼容单个成员 cognitionId / REF-overview ID，不得请求范围外或已交付条目。',
+    '- reference_request 仅在执行者纯粹索取上述目录内项目概览单条或合集（可按条目/合集编号、标题或短 ID 指代），或精确索取单个成员 cognitionId / REF-overview ID，且不夹带业务问题、确认请求或越权内容时返回；cognitionIds 必须是非空字符串数组，优先为上方目录中的项目概览 ID / 合集 ID，也兼容单个成员 cognitionId / REF-overview ID，不得请求范围外或已交付条目。',
     '- 只要夹带业务问题、要求执行新任务、请求目录外或已交付条目，返回 ask_human。',
     '',
     '## 输出 JSON 结构',

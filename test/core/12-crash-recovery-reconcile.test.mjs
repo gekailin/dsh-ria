@@ -392,6 +392,68 @@ try {
     assert.ok(probes.some(call => call.id === executorId && call.mode === 'full'), 'executor with running work must use a full probe')
   }
 
+  // An oversized cold log is deferred instead of being read at boot: no replay,
+  // no pending confirmation, and stale cached projections cannot falsely block.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-reconcile-cold-deferred')
+    await claimNext(h, executorId)
+    let replayCalls = 0
+    h.driver.replaySince = async () => {
+      replayCalls += 1
+      return []
+    }
+    h.driver.probe = async () => ({
+      status: 'idle',
+      lastSeq: 7,
+      pendingInputIds: [],
+      activeBackground: [],
+      continuedQuestions: [],
+      cold: true,
+      projectionFresh: false,
+      coldReadDeferred: true,
+    })
+    const report = await h.runtime.reconcileDriver('dsh')
+    await h.runtime.drain()
+    const ticket = h.storage.getTicket('T-reconcile-cold-deferred')
+    assert.equal(replayCalls, 0, 'deferred cold log must not be replayed')
+    assert.equal(ticket.status, 'running', 'stale cold projections must not falsely block a running ticket')
+    assert.equal(report.blockedTicketIds.includes('T-reconcile-cold-deferred'), false)
+  }
+
+  // A pending dispatch on a deferred cold log stays in the WAL; guessing from
+  // stale cache could double-dispatch or wrongly block.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-cold-pending')
+    await claimNext(h, executorId)
+    h.storage.putPendingDispatch({
+      ticketId: 'T-cold-pending',
+      executorId,
+      dispatchMessageId: 'M-cold-pending',
+      payloadJson: JSON.stringify({
+        executorId,
+        dispatchMessageId: 'M-cold-pending',
+        trigger: 'ria',
+        pendingMessageIds: ['M-cold-pending'],
+      }),
+      commitSeq: null,
+      dispatchedAt: h.clock.now(),
+    })
+    h.driver.probe = async () => ({
+      status: 'idle',
+      lastSeq: 9,
+      pendingInputIds: [],
+      activeBackground: [],
+      continuedQuestions: [],
+      cold: true,
+      projectionFresh: false,
+      coldReadDeferred: true,
+    })
+    await h.runtime.reconcileDriver('dsh')
+    assert.notEqual(h.storage.getPendingDispatch('T-cold-pending'), null, 'pending WAL intent must be preserved when the cold log is deferred')
+  }
+
   // An open ticket with executorId=null is rescued by reconcileOnBoot through the normal dispatch funnel.
   {
     const { h, executorId } = fresh()

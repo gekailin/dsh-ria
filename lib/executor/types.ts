@@ -194,6 +194,12 @@ export interface ProbeResult {
   pendingInputIds?: string[]
   activeBackground?: BackgroundWorkRef[]
   continuedQuestions?: Array<{ callId: string; questions: InteractionQuestion[] }>
+  /** True when the state came from a persisted/cold Session rather than a live Agent. */
+  cold?: boolean
+  /** True when the cold inbox/continued projections are caught up with the persisted log watermark. */
+  projectionFresh?: boolean
+  /** True when a full cold-log read was intentionally deferred (e.g. oversized log) and must not be replayed. */
+  coldReadDeferred?: boolean
 }
 
 export interface SteerOptions {

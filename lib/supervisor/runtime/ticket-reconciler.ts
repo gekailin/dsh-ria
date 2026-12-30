@@ -160,6 +160,10 @@ export class TicketReconciler {
     const blocked: string[] = []
     const pendingList = this.deps.storage.listPendingDispatchesByExecutor(executor.executorId)
     if (pendingList.length === 0) return { recovered, blocked }
+    // A deferred cold read means the inbox/commit watermark could not be
+    // inspected without loading an oversized log. Preserve the WAL intent
+    // instead of guessing and risking a duplicate dispatch.
+    if (probe.coldReadDeferred === true) return { recovered, blocked }
 
     const isAcp = driverKindOf(executor.driverId) === 'acp'
     const isRemoteDsh = executor.driverId.startsWith('dsh:')
@@ -291,6 +295,7 @@ export class TicketReconciler {
   private reconcileContinued(executorId: string, probe: ProbeResult): { added: string[]; removed: string[] } {
     const added: string[] = []
     const removed: string[] = []
+    if (probe.cold === true && probe.projectionFresh === false) return { added, removed }
     if (!probe.continuedQuestions) return { added, removed }
     const local = this.deps.storage.listContinuedQuestionsByExecutor(executorId)
     const localById = new Map(local.map(row => [row.callId, row]))
@@ -378,18 +383,20 @@ export class TicketReconciler {
       // 2. Replay missed events since committed cursor for running tickets.
       const latestExecutor = this.deps.storage.getExecutor(executor.executorId) ?? executor
       const runningBefore = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
-      if (runningBefore.length > 0 && runningBefore.every(ticket => !this.deps.hasActiveVerdict(ticket.ticketId))) {
+      const coldReadDeferred = initialProbe.cold === true && initialProbe.coldReadDeferred === true
+      if (!coldReadDeferred && runningBefore.length > 0 && runningBefore.every(ticket => !this.deps.hasActiveVerdict(ticket.ticketId))) {
         await this.deps.replayExecutorSince(executor.executorId, latestExecutor.lastObservedSeq)
       }
 
       // 3. Re-probe fresh state after replay and inspect each remaining running ticket by runningPhase.
       const freshProbe = await this.probeFresh(executor.executorId, this.reconcileProbeMode(executor.executorId))
       const runningAfter = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
+      const coldProjectionUncertain = freshProbe.cold === true && freshProbe.projectionFresh === false
       for (const ticket of runningAfter) {
         if (this.deps.hasActiveVerdict(ticket.ticketId)) continue
         if (!isClaimed(ticket)) {
           const dispatchMessageId = unclaimedDispatchMessageId(ticket)
-          if (dispatchMessageId && freshProbe.pendingInputIds && !freshProbe.pendingInputIds.includes(dispatchMessageId)) {
+          if (dispatchMessageId && !coldProjectionUncertain && freshProbe.pendingInputIds && !freshProbe.pendingInputIds.includes(dispatchMessageId)) {
             const blocked = await this.settleBlockedLocked(
               ticket.ticketId,
               executor.executorId,
@@ -421,7 +428,7 @@ export class TicketReconciler {
         }
         const pendingSteers = pendingSteerMessageIds(ticket)
         if (pendingSteers.length > 0) {
-          const allSteersGone = freshProbe.pendingInputIds !== undefined
+          const allSteersGone = !coldProjectionUncertain && freshProbe.pendingInputIds !== undefined
             && pendingSteers.every(id => !freshProbe.pendingInputIds!.includes(id))
           if (freshProbe.status === 'idle' && allSteersGone) {
             const blocked = await this.settleBlockedLocked(
@@ -435,7 +442,7 @@ export class TicketReconciler {
           }
           continue
         }
-        if (ticket.backgroundWorkIds.length === 0 && freshProbe.status === 'idle') {
+        if (!coldProjectionUncertain && ticket.backgroundWorkIds.length === 0 && freshProbe.status === 'idle') {
           const blocked = await this.settleBlockedLocked(
             ticket.ticketId,
             executor.executorId,
@@ -465,7 +472,9 @@ export class TicketReconciler {
       }
 
       // 6. Wake FIFO queue heads on this executor.
-      await this.deps.dispatcher.wakeExecutorQueue(executor.executorId)
+      // A deferred cold log cannot be reconciled without loading it; waking an
+      // open queue head would resolve and read that oversized session at boot.
+      if (!coldReadDeferred) await this.deps.dispatcher.wakeExecutorQueue(executor.executorId)
     }
 
     // 7. Reconcile uncleaned terminal inspector tickets for this driver.

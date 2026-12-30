@@ -416,6 +416,7 @@ try {
   const coldId = 'session-giant-cold'
   const uncachedId = 'session-uncached-cold'
   const staleId = 'session-stale-cold'
+  const giantStaleId = 'session-giant-stale-cold'
   let readSessionCalls = 0
   let stateCalls = 0
   let readTitleCalls = 0
@@ -424,6 +425,7 @@ try {
     [coldId, { id: coldId, createdAt: 100, cwd: '/tmp/giant' }],
     [uncachedId, { id: uncachedId, createdAt: 200, cwd: '/tmp/giant' }],
     [staleId, { id: staleId, createdAt: 300, cwd: '/tmp/giant' }],
+    [giantStaleId, { id: giantStaleId, createdAt: 400, cwd: '/tmp/giant' }],
   ])
   const host = {
     on: () => () => {},
@@ -444,7 +446,10 @@ try {
         return {
           header,
           revision: 'rev-1',
-          eventCount: id === coldId ? 125255 : id === staleId ? 10 : 1,
+          // The real JSONL backend returns sizeBytes but not eventCount; the
+          // oversized-stale fixture deliberately mirrors that shape.
+          ...(id === giantStaleId ? {} : { eventCount: id === coldId ? 125255 : id === staleId ? 10 : 1 }),
+          sizeBytes: id === coldId || id === giantStaleId ? 5 * 1024 * 1024 : 1 * 1024 * 1024,
         }
       },
       open: async id => {
@@ -474,6 +479,17 @@ try {
     sessionProjections: {
       getProjections: () => ({ values: {} }),
       getProjectionsFromCache: (header, keys) => {
+        if (header.id === giantStaleId) {
+          const cachedValues = {}
+          if (!keys || keys.includes('inbox')) {
+            cachedValues.inbox = {
+              'next-turn': [{ id: 'msg-giant-stale', role: 'user', content: [], source: { kind: 'user', rpcId: 'ria:dispatch:D-giant-stale' } }],
+              'next-step': [],
+            }
+          }
+          if (!keys || keys.includes('userQuestions')) cachedValues.userQuestions = { active: [] }
+          return { asOfSeq: 3, values: cachedValues }
+        }
         if (header.id === staleId) {
           const staleValues = {}
           if (!keys || keys.includes('inbox')) {
@@ -512,6 +528,9 @@ try {
   assert.deepEqual(cachedProbe.pendingInputIds, ['D-cached'])
   assert.equal(cachedProbe.continuedQuestions?.length, 1)
   assert.equal(cachedProbe.continuedQuestions?.[0]?.callId, 'cq-1')
+  assert.equal(cachedProbe.cold, true)
+  assert.equal(cachedProbe.projectionFresh, true)
+  assert.equal(cachedProbe.coldReadDeferred, true, 'oversized cold logs must not be read even when a fresh cache exists')
   assert.equal(readSessionCalls, 0)
   assert.equal(stateCalls, 0)
   assert.equal(openCalls, 0)
@@ -530,7 +549,18 @@ try {
   assert.equal(staleProbe.status, 'busy')
   assert.equal(staleProbe.lastSeq, 10)
   assert.deepEqual(staleProbe.pendingInputIds, ['D-fresh'])
+  assert.equal(staleProbe.cold, true)
+  assert.equal(staleProbe.projectionFresh, true)
+  assert.equal(staleProbe.coldReadDeferred, false)
   assert.equal(openCalls, 1, 'full probe must not trust a projection cache behind the log watermark')
+
+  const giantStaleProbe = await driver.probe(giantStaleId, { mode: 'full' })
+  assert.equal(giantStaleProbe.status, 'busy')
+  assert.deepEqual(giantStaleProbe.pendingInputIds, ['D-giant-stale'])
+  assert.equal(giantStaleProbe.cold, true)
+  assert.equal(giantStaleProbe.projectionFresh, false)
+  assert.equal(giantStaleProbe.coldReadDeferred, true)
+  assert.equal(openCalls, 1, 'oversized stale cold logs must never be opened even in full mode')
 
   const openCallsBeforeFullMiss = openCalls
   const fullMiss = await driver.probe(uncachedId, { mode: 'full' })
@@ -541,7 +571,7 @@ try {
   assert.equal(stateCalls, 0)
 
   const listed = await driver.listSessions()
-  assert.equal(listed.length, 3)
+  assert.equal(listed.length, 4)
   assert.equal(readTitleCalls, 0, 'listSessions must not decompress untitled cold sessions when sessionProjections is mounted')
   driver.dispose()
 }

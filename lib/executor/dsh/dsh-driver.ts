@@ -50,6 +50,13 @@ type InteractionBridge = {
   onInteraction: (req: ExecutorInteractionRequest) => Promise<InteractionDecision>
 }
 
+// DSH's cold persistence read decompresses the whole log and materializes every
+// event before slicing it. Automatic reconciliation must not load a very large
+// session log into the web heap; oversized cold sessions stay on cached
+// projections and skip boot replay/pending confirmation instead.
+const COLD_LOG_FULL_READ_BYTE_LIMIT = 4 * 1024 * 1024
+const COLD_LOG_FULL_READ_EVENT_LIMIT = 10_000
+
 export interface DshInspectorCreatedResult {
   readonly allowInheritedTools?: readonly string[]
 }
@@ -936,6 +943,9 @@ export class DshSessionDriver implements ExecutorDriver {
         pendingInputIds: persisted.pendingInputIds,
         activeBackground,
         continuedQuestions: persisted.continuedQuestions,
+        cold: true,
+        projectionFresh: persisted.projectionFresh,
+        coldReadDeferred: persisted.coldReadDeferred,
       }
     }
     const session = liveSession ?? agent?.session
@@ -990,7 +1000,13 @@ export class DshSessionDriver implements ExecutorDriver {
   private async probeColdSession(
     executorId: string,
     mode: 'full' | 'fast',
-  ): Promise<{ lastSeq?: number; pendingInputIds: string[]; continuedQuestions: Array<{ callId: string; questions: InteractionQuestion[] }> } | null> {
+  ): Promise<{
+    lastSeq?: number
+    pendingInputIds: string[]
+    continuedQuestions: Array<{ callId: string; questions: InteractionQuestion[] }>
+    projectionFresh: boolean
+    coldReadDeferred: boolean
+  } | null> {
     const signal = new AbortController().signal
     const persistence = this.ctx.sessionPersistence
     const projections = this.ctx.sessionProjections
@@ -1032,6 +1048,11 @@ export class DshSessionDriver implements ExecutorDriver {
         const statEventCount = typeof statSnapshot.eventCount === 'number' && Number.isFinite(statSnapshot.eventCount)
           ? Math.max(0, statSnapshot.eventCount)
           : undefined
+        const oversizedColdLog = (
+          typeof statSnapshot.sizeBytes === 'number'
+          && Number.isFinite(statSnapshot.sizeBytes)
+          && statSnapshot.sizeBytes > COLD_LOG_FULL_READ_BYTE_LIMIT
+        ) || (statEventCount !== undefined && statEventCount > COLD_LOG_FULL_READ_EVENT_LIMIT)
         const cachedLastSeq = statEventCount
           ?? (cachedAsOfSeq !== undefined ? Math.max(0, cachedAsOfSeq + 1) : undefined)
         const cacheFreshForFull = cachedAsOfSeq !== undefined
@@ -1044,13 +1065,19 @@ export class DshSessionDriver implements ExecutorDriver {
             ...(cachedLastSeq === undefined ? {} : { lastSeq: cachedLastSeq }),
             pendingInputIds: this.extractPendingInputIdsFromInbox(cached.values.inbox),
             continuedQuestions,
+            projectionFresh: cacheFreshForFull,
+            coldReadDeferred: oversizedColdLog,
           }
         }
-        if (mode === 'fast') {
+        if (mode === 'fast' || oversizedColdLog) {
           return {
             ...(cachedLastSeq === undefined ? {} : { lastSeq: cachedLastSeq }),
-            pendingInputIds: [],
+            pendingInputIds: cached !== undefined && cached.values.inbox !== undefined
+              ? this.extractPendingInputIdsFromInbox(cached.values.inbox)
+              : [],
             continuedQuestions,
+            projectionFresh: false,
+            coldReadDeferred: oversizedColdLog,
           }
         }
         // Full cold probe on projection cache miss: read the persisted log at most ONCE via a
@@ -1072,6 +1099,8 @@ export class DshSessionDriver implements ExecutorDriver {
                 lastSeq: cachedLastSeq ?? scanned.lastSeq,
                 pendingInputIds: scanned.pendingInputIds,
                 continuedQuestions,
+                projectionFresh: true,
+                coldReadDeferred: false,
               }
             } finally {
               await handle.close()
@@ -1095,10 +1124,22 @@ export class DshSessionDriver implements ExecutorDriver {
             const decoded = decodeRpcId(item.rpcId)
             pendingInputIds.push(decoded?.messageId ?? item.id)
           }
-          return { lastSeq: stateLastSeq, pendingInputIds, continuedQuestions: [] }
+          return {
+            lastSeq: stateLastSeq,
+            pendingInputIds,
+            continuedQuestions: [],
+            projectionFresh: true,
+            coldReadDeferred: false,
+          }
         }
         if (mode === 'fast') {
-          return { lastSeq: stateLastSeq, pendingInputIds: [], continuedQuestions: [] }
+          return {
+            lastSeq: stateLastSeq,
+            pendingInputIds: [],
+            continuedQuestions: [],
+            projectionFresh: false,
+            coldReadDeferred: false,
+          }
         }
       } catch { /* fall through to persisted log */ }
     }
@@ -1110,14 +1151,30 @@ export class DshSessionDriver implements ExecutorDriver {
           lastSeq: stateLastSeq ?? scanned.lastSeq,
           pendingInputIds: scanned.pendingInputIds,
           continuedQuestions: this.readContinuedQuestionsFromCache(log.session),
+          projectionFresh: true,
+          coldReadDeferred: false,
         }
       } catch { /* fall through to controller list */ }
     }
-    if (stateLastSeq !== null) return { lastSeq: stateLastSeq, pendingInputIds: [], continuedQuestions: [] }
+    if (stateLastSeq !== null) {
+      return {
+        lastSeq: stateLastSeq,
+        pendingInputIds: [],
+        continuedQuestions: [],
+        projectionFresh: false,
+        coldReadDeferred: false,
+      }
+    }
     try {
       const listed = await controller.list({}, signal)
       if (listed.items.some(item => item.sessionId === executorId)) {
-        return { lastSeq: 0, pendingInputIds: [], continuedQuestions: [] }
+        return {
+          lastSeq: 0,
+          pendingInputIds: [],
+          continuedQuestions: [],
+          projectionFresh: false,
+          coldReadDeferred: false,
+        }
       }
     } catch { /* ignore */ }
     return null

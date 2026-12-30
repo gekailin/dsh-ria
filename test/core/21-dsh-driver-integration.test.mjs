@@ -144,9 +144,24 @@ try {
   await first.runtime.drain()
   assert.equal(first.storage.listTickets().length, ticketCountBeforeCompact)
   assert.ok(fake.compaction.calls.length >= 1)
+  assert.ok(
+    fake.commands.calls.some(call => call.agentId === executorId && call.line === '/compact'),
+    'DSH compact must go through the root /compact command',
+  )
   assert.ok(driverEvents.slice(eventCountBeforeCompact).some(event =>
     event.type === 'input_committed' && event.origin === 'internal',
   ), 'compact messages must normalize to origin=internal')
+  fake.commands.mode = 'unregistered'
+  await assert.rejects(
+    () => first.driver.compact(executorId),
+    /\/compact command is not registered/,
+  )
+  fake.commands.mode = 'error'
+  await assert.rejects(
+    () => first.driver.compact(executorId),
+    /fake compact failed/,
+  )
+  fake.commands.mode = 'success'
 
   // Approval via CoreRuntime's LiveDecisionSlot bridge (auto-allow once).
   first.judge.approvals.push({ decision: 'allow_once' })
@@ -229,6 +244,52 @@ try {
     }
   }
   try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+}
+
+// Stale routed headers must be refreshed with an internal follow-up turn before
+// the official /compact command runs.
+{
+  const staleFake = new FakeDshHost({ autoRun: true })
+  const staleDriver = new DshSessionDriver(staleFake)
+  try {
+    const created = await staleDriver.create({ cwd: '/tmp/dsh-compact-stale', title: 'Stale header' })
+    staleFake.setSessionRequestHeader(created.executorId, { provider: 'deepseek', model: 'deepseek-chat' })
+    await staleDriver.updateSession(created.executorId, {
+      model: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    })
+    const agent = staleFake.getAgent(created.executorId)
+    assert.ok(agent)
+    const compacting = staleDriver.compact(created.executorId)
+    for (let index = 0; index < 1000 && agent.status !== 'running'; index += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.equal(agent.status, 'running', 'stale header refresh must start a follow-up turn')
+    assert.equal(
+      agent.inbox.nextTurn.length + agent.inbox.nextStep.length,
+      0,
+      'the refresh follow-up must be claimed by the running turn',
+    )
+    staleFake.finishTurn(created.executorId, { finalText: 'OK' })
+    await compacting
+    assert.equal(
+      staleFake.commands.calls.filter(call => call.agentId === created.executorId && call.line === '/compact').length,
+      1,
+    )
+    const header = agent.session.requestHeader()
+    assert.equal(header?.config?.provider, 'deepseek')
+    assert.equal(header?.config?.model, 'deepseek-reasoner')
+    assert.ok(
+      agent.session.snapshotEvents(0).some(event => {
+        if (event.type !== 'user/message') return false
+        const data = event.data
+        return typeof data === 'object' && data !== null
+          && data.source?.kind === 'ria-compact-refresh'
+      }),
+      'header refresh must use an internal source kind, not a human message',
+    )
+  } finally {
+    staleDriver.dispose()
+  }
 }
 
 // Extra CoreRuntime-side regression scenarios.

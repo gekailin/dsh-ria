@@ -31,6 +31,7 @@ import type {
   DshApprovalRequestEvent,
   DshAskUserQuestionAnswer,
   DshAskUserQuestionRequestEvent,
+  DshCommandExecution,
   DshContentBlock,
   DshHostContext,
   DshImageMediaType,
@@ -275,6 +276,7 @@ export class DshSessionDriver implements ExecutorDriver {
   private readonly subagentRuns = new Map<string, Map<string, BackgroundWorkRef>>()
   private interactionCounter = 0
   private forwardCounter = 0
+  private headerRefreshCounter = 0
   private readonly unsubscribe: Array<() => void> = []
 
   constructor(ctx: DshHostContext, options: DshSessionDriverOptions = {}) {
@@ -1356,16 +1358,59 @@ export class DshSessionDriver implements ExecutorDriver {
   }
 
   async compact(executorId: string): Promise<void> {
-    const compaction = this.ctx.compaction
-    if (!compaction) throw new Error('DSH compaction service is unavailable')
+    const commands = this.ctx.commands
+    if (!commands) throw new Error('DSH commands service is unavailable')
     const agent = await this.requireAgent(executorId)
+    await this.refreshStaleRoutedHeader(agent)
     const ac = new AbortController()
-    const current = agent.model.current()
-    await compaction.compactNow({
-      session: agent.session,
-      options: current ?? {},
-      runMaintenance: task => agent.runMaintenance(task),
-    }, ac.signal)
+    let execution: DshCommandExecution | undefined
+    try {
+      execution = await commands.execute(agent, '/compact', [], ac.signal)
+    } catch (error) {
+      throw new Error(`DSH /compact failed: ${errorMessage(error)}`)
+    }
+    if (execution === undefined) throw new Error('DSH /compact command is not registered for this session')
+    if (execution.result.kind === 'error') throw new Error(`DSH /compact failed: ${execution.result.text}`)
+  }
+
+  /**
+   * The compaction summarizer prefers the last routed request header over the
+   * live selection. After a model switch that header can be stale; run one
+   * tiny internal follow-up turn to let the official loop refresh it. This
+   * uses the host's whenIdle quiescence and never busies a running agent.
+   */
+  private async refreshStaleRoutedHeader(agent: DshAgent): Promise<void> {
+    const session = agent.session
+    const header = typeof session.requestHeader === 'function' ? session.requestHeader() : undefined
+    const current = agent.model.current() ?? agent.options
+    const targetProvider = current?.provider ?? ''
+    const targetModel = current?.model ?? ''
+    if (targetModel.length === 0 || header?.config === undefined) return
+    const stale = header.config.model !== targetModel
+      || (targetProvider.length > 0 && header.config.provider !== targetProvider)
+    if (!stale) return
+    if (agent.status !== 'idle') {
+      throw new Error('DSH agent is busy; cannot refresh stale routed header before compaction')
+    }
+    if (typeof agent.whenIdle !== 'function') {
+      throw new Error('DSH host cannot wait for the routed-header refresh turn')
+    }
+    const refreshId = `ria-compact-refresh-${++this.headerRefreshCounter}`
+    agent.followup({
+      id: refreshId,
+      role: 'user',
+      content: [{ type: 'text', text: 'Reply with exactly OK. Do not use tools.' }],
+      source: { kind: 'ria-compact-refresh' },
+    })
+    await agent.whenIdle()
+    const refreshed = typeof session.requestHeader === 'function' ? session.requestHeader() : undefined
+    if (
+      refreshed?.config === undefined
+      || refreshed.config.model !== targetModel
+      || (targetProvider.length > 0 && refreshed.config.provider !== targetProvider)
+    ) {
+      throw new Error('DSH session routed header did not refresh to the selected model')
+    }
   }
 
   async answerContinuedQuestion(executorId: string, callId: string, answers: unknown): Promise<void> {

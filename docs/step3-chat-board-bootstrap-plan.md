@@ -235,7 +235,7 @@ Chat 工作目录即 `riaRoot`。`state.sqlite`（`cognition_events + cognitions
 
 **`inject` 声明策略**：
 - 硬依赖 `inject`：`['webServer', 'sessionController', 'sessions', 'agents', 'llm', 'workspaceRegistry']`；
-- 可选 `ctx.get(...)`：`sessionPersistence`、`sessionProjectionCache`、`sessionProjections`、`sessionQuery`、`sandboxPolicy`、`permissionPresets`、`approval`、`userQuestions`、`schedule`、`agentPresets`、`modelController`、`agentDefaultModel`、`attachments`、`jobs`、`subagents`、`compaction`、`workingDirectory`、`logger`。
+- 可选 `ctx.get(...)`：`sessionPersistence`、`sessionProjectionCache`、`sessionProjections`、`sessionQuery`、`sandboxPolicy`、`permissionPresets`、`approval`、`userQuestions`、`schedule`、`agentPresets`、`modelController`、`agentDefaultModel`、`attachments`、`jobs`、`subagents`、`compaction`、`commands`、`workingDirectory`、`logger`。
 
 ### 5.2 Supervisor 模型配置动态跟随 Chat 会话当前配置
 

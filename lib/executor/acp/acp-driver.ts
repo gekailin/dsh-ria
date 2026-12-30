@@ -41,6 +41,10 @@ export interface AcpDriverOptions {
   args?: readonly string[]
   env?: Record<string, string>
   now?: () => number
+  /** Persistent cursor seed for a reattached executor id (typically SQLite lastObservedSeq). */
+  seedSeq?: (executorId: string) => number
+  /** Optional audit sink for process diagnostics such as ACP stderr. */
+  onAudit?: (entry: Record<string, unknown>) => void
 }
 
 interface AcpConfigValue {
@@ -67,6 +71,17 @@ interface AcpSessionMode {
 interface AcpSessionModes {
   currentModeId: string | null
   availableModes: AcpSessionMode[]
+}
+
+interface AcpSessionModel {
+  id: string
+  name?: string
+  description?: string
+}
+
+interface AcpSessionModels {
+  currentModelId: string | null
+  availableModels: AcpSessionModel[]
 }
 
 interface AcpModeCandidate {
@@ -130,6 +145,7 @@ interface AcpSessionState {
   sandboxMode?: SandboxMode
   permissionPreset: string | null
   modes?: AcpSessionModes
+  models?: AcpSessionModels
   configOptions: AcpConfigOption[]
   events: ExecutorEvent[]
   transcript: AcpTranscriptSegment[]
@@ -255,6 +271,33 @@ function normalizeModes(raw: unknown): AcpSessionModes | undefined {
   return { currentModeId: asString(record.currentModeId) ?? null, availableModes }
 }
 
+function normalizeModels(raw: unknown): AcpSessionModels | undefined {
+  const record = asRecord(raw)
+  if (!record) return undefined
+  const availableModels: AcpSessionModel[] = []
+  if (Array.isArray(record.availableModels)) {
+    for (const entry of record.availableModels) {
+      const modelRecord = asRecord(entry)
+      if (!modelRecord) continue
+      const id = asString(modelRecord.modelId) ?? asString(modelRecord.id)
+      if (id === undefined || id.length === 0) continue
+      const model: AcpSessionModel = { id }
+      const name = asString(modelRecord.name)
+      if (name !== undefined) model.name = name
+      const description = asString(modelRecord.description)
+      if (description !== undefined) model.description = description
+      availableModels.push(model)
+    }
+  }
+  return { currentModelId: asString(record.currentModelId) ?? null, availableModels }
+}
+
+function summarizeStderr(text: string, maxChars = 2000): string | undefined {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) return undefined
+  return trimmed.length <= maxChars ? trimmed : `…${trimmed.slice(-(maxChars - 1))}`
+}
+
 export class AcpDriver implements ExecutorDriver {
   readonly kind: ExecutorDriverKind = 'acp'
   readonly driverId: string
@@ -262,6 +305,8 @@ export class AcpDriver implements ExecutorDriver {
   private readonly args: readonly string[]
   private readonly env: Record<string, string> | undefined
   private readonly nowFn: () => number
+  private readonly seedSeq: (executorId: string) => number
+  private readonly onAudit?: (entry: Record<string, unknown>) => void
   private readonly capabilityState: ExecutorCapabilities = {
     supportsMidTurnSteer: false,
     supportsImages: false,
@@ -281,6 +326,7 @@ export class AcpDriver implements ExecutorDriver {
   private sessionCapabilities: Record<string, unknown> = {}
   private interactionCounter = 0
   private forwardCounter = 0
+  private lastStderr = ''
 
   constructor(options: AcpDriverOptions) {
     const name = options.name.trim()
@@ -295,6 +341,8 @@ export class AcpDriver implements ExecutorDriver {
     this.args = options.args ?? []
     this.env = options.env
     this.nowFn = options.now ?? (() => Date.now())
+    this.seedSeq = options.seedSeq ?? (() => 0)
+    this.onAudit = options.onAudit
   }
 
   get capabilities(): ExecutorCapabilities {
@@ -303,6 +351,33 @@ export class AcpDriver implements ExecutorDriver {
 
   private now(): number {
     return this.nowFn()
+  }
+
+  private seedSequence(executorId: string): number {
+    let seeded = 0
+    try {
+      const value = this.seedSeq(executorId)
+      if (Number.isFinite(value) && value > 0) seeded = Math.floor(value)
+    } catch { /* a missing storage row must not block session attach */ }
+    return seeded
+  }
+
+  private recordStderr(chunk: string): void {
+    this.lastStderr = (this.lastStderr + chunk).slice(-8000)
+    const summary = summarizeStderr(chunk)
+    if (summary === undefined) return
+    try {
+      this.onAudit?.({
+        event: 'acp.stderr',
+        driverId: this.driverId,
+        stderr: summary,
+        truncated: chunk.trim().length > summary.length,
+      })
+    } catch { /* diagnostics must never break the protocol stream */ }
+  }
+
+  private stderrDiagnostic(): string | undefined {
+    return summarizeStderr(this.lastStderr)
   }
 
   private emit(event: ExecutorEvent): void {
@@ -355,9 +430,10 @@ export class AcpDriver implements ExecutorDriver {
     origin: 'ria' | 'discovered',
   ): AcpSessionState {
     const now = this.now()
+    const executorId = `${this.driverId}:${rawSessionId}`
     return {
       rawSessionId,
-      executorId: `${this.driverId}:${rawSessionId}`,
+      executorId,
       driverId: this.driverId,
       origin,
       cwd,
@@ -365,7 +441,7 @@ export class AcpDriver implements ExecutorDriver {
       archived: false,
       attached: false,
       connection: null,
-      seq: 0,
+      seq: this.seedSequence(executorId),
       activeTurn: null,
       interruptSteer: null,
       pendingForwards: [],
@@ -419,6 +495,7 @@ export class AcpDriver implements ExecutorDriver {
       onClosed: reason => {
         if (conn) this.handleConnectionClosed(conn, reason)
       },
+      onStderr: chunk => this.recordStderr(chunk),
     }
     try {
       conn = new AcpStdioConnection({
@@ -440,8 +517,8 @@ export class AcpDriver implements ExecutorDriver {
 
   private async ensureConnection(): Promise<AcpStdioConnection> {
     if (this.disposing) throw new AcpDriverError('ACP driver is disposed')
-    if (this.connection && !this.connection.isClosed) return this.connection
     if (this.connectPromise) return this.connectPromise
+    if (this.connection && !this.connection.isClosed) return this.connection
     const promise = this.connect()
     this.connectPromise = promise
     try {
@@ -784,11 +861,14 @@ export class AcpDriver implements ExecutorDriver {
       return
     }
     if (kind === 'config_option_update') {
-      if (!('configOptions' in update)) return
+      if (!('configOptions' in update) && !('models' in update)) return
       const beforePermission = state.permissionPreset
       const beforeSandbox = state.sandboxMode
       const beforeModel = state.model === undefined ? undefined : { ...state.model }
-      this.applySessionConfiguration(state, { configOptions: update.configOptions })
+      this.applySessionConfiguration(state, {
+        ...('configOptions' in update ? { configOptions: update.configOptions } : {}),
+        ...('models' in update ? { models: update.models } : {}),
+      })
       this.syncModesFromConfig(state)
       const patch: MetaPatch = {}
       if (state.permissionPreset !== beforePermission) patch.permissionPreset = state.permissionPreset
@@ -814,6 +894,19 @@ export class AcpDriver implements ExecutorDriver {
   private findModelOption(state: AcpSessionState): AcpConfigOption | undefined {
     return state.configOptions.find(option => option.category === 'model') ??
       state.configOptions.find(option => option.id === 'model')
+  }
+
+  /** Model choices from configOptions, falling back to the ACP legacy models catalog. */
+  private modelChoices(state: AcpSessionState): Array<{ value: string; name?: string }> {
+    const option = this.findModelOption(state)
+    const fromOption = option?.values
+      .filter((item): item is AcpConfigValue & { value: string } => typeof item.value === 'string')
+      .map(item => ({ value: item.value, ...(item.name === undefined ? {} : { name: item.name }) })) ?? []
+    if (fromOption.length > 0) return fromOption
+    return (state.models?.availableModels ?? []).map(model => ({
+      value: model.id,
+      ...(model.name === undefined ? {} : { name: model.name }),
+    }))
   }
 
   private currentModeId(state: AcpSessionState): string | null {
@@ -862,8 +955,11 @@ export class AcpDriver implements ExecutorDriver {
       state.sandboxMode = 'workspace-write'
     }
     const modelOption = this.findModelOption(state)
-    if (modelOption && typeof modelOption.currentValue === 'string') {
-      state.model = parseModelRef(modelOption.currentValue)
+    const currentModel = modelOption && typeof modelOption.currentValue === 'string'
+      ? modelOption.currentValue
+      : state.models?.currentModelId ?? undefined
+    if (currentModel !== undefined && currentModel.length > 0) {
+      state.model = parseModelRef(currentModel)
     }
   }
 
@@ -884,6 +980,14 @@ export class AcpDriver implements ExecutorDriver {
         if (modes !== undefined) state.modes = modes
       }
     }
+    if ('models' in raw) {
+      if (raw.models === null) {
+        state.models = undefined
+      } else {
+        const models = normalizeModels(raw.models)
+        if (models !== undefined) state.models = models
+      }
+    }
     this.refreshDerivedState(state)
   }
 
@@ -901,7 +1005,7 @@ export class AcpDriver implements ExecutorDriver {
       value,
     }
     const response = asRecord(await conn.request('session/set_config_option', params))
-    const hadConfiguration = response !== undefined && ('configOptions' in response || 'modes' in response)
+    const hadConfiguration = response !== undefined && ('configOptions' in response || 'modes' in response || 'models' in response)
     if (hadConfiguration) this.applySessionConfiguration(state, response)
     const updated = state.configOptions.find(item => item.id === option.id)
     if (updated) {
@@ -931,7 +1035,7 @@ export class AcpDriver implements ExecutorDriver {
         sessionId: state.rawSessionId,
         modeId: candidate.id,
       }))
-      if (response !== undefined && ('configOptions' in response || 'modes' in response)) {
+      if (response !== undefined && ('configOptions' in response || 'modes' in response || 'models' in response)) {
         this.applySessionConfiguration(state, response)
       }
       if (state.modes) state.modes = { ...state.modes, currentModeId: candidate.id }
@@ -988,11 +1092,30 @@ export class AcpDriver implements ExecutorDriver {
     const wanted = model.provider === undefined ? rawModel : `${model.provider}/${rawModel}`
     if (wanted.includes('MODEL_PLACEHOLDER_')) return false
     const option = this.findModelOption(state)
-    if (!option) return false
-    const values = option.values.filter((item): item is AcpConfigValue & { value: string } => typeof item.value === 'string')
-    const selected = values.find(item => modelMatchesValue(item.value, model))
+    const values = this.modelChoices(state)
+    const selected = values.find(item =>
+      modelMatchesValue(item.value, model)
+      || item.value.toLowerCase() === rawModel.toLowerCase()
+      || (item.name !== undefined && item.name.toLowerCase() === rawModel.toLowerCase()))
     if (!selected) return false
-    await this.setConfigOption(state, conn, option, selected.value)
+    if (option !== undefined) {
+      await this.setConfigOption(state, conn, option, selected.value)
+    } else {
+      if (state.models?.currentModelId === selected.value) {
+        const current = parseModelRef(selected.value)
+        if (model.reasoningEffort !== undefined) current.reasoningEffort = model.reasoningEffort
+        state.model = current
+        return true
+      }
+      const response = asRecord(await conn.request('session/set_model', {
+        sessionId: state.rawSessionId,
+        modelId: selected.value,
+      }))
+      if (response !== undefined && ('configOptions' in response || 'modes' in response || 'models' in response)) {
+        this.applySessionConfiguration(state, response)
+      }
+      if (state.models) state.models = { ...state.models, currentModelId: selected.value }
+    }
     const next = parseModelRef(selected.value)
     if (model.reasoningEffort !== undefined) next.reasoningEffort = model.reasoningEffort
     state.model = next
@@ -1110,7 +1233,10 @@ export class AcpDriver implements ExecutorDriver {
     if (!state) throw new AcpDriverError(`unknown ACP session: ${executorId}`)
     if (state.archived) throw new AcpDriverError(`ACP session ${executorId} is archived`)
     if (state.attached && state.connection !== conn) state.attached = false
-    if (!state.attached) await this.attachSession(conn, state)
+    if (!state.attached) {
+      state.seq = Math.max(state.seq, this.seedSequence(executorId))
+      await this.attachSession(conn, state)
+    }
     if (this.connection !== conn || conn.isClosed || !state.attached) {
       throw new AcpDriverError(`ACP session ${executorId} is unreachable`)
     }
@@ -1138,10 +1264,7 @@ export class AcpDriver implements ExecutorDriver {
     const models: Array<{ provider: string; model: string; label?: string }> = []
     const seen = new Set<string>()
     for (const state of this.sessions.values()) {
-      const option = this.findModelOption(state)
-      if (!option) continue
-      for (const item of option.values) {
-        if (typeof item.value !== 'string') continue
+      for (const item of this.modelChoices(state)) {
         const parsed = parseModelRef(item.value)
         if (parsed.model === undefined) continue
         const provider = parsed.provider ?? ''
@@ -1170,7 +1293,11 @@ export class AcpDriver implements ExecutorDriver {
     } catch {
       const after = this.sessions.get(rawSessionId)
       if (after?.archived) return { status: 'archived', lastSeq: after.seq }
-      return { status: 'unreachable' }
+      const diagnostic = this.stderrDiagnostic()
+      return {
+        status: 'unreachable',
+        ...(diagnostic === undefined ? {} : { diagnostic }),
+      }
     }
     if (state.archived) return { status: 'archived', lastSeq: state.seq }
     if (!state.attached) return { status: 'unreachable' }

@@ -29,6 +29,7 @@ export interface AcpStdioHooks {
   onNotification(method: string, params: unknown): void
   onRequest(method: string, params: unknown, id: JsonRpcId): Promise<unknown>
   onClosed(reason: string): void
+  onStderr?(chunk: string): void
 }
 
 interface PendingRequest {
@@ -72,6 +73,7 @@ export class AcpStdioConnection {
     this.reader.on('line', line => { this.handleLine(line) })
     this.child.stderr.on('data', (chunk: string) => {
       this.stderrTail = (this.stderrTail + chunk).slice(-8000)
+      try { this.hooks.onStderr?.(chunk) } catch { /* stderr hooks never break the stream */ }
     })
     this.child.on('error', error => { this.fail(`ACP agent process error: ${error.message}`) })
     this.child.on('close', (code, signal) => {
@@ -191,13 +193,16 @@ export class AcpStdioConnection {
   private fail(reason: string): void {
     if (this.closed) return
     this.closed = true
-    this.closeReason = reason
-    const error = new AcpRpcError(-32000, `ACP connection closed: ${reason}`)
+    const stderr = this.stderrTail.trim()
+    const suffix = stderr.length === 0 ? '' : `; stderr: ${stderr.length <= 2000 ? stderr : '…' + stderr.slice(-1999)}`
+    const fullReason = `${reason}${suffix}`
+    this.closeReason = fullReason
+    const error = new AcpRpcError(-32000, `ACP connection closed: ${fullReason}`)
     for (const pending of this.pending.values()) pending.reject(error)
     this.pending.clear()
     try { this.reader.close() } catch { /* reader already closed */ }
     try { this.child.stdin.destroy() } catch { /* stdin already closed */ }
     try { if (!this.child.killed) this.child.kill('SIGTERM') } catch { /* process already gone */ }
-    try { this.hooks.onClosed(reason) } catch { /* driver cleanup failures are isolated */ }
+    try { this.hooks.onClosed(fullReason) } catch { /* driver cleanup failures are isolated */ }
   }
 }

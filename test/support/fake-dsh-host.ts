@@ -13,6 +13,8 @@ import type {
   DshAskUserQuestionAnswer,
   DshAskUserQuestionItem,
   DshAskUserQuestionRequestEvent,
+  DshCommandExecution,
+  DshCommands,
   DshAttachments,
   DshCompaction,
   DshCompactionAgentContext,
@@ -247,6 +249,7 @@ export class FakeDshHost implements DshHostContext {
   readonly subagents: FakeSubagents
   readonly attachments: FakeAttachments
   readonly compaction: FakeCompaction
+  readonly commands: FakeCommands
   readonly workspaceRegistry: FakeWorkspaceRegistry
   readonly schedule: FakeScheduleService
   readonly agentPresetsRows: DshAgentPresetRow[] = [
@@ -269,6 +272,7 @@ export class FakeDshHost implements DshHostContext {
     this.subagents = new FakeSubagents(this)
     this.attachments = new FakeAttachments(this)
     this.compaction = new FakeCompaction(this)
+    this.commands = new FakeCommands(this)
     this.workspaceRegistry = new FakeWorkspaceRegistry(this)
     this.schedule = new FakeScheduleService(this)
     this.agentPresets = new FakeAgentPresets(this)
@@ -447,6 +451,12 @@ export class FakeDshHost implements DshHostContext {
     agent.session.append('model/selection', cloneSelection(selection))
   }
 
+  setSessionRequestHeader(executorId: string, selection: { provider: string; model: string; reasoningEffort?: string }): void {
+    const session = this.sessionMap.get(executorId)
+    if (!session) throw new Error(`unknown session: ${executorId}`)
+    session.setRequestHeader(selection)
+  }
+
   recordedModel(agentId: string): DshModelSelection | undefined {
     const session = this.sessionMap.get(agentId)
     if (!session) return undefined
@@ -492,6 +502,14 @@ export class FakeDshHost implements DshHostContext {
     const turn = boundary.lastTurn + 1
     const step = 1
     agent.setStatus('running')
+    const selection = agent.model.current()
+    if (selection !== undefined) {
+      agent.session.setRequestHeader({
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      })
+    }
     agent.session.append('turn/start', { turn })
     agent.session.append('step/start', { turn, step })
     const claimed = inbox.claim('next-turn', turn)
@@ -626,6 +644,7 @@ class FakeSession implements DshSession {
   readonly header: DshSessionHeader
   readonly events: DshSessionEventLike[] = []
   readonly surface: number[] = []
+  private requestHeaderValue: { config: { provider: string; model: string; reasoningEffort?: string } } | undefined
 
   constructor(host: FakeDshHost, header: DshSessionHeader) {
     this.host = host
@@ -638,6 +657,20 @@ class FakeSession implements DshSession {
 
   get seq(): number {
     return this.events.length
+  }
+
+  setRequestHeader(selection: { provider: string; model: string; reasoningEffort?: string }): void {
+    this.requestHeaderValue = {
+      config: {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      },
+    }
+  }
+
+  requestHeader(): { readonly config: { provider: string; model: string; reasoningEffort?: string } } | undefined {
+    return this.requestHeaderValue
   }
 
   snapshotEvents(fromSeq = 0, toSeqExclusive = this.events.length): readonly DshSessionEventLike[] {
@@ -788,9 +821,12 @@ class FakeAgent implements DshAgent {
   readonly model: FakeAgentModel
   readonly promptSections: unknown[]
   readonly effectDisposers: Array<() => void>
+  readonly options: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
+  readonly whenIdle?: () => Promise<void>
   wakeCalls = 0
   private statusValue: 'idle' | 'running' = 'idle'
   private maintenanceController: AbortController | undefined
+  private idleWaiters: Array<() => void> = []
 
   constructor(host: FakeDshHost, session: FakeSession) {
     this.host = host
@@ -798,6 +834,18 @@ class FakeAgent implements DshAgent {
     this.session = session
     this.inbox = new FakeInbox(host, session, host.inboxState(session.id))
     this.model = new FakeAgentModel(host, session.id)
+    const fallback = host.agentDefaultModel.currentSelection()
+    this.options = {
+      ...(fallback.provider === undefined ? {} : { provider: fallback.provider }),
+      ...(fallback.model === undefined ? {} : { model: fallback.model }),
+      ...(fallback.reasoningEffort === undefined ? {} : { reasoningEffort: fallback.reasoningEffort }),
+    }
+    if (host.autoRun) {
+      this.whenIdle = async () => {
+        if (this.statusValue === 'idle' && this.maintenanceController === undefined) return
+        await new Promise<void>(resolve => { this.idleWaiters.push(resolve) })
+      }
+    }
     this.promptSections = []
     this.effectDisposers = []
     this.ctx = {
@@ -833,6 +881,9 @@ class FakeAgent implements DshAgent {
     if (this.statusValue === status) return
     this.statusValue = status
     this.host.emitHostEvent('agent/status', { agent: this, status })
+    if (status === 'idle') {
+      for (const resolve of this.idleWaiters.splice(0)) resolve()
+    }
   }
 
   followup(input: DshUserMessage): void {
@@ -878,6 +929,7 @@ class FakeAgent implements DshAgent {
       if (this.maintenanceController === controller) this.maintenanceController = undefined
     }
   }
+
 }
 
 class FakeAgents implements DshAgents {
@@ -1664,6 +1716,40 @@ class FakeAttachments implements DshAttachments {
     const ref: DshFileAttachmentRef = { attachmentId: this.host.nextId('file'), name, bytes: input.data.byteLength }
     this.files.push(ref)
     return ref
+  }
+}
+
+class FakeCommands implements DshCommands {
+  private readonly host: FakeDshHost
+  mode: 'success' | 'unregistered' | 'error' | 'throw' = 'success'
+  readonly calls: Array<{ agentId: string; line: string; attachments: number }> = []
+  constructor(host: FakeDshHost) { this.host = host }
+  async execute(
+    agent: DshAgent,
+    line: string,
+    submittedAttachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<DshCommandExecution | undefined> {
+    signal.throwIfAborted()
+    this.calls.push({ agentId: agent.id, line, attachments: submittedAttachments.length })
+    if (this.mode === 'unregistered') return undefined
+    if (this.mode === 'error') {
+      return { commandId: this.host.nextId('command'), result: { kind: 'error', text: 'fake compact failed' } }
+    }
+    if (this.mode === 'throw') throw new Error('fake command threw')
+    if (line !== '/compact') return undefined
+    const target = this.host.getAgent(agent.id)
+    if (!target) throw new Error(`unknown agent for command: ${agent.id}`)
+    const selection = target.model.current()
+    await this.host.compaction.compactNow({
+      session: target.session,
+      options: {
+        ...(selection?.provider === undefined ? {} : { provider: selection.provider }),
+        ...(selection?.model === undefined ? {} : { model: selection.model }),
+      },
+      runMaintenance: task => target.runMaintenance(task),
+    }, signal, this.host.nextId('command'))
+    return { commandId: this.host.nextId('command'), result: { kind: 'success', text: 'compacted' } }
   }
 }
 

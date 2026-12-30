@@ -108,6 +108,16 @@ export interface DshSession {
   readonly seq: number
   snapshotEvents(fromSeq?: number, toSeqExclusive?: number): readonly DshSessionEvent[]
   append(type: string, data: unknown, options?: { readonly surfaceOp?: DshSurfaceOp }): DshSessionEvent
+  /** Latest durable routed request header, when the host exposes it. */
+  requestHeader?(): DshRequestHeader | undefined
+}
+
+export interface DshRequestHeader {
+  readonly config?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly reasoningEffort?: string
+  }
 }
 
 export interface DshModelSelection {
@@ -171,6 +181,12 @@ export interface DshAgent {
   readonly id: string
   readonly session: DshSession
   readonly status: DshAgentStatus
+  /** Route fallback used before a recorded model selection or request header. */
+  readonly options?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly reasoningEffort?: string
+  }
   readonly ctx: DshAgentContext
   readonly inbox: DshInbox
   readonly model: DshAgentModel
@@ -449,6 +465,24 @@ export interface DshCompaction {
   compactNow(agent: DshManualCompactionAgentContext, signal: AbortSignal, sourceCommandId?: string): Promise<unknown>
 }
 
+export type DshCommandResult =
+  | { readonly kind: 'success'; readonly text?: string; readonly sourceEventSeq?: number }
+  | { readonly kind: 'error'; readonly text: string }
+
+export interface DshCommandExecution {
+  readonly commandId: string
+  readonly result: DshCommandResult
+}
+
+export interface DshCommands {
+  execute(
+    agent: DshAgent,
+    line: string,
+    submittedAttachments: readonly unknown[],
+    signal: AbortSignal,
+  ): Promise<DshCommandExecution | undefined>
+}
+
 export interface DshToolExecution {
   readonly callId: string
   readonly rootCallId?: string
@@ -705,6 +739,7 @@ export interface DshHostContext {
   readonly subagents?: DshSubagents
   readonly attachments?: DshAttachments
   readonly compaction?: DshCompaction
+  readonly commands?: DshCommands
   readonly workspaceRegistry?: DshWorkspaceRegistry
   readonly schedule?: DshScheduleService
   /** Current Session directory service (optional host capability). */

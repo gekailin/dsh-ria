@@ -111,13 +111,15 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 **已实现行为**
 
 - `initialize`：固定 `protocolVersion: 1`，仅声明 `clientCapabilities: {}`；`supportsImages` 取 `promptCapabilities.image`；返回版本不为 1 时连接失败。
-- Session：`session/new`、`session/list`（cursor 分页，最多 1000 页）、`session/resume` / `session/load`（发现历史会话后按需附着；`probe`/`dispatch` 先 `session/list` 获知 cwd，再优先 resume、失败回退 load）、`session/prompt`、`session/cancel`、`session/set_config_option`、`session/set_mode`、`session/close`、`session/delete`。
+- Session：`session/new`、`session/list`（cursor 分页，最多 1000 页）、`session/resume` / `session/load`（发现历史会话后按需附着；`probe`/`dispatch` 先 `session/list` 获知 cwd，再优先 resume、失败回退 load）、`session/prompt`、`session/cancel`、`session/set_config_option`、`session/set_mode`、`session/set_model`、`session/close`、`session/delete`。
 - 流式更新：`agent_message_chunk` 在驱动内部聚合为 `turn_end.finalText`；`agent_thought_chunk`、`tool_call*`、`plan` 等仅忽略；`current_mode_update`、`config_option_update`、`session_info_update` 转 `meta_changed`。
 - `dispatch`：同步发起 `session/prompt` 并返回 `{ messageId, baseSeq }`；**不发射 `input_committed`**，由 Supervisor 在 `ticket.dispatched` 同步写 `claimedSeq = baseSeq`。`turn_end` 从 `baseSeq + 1` 起递增。停止原因映射：`end_turn → completed`、`max_tokens / max_turn_requests → limit`、`refusal → refusal`、`cancelled → aborted`、JSON-RPC error → `error`。
 - `steer`：`ifBusyOnly: true` 返回 `mid_turn_steer_unsupported`；未确认返回 `interrupt_required`；interrupt→续发事务未结束前返回 `interrupt_in_progress`；确认后非阻塞发 `session/cancel` 并保留中断前段文本；原 prompt 以 `cancelled` 或恰好 `end_turn` 结束时续发新 `session/prompt`，成功后发 `input_committed(origin='ria_steer')` → 最终 `turn_end`；原 prompt 非预期结束或续发失败按序发 `input_discarded` → `turn_end(error)`；外部 `cancel()` 清除 `interruptSteer` 并让位。
 - 权限：`session/request_permission` 只经 `setInteractionBridge`；`allow_once` 只选 `kind='allow_once'` 的 option；`reject` 只选 `reject_once`，无则 `cancelled`；无 bridge、未纳管、超时、取消或其他决策一律 `cancelled`；**绝不选 `allow_always`**。处理期间收到 `$/cancel_request`、外部 cancel 或进程退出会 abort 对应 `req.signal`；若 signal 已 abort，即使 bridge 返回 `allow_once` 也回 `cancelled`。
 - 生命周期：子进程 `exit / error / stdout close` 对所有 attached 会话扇出无 `seq` 的 `closed` 并清理活动 turn；`probe`/`dispatch` 可重新握手并通过 `session/list + resume/load` 附着既有会话。`archive` 标记本地 archived 并发 `meta_changed`；仅本次驱动进程内 `session/new` 创建的会话（`origin='ria'`）才按 `permanent: true` 优先 `session/delete`、否则 `session/close`，经 `session/list` 发现的既有会话只做本地标记，**绝不 close/delete**（能力不存在时也只做本地标记）。`dispose()` 幂等关闭子进程。无服务端 `setTimeout / setInterval`。
 - 标题与转录：`updateSession({ title })` 只更新驱动本地元数据；`readTranscript` 返回按 turn 分段的文本（含中断前段与续发段），按分段起始 `seq` 选择并支持 `maxChars` 截尾；`replaySince` 只返回带 `seq` 的事件（`meta_changed`/`closed` 不参与）。
+- 重启序号与诊断：`AcpDriverOptions.seedSeq` 在创建/重新附着会话时以 SQLite `executors.lastObservedSeq` 对齐 `AcpSessionState.seq`，重启后首事件严格大于水位；子进程 stderr 逐块经 `onAudit` 记录为 `acp.stderr` 审计日志，连接关闭原因附带 stderr 摘要，`probe` 不可达时返回可选 `diagnostic`。
+- models 兼容：`session/new` / `session/resume` / `session/load` 的 `models.currentModelId` 驱动初始模型，`models.availableModels` 作为 `listModels` 候选；无 `model` configOption 时模型切换调用 `session/set_model`，有 configOption 时继续走 `session/set_config_option`。
 
 **既有 ACP 会话的 scope 纳管与观察（2026-12-30）**
 

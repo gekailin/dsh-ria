@@ -134,7 +134,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
   - `patch.model`：`resolveAgent` → `ctx.llm.resolveCallConfig(...)` → `agent.model.select(resolved)` → `await ctx.sessions.flush(agent.session)`（严禁 `sessionController.selectModel`）；
   - `patch.permission`：`resolveAgent` → `ctx.permissionPresets.set(agent.session, patch.permission)` → `await ctx.sessions.flush(agent.session)`（若同时传 `patch.sandboxMode`，先应用 `permission` 再追加 `sandbox/mode` 覆盖）；
   - `patch.sandboxMode`：`resolveAgent` → `agent.session.append('sandbox/mode', { mode: patch.sandboxMode })` → `await ctx.sessions.flush(agent.session)`。
-- **`compact(executorId)`**：`resolveAgent(executorId)` → 调 `ctx.compaction.compactNow({ session: agent.session, options: agent.model.current() ?? {}, runMaintenance: task => agent.runMaintenance(task) }, ac.signal)`。
+- **`compact(executorId)`**：`resolveAgent(executorId)` → 检查 `agent.model.current() ?? agent.options` 与 `session.requestHeader().config`；若 routed header 陈旧，在 `agent.status === 'idle'` 且 `whenIdle` 可用时以内部 `source.kind='ria-compact-refresh'` 的极小 follow-up 回合刷新 header（严格 `await whenIdle`，零定时器）→ 通过根可选服务 `ctx.commands.execute(agent, '/compact', [], signal)` 执行官方 `/compact`；返回 `undefined` 视为命令未注册、`result.kind === 'error'` 视为失败并抛错，不再直接访问根平面 `ctx.compaction`，也不在 profile 顶层重新启用 `compaction-basic / command-compact`。
 
 #### E. 5 道无遗漏事件捕获与归一化
 1. **`session/event` 监听**（按 `session.id` 维护 `inboxMirror: { 'next-turn': Array<{ id: string; rpcId?: string }>; 'next-step': Array<{ id: string; rpcId?: string }> }` 与本回合 `turnAssistantTexts` / `turnDeliverables`）：

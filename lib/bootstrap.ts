@@ -131,6 +131,7 @@ function createSafeHostContext(ctx: RiaPluginContext): DshHostContext {
     get subagents() { return optionalService<DshHostContext['subagents']>(ctx, 'subagents') },
     get attachments() { return optionalService<DshHostContext['attachments']>(ctx, 'attachments') },
     get compaction() { return optionalService<DshHostContext['compaction']>(ctx, 'compaction') },
+    get commands() { return optionalService<DshHostContext['commands']>(ctx, 'commands') },
     get workspaceRegistry() { return optionalService<DshHostContext['workspaceRegistry']>(ctx, 'workspaceRegistry') },
     get schedule() { return optionalService<DshHostContext['schedule']>(ctx, 'schedule') },
     get workingDirectory() { return optionalService<DshHostContext['workingDirectory']>(ctx, 'workingDirectory') },
@@ -563,7 +564,11 @@ export class RiaBootstrap {
     for (const option of acpConfig.options) {
       let acpDriver: AcpDriver | undefined
       try {
-        acpDriver = new AcpDriver(option)
+        acpDriver = new AcpDriver({
+          ...option,
+          seedSeq: executorId => storage.getExecutor(executorId)?.lastObservedSeq ?? 0,
+          onAudit: entry => this.writeAudit(entry),
+        })
         registry.registerDriver(acpDriver)
         this.acpDrivers.push(acpDriver)
         this.writeAudit({ event: 'acp.driver.registered', driverId: acpDriver.driverId, scope: 'startup' })

@@ -9,9 +9,14 @@ const supportsImages = env.FAKE_ACP_IMAGE !== '0'
 const supportList = env.FAKE_ACP_NO_LIST !== '1'
 const includeModes = env.FAKE_ACP_MODES === '1'
 const includeModel = env.FAKE_ACP_NO_MODEL !== '1'
+const includeModels = env.FAKE_ACP_MODELS === '1'
 const includeModeOption = env.FAKE_ACP_NO_MODES !== '1'
 const protocolVersion = env.FAKE_ACP_PROTOCOL_VERSION ? Number(env.FAKE_ACP_PROTOCOL_VERSION) : 1
 const traceFile = env.FAKE_ACP_TRACE_FILE
+
+if (typeof env.FAKE_ACP_STDERR === 'string' && env.FAKE_ACP_STDERR.length > 0) {
+  process.stderr.write(`${env.FAKE_ACP_STDERR}\n`)
+}
 
 let nextSessionNumber = 1
 let nextClientRequestId = 1000
@@ -103,6 +108,17 @@ function makeModes() {
   }
 }
 
+function makeModels() {
+  if (!includeModels) return undefined
+  return {
+    currentModelId: 'legacy/model-x',
+    availableModels: [
+      { modelId: 'legacy/model-x', name: 'Legacy Model X' },
+      { modelId: 'legacy/model-y', name: 'Legacy Model Y' },
+    ],
+  }
+}
+
 function createSession(sessionId, cwd, title) {
   const session = {
     sessionId,
@@ -110,6 +126,7 @@ function createSession(sessionId, cwd, title) {
     title: title ?? `Fake ${sessionId}`,
     configOptions: makeConfigOptions(),
     modes: makeModes(),
+    models: makeModels(),
   }
   sessions.set(sessionId, session)
   return session
@@ -119,6 +136,7 @@ function sessionResult(session) {
   return {
     ...(session.modes === undefined ? {} : { modes: session.modes }),
     configOptions: session.configOptions,
+    ...(session.models === undefined ? {} : { models: session.models }),
   }
 }
 
@@ -306,6 +324,22 @@ async function handleRequest(id, method, params) {
     const option = session.configOptions.find(item => item.id === 'mode')
     if (option) option.currentValue = params?.modeId
     respond(id, {})
+    return
+  }
+  if (method === 'session/set_model') {
+    trace(method, params)
+    const session = sessions.get(params?.sessionId)
+    if (!session) {
+      respondError(id, -32004, 'unknown session')
+      return
+    }
+    const modelId = typeof params?.modelId === 'string' ? params.modelId : ''
+    if (!session.models || !session.models.availableModels.some(model => model.modelId === modelId)) {
+      respondError(id, -32602, 'unknown model')
+      return
+    }
+    session.models.currentModelId = modelId
+    respond(id, { models: session.models })
     return
   }
   if (method === 'session/close') {

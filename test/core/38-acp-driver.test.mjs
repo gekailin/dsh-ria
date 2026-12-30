@@ -19,12 +19,13 @@ function makeRoot(prefix) {
   return root
 }
 
-function createDriver(name, env = {}) {
+function createDriver(name, env = {}, options = {}) {
   const driver = new AcpDriver({
     name,
     command: process.execPath,
     args: [fakeAcp],
     env,
+    ...options,
   })
   drivers.push(driver)
   return driver
@@ -388,6 +389,46 @@ try {
     )
   }
 
+  // 1e. ACP legacy models catalog: currentModelId drives the initial model,
+  //     availableModels feeds listModels, and switching uses session/set_model.
+  {
+    const cwd = makeRoot('acp-models-cwd-')
+    const traceFile = join(makeRoot('acp-models-trace-'), 'trace.jsonl')
+    const driver = createDriver('models-fallback', {
+      FAKE_ACP_NO_MODEL: '1',
+      FAKE_ACP_MODELS: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    const created = await driver.create({
+      cwd,
+      title: 'Legacy models session',
+      model: { provider: 'legacy', model: 'model-y' },
+    })
+    assert.deepEqual(created.model, { provider: 'legacy', model: 'model-y' })
+    assert.equal(
+      readTrace(traceFile).some(entry => entry.method === 'session/set_config_option'),
+      false,
+      'models fallback must not call set_config_option without a model config option',
+    )
+    assert.ok(
+      readTrace(traceFile).some(entry => entry.method === 'session/set_model'),
+      'switching a legacy models session must call session/set_model',
+    )
+    assert.deepEqual(
+      (await driver.listModels()).map(item => `${item.provider}/${item.model}`).sort(),
+      ['legacy/model-x', 'legacy/model-y'],
+    )
+    await driver.updateSession(created.executorId, { model: { provider: 'legacy', model: 'model-x' } })
+    const current = (await driver.listSessions()).find(item => item.executorId === created.executorId)
+    assert.deepEqual(current.model, { provider: 'legacy', model: 'model-x' })
+    assert.equal(
+      readTrace(traceFile).filter(entry => entry.method === 'session/set_model').length,
+      2,
+      'each actual legacy model switch calls session/set_model once',
+    )
+  }
+
   // 2. Permission requests go through the interaction bridge; allow-once is the
   //    only allow kind selected, and missing/unmanaged bridges default to cancel.
   {
@@ -526,17 +567,31 @@ try {
   // 4. Child exit fans out closed and makes the session unreachable.
   {
     const cwd = makeRoot('acp-exit-')
-    const driver = createDriver('exit')
+    const audits = []
+    const driver = createDriver('exit', { FAKE_ACP_STDERR: 'fatal model catalog warning' }, {
+      onAudit: entry => audits.push(entry),
+    })
     const collector = collect(driver)
     const snapshot = await driver.create({ cwd, title: 'ACP exit' })
+    for (let index = 0; index < 1000 && !audits.some(entry => entry.event === 'acp.stderr'); index += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.ok(
+      audits.some(entry =>
+        entry.event === 'acp.stderr'
+        && entry.driverId === 'acp:exit'
+        && String(entry.stderr).includes('fatal model catalog warning')),
+      'ACP stderr must be recorded through the diagnostic audit sink',
+    )
     const previousTurns = count(collector, 'turn_end')
     const previousClosed = count(collector, 'closed')
     await driver.dispatch(snapshot.executorId, { messageId: 'e1', text: 'EXIT' })
     const closed = await waitForCount(collector, 'closed', previousClosed, 'closed after agent exit')
-    assert.ok(closed.reason.length > 0)
+    assert.ok(closed.reason.includes('fatal model catalog warning'), 'closed reason must carry the stderr summary')
     assert.equal(count(collector, 'turn_end'), previousTurns, 'exit must not synthesize a turn_end')
     const probe = await driver.probe(snapshot.executorId)
     assert.equal(probe.status, 'unreachable')
+    assert.match(probe.diagnostic ?? '', /fatal model catalog warning/)
   }
 
   // 5. Capability negotiation is fail-closed for read-only inspector and images.
@@ -662,6 +717,77 @@ try {
     assert.equal(h.storage.verifyLogProjections(), true)
   }
 
+  // 6b. ACP restart: the in-memory seq is seeded from SQLite lastObservedSeq so
+  //     the first post-restart turn is not dropped by ticket-ingress.
+  {
+    const h = makeHarness({ withDriver: false })
+    cleanups.push(() => h.cleanup())
+    const cwd = makeRoot('acp-restart-cwd-')
+    const executorId = 'acp:restart:ses_preloaded'
+    const driver = createDriver('restart', {
+      FAKE_ACP_PRELOAD: '1',
+      FAKE_ACP_CWD: cwd,
+    }, {
+      seedSeq: id => h.storage.getExecutor(id)?.lastObservedSeq ?? 0,
+    })
+    const collector = collect(driver)
+    h.registry.registerDriver(driver)
+    const now = h.clock.now()
+    h.storage.commitTicketBatch({
+      newWorkspaces: [{
+        workspaceId: 'ws-acp-restart',
+        name: 'ACP restart workspace',
+        driverId: 'acp:restart',
+        cwd,
+        kind: 'project',
+        activeProfileTicketId: null,
+        onboardedAt: null,
+        onboardedHead: null,
+        overview: null,
+        createdAt: now,
+        updatedAt: now,
+      }],
+      observeExecutors: [{
+        executorId,
+        driverId: 'acp:restart',
+        title: 'Restarted ACP worker',
+        cwd,
+        mode: 'dispatch',
+        sandboxMode: 'workspace-write',
+        permissionPreset: null,
+        createdBy: 'user',
+        posTags: [],
+        negTags: [],
+        tags: [],
+        profiledAt: null,
+        lastObservedSeq: 2,
+        model: null,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      }],
+    })
+    h.judge.verdictHandler = input => ({ kind: 'done', summary: input.snapshot.finalText.slice(0, 120) })
+    const previousTurns = count(collector, 'turn_end')
+    const created = await h.runtime.createTicket({
+      ticketId: 'T-acp-restart',
+      goal: 'reply after restart with a sequence above lastObservedSeq',
+      driverId: 'acp:restart',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+    })
+    assert.ok(created.status === 'running' || created.status === 'done')
+    const claimed = h.storage.getTicket('T-acp-restart')
+    assert.equal(claimed.attempts[0].claimedSeq, 2, 'restart must seed ACP seq from persisted lastObservedSeq')
+    const turnEnd = await waitForCount(collector, 'turn_end', previousTurns, 'restart ACP turn_end')
+    assert.equal(turnEnd.seq, 3, 'first event after restart must be strictly above lastObservedSeq')
+    await h.runtime.drain()
+    const settled = h.storage.getTicket('T-acp-restart')
+    assert.equal(settled.status, 'done')
+    assert.equal(settled.attempts[0].endSeq, 3)
+    assert.equal(h.storage.getExecutor(executorId)?.lastObservedSeq, 3)
+  }
+
   // 7. Bootstrap merges config.acpDrivers with state.json drivers.acp; config wins
   //    by name, and no ACP config makes no behavioral difference.
   {
@@ -697,7 +823,7 @@ try {
           name: 'shared',
           command: process.execPath,
           args: [fakeAcp],
-          env: { FAKE_ACP_PRELOAD: '1', FAKE_ACP_CWD: root },
+          env: { FAKE_ACP_PRELOAD: '1', FAKE_ACP_CWD: root, FAKE_ACP_STDERR: 'bootstrap stderr diagnostic' },
         },
         { name: 'pluginOnly', command: process.execPath, args: [fakeAcp] },
       ],
@@ -720,6 +846,19 @@ try {
       sessions.some(item => item.executorId === 'acp:shared:ses_preloaded'),
       'config.acpDrivers must override the same-name state.json entry',
     )
+    let observedStderr = false
+    for (let index = 0; index < 1000; index += 1) {
+      const auditNow = readDailyLogsSync(root, 'audit', utcDate(Date.now()))
+      if (auditNow.some(entry =>
+        entry.event === 'acp.stderr'
+        && entry.driverId === 'acp:shared'
+        && String(entry.stderr).includes('bootstrap stderr diagnostic'))) {
+        observedStderr = true
+        break
+      }
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.equal(observedStderr, true, 'bootstrap ACP drivers must persist stderr diagnostics in audit')
   }
 
   // 11. ACP session/list failures are observable through listSessionsReport while

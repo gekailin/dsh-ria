@@ -205,6 +205,8 @@ export interface ProbeResult {
   projectionFresh?: boolean
   /** True when a full cold-log read was intentionally deferred (e.g. oversized log) and must not be replayed. */
   coldReadDeferred?: boolean
+  /** Optional driver diagnostic (for example ACP stderr) exposed with an unreachable probe. */
+  diagnostic?: string
 }
 
 export interface SteerOptions {

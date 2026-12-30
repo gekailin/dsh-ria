@@ -54,7 +54,7 @@ export interface ExecutorCapabilities {
   // 原文转发不设 capability 门槛；所有驱动都必须实现 forward()
   supportsMidTurnSteer: boolean      // DSH（本机与远程 Relay）: true；ACP 按 initialize capabilities 动态协商（v1 基线为 false）；为 false 时不支持 context_assist 弱插话，显式 steer 须经用户确认后走 interruptAndContinue
   supportsImages: boolean            // 供 Phase B 与 wakeExecutorQueue 对携带图片附件的工单做确定性过滤 / 需用户确认
-  supportsReadOnlyInspector: boolean // DSH（本机与远程 Relay）: true；ACP 按 mode='plan' 能力动态协商
+  supportsReadOnlyInspector: boolean // DSH（本机与远程 Relay）: true；ACP 固定 false（plan mode 只影响会话权限投影，不支持 Ria 只读 Inspector）
 }
 
 export interface BackgroundWorkRef {

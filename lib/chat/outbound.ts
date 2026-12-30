@@ -137,7 +137,8 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
 
   /** Deliver uncovered blocked notices and hold covered ones until the restart alert succeeds. */
   async endBootReconcile(coveredTicketIds: readonly string[]): Promise<void> {
-    const captured = this.bootCapture ?? []
+    const captured = this.bootCapture
+    if (captured === null) return
     this.bootCapture = null
     const covered = new Set(coveredTicketIds)
     this.pendingBootCovered = captured.filter(notice => covered.has(notice.ticket.ticketId))
@@ -247,7 +248,6 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
         this.bootCoveredSettlementKeys.delete(settlementKey)
         return
       }
-      if (this.buffer.hasObservedTicketVersion(ticket.ticketId, ticket.version)) return
     }
     const plan = notice.plan
       ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
@@ -259,6 +259,18 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
           .filter(candidate => candidate.status === 'pending' && planReferencesTicket(candidate, ticket.ticketId))
           .sort((left, right) => left.planId.localeCompare(right.planId))
       : []
+    const wakePlanIds: string[] = []
+    if (plan !== null && plan.status === 'active') wakePlanIds.push(plan.planId)
+    for (const pending of relatedPendingPlans) {
+      if (!wakePlanIds.includes(pending.planId)) wakePlanIds.push(pending.planId)
+    }
+    if (settlementKey !== null) {
+      const observed = this.buffer.getObservedTicketVersion(ticket.ticketId)
+      const noReply = (ticket.latestReply ?? '').length === 0
+      if (observed !== undefined && observed.version >= ticket.version
+        && wakePlanIds.length === 0
+        && (observed.includeReply || noReply)) return
+    }
     const displayExecutorId = displayExecutorIdOf(ticket)
     const lines = [
       '[RIA_TICKET_NOTICE]',
@@ -286,11 +298,6 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       lines.push('', this.renderPlan(plan))
     }
     for (const pending of relatedPendingPlans) lines.push('', this.renderPlan(pending))
-    const wakePlanIds: string[] = []
-    if (plan !== null && plan.status === 'active') wakePlanIds.push(plan.planId)
-    for (const pending of relatedPendingPlans) {
-      if (!wakePlanIds.includes(pending.planId)) wakePlanIds.push(pending.planId)
-    }
     const wakeTicketIds = notice.reason === 'observed' || notice.reason === 'observed_resume'
       || notice.event === 'ticket.settled'
       ? [ticket.ticketId]

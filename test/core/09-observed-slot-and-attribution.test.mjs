@@ -498,6 +498,35 @@ try {
     assert.equal(h.chat.replies[0].stopReason, 'completed')
   }
 
+  // Concurrent forward while a running ticket is still unclaimed must also bypass post-hoc attribution.
+  {
+    const { h, executorId } = fresh()
+    await h.runtime.createTicket({
+      ticketId: 'T-forward-unclaimed',
+      goal: 'unclaimed target',
+      driverId: h.driver.driverId,
+      workspaceCwd: '/tmp/ticket-observed',
+      preferredExecutorId: executorId,
+      accessMode: 'write',
+    })
+    await h.runtime.drain()
+    const running = h.storage.getTicket('T-forward-unclaimed')
+    assert.equal(running.status, 'running')
+    assert.equal(running.attempts[0].claimedAt, null)
+    const verdictsBefore = h.judge.verdictInputs.length
+    h.clock.advance(10)
+    h.driver.emitInputCommitted(executorId, 'F-forward-unclaimed', 'forwarded while running', {
+      origin: 'ria_forward',
+      at: h.clock.now(),
+    })
+    await h.runtime.drain()
+    h.driver.emitTurnEnd(executorId, { finalText: 'unclaimed forward reply', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.ok(h.chat.replies.some(reply => reply.text === 'unclaimed forward reply'))
+    assert.equal(h.judge.verdictInputs.length, verdictsBefore, 'forward on an unclaimed running ticket must not run post-hoc')
+    assert.equal(h.storage.getTicket('T-forward-unclaimed').status, 'running')
+  }
+
   // resume_existing on a blocked ticket with unapplied follows atomically settles its blocked upstream.
   {
     const { h, executorId } = fresh()

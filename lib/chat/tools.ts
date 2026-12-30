@@ -364,9 +364,15 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
       const outcome = await deps.supervisor.submit(intent, deps.buffer.snapshot())
       if (name === 'ria_chat_query' && isRecord(outcome) && outcome.ok === true && isRecord(outcome.result)
         && Array.isArray(outcome.result.results)) {
-        for (const result of outcome.result.results) {
+        const queries = Array.isArray(args.queries) ? args.queries : []
+        for (let index = 0; index < outcome.result.results.length; index += 1) {
+          const result = outcome.result.results[index]
+          const query = isRecord(queries[index]) ? queries[index] : undefined
           if (isRecord(result) && result.view === 'tickets' && Array.isArray(result.items)) {
-            deps.buffer.recordObservedTicketVersions(result.items as Array<{ ticketId?: unknown; version?: unknown }>)
+            deps.buffer.recordObservedTicketVersions(
+              result.items as Array<{ ticketId?: unknown; version?: unknown }>,
+              query?.includeReply === true,
+            )
           }
         }
       }

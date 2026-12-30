@@ -88,7 +88,7 @@ try {
     assert.equal(driver.capabilities.supportsMidTurnSteer, false, 'ACP v1 baseline keeps mid-turn steer off')
     const preloadedProbe = await driver.probe('acp:main:ses_preloaded')
     assert.equal(preloadedProbe.status, 'idle')
-    assert.equal(driver.capabilities.supportsReadOnlyInspector, true, 'plan mode config option maps to read-only inspector capability')
+    assert.equal(driver.capabilities.supportsReadOnlyInspector, false, 'ACP never advertises Ria read-only inspector capability')
 
     const snapshot = await driver.create({ cwd, title: 'ACP main', sandboxMode: 'workspace-write' })
     assert.equal(snapshot.driverId, 'acp:main')
@@ -578,7 +578,7 @@ try {
     const modesDriver = createDriver('modes', { FAKE_ACP_MODES: '1' })
     const modesCollector = collect(modesDriver)
     const modesSession = await modesDriver.create({ cwd, title: 'modes source' })
-    assert.equal(modesDriver.capabilities.supportsReadOnlyInspector, true)
+    assert.equal(modesDriver.capabilities.supportsReadOnlyInspector, false)
     const beforeMeta = count(modesCollector, 'meta_changed')
     await modesDriver.updateSession(modesSession.executorId, { permission: 'plan' })
     const planMeta = await waitForCount(modesCollector, 'meta_changed', beforeMeta, 'modes source plan meta')

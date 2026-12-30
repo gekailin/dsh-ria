@@ -41,15 +41,41 @@ export function currentTurnHumanMessages(snapshot: RecentUserSnapshot): RecentUs
   return snapshot.messages.filter(message => message.turn === snapshot.activeTurn)
 }
 
-const DISPATCH_AUTH_CUE = /派单|派发|派活|建单|新建(?:工单|任务)|创建(?:工单|任务)|交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|执行|处理|跑|修复|实现|开发|修改|检查|验证|跟进|推进|开工|接手|干活|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check/i
+const EXPLICIT_DISPATCH_CUE = /派单|派发|派活|建单|新建(?:工单|任务|执行者)|创建(?:工单|任务)|改派(?:工单)?|立即派|派给|dispatch|create\s+(?:a\s+)?ticket|new\s+ticket|assign\s+(?:a\s+)?(?:ticket|task)/i
+const BROAD_DISPATCH_CUE = /交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|执行|处理|跑|修复|实现|开发|修改|检查|验证|跟进|推进|开工|接手|干活|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check/i
+const NEGATED_DISPATCH = /不(?:要|需|用|必)?(?:派单|派发|派活|建单|新建(?:工单|任务)|创建(?:工单|任务)|改派|立即派|派给|dispatch|create\s+(?:a\s+)?ticket)/gi
+const FORWARD_INSTRUCTION = /转发|转给|转述|转告|传话|发给|forward/i
+
+function looksLikeForwardInstruction(text: string): boolean {
+  const firstClause = text.split(/[：:]/)[0] ?? text
+  return FORWARD_INSTRUCTION.test(firstClause)
+}
+
+function dispatchInstructionText(text: string): string {
+  return looksLikeForwardInstruction(text) ? (text.split(/[：:]/)[0] ?? text) : text
+}
+
+function hasExplicitDispatchCue(text: string): boolean {
+  return EXPLICIT_DISPATCH_CUE.test(text.replace(NEGATED_DISPATCH, ''))
+}
+
+function hasBroadDispatchCue(text: string): boolean {
+  return BROAD_DISPATCH_CUE.test(text.replace(NEGATED_DISPATCH, ''))
+}
 
 /** Has this turn's human input explicitly authorized creating/dispatching a ticket? */
 export function hasExplicitDispatchAuthorization(snapshot: RecentUserSnapshot): boolean {
   const messages = currentTurnHumanMessages(snapshot)
-  if (messages.some(message => message.origin === 'question_answer')) return true
-  if (messages.some(message => DISPATCH_AUTH_CUE.test(message.text))) return true
+  const forwardOnly = snapshot.forwardAttemptedThisTurn === true
+  for (const message of messages) {
+    const instruction = dispatchInstructionText(message.text)
+    if (hasExplicitDispatchCue(instruction)) return true
+    if (!forwardOnly && !looksLikeForwardInstruction(message.text) && hasBroadDispatchCue(instruction)) return true
+  }
   const optionReply = resolvePreviousOptionReply(snapshot)
-  return optionReply !== null && DISPATCH_AUTH_CUE.test(optionReply.text)
+  if (optionReply === null) return false
+  if (hasExplicitDispatchCue(optionReply.text)) return true
+  return !forwardOnly && hasBroadDispatchCue(optionReply.text)
 }
 
 /** Same-turn explicit confirmation that the current running step may be interrupted. */
@@ -396,15 +422,32 @@ function postGate(input: HardGateInput): HardGateDecision {
   if (intent.tool === 'ria_chat_tickets') {
     const plan = resolved as import('./gate-types.ts').ResolvedBatchPlan
     if (plan.markReviewedOnly) return { kind: 'approve' }
-    if (snapshot.isHumanTurn === false && plan.creates.length === 0 && plan.actions.length > 0) {
-      const onlySafeBlockedRestore = plan.actions.every(action => {
-        if (action.type !== 'update' || action.restore !== true) return false
+    if (snapshot.isHumanTurn === false && plan.actions.length > 0) {
+      for (const action of plan.actions) {
         const ticket = storage.getTicket(action.ticketId)
-        if (ticket?.status !== 'blocked') return false
-        if (!hasId(snapshot.activeTurnWakeTicketIds, action.ticketId)) return false
-        return Object.keys(action.patch).every(key => key === 'goal' || key === 'acceptance' || key === 'retryNote')
-      })
-      if (onlySafeBlockedRestore) return { kind: 'approve' }
+        if (action.type === 'update'
+          && (action.patch.goal !== undefined || action.patch.acceptance !== undefined)) {
+          return {
+            kind: 'reject',
+            reject: reject({
+              code: 'need_user_confirm',
+              reason: `系统回调回合不得改写工单 ${action.ticketId} 的 goal/acceptance，需人类明确确认`,
+            }),
+          }
+        }
+        if (ticket?.status === 'blocked'
+          && (action.type === 'update' || action.type === 'cancel' || action.type === 'reopen')) {
+          return {
+            kind: 'reject',
+            reject: reject({
+              code: 'need_user_confirm',
+              reason: `系统回调回合不得自动恢复或变更 blocked 工单 ${action.ticketId}（blocker=${ticket.blockerCode ?? 'unknown'}），需人类明确确认`,
+              question: '是否由人类确认恢复或处理这张 blocked 工单？',
+              options: ['保持 blocked，等待用户确认', '由用户明确授权后恢复/处理'],
+            }),
+          }
+        }
+      }
     }
     for (const create of plan.creates) {
       const targetId = create.preferredExecutorId

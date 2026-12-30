@@ -1482,10 +1482,15 @@ export class DshSessionDriver implements ExecutorDriver {
   }
 
   private approvalDetail(req: DshApprovalRequestEvent): unknown {
-    if (req.callId === undefined) return { argsUnknown: true }
+    const reason = typeof req.reason === 'string' && req.reason.trim().length > 0 ? { reason: req.reason } : {}
+    if (req.callId === undefined) return { argsUnknown: true, ...reason }
     const entry = this.toolArgsCache.get(`${req.agent.id}:${req.callId}`)
-    if (!entry) return { argsUnknown: true }
-    return { toolName: entry.name, arguments: entry.arguments }
+    if (!entry) return { argsUnknown: true, ...reason }
+    return {
+      toolName: entry.name,
+      arguments: entry.arguments,
+      ...reason,
+    }
   }
 
   private async handleApprovalRequest(req: DshApprovalRequestEvent, next: () => Promise<DshApprovalOutcome>): Promise<DshApprovalOutcome> {

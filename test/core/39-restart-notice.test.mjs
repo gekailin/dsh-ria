@@ -337,6 +337,21 @@ try {
     await relay.dispose()
   }
 
+  // A reconcileOnBoot failure must reset bootCapture so later blocked notices are not swallowed.
+  {
+    const root = freshRoot('dsh-ria-restart-reconcile-error-')
+    host = makeHostContext()
+    boot = createRiaBootstrap(host.fake, { stateDir: root })
+    boot.supervisor.reconcileOnBoot = async () => {
+      throw new Error('reconcile boom')
+    }
+    await assert.rejects(() => boot.start(), /reconcile boom/)
+    assert.equal(boot.chatOutbound.bootCapture, null)
+    await boot.dispose()
+    boot = null
+    host = null
+  }
+
   console.log('39-restart-notice ok')
 } finally {
   if (boot !== null) { try { await boot.dispose() } catch { /* ignore */ } }

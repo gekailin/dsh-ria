@@ -853,18 +853,6 @@ export class AcpDriver implements ExecutorDriver {
     return candidates
   }
 
-  private noteReadOnlyCapability(state: AcpSessionState): void {
-    if (this.capabilityState.supportsReadOnlyInspector) return
-    const mode = this.currentModeId(state)
-    if (mode !== null && isPlanLike(mode)) {
-      this.capabilityState.supportsReadOnlyInspector = true
-      return
-    }
-    const hasPlan = this.modeCandidates(state).some(candidate =>
-      isPlanLike(candidate.id) || (candidate.name !== undefined && isPlanLike(candidate.name)))
-    if (hasPlan) this.capabilityState.supportsReadOnlyInspector = true
-  }
-
   private refreshDerivedState(state: AcpSessionState): void {
     const mode = this.currentModeId(state)
     state.permissionPreset = mode
@@ -877,7 +865,6 @@ export class AcpDriver implements ExecutorDriver {
     if (modelOption && typeof modelOption.currentValue === 'string') {
       state.model = parseModelRef(modelOption.currentValue)
     }
-    this.noteReadOnlyCapability(state)
   }
 
   private applySessionConfiguration(state: AcpSessionState, raw: Record<string, unknown>): void {
@@ -963,7 +950,6 @@ export class AcpDriver implements ExecutorDriver {
     } else if (state.sandboxMode === 'read-only') {
       state.sandboxMode = 'workspace-write'
     }
-    this.noteReadOnlyCapability(state)
   }
 
   private async setReadOnlyMode(state: AcpSessionState, conn: AcpStdioConnection, wantReadOnly: boolean): Promise<boolean> {

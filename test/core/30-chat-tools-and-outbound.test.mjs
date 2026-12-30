@@ -380,13 +380,36 @@ try {
     actor: 'ria_chat',
   })
   assert.equal(agent.followups.length, beforeSuppressed, 'Chat-originated settlements must not echo back')
-  buffer.recordObservedTicketVersions([{ ticketId: 'T-chat', version: noticeTicket.version + 2 }])
+  const queryTool = agent.registeredTools.find(tool => tool.name === 'ria_chat_query')
+  assert.ok(queryTool)
+  await queryTool.execute({ queries: [{ view: 'tickets', filter: { ticketId: 'T-chat' } }] }, {})
+  assert.equal(buffer.getObservedTicketVersion('T-chat')?.includeReply, false)
+  await queryTool.execute({ queries: [{ view: 'tickets', filter: { ticketId: 'T-chat' }, includeReply: true }] }, {})
+  assert.equal(buffer.getObservedTicketVersion('T-chat')?.includeReply, true)
+  const noPlanTicket = {
+    ...noticeTicket,
+    ticketId: 'T-suppress',
+    planId: null,
+    version: 7,
+    latestReply: '完整回复原文',
+  }
+  buffer.recordObservedTicketVersions([{ ticketId: 'T-suppress', version: 7 }], false)
+  const beforeCompactNotice = agent.followups.length
+  await outbound.notifyTicketEvent({ event: 'ticket.settled', ticket: noPlanTicket, at: h.clock.now() })
+  assert.equal(agent.followups.length, beforeCompactNotice + 1, 'compact query without reply must not swallow reply notification')
+  buffer.recordObservedTicketVersions([{ ticketId: 'T-suppress', version: 7 }], true)
+  const beforeRepliedNotice = agent.followups.length
+  await outbound.notifyTicketEvent({ event: 'ticket.settled', ticket: noPlanTicket, at: h.clock.now() })
+  assert.equal(agent.followups.length, beforeRepliedNotice, 'observed settlement with reply and no plan wake may be suppressed')
+  const beforePlanWake = agent.followups.length
+  buffer.recordObservedTicketVersions([{ ticketId: 'T-chat', version: noticeTicket.version + 2 }], true)
   await outbound.notifyTicketEvent({
     event: 'ticket.settled',
-    ticket: { ...noticeTicket, version: noticeTicket.version + 2 },
+    ticket: { ...noticeTicket, version: noticeTicket.version + 2, latestReply: 'plan wake reply' },
     at: h.clock.now(),
+    plan: h.storage.getPlan('P-chat'),
   })
-  assert.equal(agent.followups.length, beforeSuppressed, 'already queried ticket version must not wake Chat again')
+  assert.equal(agent.followups.length, beforePlanWake + 1, 'active/related plan wake must not be suppressed')
 
   // Lossless JSON tool output contract: domain tools strip internal resolvedPlan (which carries Map)
   // and normalize non-JSON values (undefined, Map, Set, -0, NaN, cycles).
@@ -913,6 +936,38 @@ try {
       queries: [{ view: 'tickets', filter: { ticketId: 'T-compact' }, compact: false }],
     }, snapshot)
     assert.equal(fullOutcome.result.results[0].items[0].goal.length, 1000)
+    compactHarness.storage.insertPlan({
+      planId: 'P-compact',
+      status: 'active',
+      notes: 'compact plan notes',
+      trigger: null,
+      createdAt: compactHarness.clock.now(),
+      updatedAt: compactHarness.clock.now(),
+    })
+    compactHarness.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-plan-compact',
+        goal: 'P'.repeat(1000),
+        planId: 'P-compact',
+        driverId: compactHarness.driver.driverId,
+        workspaceCwd: '/tmp/ticket-compact',
+        accessMode: 'write',
+        at: compactHarness.clock.now(),
+      }],
+    })
+    const planOutcome = await compactSupervisor.submit({
+      tool: 'ria_chat_query',
+      queries: [{ view: 'plans', filter: { planId: 'P-compact' } }],
+    }, snapshot)
+    assert.equal(planOutcome.ok, true)
+    const planItem = planOutcome.result.results[0].items[0]
+    assert.ok(planItem.tickets[0].goal.length <= 160, 'plans view defaults to compact ticket goals')
+    assert.equal(planItem.tickets[0].goalLength, 1000)
+    const fullPlanOutcome = await compactSupervisor.submit({
+      tool: 'ria_chat_query',
+      queries: [{ view: 'plans', filter: { planId: 'P-compact' }, compact: false }],
+    }, snapshot)
+    assert.equal(fullPlanOutcome.result.results[0].items[0].tickets[0].goal.length, 1000)
     compactSupervisor.dispose()
   }
   console.log('30-chat-tools-and-outbound ok')

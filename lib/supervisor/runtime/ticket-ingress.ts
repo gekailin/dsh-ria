@@ -256,6 +256,10 @@ export class TicketIngress {
             executorTitle: executor.title,
             text: event.text,
           }))
+        } else if (event.origin === 'ria_forward') {
+          // Concurrent forward while a ticket is running but unclaimed: this turn
+          // is not ticket input, so mark it to bypass post-hoc attribution.
+          this.host.state.forwardTurn.add(event.executorId)
         }
         this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
         return

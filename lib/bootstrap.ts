@@ -891,28 +891,33 @@ export class RiaBootstrap {
       await this.chatController?.ensureChatSession()
       if (this.disposed) return
       this.chatOutbound?.beginBootReconcile()
-      const reconcileResult = await this.supervisor?.reconcileOnBoot()
-      if (this.disposed) return
-      if (reconcileResult !== undefined) {
-        // Flush boot reconciliation effects while blocked-settlement notices are
-        // still captured, so the single restart alert covers all of them.
-        await this.core?.drain()
-        const coveredIds = uniqueTicketIds([
-          ...reconcileResult.drivers.flatMap(report => report.blockedTicketIds),
-          ...reconcileResult.drivers.flatMap(report => report.deferredTicketIds ?? []),
-        ])
-        await this.chatOutbound?.endBootReconcile(coveredIds)
-        try {
-          this.armRestartNotice(reconcileResult, startupStartedAt)
-        } catch (error) {
-          await this.chatOutbound?.releaseBootCovered()
-          this.log('warn', `dsh-ria: could not arm restart notice: ${error instanceof Error ? error.message : String(error)}`)
+      let reconcileResult: SupervisorBootReconcileResult | undefined
+      try {
+        reconcileResult = await this.supervisor?.reconcileOnBoot()
+        if (this.disposed) return
+        if (reconcileResult !== undefined) {
+          // Flush boot reconciliation effects while blocked-settlement notices are
+          // still captured, so the single restart alert covers all of them.
+          await this.core?.drain()
+          const coveredIds = uniqueTicketIds([
+            ...reconcileResult.drivers.flatMap(report => report.blockedTicketIds),
+            ...reconcileResult.drivers.flatMap(report => report.deferredTicketIds ?? []),
+          ])
+          await this.chatOutbound?.endBootReconcile(coveredIds)
+          try {
+            this.armRestartNotice(reconcileResult, startupStartedAt)
+          } catch (error) {
+            await this.chatOutbound?.releaseBootCovered()
+            this.log('warn', `dsh-ria: could not arm restart notice: ${error instanceof Error ? error.message : String(error)}`)
+          }
+          if (this.chatOutbound !== undefined
+            && this.restartNoticePending === null && this.restartNoticeSending === null) {
+            await this.chatOutbound.releaseBootCovered()
+          }
+        } else {
+          await this.chatOutbound?.endBootReconcile([])
         }
-        if (this.chatOutbound !== undefined
-          && this.restartNoticePending === null && this.restartNoticeSending === null) {
-          await this.chatOutbound.releaseBootCovered()
-        }
-      } else {
+      } finally {
         await this.chatOutbound?.endBootReconcile([])
       }
       await this.migrateLegacyInspectorTitles()

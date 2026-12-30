@@ -164,9 +164,16 @@ try {
   await first.runtime.drain()
   assert.equal(first.storage.getTicket('T-dsh-2').status, 'running')
   await fake.preExecuteTool(executorId, { callId: 'dsh-call-1', name: 'bash', arguments: { cmd: 'ls' } })
-  const approvalOutcome = await fake.requestApproval(executorId, { toolName: 'bash', callId: 'dsh-call-1' })
+  const approvalOutcome = await fake.requestApproval(executorId, {
+    toolName: 'bash',
+    callId: 'dsh-call-1',
+    reason: '需要读取工作区文件',
+  })
   assert.equal(approvalOutcome, 'allowed-once')
   assert.ok(first.judge.approvalInputs.length >= 1)
+  const approvalRequestDetail = first.judge.approvalInputs.at(-1).request.detail
+  assert.equal(approvalRequestDetail.toolName, 'bash')
+  assert.equal(approvalRequestDetail.reason, '需要读取工作区文件')
   fake.finishTurn(executorId, { finalText: 'approved and done' })
   await first.runtime.drain()
   assert.equal(first.storage.getTicket('T-dsh-2').status, 'done')

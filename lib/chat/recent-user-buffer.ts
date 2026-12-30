@@ -298,7 +298,7 @@ export class RecentUserBuffer {
   private readonly outboundWakePlans = new Map<string, readonly string[]>()
   private readonly outboundWakeTickets = new Map<string, readonly string[]>()
   private readonly consumedWakeMessageIds = new Set<string>()
-  private readonly observedTicketVersions = new Map<string, number>()
+  private readonly observedTicketVersions = new Map<string, { version: number; includeReply: boolean }>()
   private hydrated = false
   private hydratedSessionId: string | null = null
   private hydrationPromise: Promise<void> | null = null
@@ -683,13 +683,18 @@ export class RecentUserBuffer {
   }
 
   /** Remember ticket versions the Chat model has already seen in ria_chat_query results. */
-  recordObservedTicketVersions(items: readonly { ticketId?: unknown; version?: unknown }[]): void {
+  recordObservedTicketVersions(
+    items: readonly { ticketId?: unknown; version?: unknown }[],
+    includeReply = false,
+  ): void {
     for (const item of items) {
       if (typeof item.ticketId !== 'string' || typeof item.version !== 'number') continue
       const current = this.observedTicketVersions.get(item.ticketId)
-      if (current === undefined || item.version > current) {
+      if (current === undefined || item.version > current.version) {
         this.observedTicketVersions.delete(item.ticketId)
-        this.observedTicketVersions.set(item.ticketId, item.version)
+        this.observedTicketVersions.set(item.ticketId, { version: item.version, includeReply })
+      } else if (item.version === current.version && includeReply && !current.includeReply) {
+        this.observedTicketVersions.set(item.ticketId, { ...current, includeReply: true })
       }
     }
     while (this.observedTicketVersions.size > 500) {
@@ -701,7 +706,11 @@ export class RecentUserBuffer {
 
   hasObservedTicketVersion(ticketId: string, version: number): boolean {
     const observed = this.observedTicketVersions.get(ticketId)
-    return observed !== undefined && observed >= version
+    return observed !== undefined && observed.version >= version
+  }
+
+  getObservedTicketVersion(ticketId: string): { version: number; includeReply: boolean } | undefined {
+    return this.observedTicketVersions.get(ticketId)
   }
 
   turnWakePlanIds(): Set<string> {

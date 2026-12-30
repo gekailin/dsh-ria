@@ -213,7 +213,7 @@ export class SupervisorService {
       ...(query.includeLog !== undefined ? { includeLog: query.includeLog } : {}),
       ...(query.compact !== undefined
         ? { compact: query.compact }
-        : query.view === 'tickets' ? { compact: true } : {}),
+        : query.view === 'tickets' || query.view === 'plans' ? { compact: true } : {}),
     })))
   }
 

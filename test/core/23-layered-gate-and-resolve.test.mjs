@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createDefaultStateConfig } from '../../dist/index.js'
 import { gateIntent, resolveScopeIntent, resolvePlanIntent, resolveTicketsIntent, resolveStopIntent, resolveForwardIntent, resolveRespondIntent, resolveMemoryIntent, resolveSessionIntent, resolveIntent, createRegistryResolveEnvironment } from '../../dist/supervisor/judge/resolve-intent.js'
-import { verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
+import { resolvePreviousOptionReply, verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { SimExecutorDriver } from '../support/sim-driver.ts'
 
@@ -2275,7 +2275,15 @@ function diskSnapshot(root) {
   assert.equal(gate.calls.length, 0, 'forward-only create must be rejected before LLM gate')
   assert.equal(phaseACapture.length, 0, 'forward-only create must not reach Phase A')
 
-  const explicit = human('让 Forward Subject 修复这个问题', { forwardAttemptedThisTurn: true })
+  const forwardTaskBody = human('转发消息给 Forward Subject：帮我检查并修复这个问题', { forwardAttemptedThisTurn: true })
+  const bodyBlocked = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '检查并修复问题', workspaceHint: workspaceId, executorHint: 'Forward Subject' }],
+  }, forwardTaskBody, s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
+  assert.equal(bodyBlocked.ok, false)
+  assert.equal(bodyBlocked.code, 'need_user_confirm')
+
+  const explicit = human('给 Forward Subject 建单修复这个问题', { forwardAttemptedThisTurn: true })
   const allowed = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
     create: [{ goal: '修复问题', workspaceHint: workspaceId, executorHint: 'Forward Subject' }],
@@ -2302,6 +2310,13 @@ function diskSnapshot(root) {
   assert.equal(gate.calls.length, 0, 'unconfirmed observe dispatch must be rejected before semantic gate')
   assert.match(observeBlocked.reason, /observe/)
 
+  const forwardBodyObserve = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '排查日志', workspaceHint: workspaceId, executorHint: 'exec-observe-only' }],
+  }, human('转发消息给 Observe Session：帮我检查并修复日志'), s, env, { semanticGate: gate, phaseA }))
+  assert.equal(forwardBodyObserve.ok, false)
+  assert.equal(forwardBodyObserve.code, 'need_user_confirm')
+
   const pickedDispatch = human('B', {
     recentAssistantMessages: [{
       seq: 0,
@@ -2325,18 +2340,38 @@ function diskSnapshot(root) {
   const cwd = '/tmp/gate-system-restore'
   const { executorId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-sys-restore', title: 'Restore Executor' })
   createTicket(h, { ticketId: 'T-SYS-BLOCK', cwd, executorId, at: 1000 })
-  settleTicket(h, 'T-SYS-BLOCK', 'blocked', { blockerMessage: '等待输入', at: 1200 })
+  settleTicket(h, 'T-SYS-BLOCK', 'blocked', {
+    blockerCode: 'need_clarification',
+    blockerMessage: '等待输入',
+    at: 1200,
+  })
   assert.equal(h.storage.getTicket('T-SYS-BLOCK').status, 'blocked')
   const env = makeEnv(h)
   const s = settings()
   const rejectingGate = makeGate({ decision: 'reject', code: 'need_user_confirm', reason: 'should not be called' })
   const restore = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
-    actions: [{ action: 'update', ticketId: 'T-SYS-BLOCK', patch: { acceptance: '新的验收标准' } }],
+    actions: [{ action: 'update', ticketId: 'T-SYS-BLOCK', patch: { retryNote: '系统尝试恢复' } }],
   }, system({ activeTurnWakeTicketIds: ['T-SYS-BLOCK'] }), s, env, { semanticGate: rejectingGate }))
-  assert.equal(restore.ok, true, JSON.stringify(restore))
-  assert.equal(restore.resolvedPlan.actions[0].restore, true)
-  assert.equal(rejectingGate.calls.length, 0, 'woken blocked restore is deterministically approved')
+  assert.equal(restore.ok, false, JSON.stringify(restore))
+  assert.equal(restore.code, 'need_user_confirm')
+  assert.match(restore.reason, /系统回调回合不得自动恢复或变更 blocked 工单/)
+  assert.equal(rejectingGate.calls.length, 0, 'blocked restore must be rejected before LLM gate')
+
+  const goalPatch = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-SYS-BLOCK', patch: { goal: '系统改写目标' } }],
+  }, system({ activeTurnWakeTicketIds: ['T-SYS-BLOCK'] }), s, env, { semanticGate: makeGate() }))
+  assert.equal(goalPatch.ok, false)
+  assert.equal(goalPatch.code, 'need_user_confirm')
+  assert.match(goalPatch.reason, /不得改写工单/)
+
+  const blockedCancel = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'cancel', ticketId: 'T-SYS-BLOCK', reason: 'system guess' }],
+  }, system({ activeTurnWakeTicketIds: ['T-SYS-BLOCK'] }), s, env, { semanticGate: makeGate() }))
+  assert.equal(blockedCancel.ok, false)
+  assert.equal(blockedCancel.code, 'need_user_confirm')
 
   const notWoken = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
@@ -2373,6 +2408,40 @@ function diskSnapshot(root) {
   assert.equal(gate.calls[0].evidence.resolvedOptionReply.label, 'A')
   assert.equal(gate.calls[0].evidence.resolvedOptionReply.text, '只转发原文，不建单')
   assert.ok(gate.calls[0].evidence.recentAssistantMessages.some(message => message.text.includes('B. 建单派发并修复')))
+
+  // Real DSH turn 88 progress prose must not mask the previous turn's markdown options.
+  const turn87Options = [
+    { seq: 2300, turn: 87, at: 900, text: '- **A**：先把 T-cec6bc2e-5 标记为中断/取消，再继续后续步骤\n- **B**：继续当前步骤' },
+    { seq: 2312, turn: 88, at: 901, text: '明白，按选项 A 执行：A. 建单派发并修复\nB. 忽略前序' },
+  ]
+  const realTurnSnapshot = human('A', {
+    activeTurn: 88,
+    messages: [{ seq: 2313, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    currentTurnHumanMessages: [{ seq: 2313, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    recentAssistantMessages: turn87Options,
+  })
+  const resolvedRealTurn = resolvePreviousOptionReply(realTurnSnapshot)
+  assert.equal(resolvedRealTurn.label, 'A')
+  assert.match(resolvedRealTurn.text, /T-cec6bc2e-5/)
+  assert.equal(resolvedRealTurn.sourceTurn, 87)
+
+  const staleSeqSnapshot = human('A', {
+    activeTurn: 88,
+    messages: [{ seq: 100, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    currentTurnHumanMessages: [{ seq: 100, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    recentAssistantMessages: [
+      { seq: 200, turn: 87, at: 900, text: 'A. 上一轮选项' },
+      { seq: 50, turn: 88, at: 950, text: 'A. 同回合进度话术' },
+    ],
+  })
+  assert.equal(resolvePreviousOptionReply(staleSeqSnapshot), null)
+  const currentOnlySnapshot = human('A', {
+    activeTurn: 88,
+    messages: [{ seq: 2313, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    currentTurnHumanMessages: [{ seq: 2313, turn: 88, at: 1000, channel: 'web', text: 'A' }],
+    recentAssistantMessages: [{ seq: 2312, turn: 88, at: 900, text: 'A. 同回合进度话术' }],
+  })
+  assert.equal(resolvePreviousOptionReply(currentOnlySnapshot), null)
 }
 {
   const h = fresh()

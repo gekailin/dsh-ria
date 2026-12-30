@@ -43,7 +43,7 @@ try {
   assert.equal(snapshot.driverId, 'acp:opencode-smoke')
   assert.ok(snapshot.executorId.startsWith('acp:opencode-smoke:'))
   assert.equal(snapshot.cwd, cwd)
-  assert.equal(driver.capabilities.supportsReadOnlyInspector, true, 'opencode exposes a plan mode via configOptions')
+  assert.equal(driver.capabilities.supportsReadOnlyInspector, false, 'ACP never advertises Ria read-only inspector capability')
   assert.equal(driver.capabilities.supportsImages, true, 'opencode advertises promptCapabilities.image')
   const probe = await driver.probe(snapshot.executorId)
   assert.equal(probe.status, 'idle')

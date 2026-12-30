@@ -13,9 +13,9 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 
 ### 1.1 确定性硬规则快门禁（0 LLM，毫秒级放行）
 - **`ria_chat_tickets(actions: [mark_reviewed])`**：纯 UI 阅读态，校验 `ticketId` 合法直接同步落库，0 LLM；
-- **只转发不得擅自建单**：`ria_chat_forward` 被调用后，本 Chat 回合的 `forwardAttemptedThisTurn` 置真；若用户本轮原话没有明确建单/派单授权（且无 `[提问卡片回答]`），同回合 `ria_chat_tickets(create)` 直接 `reject(need_user_confirm)`，不进入 Phase A / 语义 Gate。forward 被拒或失败后，Chat 必须如实说明并等待指示；
-- **向 observe 会话派单必须人类明示**：Resolve 完成后若目标执行者为 `mode='observe'`，本回合人类原话/可信选项回答未命中派单授权语义时，0 LLM 直接 `reject(need_user_confirm)`，不由 LLM Gate 猜测授权；
-- **系统回调工单动作硬边界**：`!isHumanTurn` 时 `update / reopen / cancel` 必须命中本回合因果唤醒集 `activeTurnWakeTicketIds`（由 `ticket.settled` 通知、`observed` 通知与重启告警的 `ticketIds` 登记）；对“本回合唤醒的 blocked 工单 + 仅更新 goal/acceptance/retryNote 的 restore update”直接 0-LLM 放行，避免重启后同一恢复动作被语义 Gate 时过时拒；其余改派、访问模式、附件、follows、reopen/cancel 仍走语义 Gate；
+- **只转发不得擅自建单**：`ria_chat_forward` 被调用后，本 Chat 回合的 `forwardAttemptedThisTurn` 置真；同回合 `ria_chat_tickets(create)` 只有在用户本轮给出**显式派单/建单指令**（派单、建单、创建工单、改派工单、dispatch、create ticket，或显式选择建单选项）时才放行。转发正文里的“检查/修复/跑/处理”等业务动词不构成授权；无显式授权时直接 `reject(need_user_confirm)`，不进入 Phase A / 语义 Gate。forward 被拒或失败后，Chat 必须如实说明并等待指示；
+- **向 observe 会话派单必须人类明示**：Resolve 完成后若目标执行者为 `mode='observe'`，本回合人类原话/可信选项回答未命中派单授权时，0 LLM 直接 `reject(need_user_confirm)`；支持“在 X 上跑/修复”等非转发指令的宽派单语义，但只要消息是转发指令前缀（转发/转给/传话）就只看转发前的指令部分，转发正文里的业务动词一律不算授权；
+- **系统回调工单动作硬边界**：`!isHumanTurn` 时 `update / reopen / cancel` 必须命中本回合因果唤醒集 `activeTurnWakeTicketIds`（由 `ticket.settled` 通知、`observed` 通知与重启告警的 `ticketIds` 登记），非因果唤醒仍由 preGate 立即 `invalid_intent`；即使命中，**系统回调也严禁自动恢复或变更 blocked 工单**（含 need_clarification / user_paused / choose_executor / executor_interrupted / environment_lost deferred），统一明确 `reject(need_user_confirm)` 等人类确认；同时严禁系统回调改写任何工单的 `goal / acceptance`。不再存在 blocked restore 的 0-LLM 自动放行；
 - **明确目标或最近项目的紧急刹车 `ria_chat_stop(mode='pause')`**：当 `RecentUserBuffer.isHumanTurn === true`（确为用户本轮亲口发话，非系统通知回合）且命中以下任一情况时，**0 LLM 瞬间放行立刻刹车止损**：① `scope='all'`（显式全停）；② 精确命中单张工单、单个会话或单个工作区；③ `scope='workspace'` 且省略 `target`（如用户单发「停」——Chat 若能从近期对话直接明确当前焦点工作区则传该 `target`，否则省略由 Resolve 确定性锁定最近活跃的有在跑/排队任务的工作区，仅暂停该工作区并在回执中列出其他仍在运行的工作区）。仅在显式 `target` 多义/未命中，或涉及 `mode='cancel'` 废单时才进入语义 LLM Gate。
 
 ### 1.2 先展开再审核的二元语义 LLM Gate（`approve / reject`）
@@ -252,6 +252,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
   - 最多列 8 张，超出显示 `…另有 K 张`；无关注工单时写 `需关注：无。`。
 - **只发一次、不阻塞、零定时器**：内存状态 `restartNoticePending / Sending / Sent` 保证每进程至多一次；通知投递是 fire-and-forget，不阻塞 `start()`；不引入 `setTimeout / setInterval`。`start()` 已先 `await ensureChatSession()`（Chat 未就绪时不会先发）；若 `chatSessionId` 仍为空则保留 pending 而不抛错。
 - **合并/去重重启双唤醒**：`start()` 在 `reconcileOnBoot()` 前调用 `ChatOutboundAdapter.beginBootReconcile()`，期间 blocked 工单的逐张 `ticket.settled` 通知暂存而不立即投递；对账 effects 排空后 `endBootReconcile(blockedIds ∪ deferredIds)` 把被重启通知覆盖的条目留作 pending，未被覆盖的立即补投。重启通知成功投递后 `commitBootCovered()` 丢弃被覆盖项并抑制迟到同版本通知；通知投递失败或未能 arm 时 `releaseBootCovered()` 回退补投逐单通知，避免信息丢失。告警携带 `ticketIds`，经 `ChatOutboundAdapter.deliver` 注册为 `activeTurnWakeTicketIds`，使系统回调恢复 blocked 工单可命中确定性 Gate。
+- **异常复位**：`start()` 用 `try/finally` 结束启动采集，`reconcileOnBoot()` 抛错时也会调用 `endBootReconcile([])` 复位 `bootCapture`，避免之后所有 blocked 通知永久被暂存；`endBootReconcile` 对重复调用幂等。
 - **运行中消息不丢**：通知经现有 `notifySystemAlert`（`agent.followup`）进入 Chat，可能启动一个通知回合；投递完成后若 Chat 回到 idle 且 inbox 仍有非 notice / 非 `ria-chat-lock` 消息（例如通知回合期间到达的用户消息），会调用一次 `agent.wake()` 续跑，避免用户消息滞留在 `nextTurn`。
 - **测试**：`test/core/39-restart-notice.test.mjs` 覆盖通知内容、单次去重、延迟 ensure、非阻塞启动、relay 不发；`test/core/12-crash-recovery-reconcile.test.mjs` 覆盖冷日志 deferred 工单 fail-closed 为 blocked；`test/joint` fixture 在 Chat agent 创建时即选择 fake 模型，以适配启动通知产生的 Chat 回合。
 - **审计**：成功投递写 `audit.jsonl` 的 `restart.notice`（含 `bootId`、`pid`、`message`）；投递失败记 `restart.notice_failed` 并保留 pending，不影响启动。

@@ -112,6 +112,10 @@ try {
   assert.ok(chatSession.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
   const chatAgent = fake.getAgent(chatSessionId)
   assert.ok(chatAgent)
+  const riaWorkspace = fake.workspaceRegistry.getWorkspace(riaRoot)
+  assert.ok(riaWorkspace, 'Chat session must be accounted by a Ria workspace')
+  assert.deepEqual(riaWorkspace.sessionIds, [chatSessionId])
+  assert.deepEqual(riaWorkspace.attachCalls, [chatSessionId])
   const chatToolNames = chatAgent.ctx.tools.registeredTools.map(tool => tool.name).sort()
   assert.ok(chatToolNames.includes('ria_chat_query'))
   assert.ok(chatToolNames.includes('ria_chat_session'))
@@ -174,6 +178,11 @@ try {
   const ensured = await invoke(apiRoute, 'POST', '/chat/ensure', {}, { 'x-dsh-ria': '1' })
   assert.equal(ensured.status, 200)
   assert.equal(ensured.body.chatSessionId, chatSessionId)
+  assert.equal(
+    riaWorkspace.attachCalls.filter(sessionId => sessionId === chatSessionId).length,
+    2,
+    'ensure must attach an existing Chat session to its workspace again',
+  )
 
   let reflectionSyncCalls = 0
   boot.supervisor.syncReflectionSchedule = async () => {

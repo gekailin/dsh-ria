@@ -161,7 +161,7 @@
    - 1 可选外围外发工具：`ria_channel_send`（`channel?: 'wechat-claw' | 'qq-bot' | 'auto'`、`filePath`、`caption?`——前置强制走 `lib/channels/path-guard.ts` 敏感黑名单与 `settings.channels.paused` 检查，零业务状态写副作用）。
    - 全部 9 个领域工具的参数 Schema 与 `lib/supervisor/judge/gate-types.ts` 已定型的 `ChatToolIntent` 字段名 100% 对齐（含 `chatContext?: string`），调用前执行 `await buffer.ensureHydrated()` 并提交 `supervisor.submit(intent, snapshot)`。
 2. **Chat 会话创建、提示词与工具隔离**：
-   - `ensureChatSession()` 读取 `stateConfig.read().chatSessionId`；验证会话仍在宿主列表中且未归档；缺失时以 `cwd = riaRoot`、**`agentPreset = config.chatPreset ?? 'standard'`（DSH 标准模式，天然具备 `schedule_* / read_image / web_* / present` 等原生能力）** 调 `sessionController.create`，立即 `resolveAgent(sessionId)` 重命名为 `'阿汐 (Ria)'`，并将**初始文件沙箱权限设为 `'read-only'`**（`agent.session.append('sandbox/mode', { mode: 'read-only' })` + `ctx.sessions.flush(agent.session)`，不传 `source: 'ria'`），随后通过 `stateConfig.updateStateConfig` 原子写入 `chatSessionId` 并重置 `RecentUserBuffer`；
+   - `ensureChatSession()` 读取 `stateConfig.read().chatSessionId`；验证会话仍在宿主列表中且未归档；缺失时以 `cwd = riaRoot`、**`agentPreset = config.chatPreset ?? 'standard'`（DSH 标准模式，天然具备 `schedule_* / read_image / web_* / present` 等原生能力）** 调 `sessionController.create`，立即 `resolveAgent(sessionId)` 重命名为 `'阿汐 (Ria)'`，并将**初始文件沙箱权限设为 `'read-only'`**（`agent.session.append('sandbox/mode', { mode: 'read-only' })` + `ctx.sessions.flush(agent.session)`，不传 `source: 'ria'`），随后通过 `stateConfig.updateStateConfig` 原子写入 `chatSessionId` 并重置 `RecentUserBuffer`；新建与恢复已有会话时均调用 `workspaceRegistry.create(riaRoot, 'Ria')` 并把该会话 `attachSession(sessionId)` 到 `Ria` 工作区（失败仅告警，不阻断 Chat 启动）；
    - `onAgentCreated(agent)` 命中 `chatSessionId` 时，在 `agent.ctx.effect` 内：① 注册 **100% 静态不变**的 `ria-chat` System Prompt（`order: 40, interpolate: false`：核心原则、如实转告铁律、声明式工具分工、严禁绕过 Supervisor 擅自改项目代码；所有易变部分一律交由 `<riaRoot>/AGENTS.md`）；② 注册 8+1+1（+可选 1）个工具；保留 `standard` preset 原生能力与 `read-only` 初始沙箱护栏（不做粗暴工具裁剪，避免误伤周期 `schedule_*` / `read_image` / `agent-instructions` / 联网能力），并把所有 disposer 同步存入插件级清理表；
    - `submitHumanMessage({ channel, text, attachments? })`：统一承接微信 Claw、QQ 机器人（及 Step 4 看板「说」）的人类入站消息，按 `rpcId = 'ria:<channel>:<id>'` 编码，并按「阿汐忙时先 `steer`，失败以同 `requestId` 回退 `queue`」幂等投递（自动经 `ctx.attachments` 持久化图片/文件附件）。
 
@@ -231,11 +231,11 @@ Chat 工作目录即 `riaRoot`。`state.sqlite`（`cognition_events + cognitions
 | `lib/bootstrap.ts` | 完整顶层装配器 `RiaBootstrap` + `createRiaBootstrap(ctx, config)` + `applyRiaPlugin(ctx, config)`，串联 `storage`、`executor/dsh`、`supervisor`（含 Inspector 会话复盘工具）、`chat`、`channels`、`control-http`。 |
 | `lib/index.ts` | 保留全部 Step 1/2 命名导出、补充 Step 3 导出，并暴露 Cordis 插件标准入口：`export const name = 'dsh-ria'`、`export const inject = [...]`、`export function apply(ctx, config)`（无 `default` 类导出）。 |
 | `cordis.patch.yml` | 保持 `- id: ria / name: dsh-ria` 插入行，注释同步 `stateDir / role / chatPreset` 配置说明。 |
-| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；前端 `dsh.client` 与 `dist/client.js` 全 TS 打包留至 Step 4 `lib/board/` 统一落地。 |
+| `package.json`、`locale/{zh,en}.json`、`icon.svg` | 补齐插件元数据导出（`./locale/*.json`、`./icon`、`files` 清单）；已按上一版 Ria 入口补最小 `dsh.client` 与 `lib/client.js`（`sidebar.panellist` + `main` Launcher，入口名 `阿汐・Ria`、图标取 `docs/icon.svg`，点击进入 Chat 会话），完整看板与设置页仍留至 Step 4 `lib/board/`。 |
 
 **`inject` 声明策略**：
-- 硬依赖 `inject`：`['webServer', 'sessionController', 'sessions', 'agents', 'llm']`；
-- 可选 `ctx.get(...)`：`sessionPersistence`、`sessionProjectionCache`、`sessionProjections`、`sessionQuery`、`workspaceRegistry`、`sandboxPolicy`、`permissionPresets`、`approval`、`userQuestions`、`schedule`、`agentPresets`、`modelController`、`agentDefaultModel`、`attachments`、`jobs`、`subagents`、`compaction`、`workingDirectory`、`logger`。
+- 硬依赖 `inject`：`['webServer', 'sessionController', 'sessions', 'agents', 'llm', 'workspaceRegistry']`；
+- 可选 `ctx.get(...)`：`sessionPersistence`、`sessionProjectionCache`、`sessionProjections`、`sessionQuery`、`sandboxPolicy`、`permissionPresets`、`approval`、`userQuestions`、`schedule`、`agentPresets`、`modelController`、`agentDefaultModel`、`attachments`、`jobs`、`subagents`、`compaction`、`workingDirectory`、`logger`。
 
 ### 5.2 Supervisor 模型配置动态跟随 Chat 会话当前配置
 

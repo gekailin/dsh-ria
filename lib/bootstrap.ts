@@ -256,6 +256,19 @@ function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
       })
       return { sessionId: created.sessionId }
     },
+    async attachWorkspaceSession(sessionId, cwd) {
+      if (workspaceRegistry === undefined) return
+      try {
+        const workspace = typeof workspaceRegistry.create === 'function'
+          ? await workspaceRegistry.create(cwd, 'Ria')
+          : await workspaceRegistry.resolveByPath?.(cwd)
+        if (workspace !== undefined) await workspace.attachSession(sessionId)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const logger = optionalService<RiaPluginContext['logger']>(ctx, 'logger')
+        try { logger?.warn?.('dsh-ria: could not attach Chat session ' + sessionId + ' to workspace for ' + cwd + ': ' + message) } catch { /* best effort */ }
+      }
+    },
     async resolveAgent(sessionId) {
       const resolved = await ctx.sessionController.resolveAgent(sessionId)
       return 'agent' in resolved ? resolved.agent : undefined

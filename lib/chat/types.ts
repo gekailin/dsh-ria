@@ -43,6 +43,8 @@ export interface ChatHostSessionSummary {
  */
 export interface ChatHostPort {
   createSession(request: { cwd: string; agentPreset: string }): Promise<{ sessionId: string }>
+  /** Best-effort workspace membership for the resident Chat session. */
+  attachWorkspaceSession?(sessionId: string, cwd: string): Promise<void>
   resolveAgent(sessionId: string): Promise<DshAgent | undefined>
   getAgent(sessionId: string): DshAgent | undefined
   listSessions(signal: AbortSignal): Promise<readonly ChatHostSessionSummary[]>

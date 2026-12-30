@@ -119,6 +119,14 @@ export class ChatSessionController {
     return found !== undefined && !found.archived
   }
 
+  private async attachWorkspace(sessionId: string): Promise<void> {
+    const attach = this.deps.host.attachWorkspaceSession
+    if (typeof attach !== 'function') return
+    try {
+      await attach.call(this.deps.host, sessionId, this.deps.riaRoot)
+    } catch { /* workspace membership is best-effort; keeping the session usable comes first */ }
+  }
+
   async ensureChatSession(): Promise<string> {
     if (this.ensurePromise !== null) return this.ensurePromise
     let tracked: Promise<string>
@@ -135,6 +143,7 @@ export class ChatSessionController {
     if (existing !== null && await this.sessionExists(existing)) {
       const agent = this.deps.host.getAgent(existing)
       if (agent !== undefined) this.onAgentCreated(agent)
+      await this.attachWorkspace(existing)
       return existing
     }
     const created = await this.deps.host.createSession({
@@ -147,6 +156,7 @@ export class ChatSessionController {
     await this.deps.host.renameSession(sessionId, '阿汐 (Ria)')
     agent.session.append('sandbox/mode', { mode: 'read-only' })
     await this.deps.host.flushSession(agent.session)
+    await this.attachWorkspace(sessionId)
     this.deps.supervisor.core.stateConfig.updateStateConfig(state => {
       state.chatSessionId = sessionId
     })

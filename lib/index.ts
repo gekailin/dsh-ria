@@ -99,7 +99,7 @@ export * from './control-http.ts'
 export * from './bootstrap.ts'
 
 export const name = 'dsh-ria'
-export const inject = ['webServer', 'sessionController', 'sessions', 'agents', 'llm'] as const
+export const inject = ['webServer', 'sessionController', 'sessions', 'agents', 'llm', 'workspaceRegistry'] as const
 
 export function apply(ctx: import('./bootstrap.ts').RiaPluginContext, config: import('./bootstrap.ts').RiaPluginConfig = {}) {
   return applyRiaPlugin(ctx, config)

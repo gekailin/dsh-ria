@@ -1712,10 +1712,15 @@ class FakeCompaction implements DshCompaction {
 
 class FakeWorkspace implements DshWorkspace {
   readonly id: string
+  readonly title: string
   readonly sessionIds: string[] = []
   private readonly host: FakeDshHost
   readonly attachCalls: string[] = []
-  constructor(host: FakeDshHost, id: string) { this.host = host; this.id = id }
+  constructor(host: FakeDshHost, id: string, title = id) {
+    this.host = host
+    this.id = id
+    this.title = title
+  }
   async attachSession(sessionId: string): Promise<void> {
     if (!this.host.getSession(sessionId)) throw new Error(`cannot attach unknown session: ${sessionId}`)
     this.attachCalls.push(sessionId)
@@ -1732,6 +1737,13 @@ class FakeWorkspaceRegistry implements DshWorkspaceRegistry {
   constructor(host: FakeDshHost) { this.host = host }
   get archivedSessionIds(): readonly string[] { return [...this.archived] }
   resolveByPath(path: string): Promise<DshWorkspace | undefined> { return Promise.resolve(this.workspaces.get(path)) }
+  async create(path: string, title?: string): Promise<FakeWorkspace> {
+    const existing = this.workspaces.get(path)
+    if (existing !== undefined) return existing
+    const workspace = new FakeWorkspace(this.host, `workspace-${++this.counter}`, title ?? path)
+    this.workspaces.set(path, workspace)
+    return workspace
+  }
   async archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void> {
     void options
     if (this.archived.has(sessionId)) return

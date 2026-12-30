@@ -486,6 +486,7 @@ export interface DshWorkspaceRegistry {
   readonly archivedSessionIds: readonly string[]
   readonly environments?: DshEnvironmentStore
   list?(): readonly DshWorkspace[]
+  create?(path: string, title?: string): Promise<DshWorkspace>
   resolveByPath?(path: string): Promise<DshWorkspace | undefined>
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
 }

@@ -102,7 +102,7 @@ assert.equal(mainReg.options.key, 'ria')
 assert.ok(sideReg, 'the Ria sidebar entry must be registered')
 assert.equal(sideReg.options.id, 'ria')
 assert.equal(sideReg.options.order, 100)
-assert.equal(sideReg.options.label(), 'Ria')
+assert.equal(sideReg.options.label(), '阿汐・Ria')
 
 // The sidebar entry renders the legacy Ria icon inside the slot's square.
 const sideTree = sideReg.component({ size: 18, active: false })
@@ -112,12 +112,16 @@ const iconTree = sideContent.children[0]
 const icon = iconTree.type(iconTree.props)
 assert.equal(icon.type, 'svg')
 assert.equal(icon.props.width, 18)
+const docsIcon = readFileSync(join(root, 'docs', 'icon.svg'), 'utf8')
+const docsPath = /d="([^"]+)"/.exec(docsIcon)?.[1]
+assert.ok(docsPath, 'docs/icon.svg must carry the Ria mark path')
+assert.equal(icon.children[0].props.d, docsPath)
 
 // Selecting the panel mounts the Launcher: ensure -> refresh -> openSession.
 react.resetHooks()
 const mainTree = mainReg.component({})
 const launcherTree = mainTree.type(mainTree.props)
-assert.equal(launcherTree.children[0], '正在打开 Ria…')
+assert.equal(launcherTree.children[0], '正在打开阿汐・Ria…')
 await new Promise(resolve => setImmediate(resolve))
 assert.equal(fetchCalls.length, 1)
 assert.equal(fetchCalls[0].url, '/plugins/dsh-ria/api/chat/ensure')

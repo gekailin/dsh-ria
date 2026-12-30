@@ -29,6 +29,10 @@ try {
     assert.equal(ticket.pendingMessageIds.length, 1)
     assert.equal(ticket.attempts.length, 1)
     assert.equal(ticket.attempts[0].claimedSeq, null)
+    const initialDispatch = h.driver.getSession(executorId).inbox
+    assert.equal(initialDispatch.length, 1)
+    assert.match(initialDispatch[0].text, /## 工单/)
+    assert.match(initialDispatch[0].text, /normal flow/)
     assert.equal(h.storage.verifyLogProjections(), true)
     h.driver.claimNext(executorId, 1100)
     await h.runtime.drain()
@@ -129,6 +133,15 @@ try {
       }],
     })
     await h.runtime.drain()
+    const blockedResumeInbox = h.driver.getSession(executorId).inbox
+    assert.equal(blockedResumeInbox.length, 1)
+    assert.equal(
+      blockedResumeInbox[0].text,
+      '继续刚才的任务\n补充：please continue with the added context',
+    )
+    assert.equal(blockedResumeInbox[0].text.includes('refined goal'), false)
+    assert.equal(blockedResumeInbox[0].text.includes('needs clarification'), false)
+    assert.equal(blockedResumeInbox[0].text.includes('## 工单'), false)
     ticket = h.storage.getTicket('T-block')
     assert.equal(ticket.status, 'running')
     assert.equal(ticket.goal, 'refined goal')
@@ -150,6 +163,101 @@ try {
     assert.equal(unavailable.blockerCode, 'verdict_unavailable')
     assert.equal(unavailable.reviewedAt, null)
     h.judge.verdictHandler = undefined
+  }
+
+  // Same-executor blocked resume without a new note sends only the bare continuation.
+  {
+    const { h, executorId } = fresh()
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'need info' })
+    await h.runtime.createTicket({
+      ticketId: 'T-block-bare',
+      goal: 'BLOCKED-BARE-FULL-GOAL',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-basic',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+    h.clock.set(1200)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need info', at: 1200 })
+    await h.runtime.drain()
+    h.clock.set(1300)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'update', ticketId: 'T-block-bare', patch: {} }],
+    })
+    await h.runtime.drain()
+    const inbox = h.driver.getSession(executorId).inbox
+    assert.equal(inbox.length, 1)
+    assert.equal(inbox[0].text, '继续刚才的任务')
+    assert.equal(inbox[0].text.includes('BLOCKED-BARE-FULL-GOAL'), false)
+  }
+
+  // Restoring a blocked ticket onto a different executor keeps the full TaskBrief.
+  {
+    const { h, executorId } = fresh()
+    const second = seedWorkspaceAndExecutor(h, { cwd: '/tmp/ticket-basic', executorId: 'exec-alt' })
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'which approach?' })
+    await h.runtime.createTicket({
+      ticketId: 'T-block-other',
+      goal: 'BLOCKED-OTHER-FULL-GOAL',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-basic',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    h.driver.claimNext(executorId, 1100)
+    await h.runtime.drain()
+    h.clock.set(1200)
+    h.driver.emitTurnEnd(executorId, { finalText: 'which approach?', at: 1200 })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-block-other').status, 'blocked')
+    h.clock.set(1300)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{
+        type: 'update',
+        ticketId: 'T-block-other',
+        patch: { preferredExecutorId: second.executorId },
+        retryNote: 'switch executor note',
+      }],
+    })
+    await h.runtime.drain()
+    const moved = h.storage.getTicket('T-block-other')
+    assert.equal(moved.status, 'running')
+    assert.equal(moved.executorId, second.executorId)
+    const inbox = h.driver.getSession(second.executorId).inbox
+    assert.equal(inbox.length, 1)
+    assert.match(inbox[0].text, /## 工单/)
+    assert.match(inbox[0].text, /BLOCKED-OTHER-FULL-GOAL/)
+    assert.match(inbox[0].text, /switch executor note/)
+    assert.equal(inbox[0].text.includes('继续刚才的任务'), false)
+  }
+
+  // Reopen from failed keeps the full TaskBrief (never downgraded to blocked-resume).
+  {
+    const { h, executorId } = fresh()
+    h.driver.failNextDispatch(executorId, 'hard failure')
+    await h.runtime.createTicket({
+      ticketId: 'T-reopen-full',
+      goal: 'REOPEN-FULL-GOAL',
+      driverId: 'dsh',
+      workspaceCwd: '/tmp/ticket-basic',
+      preferredExecutorId: executorId,
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-reopen-full').status, 'failed')
+    h.clock.set(1200)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'reopen', ticketId: 'T-reopen-full', retryNote: 'retry with full context', at: 1200 }],
+    })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-reopen-full').status, 'running')
+    const inbox = h.driver.getSession(executorId).inbox
+    assert.equal(inbox.length, 1)
+    assert.match(inbox[0].text, /## 工单/)
+    assert.match(inbox[0].text, /T-reopen-full/)
+    assert.match(inbox[0].text, /REOPEN-FULL-GOAL/)
+    assert.match(inbox[0].text, /retry with full context/)
   }
 
   // Reopen: allowed only when no applied follower exists; a failed upstream remains failed after Follow.

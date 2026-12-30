@@ -208,6 +208,116 @@ const otherExecutorBrief = buildDispatchBrief({
 assert.notEqual(otherExecutorBrief, '继续完成工单 T-1')
 assert.match(otherExecutorBrief, /## 工单/)
 
+// Same-executor blocked resume sends only a tiny continuation plus the new
+// incremental note; full workorder details are never repeated.
+const blockedAttempt = {
+  attemptNo: 1,
+  executorId: 'exec-1',
+  dispatchMessageId: 'M-1',
+  trigger: 'ria',
+  startedAt: 1,
+  claimedAt: 2,
+  claimedSeq: 2,
+  endSeq: null,
+  finishedAt: 2,
+  outcome: 'blocked',
+  error: null,
+  summary: 'need clarification',
+}
+const blockedResumeTicket = makeTicket({
+  ticketId: 'T-blocked-resume',
+  status: 'open',
+  executorId: null,
+  goal: 'FULL-GOAL-DO-NOT-REPEAT',
+  acceptance: 'FULL-ACCEPTANCE-DO-NOT-REPEAT',
+  retryNote: 'use main branch',
+  attempts: [blockedAttempt],
+})
+const blockedResumeBrief = buildDispatchBrief({
+  ticket: blockedResumeTicket,
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+})
+assert.equal(blockedResumeBrief, '继续刚才的任务\n补充：use main branch')
+assert.equal(blockedResumeBrief.includes('## 工单'), false)
+assert.equal(blockedResumeBrief.includes('FULL-GOAL-DO-NOT-REPEAT'), false)
+assert.equal(blockedResumeBrief.includes('FULL-ACCEPTANCE-DO-NOT-REPEAT'), false)
+const explicitBlockedResume = buildDispatchBrief({
+  ticket: makeTicket({ ...blockedResumeTicket, status: 'blocked' }),
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+  retryMode: 'blocked_resume',
+})
+assert.equal(explicitBlockedResume, blockedResumeBrief)
+const forcedFullBrief = buildDispatchBrief({
+  ticket: blockedResumeTicket,
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+  retryMode: 'full',
+})
+assert.match(forcedFullBrief, /## 工单/)
+const plainResumeBrief = buildDispatchBrief({
+  ticket: makeTicket({ ...blockedResumeTicket, ticketId: 'T-blocked-plain', retryNote: null }),
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+})
+assert.equal(plainResumeBrief, '继续刚才的任务')
+const longResumeNote = '用户补充：' + 'X'.repeat(600)
+const longResumeBrief = buildDispatchBrief({
+  ticket: makeTicket({ ...blockedResumeTicket, ticketId: 'T-blocked-long', retryNote: longResumeNote }),
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+})
+assert.ok(longResumeBrief.startsWith('继续刚才的任务\n补充：'))
+assert.equal(longResumeBrief.includes(longResumeNote), false)
+assert.ok(longResumeBrief.length < 260, 'resume note must stay tiny')
+const differentExecutorBlockedBrief = buildDispatchBrief({
+  ticket: blockedResumeTicket,
+  workspace,
+  executorId: 'exec-2',
+  cognitions,
+})
+assert.match(differentExecutorBlockedBrief, /## 工单/)
+assert.match(differentExecutorBlockedBrief, /FULL-GOAL-DO-NOT-REPEAT/)
+assert.match(differentExecutorBlockedBrief, /use main branch/)
+const reopenTicket = makeTicket({
+  ticketId: 'T-reopen-brief',
+  status: 'open',
+  executorId: null,
+  goal: 'REOPEN-FULL-GOAL',
+  retryNote: 'retry after failure',
+  attempts: [{ ...blockedAttempt, outcome: 'failed', summary: 'failed' }],
+})
+const reopenBrief = buildDispatchBrief({
+  ticket: reopenTicket,
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+})
+assert.match(reopenBrief, /## 工单/)
+assert.match(reopenBrief, /REOPEN-FULL-GOAL/)
+assert.match(reopenBrief, /retry after failure/)
+const firstDispatchBrief = buildDispatchBrief({
+  ticket: makeTicket({
+    ticketId: 'T-first-brief',
+    status: 'open',
+    executorId: null,
+    goal: 'FIRST-FULL-GOAL',
+    retryNote: null,
+    attempts: [],
+  }),
+  workspace,
+  executorId: 'exec-1',
+  cognitions,
+})
+assert.match(firstDispatchBrief, /## 工单/)
+assert.match(firstDispatchBrief, /FIRST-FULL-GOAL/)
+
 function chainTicket(ticketId, follows, overrides = {}) {
   return makeTicket({
     ticketId,

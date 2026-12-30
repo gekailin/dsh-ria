@@ -29,7 +29,7 @@
 
 | 老单当前状态 | 用户真实意图 | 正确调用 | 老单结局与计划影响 |
 |---|---|---|---|
-| **`blocked`** | **仅回答卡点 / 补充信息 / 指定执行者 / 环境已修好让续跑**（原目标不变） | `actions: [{ action: 'update', ticketId, reason?, patch? }]` | **不开新单**；老单 `blocked → open` 原地恢复（写 `retryNote` 并清 `blocker* / reviewed*`）并立即进入派发判定（复用原存活 Executor 前置优先于 Phase B P1..P6） |
+| **`blocked`** | **仅回答卡点 / 补充信息 / 指定执行者 / 环境已修好让续跑**（原目标不变） | `actions: [{ action: 'update', ticketId, reason?, patch? }]` | **不开新单**；老单 `blocked → open` 原地恢复（写 `retryNote` 并清 `blocker* / reviewed*`）并立即进入派发判定（复用原存活 Executor 前置优先于 Phase B P1..P6）；**同执行者原会话恢复仅发极短续跑语（默认「继续刚才的任务」，新增说明仅截断为 ≤200 字增量），不重发完整 TaskBrief** |
 | **`blocked`** | **换方案 / 改目标 / 基于半成品另起新任务** | `create: [{ goal, followsHint: [T_old], planId?, ... }]`（如变更计划后续安排可顺手 `ria_chat_plan(update)`） | 建单期老单不动；新单投递成功同事务置 `followAppliedAt=now`：老单**收口为 `cancelled(superseded_by_follow)`**（`ticket.settled` 省略 `latestReply` 以保留原末轮回复）+ 核销 `continued_questions` + 自动已阅；关联 `Plan` 直接承接 `T_new`，零下游依赖断裂 |
 | **`failed`**（无已生效 Follower） | **外部条件修复 / 原目标再试一次** | `actions: [{ action: 'reopen', ticketId, reason?, patch? }]` | **不开新单**；老单 `failed → open`（保留 `attempts[]` 与上轮 `latestReply`，写 `retryNote`，`autoRetryCount(T)` 归零；复用原存活 Executor 优先于 Phase B P1..P6）并立即进入派发判定 |
 | **`failed`** | **换实现思路 / 改方案另做** | `create: [{ goal, followsHint: [T_old], ... }]` | 建单期老单不动；新单投递成功同事务置 `followAppliedAt=now`：**老单保持 `failed` 不变**（如实留存失败审计），自动已阅，且**永久关闭老单 `reopen` 能力** |
@@ -167,7 +167,7 @@ ria_chat_tickets({
 
 ### 4.3 `blocked` 原单恢复（`actions.update`）的精确规则
 - 适用全部 `blocked` 原因：
-  - `need_clarification` / `turn_aborted` / `verdict_unavailable` / `environment_lost`：用户补充说明放进 `reason`（落盘为 `retryNote` 注入新一轮 `TaskBrief`，在 `ticket.dispatched` 消费后归约清 `null`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（复用 `attempts.at(-1).executorId` 原存活且兼容的 Executor 前置优先于 Phase B P1..P6，除非 `patch.executorHint` 明确要求换人或原会话已归档/不兼容）；
+  - `need_clarification` / `turn_aborted` / `verdict_unavailable` / `environment_lost`：用户补充说明放进 `reason`（落盘为 `retryNote`：同执行者 `blocked → open` 时仅作为单行 ≤200 字的极短增量附在「继续刚才的任务」后，不重发完整 `TaskBrief`；`reopen` 仍注入完整 `TaskBrief`；均在 `ticket.dispatched` 消费后归约清 `null`），或经 `patch` 微调 `goal / acceptance / executorHint`，工单 `blocked → open` 立即重派（复用 `attempts.at(-1).executorId` 原存活且兼容的 Executor 前置优先于 Phase B P1..P6，除非 `patch.executorHint` 明确要求换人或原会话已归档/不兼容）；
   - `choose_executor`：用户选定执行者放进 `patch.executorHint`，工单 `blocked → open` 并直派；
   - `concurrent_write_conflict`：用户决定改派、排队或强制并行，工单 `blocked → open`；
   - `executor_interrupted`（同执行者前单运行中异常中断）：用户确认继续原执行者（仅传 `action: 'update'` 无 `patch`）或通过 `patch.executorHint` 改派其他执行者，工单 `blocked → open` 立即恢复。

@@ -201,7 +201,7 @@ export class TicketDispatcher {
     })
   }
 
-  buildFullBrief(ticket: Ticket, executor: Executor, retryMode?: 'full' | 'in_slot_transient'): string {
+  buildFullBrief(ticket: Ticket, executor: Executor, retryMode?: 'full' | 'in_slot_transient' | 'blocked_resume'): string {
     const allTickets = this.deps.storage.listTickets()
     const workspace = this.deps.storage.getWorkspaceByLocator(executor.driverId, executor.cwd)
     const normalizedTicketCwd = normalizeCwd(ticket.driverId, ticket.workspaceCwd)
@@ -568,7 +568,10 @@ export class TicketDispatcher {
       const initialTrigger: AttemptTrigger = lastAttempt && (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled')
         ? 'reopen'
         : 'ria'
-      const text = this.buildFullBrief(activeTicket, freshExecutor)
+      const blockedResume = lastAttempt !== undefined
+        && lastAttempt.outcome === 'blocked'
+        && lastAttempt.executorId === freshExecutor.executorId
+      const text = this.buildFullBrief(activeTicket, freshExecutor, blockedResume ? 'blocked_resume' : undefined)
       const preAttempts: AttemptRecord[] = []
       const canRetryOnce = autoRetryCount(activeTicket) < 1
 

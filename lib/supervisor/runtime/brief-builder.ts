@@ -14,7 +14,7 @@ export interface BuildDispatchBriefInput {
   followsTickets?: readonly Ticket[]
   transcripts?: Readonly<Record<string, string>>
   followsContext?: string
-  retryMode?: 'full' | 'in_slot_transient'
+  retryMode?: 'full' | 'in_slot_transient' | 'blocked_resume'
 }
 
 export interface BuildFollowsContextInput {
@@ -33,6 +33,16 @@ function formatTime(at: number): string {
 function clip(text: string, max = 1200): string {
   if (text.length <= max) return text
   return text.slice(0, max) + '…'
+}
+
+const RESUME_NOTE_MAX = 200
+
+function buildBlockedResumeBrief(ticket: Ticket): string {
+  const note = (ticket.retryNote ?? '').replace(/\s+/g, ' ').trim()
+  if (note.length === 0) return '继续刚才的任务'
+  const shortNote = note.length > RESUME_NOTE_MAX ? note.slice(0, RESUME_NOTE_MAX) + '…' : note
+  return `继续刚才的任务
+补充：${shortNote}`
 }
 
 function summarizeTicket(ticket: Ticket): string {
@@ -101,6 +111,14 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
   ) {
     return `继续完成工单 ${ticket.ticketId}`
   }
+
+  const lastAttempt = ticket.attempts[ticket.attempts.length - 1] ?? null
+  const sameExecutorBlockedAttempt = lastAttempt !== null
+    && lastAttempt.outcome === 'blocked'
+    && lastAttempt.executorId === executorId
+  const blockedResume = sameExecutorBlockedAttempt
+    && (input.retryMode === 'blocked_resume' || (input.retryMode !== 'full' && ticket.status === 'open'))
+  if (blockedResume) return buildBlockedResumeBrief(ticket)
 
   const parts: string[] = []
   parts.push('## 工单')

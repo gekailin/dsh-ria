@@ -28,6 +28,10 @@ export class FakeChatAgent {
     this.steerError = null
     this.registeredTools = []
     this.registeredSections = []
+    this.inheritedTools = new Set(['read', 'read_image', 'glob', 'grep'])
+    this.restrictions = []
+    this.restrictionHistory = []
+    this.restrictError = null
     this.effectDisposers = []
     this.inbox = { nextTurn: [], nextStep: [] }
     this.model = { current: () => undefined, select: () => {} }
@@ -39,7 +43,20 @@ export class FakeChatAgent {
           if (index >= 0) this.registeredTools.splice(index, 1)
         }
       },
-      restrict: () => () => {},
+      restrict: filter => {
+        if (this.restrictError !== null) {
+          const error = this.restrictError
+          this.restrictError = null
+          throw error
+        }
+        this.restrictions.push(filter)
+        this.restrictionHistory.push(filter)
+        return () => {
+          const index = this.restrictions.indexOf(filter)
+          if (index >= 0) this.restrictions.splice(index, 1)
+        }
+      },
+      getRegistration: name => this.inheritedTools.has(name) ? { name } : undefined,
     }
     const systemPrompt = {
       section: spec => {

@@ -297,7 +297,7 @@ ria_chat_memory({
    - 到点后由 `scheduler` 触发 Supervisor 在专用只读 `Inspector` 模板上创建一张 `audit` 系统内部只读工单（`inspector: true`，终态由 Runtime 确定性回收临时只读会话并落 `ticket.inspector_cleaned`），写入 `reflection_runs` 控制表，不占用任何业务 Executor。
 2. **只读巡检输入**：
    - 上次反思至今的新增完结/失败/阻塞工单摘要、`state.sqlite` 中的 `ticket_events / cognition_events`、轻量 `plans` 表与 `verifyLogProjections()` 一致性核验结果、`logs/YYYY-MM-DD/{supervisor-events,judge-context,audit}.jsonl(.zstd)` 按日分文件（自动透明解压历史 `.jsonl.zstd`，统一默认保留 90 天且可在设置页经 `settings.logRetentionDays` 调整期限）过程/LLM 裁决上下文/安全审计日志、当前 `cognitions` 活跃条目、以及 Chat 近期反馈；
-   - 严守只读铁律（仅 `read / glob / grep / ria_session_list / ria_session_events` + 只读存储查询，绝不改业务代码）。
+   - 严守只读铁律（仅 `read / glob / grep / ria_inspector_storage_read` 与 6 个 `ria_inspector_*` 会话复盘工具，绝不改业务代码）。
 3. **可配置的结构化落地（`ReflectionResultApplier` 订阅 `onTicketSettled` 按设置页配置执行）**：
    - **① 任务经验提炼策略（`audit.experiences`: `'review' | 'auto' | 'off'`，默认 `'review'`）**：从反复失败、多次卡住或返工的工单中提炼 `global` 或 `project:<id>` 避坑 `experience`（在 `cognition_events` 中记录 `source='inspector_audit'`、`source_ref='T-xxx / audit:<runId>'` 与提炼缘由 `reason`）；`'review'`（默认）先落 `pending_review` 草稿绝不注入 LLM 提示词，经用户 `ria_chat_memory(approve_draft / retire)` 审查后转 `active`；`'auto'` 直接落 `active` 并在简报明示；`'off'` 关闭提炼；
    - **② 记忆健康巡检策略（`audit.cognitionMaintenance`: `'suggest' | 'auto_non_user' | 'off'`，默认 `'suggest'`）**：`'suggest'`（默认）发现过时/矛盾/重复认知仅在简报附证据提议；`'auto_non_user'` 允许自动对非 `source='user'` 条目执行 `cognition.merged / cognition.retired`（记入 `cognition_events`）；**无论选哪一档均严禁触碰 `source='user'` 条目与 `posTags / negTags`，亦严禁自动置 `important=true` 或改动用户已设定的 `important` 标记**；

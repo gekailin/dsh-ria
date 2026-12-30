@@ -6,9 +6,10 @@ import type { ClockPort, HostScheduleCreateRequest, HostSchedulePort, HostSchedu
 import type { CoreRuntime } from '../runtime/core-runtime.ts'
 import { isValidDateString } from './report-json.ts'
 import { INSPECTOR_SESSION_REVIEW_WORKFLOW } from './onboard-prompt.ts'
+import { REFLECTION_TICKET_MARKER } from './markers.ts'
 import { inspectorRootFor } from '../../executor/dsh/inspector-root.ts'
 
-export const REFLECTION_TICKET_MARKER = '[RIA_REFLECTION_AUDIT]'
+export { REFLECTION_TICKET_MARKER }
 export const REFLECTION_SCHEDULE_MARKER = '[RIA_REFLECTION]'
 export const REFLECTION_SCHEDULE_TITLE_PREFIX = '定期反思'
 
@@ -24,7 +25,7 @@ export function buildReflectionAuditPrompt(input: { forDate: string; runId: stri
   const lines: string[] = []
   lines.push(`${REFLECTION_TICKET_MARKER} forDate=${forDate} runId=${runId}`)
   lines.push('你是阿汐的只读定期反思 Inspector。整个任务必须严格只读：不得修改任何文件、不得写入状态库、不得创建/取消/更新工单、不得调用 bash / write / edit 等写工具；不得调用 rebuildProjectionsFromLog 或其他自愈/热修逻辑。')
-  lines.push('可用只读工具：ria_session_list（列会话）、ria_session_events（分页回查会话历史）、ria_inspector_storage_read（只读查询 ticket_events / cognition_events / plans / verify_log_projections / supervisor-events / judge-context / audit）以及只读 read / glob / grep。')
+  lines.push('可用只读工具：ria_inspector_storage_read（只读查询 ticket_events / cognition_events / plans / verify_log_projections / supervisor-events / judge-context / audit）、6 个 ria_inspector_* 会话复盘工具（ria_inspector_list_sessions / ria_inspector_session_summary / ria_inspector_turn_outline / ria_inspector_read_turns / ria_inspector_diagnose / ria_inspector_search_events）以及只读 read / glob / grep。')
   lines.push(INSPECTOR_SESSION_REVIEW_WORKFLOW)
   lines.push('')
   lines.push('反思目标：')

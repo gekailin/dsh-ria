@@ -182,6 +182,11 @@ function main() {
       assert(bootstrap.metaStatus === 200, 'GET /plugins/dsh-ria/api/meta must return 200, got ' + bootstrap.metaStatus)
       assert(bootstrap.metaBody?.chatSessionId === bootstrap.chatSessionId, 'meta must report the Chat session id')
       assert(bootstrap.toolsRemovedAfterDispose === true, 'dispose must remove Chat tools from the agent scope')
+      assert(bootstrap.chatReadToolsVisible === true, 'Chat must retain inherited read/glob/grep tools')
+      assert(
+        Array.isArray(bootstrap.chatBlockedToolsVisible) && bootstrap.chatBlockedToolsVisible.length === 0,
+        'Chat inherited restriction must hide write/execution/scheduling/subagent tools, got ' + JSON.stringify(bootstrap.chatBlockedToolsVisible),
+      )
 
       console.log('joint-test: real DSH host end-to-end passed')
       console.log('  runtime: T-real-1 done → reconcile cursor ' + runtime.observedAfterReconcile + ' → T-real-2 done; final seq ' + runtime.probeFinal?.lastSeq)

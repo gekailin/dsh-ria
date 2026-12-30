@@ -254,6 +254,11 @@ export function apply(ctx) {
           mountedToolNames = chatAgent.ctx.tools.getAll(chatAgent).map(tool => tool.name)
         } catch { /* tool list unavailable */ }
         const mountedTools = expectedTools.filter(name => mountedToolNames.includes(name))
+        const chatBlockedToolsVisible = [
+          'bash', 'pwsh', 'write', 'edit', 'apply_patch', 'str_replace_editor',
+          'subagent', 'schedule', 'jobs', 'goal', 'plan', 'web', 'document',
+        ].filter(name => mountedToolNames.includes(name))
+        const chatReadToolsVisible = ['read', 'glob', 'grep'].every(name => mountedToolNames.includes(name))
         const server = createServer((req, res) => { void boot.controlHttp.handle(req, res) })
         await new Promise((resolveListen, rejectListen) => {
           server.once('error', rejectListen)
@@ -315,6 +320,8 @@ export function apply(ctx) {
           toolPipelineLosslessOk,
           toolPipelineError,
           mountedTools,
+          chatBlockedToolsVisible,
+          chatReadToolsVisible,
           metaStatus,
           metaBody,
           toolsRemovedAfterDispose,

@@ -13,6 +13,7 @@ import {
 } from '../../lib/supervisor/inspector/audit-controller.ts'
 import { ReflectionResultApplier } from '../../lib/supervisor/inspector/reflection-applier.ts'
 import { createInspectorReadonlyTools } from '../../lib/supervisor/inspector/readonly-tools.ts'
+import { inspectorSessionTitle, isLegacyInspectorSessionTitle } from '../../lib/supervisor/inspector/session-title.ts'
 
 const harnesses = []
 
@@ -157,11 +158,15 @@ try {
     assert.equal(profileTicket.driverId, 'dsh')
     assert.match(profileTicket.goal, /\[RIA_ONBOARD\] mode=full/)
     assert.match(profileTicket.goal, /exec-1/)
-    assert.match(profileTicket.goal, /ria_session_list/)
+    assert.match(profileTicket.goal, /ria_inspector_storage_read/)
+    assert.match(profileTicket.goal, /ria_inspector_list_sessions/)
+    assert.doesNotMatch(profileTicket.goal, /ria_session_list/)
+    assert.doesNotMatch(profileTicket.goal, /ria_session_events/)
     assert.match(profileTicket.goal, /本机驱动/)
     assert.equal(h.storage.getWorkspace(seeded.workspaceId).activeProfileTicketId, created.ticketId)
 
     const inspectorExecutorId = executorOfTicket(h, created.ticketId)
+    assert.equal(h.storage.getExecutor(inspectorExecutorId).title, '摸底 · ' + seeded.workspaceId)
     const report = {
       overview: 'STRUCTURED-OVERVIEW',
       onboardedHead: 'sim-head-0',
@@ -251,8 +256,12 @@ try {
     const ticket = h.storage.getTicket(res.ticketId)
     assert.match(ticket.goal, /mode=sessions_only/)
     assert.match(ticket.goal, /exec-b/)
+    assert.match(ticket.goal, /ria_inspector_list_sessions/)
+    assert.doesNotMatch(ticket.goal, /ria_session_list/)
     assert.doesNotMatch(ticket.goal, /本机驱动（/)
     assert.match(ticket.goal, /不要触碰本地 FS/)
+    const sessionsExecutorId = executorOfTicket(h, res.ticketId)
+    assert.equal(h.storage.getExecutor(sessionsExecutorId).title, '会话画像 · ' + seeded.workspaceId)
   }
   {
     const h = fresh()
@@ -365,11 +374,14 @@ try {
     assert.match(ticket.goal, /禁止使用 read \/ glob \/ grep \/ bash/)
     assert.match(ticket.goal, /严禁触碰 Master 本地 FS/)
     assert.match(ticket.goal, /ria_session_list/)
+    assert.match(ticket.goal, /ria_inspector_storage_read/)
+    assert.doesNotMatch(ticket.goal, /ria_inspector_diagnose/)
     assert.doesNotMatch(ticket.goal, /本机驱动（/)
     const localInspectors = h.storage.listExecutors().filter(executor => executor.driverId === 'dsh')
     assert.equal(localInspectors.length, 1)
     assert.equal(localInspectors[0].mode, 'observe')
     assert.equal(localInspectors[0].cwd, join(h.storage.riaRoot, 'inspectors'))
+    assert.equal(localInspectors[0].title, '降级摸底 · ' + seeded.workspaceId)
     assert.equal(ticket.attempts.at(-1).executorId, localInspectors[0].executorId)
     assert.equal(h.storage.getWorkspace(seeded.workspaceId).activeProfileTicketId, res.ticketId)
     // Verify settling the riaRoot-anchored degraded inspector writes back to the bound ACP workspace.
@@ -478,8 +490,13 @@ try {
     assert.equal(auditTicket.driverId, 'dsh')
     assert.match(auditTicket.goal, new RegExp(REFLECTION_TICKET_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     assert.match(auditTicket.goal, /forDate=2026-01-02/)
+    assert.match(auditTicket.goal, /ria_inspector_storage_read/)
+    assert.match(auditTicket.goal, /ria_inspector_list_sessions/)
+    assert.doesNotMatch(auditTicket.goal, /ria_session_list/)
+    assert.doesNotMatch(auditTicket.goal, /ria_session_events/)
 
     const auditInspectorId = executorOfTicket(h, started.ticketId)
+    assert.equal(h.storage.getExecutor(auditInspectorId).title, '定期反思 · 2026-01-02')
     const report = {
       summary: '本次反思总结',
       healthFindings: [{ title: '发现一', detail: '证据一', severity: 'high' }],
@@ -993,6 +1010,29 @@ try {
     assert.equal(h.storage.listReflectionRuns().length, before.runs)
   }
 
+  // 9. Readable Inspector titles cover all modes and the unnamed-workspace fallback.
+  {
+    const ticket = goal => ({ ticketId: 'T-title', inspector: true, goal })
+    assert.equal(
+      inspectorSessionTitle(ticket('[RIA_ONBOARD] mode=full driver=dsh cwd=/remote/app\n\n- workspaceName: （未命名）')),
+      '摸底 · app',
+    )
+    assert.equal(
+      inspectorSessionTitle(ticket('[RIA_ONBOARD] mode=sessions_only driver=dsh cwd=/remote/app\n- workspaceName: Alpha Repo')),
+      '会话画像 · Alpha Repo',
+    )
+    assert.equal(
+      inspectorSessionTitle(ticket('[RIA_ONBOARD] mode=degraded_transcript driver=dsh cwd=/remote/app\n- workspaceName: Alpha Repo')),
+      '降级摸底 · Alpha Repo',
+    )
+    assert.equal(
+      inspectorSessionTitle(ticket('[RIA_REFLECTION_AUDIT] forDate=2026-01-02 runId=r1')),
+      '定期反思 · 2026-01-02',
+    )
+    assert.equal(inspectorSessionTitle(ticket('short generic inspection note')), '只读巡检 · short generic inspection note')
+    assert.equal(isLegacyInspectorSessionTitle('[RIA_ONBOARD] mode=full'), true)
+    assert.equal(isLegacyInspectorSessionTitle('摸底 · app'), false)
+  }
   console.log('inspector onboarding, audit controller and reflection applier tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

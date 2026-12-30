@@ -18,6 +18,7 @@ import type {
 } from '../../storage/types.ts'
 import { resolveExecutor } from '../judge/resolve-executor.ts'
 import { buildDispatchBrief } from './brief-builder.ts'
+import { inspectorSessionTitle, isLegacyInspectorSessionTitle } from '../inspector/session-title.ts'
 import type { LockManager, TaskTracker } from './locks.ts'
 import type { ChatOutboundPort, ClockPort, IdGeneratorPort, JudgePort } from '../ports.ts'
 
@@ -314,7 +315,7 @@ export class TicketDispatcher {
     try {
       const snapshot = await this.deps.registry.create(decision.driverId, {
         cwd: ticket.workspaceCwd,
-        title: firstLinePreview(ticket.goal),
+        title: ticket.inspector ? inspectorSessionTitle(ticket) : firstLinePreview(ticket.goal),
         ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
         model: decision.spec?.model,
         ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
@@ -413,6 +414,7 @@ export class TicketDispatcher {
         settleBlock(compatIssue.blockerCode, compatIssue.message)
         return
       }
+      if (ticket.inspector) await this.refreshLegacyInspectorTitle(ticket, executor)
 
       const enqueue = (): void => {
         if (ticket.executorId !== executorId) {
@@ -600,6 +602,17 @@ export class TicketDispatcher {
     await this.deps.flushEffects?.()
     for (const run of effects) this.deps.tasks.track(this.deps.locks.outside(run))
     return outcome
+  }
+
+  /** Reused legacy Inspector sessions get the same readable title as newly created ones. */
+  private async refreshLegacyInspectorTitle(ticket: Ticket, executor: Executor): Promise<void> {
+    if (!ticket.inspector || executor.archived || !isLegacyInspectorSessionTitle(executor.title)) return
+    const title = inspectorSessionTitle(ticket)
+    if (title === executor.title) return
+    try {
+      await this.deps.registry.updateSession(executor.executorId, { title })
+      this.deps.storage.applyExecutorMetaPatch(executor.executorId, { title }, this.deps.clock.now())
+    } catch { /* best effort; startup migration or a later dispatch retries */ }
   }
 
   async wakeExecutorQueue(executorId: string): Promise<void> {

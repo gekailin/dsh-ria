@@ -37,6 +37,7 @@ import { ControlHttpRouter } from './control-http.ts'
 import type { ControlHttpServer } from './control-http.ts'
 import { createInspectorReadonlyTools } from './supervisor/inspector/readonly-tools.ts'
 import { createInspectorSessionReviewTools } from './supervisor/inspector/session-review/index.ts'
+import { migrateLegacyInspectorSessionTitles } from './supervisor/inspector/session-title.ts'
 import type { SessionReviewHost, SessionSnapshotItem } from './supervisor/inspector/session-review/types.ts'
 import type { InspectorReadonlyTool, InspectorReadonlyToolset } from './supervisor/inspector/readonly-tools.ts'
 import type { InspectorSessionReviewToolset } from './supervisor/inspector/session-review/toolset.ts'
@@ -684,6 +685,9 @@ export class RiaBootstrap {
       render: (_args: unknown, value: unknown) => [{ type: 'text', text: JSON.stringify(value) }],
     }
     for (const tool of readonlyTools.tools) {
+      // Non-degraded Inspectors use the richer session-review surface; the two
+      // legacy transcript tools stay mounted only on degraded sessions.
+      if (!degraded && tool.name !== 'ria_inspector_storage_read') continue
       definitions.push({
         name: tool.name,
         description: tool.description,
@@ -756,12 +760,33 @@ export class RiaBootstrap {
       if (this.disposed) return
       await this.supervisor?.reconcileOnBoot()
       if (this.disposed) return
+      await this.migrateLegacyInspectorTitles()
+      if (this.disposed) return
       this.agentsMdSyncer?.sync()
       if (this.disposed) return
       await this.channelManager?.startFromSavedCredentials()
     })()
     this.startPromise = promise
     return promise
+  }
+
+  private async migrateLegacyInspectorTitles(): Promise<void> {
+    const core = this.core
+    if (core === undefined) return
+    try {
+      await migrateLegacyInspectorSessionTitles({
+        storage: core.runtimeStorage,
+        registry: core.registry,
+        clock: core.clock,
+        onAudit: entry => this.writeAudit(entry),
+      })
+    } catch (error) {
+      this.writeAudit({
+        event: 'inspector.title_migration_failed',
+        scope: 'startup',
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   async dispose(): Promise<void> {

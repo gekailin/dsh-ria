@@ -39,6 +39,7 @@ import type { ChannelSendPort } from '../channels/types.ts'
 const IMAGE_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const CHAT_TITLE = '阿汐・Ria'
 const LEGACY_CHAT_TITLE = '阿汐 (Ria)'
+export const CHAT_INHERITED_TOOL_ALLOWLIST = ['read', 'read_image', 'glob', 'grep'] as const
 const CHAT_SYSTEM_HEAD_PREFIX = 'ria:chat-system-head:'
 const CHAT_GREETING_PREFIX = 'ria:chat-greeting:'
 const CHAT_GREETING = '你好，我是阿汐。有什么想聊的或需要我帮忙的，直接说就好。'
@@ -332,6 +333,35 @@ export class ChatSessionController {
     let registered: (() => void) | undefined
     const apply = (): (() => void) => {
       const toolsService = agent.ctx.tools
+      // Chat may inspect work, but every write/execution/scheduling capability
+      // stays with dispatched tickets. restrict() only masks inherited tools;
+      // the ria_* registrations below remain visible.
+      const allow = this.chatInheritedAllowlist(agent)
+      if (allow.length !== CHAT_INHERITED_TOOL_ALLOWLIST.length) {
+        this.deps.writeAudit?.({
+          event: 'chat.tool_restrict_filtered',
+          agentId: agent.id,
+          allow,
+          missing: CHAT_INHERITED_TOOL_ALLOWLIST.filter(name => !allow.includes(name)),
+        })
+      }
+      try {
+        const disposeRestriction = toolsService.restrict({ allow })
+        if (typeof disposeRestriction === 'function') disposers.push(disposeRestriction)
+      } catch (error) {
+        this.deps.writeAudit?.({
+          event: 'chat.tool_restrict_failed',
+          agentId: agent.id,
+          allow,
+          message: error instanceof Error ? error.message : String(error),
+        })
+        // Fail closed: if the allow list itself was rejected, hide every
+        // inherited tool rather than leaving write/exec tools exposed.
+        try {
+          const disposeRestriction = toolsService.restrict({ allow: [] })
+          if (typeof disposeRestriction === 'function') disposers.push(disposeRestriction)
+        } catch { /* Chat creation must remain independent of restriction failures */ }
+      }
       if (typeof toolsService.register === 'function') {
         for (const tool of this.tools) {
           const register = toolsService.register
@@ -363,6 +393,20 @@ export class ChatSessionController {
       : apply()
     registered = disposeAll
     this.agentDisposers.set(agent.id, disposeAll)
+  }
+
+  /** A custom preset may omit one of the standard read-only tools; keep the available subset. */
+  private chatInheritedAllowlist(agent: DshAgent): readonly string[] {
+    const toolsService = agent.ctx.tools
+    const getRegistration = toolsService.getRegistration
+    if (typeof getRegistration !== 'function') return CHAT_INHERITED_TOOL_ALLOWLIST
+    const available: string[] = []
+    for (const name of CHAT_INHERITED_TOOL_ALLOWLIST) {
+      try {
+        if (getRegistration.call(toolsService, name, agent) !== undefined) available.push(name)
+      } catch { /* omit names we cannot verify; a narrower allow list is safer */ }
+    }
+    return available
   }
 
   /** The host reclaimed the agent; drop its stale registration so a later resume can remount. */

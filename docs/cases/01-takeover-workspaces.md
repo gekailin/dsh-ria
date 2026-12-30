@@ -140,7 +140,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 #### 第三步：跨工作区并行摸底
 - 不同工作区的摸底工单（如 `T_onb_1` 扫 `ticket-system`、`T_onb_2` 扫 `memory-manager`）**互不依赖、直接并行执行**；
 - 所有 Inspector 会话统一使用 `<riaRoot>/inspectors` 作为 cwd，并由 driver 注册/挂接到 `Ria Inspectors` 工作区，不污染目标业务工作区；摸底/反思工单的 `workspaceCwd` 与该 Inspector 工作区一致，目标工作区仍通过 `activeProfileTicketId` 与 prompt 中的 locator 绑定；
-- 每张 `onboard` 工单声明 `inspector: true`，由 Ticket 子系统拉起一次性只读 Inspector 会话（挂载 `read / glob / grep / ria_session_list / ria_session_events` + 只读认知查询，禁止 `bash / write / edit`），在工单进入终态且 `resolution` 落盘后由内部 Inspector 回收机制自动 `archive({ permanent: true })` 并落盘 `ticket.inspector_cleaned`（若刚落终态即重启，由 `reconcileDriver` 按 `inspector = 1 AND inspector_cleaned_at IS NULL` 幂等补回收）。
+- 每张 `onboard` 工单声明 `inspector: true`，由 Ticket 子系统拉起一次性只读 Inspector 会话（挂载 `read / glob / grep / ria_inspector_storage_read` 与 6 个 `ria_inspector_*` 会话复盘工具，禁止 `bash / write / edit`；会话标题为 `摸底 · <workspaceName>`，旧 `[RIA_ONBOARD]` 前缀标题会在启动迁移），在工单进入终态且 `resolution` 落盘后由内部 Inspector 回收机制自动 `archive({ permanent: true })` 并落盘 `ticket.inspector_cleaned`（若刚落终态即重启，由 `reconcileDriver` 按 `inspector = 1 AND inspector_cleaned_at IS NULL` 幂等补回收）。
 
 ### 4.3 摸底落盘规则与闭环语义
 

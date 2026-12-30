@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { CoreRuntime, ExecutorRegistry } from '../../dist/index.js'
 import { DshSessionDriver } from '../../dist/executor/dsh/index.js'
 import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
+import { migrateLegacyInspectorSessionTitles } from '../../lib/supervisor/inspector/session-title.ts'
 import { FakeDshHost } from '../support/fake-dsh-host.ts'
 import { ManualClock, RecordingChatOutboundPort, SequentialIds, FakeHostSchedulePort, FakeJudgePort } from '../support/fake-ports.ts'
 import { makeRoot } from '../support/harness.ts'
@@ -148,6 +149,13 @@ async function runCase01() {
       assert.equal(ticket.attempts[0].executorId, ticket.executorId)
       assert.equal(fake.getSession(ticket.executorId)?.header.cwd, inspectorRoot)
       assert.ok(inspectorWorkspace.sessionIds.includes(ticket.executorId))
+      const targetCwd = ticket.goal.split('\n')[0].split(' cwd=')[1]?.trim()
+      const targetWorkspace = [...hostWorkspaces.values()].find(item => item.cwd === targetCwd)
+      assert.ok(targetWorkspace)
+      const expectedTitle = '摸底 · ' + targetWorkspace.title
+      assert.equal(storage.getExecutor(ticket.executorId).title, expectedTitle)
+      const titleEvent = fake.getSession(ticket.executorId).events.findLast(event => event.type === 'session/title')
+      assert.equal(titleEvent?.data?.title, expectedTitle)
       for (const target of ['ticket-system', 'memory-manager']) {
         assert.equal(
           hostWorkspaces.get(target).workspace.attachCalls.includes(ticket.executorId),
@@ -245,6 +253,159 @@ async function runOrphanCleanup() {
   }
 }
 
+async function runLegacyTitleMigration() {
+  const root = makeRoot('case01-title-')
+  const fake = new FakeDshHost({ autoRun: false })
+  const inspectorRoot = join(root, 'inspectors')
+  const driver = new DshSessionDriver(fake, { inspectorRoot })
+  const registry = new ExecutorRegistry()
+  registry.registerDriver(driver)
+  const clock = new ManualClock(5000)
+  const runtime = new CoreRuntime({
+    riaRoot: root, registry, judge: new FakeJudgePort(), chat: new RecordingChatOutboundPort(),
+    schedule: new FakeHostSchedulePort(), clock, ids: new SequentialIds(), bootId: 'boot-title',
+  })
+  try {
+    const now = clock.now()
+    const sessions = []
+    for (const [ticketId, title, goal] of [
+      ['T-title-onboard', '[RIA_ONBOARD] mode=full driver=dsh cwd=/home/dev/proj/demo',
+        '[RIA_ONBOARD] mode=full driver=dsh cwd=/home/dev/proj/demo\n\n- workspaceName: （未命名）'],
+      ['T-title-audit', '[RIA_REFLECTION_AUDIT] forDate=2026-01-02 runId=r1',
+        '[RIA_REFLECTION_AUDIT] forDate=2026-01-02 runId=r1'],
+      ['T-title-custom', '我的巡检', '普通只读巡检'],
+    ]) {
+      const session = await driver.create({ cwd: inspectorRoot, title, inspector: true })
+      runtime.storage.upsertExecutor({
+        executorId: session.executorId,
+        driverId: session.driverId,
+        title: session.title,
+        cwd: session.cwd,
+        mode: 'observe',
+        sandboxMode: 'read-only',
+        permissionPreset: null,
+        createdBy: 'ria',
+        posTags: [],
+        negTags: [],
+        tags: [],
+        profiledAt: null,
+        lastObservedSeq: 0,
+        model: null,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+      sessions.push({ ticketId, title, goal, executorId: session.executorId })
+    }
+    runtime.storage.commitTicketBatch({
+      tickets: sessions.map(session => ({
+        ticketId: session.ticketId,
+        goal: session.goal,
+        origin: 'ria',
+        driverId: 'dsh',
+        workspaceCwd: inspectorRoot,
+        accessMode: 'read',
+        inspector: true,
+        status: 'running',
+        executorId: session.executorId,
+        attempts: [{
+          attemptNo: 1,
+          executorId: session.executorId,
+          trigger: 'ria',
+          startedAt: now,
+          outcome: 'running',
+        }],
+        at: now,
+      })),
+    })
+    const migrated = await migrateLegacyInspectorSessionTitles({
+      storage: runtime.storage,
+      registry,
+      clock,
+    })
+    assert.deepEqual(
+      migrated.sort(),
+      [sessions[0].executorId, sessions[1].executorId].sort(),
+    )
+    assert.equal(runtime.storage.getExecutor(sessions[0].executorId).title, '摸底 · demo')
+    assert.equal(runtime.storage.getExecutor(sessions[1].executorId).title, '定期反思 · 2026-01-02')
+    assert.equal(runtime.storage.getExecutor(sessions[2].executorId).title, '我的巡检')
+    const titleOf = executorId => fake.getSession(executorId).events.findLast(event => event.type === 'session/title')?.data?.title
+    assert.equal(titleOf(sessions[0].executorId), '摸底 · demo')
+    assert.equal(titleOf(sessions[1].executorId), '定期反思 · 2026-01-02')
+    assert.deepEqual(
+      await migrateLegacyInspectorSessionTitles({ storage: runtime.storage, registry, clock }),
+      [],
+    )
+  } finally {
+    try { runtime.dispose() } catch { /* ignore */ }
+    try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+async function runLegacyTitleReuse() {
+  const root = makeRoot('case01-title-reuse-')
+  const fake = new FakeDshHost({ autoRun: false })
+  const inspectorRoot = join(root, 'inspectors')
+  const driver = new DshSessionDriver(fake, { inspectorRoot })
+  const registry = new ExecutorRegistry()
+  registry.registerDriver(driver)
+  const clock = new ManualClock(6000)
+  const runtime = new CoreRuntime({
+    riaRoot: root, registry, judge: new FakeJudgePort(), chat: new RecordingChatOutboundPort(),
+    schedule: new FakeHostSchedulePort(), clock, ids: new SequentialIds(), bootId: 'boot-title-reuse',
+  })
+  try {
+    const now = clock.now()
+    const snapshot = await driver.create({
+      cwd: inspectorRoot,
+      title: '[RIA_ONBOARD] mode=full driver=dsh cwd=/home/dev/proj/demo',
+      inspector: true,
+    })
+    runtime.storage.upsertExecutor({
+      executorId: snapshot.executorId,
+      driverId: 'dsh',
+      title: snapshot.title,
+      cwd: snapshot.cwd,
+      mode: 'observe',
+      sandboxMode: 'read-only',
+      permissionPreset: null,
+      createdBy: 'ria',
+      posTags: [],
+      negTags: [],
+      tags: [],
+      profiledAt: null,
+      lastObservedSeq: 0,
+      model: null,
+      archived: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const ticket = await runtime.createTicket({
+      ticketId: 'T-title-reuse',
+      goal: '[RIA_ONBOARD] mode=full driver=dsh cwd=/home/dev/proj/demo\n\n- workspaceName: （未命名）',
+      origin: 'ria',
+      driverId: 'dsh',
+      workspaceCwd: inspectorRoot,
+      accessMode: 'read',
+      inspector: true,
+      preferredExecutorId: snapshot.executorId,
+    })
+    assert.ok(ticket)
+    await runtime.drain()
+    await runtime.dispatchTicket(ticket.ticketId)
+    await runtime.drain()
+    assert.equal(runtime.storage.getExecutor(snapshot.executorId).title, '摸底 · demo')
+    const titleEvent = fake.getSession(snapshot.executorId).events.findLast(event => event.type === 'session/title')
+    assert.equal(titleEvent?.data?.title, '摸底 · demo')
+  } finally {
+    try { runtime.dispose() } catch { /* ignore */ }
+    try { rmSync(root, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
 await runCase01()
 await runOrphanCleanup()
+await runLegacyTitleMigration()
+await runLegacyTitleReuse()
 console.log('35-case01-takeover ok')

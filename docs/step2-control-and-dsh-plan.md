@@ -91,7 +91,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 6. 目标沙箱：`targetMode = spec.inspector ? 'read-only' : spec.sandboxMode`；若非空且 `ctx.sandboxPolicy?.overrideOf(agent.session) !== targetMode`，追加 `agent.session.append('sandbox/mode', { mode: targetMode })`（**严禁传 `source: 'ria'`**：DSH `0.4.0-rc.1` 的 `sandbox/mode` 仅允许省略 `source` 或 `'delegation'`）+ `await ctx.sessions.flush(agent.session)`；
 7. 若 `spec.inspector === true`：
    - 记入内部 `inspectorSessionIds: Set<string>`；
-   - 调可选钩子 `options.onInspectorCreated?.(agent, spec)`（供装配层在 `agent.ctx.tools` 挂载 `ria_session_list / ria_session_events / ria_inspector_storage_read`；若需为不支持强只读模式的非本机驱动执行降级会话回查画像，钩子可返回 `{ allowInheritedTools: [] }` 以彻底屏蔽本机 `read / glob / grep`）；
+   - 调可选钩子 `options.onInspectorCreated?.(agent, spec)`（供装配层在 `agent.ctx.tools` 按模式挂载：非降级 `ria_inspector_storage_read` + 6 个 `ria_inspector_*` 会话复盘工具；降级仅 `ria_session_list / ria_session_events / ria_inspector_storage_read`，钩子返回 `{ allowInheritedTools: [] }` 以彻底屏蔽本机 `read / glob / grep`）；
    - 执行 `agent.ctx.tools.restrict({ allow: inheritedAllow ?? ['read', 'glob', 'grep'] })`（DSH `ToolRestriction` 仅裁剪继承工具、绝不屏蔽 `agent.ctx` 自身注册的 Inspector 专属工具）；
    - 调 `ctx.approval?.setPolicy(agent, 'never')`（双重防线，与 `LiveDecisionSlot` 硬拒绝互补）。
 
@@ -274,7 +274,8 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 | 文件 | 核心职责 |
 |---|---|
 | `lib/supervisor/inspector/onboard-prompt.ts` | 生成 `onboard` 只读摸底工单提示词与结构化 JSON 输出规范（区分 `'full' / 'sessions_only' / 'degraded_transcript'` 三种模式；对非本机或无 `supportsReadOnlyInspector` 驱动明确声明严禁触碰本地 FS，仅做会话回查画像）。 |
-| `lib/supervisor/inspector/readonly-tools.ts` | Inspector 内部专属只读工具实现（仅挂载到 `inspector: true` 临时会话的 `agent.ctx.tools`，**绝不暴露至用户 Chat 工具面**）：<br>· `ria_session_list`：经 `ExecutorRegistry.listSessions()` 列出受管/目标工作区会话元数据；<br>· `ria_session_events`：经 `ExecutorRegistry.readTranscript()` / `replaySince()` 分页只读查看指定会话历史；<br>· `ria_inspector_storage_read`：基于 `ReadonlyRiaStorage` 与 `daily-logs.ts` 透明读 `.jsonl(.zstd)`，提供 `ticket_events / cognition_events / plans / verifyLogProjections() / supervisor-events / judge-context / audit` 只读查询（0 写权限）。 |
+| `lib/supervisor/inspector/readonly-tools.ts` | Inspector 内部专属只读工具实现（仅挂载到 `inspector: true` 临时会话的 `agent.ctx.tools`，**绝不暴露至用户 Chat 工具面**）：<br>· `ria_session_list`：经 `ExecutorRegistry.listSessions()` 列出受管/目标工作区会话元数据；<br>· `ria_session_events`：经 `ExecutorRegistry.readTranscript()` / `replaySince()` 分页只读查看指定会话历史；<br>· `ria_inspector_storage_read`：基于 `ReadonlyRiaStorage` 与 `daily-logs.ts` 透明读 `.jsonl(.zstd)`，提供 `ticket_events / cognition_events / plans / verifyLogProjections() / supervisor-events / judge-context / audit` 只读查询（0 写权限）。非降级 Inspector 仅挂载 `ria_inspector_storage_read`，降级模式才挂载全部三个。 |
+| `lib/supervisor/inspector/session-title.ts` | 为 Inspector 会话生成可读标题（摸底/会话画像/降级摸底/定期反思/只读巡检），并仅对标题仍以 `[RIA_ONBOARD]` / `[RIA_REFLECTION_AUDIT]` 开头的受管会话执行启动迁移；非 Inspector 标题保持不变。 |
 | `lib/supervisor/inspector/audit-controller.ts` | `InspectorAuditController`：按 `forDate` 防止同日/并发双跑（写 `reflection_runs(status='running', ticketId)`），以 `workspaceCwd = <riaRoot>/inspectors` 创建一张 `inspector: true, accessMode: 'read'` 系统内部反思工单并经 `CoreRuntime.createTicket` 派发（绝不与用户工作区摸底冲突）；附 `ReflectionScheduler` 通过 `HostSchedulePort.list / create / edit / delete` 将 `settings.reflection`（`enabled / cadence / time / weekday`）幂等同步为 DSH 原生 `ctx.schedule` 唯一看门狗周期任务（`daily / weekly`，严禁 `setInterval`）。 |
 | `lib/supervisor/inspector/reflection-applier.ts` | `ReflectionResultApplier`：订阅通用 `onTicketSettled(ticket)`（经 `CoreRuntime` 扩展回调挂接，**不侵入 Ticket 事务**），对照 `reflection_runs.ticket_id` 识别反思单，解析并强校验结构化反思报告 JSON 后，严格按 `<riaRoot>/state.json` 中 `settings.reflection.audit.*` 策略确定性落盘与通知。 |
 

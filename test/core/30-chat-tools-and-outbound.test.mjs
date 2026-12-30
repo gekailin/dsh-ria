@@ -117,6 +117,8 @@ try {
     'ria_chat_tickets',
     'ria_host_query',
   ])
+  assert.deepEqual(agent.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.equal(agent.registeredTools.length, 10, 'restricting inherited tools must not hide ria_* tools')
   assert.equal(agent.registeredSections.length, 1)
   assert.equal(agent.registeredSections[0].name, 'ria-chat')
   assert.equal(agent.registeredSections[0].order, 40)
@@ -541,15 +543,18 @@ try {
   agent.disposeEffects()
   assert.equal(agent.registeredTools.length, 0)
   assert.equal(agent.registeredSections.length, 0)
+  assert.deepEqual(agent.restrictions, [])
   controller.onAgentDisposed(agent.id)
   controller.onAgentCreated(agent)
   assert.equal(agent.registeredTools.length, 10)
   assert.equal(agent.registeredSections.length, 1)
+  assert.deepEqual(agent.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
 
   // 8. Dispose removes tools/prompt from the Chat agent.
   controller.dispose()
   assert.equal(agent.registeredTools.length, 0)
   assert.equal(agent.registeredSections.length, 0)
+  assert.deepEqual(agent.restrictions, [])
   offCognition()
   offState()
   supervisor.dispose()
@@ -630,6 +635,88 @@ try {
     )
     controller3.dispose()
     supervisor3.dispose()
+  }
+
+  // 11. A custom preset with missing allow names never aborts Chat creation; the failure is audited.
+  {
+    const h4 = fresh()
+    const host4 = new FakeChatHost()
+    const supervisor4 = new SupervisorService({ core: h4.runtime, chat: h4.chat, hostSchedule: h4.schedule })
+    const buffer4 = new RecentUserBuffer({
+      getChatSessionId: () => h4.runtime.stateConfig.read().chatSessionId,
+      host: host4,
+      clock: h4.clock,
+    })
+    const originalResolveAgent = host4.resolveAgent.bind(host4)
+    host4.resolveAgent = async sessionId => {
+      const resolved = await originalResolveAgent(sessionId)
+      if (resolved !== undefined) resolved.restrictError = new Error('tools.restrict() names unknown inherited tool "read_image"')
+      return resolved
+    }
+    const audits = []
+    const controller4 = new ChatSessionController({
+      host: host4,
+      supervisor: supervisor4,
+      buffer: buffer4,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h4.root,
+      chatPreset: 'custom-minimal',
+      writeAudit: entry => audits.push(entry),
+    })
+    const customSessionId = await controller4.ensureChatSession()
+    const customAgent = host4.getAgent(customSessionId)
+    assert.ok(customAgent)
+    assert.equal(customAgent.registeredTools.length, 10)
+    assert.equal(customAgent.registeredSections.length, 1)
+    assert.deepEqual(customAgent.restrictions, [{ allow: [] }], 'restriction failure must fail closed to zero inherited tools')
+    assert.ok(
+      audits.some(entry => entry.event === 'chat.tool_restrict_failed' && entry.agentId === customSessionId),
+      'failed restriction must be recorded without failing Chat creation',
+    )
+    controller4.dispose()
+    supervisor4.dispose()
+  }
+
+  // 12. A preset that lacks one standard read tool narrows to the existing allow subset.
+  {
+    const h5 = fresh()
+    const host5 = new FakeChatHost()
+    const supervisor5 = new SupervisorService({ core: h5.runtime, chat: h5.chat, hostSchedule: h5.schedule })
+    const buffer5 = new RecentUserBuffer({
+      getChatSessionId: () => h5.runtime.stateConfig.read().chatSessionId,
+      host: host5,
+      clock: h5.clock,
+    })
+    const originalResolveAgent = host5.resolveAgent.bind(host5)
+    host5.resolveAgent = async sessionId => {
+      const resolved = await originalResolveAgent(sessionId)
+      resolved?.inheritedTools.delete('read_image')
+      return resolved
+    }
+    const audits = []
+    const controller5 = new ChatSessionController({
+      host: host5,
+      supervisor: supervisor5,
+      buffer: buffer5,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h5.root,
+      chatPreset: 'custom-without-read-image',
+      writeAudit: entry => audits.push(entry),
+    })
+    const narrowedSessionId = await controller5.ensureChatSession()
+    const narrowedAgent = host5.getAgent(narrowedSessionId)
+    assert.ok(narrowedAgent)
+    assert.deepEqual(narrowedAgent.restrictions, [{ allow: ['read', 'glob', 'grep'] }])
+    assert.deepEqual(narrowedAgent.registeredTools.length, 10)
+    assert.ok(
+      audits.some(entry =>
+        entry.event === 'chat.tool_restrict_filtered'
+        && entry.agentId === narrowedSessionId
+        && entry.missing.includes('read_image')),
+      'missing read-only tools must be narrowed and recorded',
+    )
+    controller5.dispose()
+    supervisor5.dispose()
   }
   console.log('30-chat-tools-and-outbound ok')
 } finally {

@@ -128,6 +128,7 @@ try {
   assert.ok(chatToolNames.includes('ria_host_query'))
   assert.ok(chatToolNames.includes('ria_channel_send'))
   assert.equal(chatToolNames.length, 11)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
   assert.equal(chatAgent.promptSections.length, 1)
 
   // Bootstrap injects both turn-scoped runtime sets into RecentUserSnapshot.
@@ -164,10 +165,12 @@ try {
   fake.disposeAgent(chatSessionId)
   assert.equal(chatAgent.ctx.tools.registeredTools.length, 0)
   assert.equal(chatAgent.promptSections.length, 0)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [])
   fake.markSessionLive(chatSessionId)
   fake.emitHostEvent('agent/created', { agent: chatAgent, source: 'resume' })
   assert.equal(chatAgent.ctx.tools.registeredTools.length, chatToolCount)
   assert.equal(chatAgent.promptSections.length, 1)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
 
   // HTTP meta/chat/settings/reflection/channels routes.
   const apiRoute = routes.find(route => route.path === '/plugins/dsh-ria/api')
@@ -368,16 +371,16 @@ try {
   const normalInspector = await boot.driver.create({ cwd: '/tmp/inspector-normal', title: 'Normal inspector', inspector: true })
   const normalAgent = fake.getAgent(normalInspector.executorId)
   const normalTools = normalAgent.ctx.tools.registeredTools.map(tool => tool.name).sort()
-  assert.equal(normalTools.length, 9)
-  assert.ok(normalTools.includes('ria_inspector_list_sessions'))
-  assert.ok(normalTools.includes('ria_inspector_session_summary'))
-  assert.ok(normalTools.includes('ria_inspector_turn_outline'))
-  assert.ok(normalTools.includes('ria_inspector_read_turns'))
-  assert.ok(normalTools.includes('ria_inspector_diagnose'))
-  assert.ok(normalTools.includes('ria_inspector_search_events'))
-  assert.ok(normalTools.includes('ria_session_list'))
-  assert.ok(normalTools.includes('ria_session_events'))
-  assert.ok(normalTools.includes('ria_inspector_storage_read'))
+  assert.deepEqual(normalTools, [
+    'ria_inspector_diagnose',
+    'ria_inspector_list_sessions',
+    'ria_inspector_read_turns',
+    'ria_inspector_search_events',
+    'ria_inspector_session_summary',
+    'ria_inspector_storage_read',
+    'ria_inspector_turn_outline',
+  ])
+  assert.deepEqual(normalAgent.ctx.tools.restrictions.at(-1), { allow: ['read', 'glob', 'grep'] })
   assert.equal(boot.inspectorDisposers.has(normalInspector.executorId), true)
   fake.disposeAgent(normalInspector.executorId)
   assert.equal(boot.inspectorDisposers.has(normalInspector.executorId), false)
@@ -393,9 +396,11 @@ try {
   assert.equal(typeof originalChatDispose, 'function')
   originalChatDispose()
   assert.equal(boot.chatController.agentDisposers.has(chatSessionId), false)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [])
   boot.chatController.onAgentCreated(chatAgent)
   assert.equal(boot.chatController.agentDisposers.has(chatSessionId), true)
   assert.equal(chatAgent.ctx.tools.registeredTools.length, 11)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
 
   const degradedInspector = await boot.driver.create({
     cwd: '/tmp/inspector-degraded',
@@ -427,6 +432,7 @@ try {
   assert.equal(routes.length, 0)
   assert.equal(chatAgent.ctx.tools.registeredTools.length, 0)
   assert.equal(chatAgent.promptSections.length, 0)
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [])
   assert.equal(normalAgent.ctx.tools.registeredTools.length, 0)
   assert.equal(degradedAgent.ctx.tools.registeredTools.length, 0)
   await boot.dispose()

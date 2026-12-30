@@ -140,6 +140,8 @@ export interface DshToolRestriction {
 export interface DshToolsService {
   restrict(filter: DshToolRestriction): () => void
   register?(tool: unknown): () => void
+  /** Optional lookup of an inherited registration; used to narrow allow lists safely. */
+  getRegistration?(name: string, scope?: unknown): unknown
 }
 
 export interface DshSystemPromptSectionSpec {

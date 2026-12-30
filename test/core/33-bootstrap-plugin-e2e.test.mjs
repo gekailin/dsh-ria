@@ -128,7 +128,7 @@ try {
   assert.ok(chatToolNames.includes('ria_host_query'))
   assert.ok(chatToolNames.includes('ria_channel_send'))
   assert.equal(chatToolNames.length, 11)
-  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read_image'] }])
   assert.equal(chatAgent.promptSections.length, 1)
 
   // Bootstrap injects both turn-scoped runtime sets into RecentUserSnapshot.
@@ -170,7 +170,7 @@ try {
   fake.emitHostEvent('agent/created', { agent: chatAgent, source: 'resume' })
   assert.equal(chatAgent.ctx.tools.registeredTools.length, chatToolCount)
   assert.equal(chatAgent.promptSections.length, 1)
-  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read_image'] }])
 
   // HTTP meta/chat/settings/reflection/channels routes.
   const apiRoute = routes.find(route => route.path === '/plugins/dsh-ria/api')
@@ -535,7 +535,7 @@ try {
   boot.chatController.onAgentCreated(chatAgent)
   assert.equal(boot.chatController.agentDisposers.has(chatSessionId), true)
   assert.equal(chatAgent.ctx.tools.registeredTools.length, 11)
-  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.deepEqual(chatAgent.ctx.tools.restrictions, [{ allow: ['read_image'] }])
 
   const degradedInspector = await boot.driver.create({
     cwd: '/tmp/inspector-degraded',

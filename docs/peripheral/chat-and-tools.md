@@ -46,7 +46,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 >
 > **工具非阻塞返回与纯无损 JSON 契约**：`ria_chat_scope` 与 `ria_chat_tickets` 在 SQLite 事务提交后立刻返回 Chat，后续工作区摸底（`ensureWorkspaceRecon`）与工单自动派发（`tryAutoDispatch`，含冷会话恢复与建员）交由 `CoreRuntime.tasks` 后台异步推进，绝不阻塞 Chat；全部 Chat 工具出口剥离内部 `resolvedPlan` 并净化为严格无损 JSON（无 `Map/Set`、无 `undefined` 键），满足 DSH `dsh-tools` 的 `snapshotJsonValue` 校验；Chat 空白锁定欢迎语须先写入空 `system/message` 占位头占据 `surface[0]`（`source: { kind: 'system-prompt' }`）再写欢迎 `assistant/message`，满足 DSH v4 日志回放与投影格式约束。
 >
-> **Chat 继承工具只读收敛**：Chat agent 挂载时通过 `agent.ctx.tools.restrict({ allow: ['read', 'read_image', 'glob', 'grep'] })` 裁剪全部继承工具（`bash / pwsh / write / edit / apply_patch / jobs / schedule / goal / plan / subagent / web / document` 等不可用），只保留只读查看；`ria_*` 为作用域自身注册工具，不受 restriction 影响。自定义 `chatPreset` 缺少某个只读工具时自动收敛到实际存在的工具子集；若 `restrict` 仍抛错则记录 `chat.tool_restrict_failed`（缺失子集记录 `chat.tool_restrict_filtered`），并以 `allow: []` 兜底屏蔽全部继承工具，绝不阻断 Chat 创建。restriction disposer 纳入 agent effect，随 agent 回收清理，旧 Chat 会话恢复重挂时重新应用。
+> **Chat 继承工具最小收敛**：Chat agent 挂载时通过 `agent.ctx.tools.restrict({ allow: ['read_image'] })` 裁剪全部继承工具（`read / glob / grep / bash / pwsh / write / edit / apply_patch / jobs / schedule / goal / plan / subagent / web / document` 等不可用），仅保留 `read_image` 查看图片；`ria_*` 为作用域自身注册工具，不受 restriction 影响。除 `read_image` 查看图片外，Chat 不直接读取或搜索本地文件；需要文件/会话内容时派发工单或使用 `ria_chat_query / ria_host_query` 只读查询。自定义 `chatPreset` 缺少 `read_image` 时自动收敛到实际存在的工具子集；若 `restrict` 仍抛错则记录 `chat.tool_restrict_failed`（缺失子集记录 `chat.tool_restrict_filtered`），并以 `allow: []` 兜底屏蔽全部继承工具，绝不阻断 Chat 创建。restriction disposer 纳入 agent effect，随 agent 回收清理，旧 Chat 会话恢复重挂时重新应用。
 
 ---
 

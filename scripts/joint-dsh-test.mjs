@@ -182,7 +182,11 @@ function main() {
       assert(bootstrap.metaStatus === 200, 'GET /plugins/dsh-ria/api/meta must return 200, got ' + bootstrap.metaStatus)
       assert(bootstrap.metaBody?.chatSessionId === bootstrap.chatSessionId, 'meta must report the Chat session id')
       assert(bootstrap.toolsRemovedAfterDispose === true, 'dispose must remove Chat tools from the agent scope')
-      assert(bootstrap.chatReadToolsVisible === true, 'Chat must retain inherited read/glob/grep tools')
+      assert(bootstrap.chatImageToolVisible === true, 'Chat must retain the inherited read_image tool')
+      assert(
+        Array.isArray(bootstrap.chatRemovedReadToolsVisible) && bootstrap.chatRemovedReadToolsVisible.length === 0,
+        'Chat must not expose inherited read/glob/grep tools, got ' + JSON.stringify(bootstrap.chatRemovedReadToolsVisible),
+      )
       assert(
         Array.isArray(bootstrap.chatBlockedToolsVisible) && bootstrap.chatBlockedToolsVisible.length === 0,
         'Chat inherited restriction must hide write/execution/scheduling/subagent tools, got ' + JSON.stringify(bootstrap.chatBlockedToolsVisible),

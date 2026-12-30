@@ -258,7 +258,8 @@ export function apply(ctx) {
           'bash', 'pwsh', 'write', 'edit', 'apply_patch', 'str_replace_editor',
           'subagent', 'schedule', 'jobs', 'goal', 'plan', 'web', 'document',
         ].filter(name => mountedToolNames.includes(name))
-        const chatReadToolsVisible = ['read', 'glob', 'grep'].every(name => mountedToolNames.includes(name))
+        const chatImageToolVisible = mountedToolNames.includes('read_image')
+        const chatRemovedReadToolsVisible = ['read', 'glob', 'grep'].filter(name => mountedToolNames.includes(name))
         const server = createServer((req, res) => { void boot.controlHttp.handle(req, res) })
         await new Promise((resolveListen, rejectListen) => {
           server.once('error', rejectListen)
@@ -321,7 +322,8 @@ export function apply(ctx) {
           toolPipelineError,
           mountedTools,
           chatBlockedToolsVisible,
-          chatReadToolsVisible,
+          chatImageToolVisible,
+          chatRemovedReadToolsVisible,
           metaStatus,
           metaBody,
           toolsRemovedAfterDispose,

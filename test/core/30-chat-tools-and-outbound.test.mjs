@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { SupervisorService } from '../../dist/supervisor/runtime/supervisor-service.js'
 import {
   buildChatSystemPrompt,
+  CHAT_INHERITED_TOOL_ALLOWLIST,
   ChatAgentsMdSyncer,
   ChatOutboundAdapter,
   ChatSessionController,
@@ -14,6 +15,7 @@ import { FakeChatHost } from '../support/fake-chat-host.mjs'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 const harnesses = []
+assert.deepEqual(Array.from(CHAT_INHERITED_TOOL_ALLOWLIST), ['read_image'])
 function fresh() {
   const h = makeHarness()
   harnesses.push(h)
@@ -117,7 +119,7 @@ try {
     'ria_chat_tickets',
     'ria_host_query',
   ])
-  assert.deepEqual(agent.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.deepEqual(agent.restrictions, [{ allow: ['read_image'] }])
   assert.equal(agent.registeredTools.length, 10, 'restricting inherited tools must not hide ria_* tools')
   assert.equal(agent.registeredSections.length, 1)
   assert.equal(agent.registeredSections[0].name, 'ria-chat')
@@ -129,6 +131,7 @@ try {
   const promptBefore = buildChatSystemPrompt()
   assert.equal(agent.registeredSections[0].text(), promptBefore)
   assert.equal(promptBefore, buildChatSystemPrompt())
+  assert.match(promptBefore, /Chat 不继承 read \/ glob \/ grep 等文件读取与搜索工具，仅保留 read_image 查看图片/)
 
   // 3. ChatAgentsMdSyncer projection, idempotency, escaping, sorting and budget.
   const syncer = new ChatAgentsMdSyncer({
@@ -552,7 +555,7 @@ try {
   controller.onAgentCreated(agent)
   assert.equal(agent.registeredTools.length, 10)
   assert.equal(agent.registeredSections.length, 1)
-  assert.deepEqual(agent.restrictions, [{ allow: ['read', 'read_image', 'glob', 'grep'] }])
+  assert.deepEqual(agent.restrictions, [{ allow: ['read_image'] }])
 
   // 8. Dispose removes tools/prompt from the Chat agent.
   controller.dispose()
@@ -681,7 +684,7 @@ try {
     supervisor4.dispose()
   }
 
-  // 12. A preset that lacks one standard read tool narrows to the existing allow subset.
+  // 12. A preset that lacks read_image narrows to the empty subset and fails closed.
   {
     const h5 = fresh()
     const host5 = new FakeChatHost()
@@ -710,14 +713,15 @@ try {
     const narrowedSessionId = await controller5.ensureChatSession()
     const narrowedAgent = host5.getAgent(narrowedSessionId)
     assert.ok(narrowedAgent)
-    assert.deepEqual(narrowedAgent.restrictions, [{ allow: ['read', 'glob', 'grep'] }])
+    assert.deepEqual(narrowedAgent.restrictions, [{ allow: [] }])
     assert.deepEqual(narrowedAgent.registeredTools.length, 10)
     assert.ok(
       audits.some(entry =>
         entry.event === 'chat.tool_restrict_filtered'
         && entry.agentId === narrowedSessionId
+        && Array.isArray(entry.allow) && entry.allow.length === 0
         && entry.missing.includes('read_image')),
-      'missing read-only tools must be narrowed and recorded',
+      'a missing read_image tool must narrow the allowlist to empty and be recorded',
     )
     controller5.dispose()
     supervisor5.dispose()

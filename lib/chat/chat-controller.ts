@@ -39,7 +39,7 @@ import type { ChannelSendPort } from '../channels/types.ts'
 const IMAGE_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const CHAT_TITLE = '阿汐・Ria'
 const LEGACY_CHAT_TITLE = '阿汐 (Ria)'
-export const CHAT_INHERITED_TOOL_ALLOWLIST = ['read', 'read_image', 'glob', 'grep'] as const
+export const CHAT_INHERITED_TOOL_ALLOWLIST = ['read_image'] as const
 const CHAT_SYSTEM_HEAD_PREFIX = 'ria:chat-system-head:'
 const CHAT_GREETING_PREFIX = 'ria:chat-greeting:'
 const CHAT_GREETING = '你好，我是阿汐。有什么想聊的或需要我帮忙的，直接说就好。'
@@ -333,9 +333,10 @@ export class ChatSessionController {
     let registered: (() => void) | undefined
     const apply = (): (() => void) => {
       const toolsService = agent.ctx.tools
-      // Chat may inspect work, but every write/execution/scheduling capability
-      // stays with dispatched tickets. restrict() only masks inherited tools;
-      // the ria_* registrations below remain visible.
+      // Chat may view images, but file reads/searches and every
+      // write/execution/scheduling capability stay with dispatched tickets.
+      // restrict() only masks inherited tools; the ria_* registrations below
+      // remain visible.
       const allow = this.chatInheritedAllowlist(agent)
       if (allow.length !== CHAT_INHERITED_TOOL_ALLOWLIST.length) {
         this.deps.writeAudit?.({
@@ -395,7 +396,7 @@ export class ChatSessionController {
     this.agentDisposers.set(agent.id, disposeAll)
   }
 
-  /** A custom preset may omit one of the standard read-only tools; keep the available subset. */
+  /** A custom preset may omit read_image; keep the available subset, even when empty. */
   private chatInheritedAllowlist(agent: DshAgent): readonly string[] {
     const toolsService = agent.ctx.tools
     const getRegistration = toolsService.getRegistration

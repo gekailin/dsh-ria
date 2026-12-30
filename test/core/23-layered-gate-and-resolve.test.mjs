@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createDefaultStateConfig } from '../../dist/index.js'
 import { gateIntent, resolveScopeIntent, resolvePlanIntent, resolveTicketsIntent, resolveStopIntent, resolveForwardIntent, resolveRespondIntent, resolveMemoryIntent, resolveSessionIntent, resolveIntent, createRegistryResolveEnvironment } from '../../dist/supervisor/judge/resolve-intent.js'
-import { resolvePreviousOptionReply, verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
+import { resolveOptionReplyFromAssistant, resolvePreviousOptionReply, verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { SimExecutorDriver } from '../support/sim-driver.ts'
 
@@ -2282,6 +2282,13 @@ function diskSnapshot(root) {
   }, forwardTaskBody, s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
   assert.equal(bodyBlocked.ok, false)
   assert.equal(bodyBlocked.code, 'need_user_confirm')
+  const shorthandForward = human('转 Forward Subject：帮我检查并修复这个问题', { forwardAttemptedThisTurn: true })
+  const shorthandBlocked = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '检查并修复问题', workspaceHint: workspaceId, executorHint: 'Forward Subject' }],
+  }, shorthandForward, s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
+  assert.equal(shorthandBlocked.ok, false)
+  assert.equal(shorthandBlocked.code, 'need_user_confirm')
 
   const explicit = human('给 Forward Subject 建单修复这个问题', { forwardAttemptedThisTurn: true })
   const allowed = await gateIntent(baseInput(h, {
@@ -2316,6 +2323,12 @@ function diskSnapshot(root) {
   }, human('转发消息给 Observe Session：帮我检查并修复日志'), s, env, { semanticGate: gate, phaseA }))
   assert.equal(forwardBodyObserve.ok, false)
   assert.equal(forwardBodyObserve.code, 'need_user_confirm')
+  const shorthandObserve = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '排查日志', workspaceHint: workspaceId, executorHint: 'exec-observe-only' }],
+  }, human('转 Observe Session：帮我检查并修复日志'), s, env, { semanticGate: gate, phaseA }))
+  assert.equal(shorthandObserve.ok, false)
+  assert.equal(shorthandObserve.code, 'need_user_confirm')
 
   const pickedDispatch = human('B', {
     recentAssistantMessages: [{
@@ -2442,6 +2455,13 @@ function diskSnapshot(root) {
     recentAssistantMessages: [{ seq: 2312, turn: 88, at: 900, text: 'A. 同回合进度话术' }],
   })
   assert.equal(resolvePreviousOptionReply(currentOnlySnapshot), null)
+  const underscoreOption = resolveOptionReplyFromAssistant(
+    '- **A**：切到 local_oc 继续\n- **B**：保持 local_oc2',
+    'A',
+  )
+  assert.equal(underscoreOption?.label, 'A')
+  assert.match(underscoreOption?.text ?? '', /local_oc/)
+  assert.equal((underscoreOption?.text ?? '').includes('localoc'), false)
 }
 {
   const h = fresh()

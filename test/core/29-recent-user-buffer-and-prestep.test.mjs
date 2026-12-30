@@ -4,6 +4,7 @@ import {
   RecentUserBuffer,
 } from '../../lib/chat/recent-user-buffer.ts'
 import { ChatSessionController } from '../../lib/chat/chat-controller.ts'
+import { resolvePreviousOptionReply } from '../../lib/supervisor/judge/gate-types.ts'
 import { makeHarness } from '../support/harness.ts'
 
 const harnesses = []
@@ -730,6 +731,75 @@ try {
     })
     await hydrated.ensureHydrated()
     assert.ok(hydrated.snapshot().recentAssistantMessages.some(message => message.text.includes('恢复后的选项')))
+  }
+
+  // Real DSH order: agent/pre-step claims the human message before user/message lands.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 2288, time: 1000, data: { turn: 87 } })
+    buffer.onPreStepClaimed(87, [{ id: 'u87', source: { kind: 'user' }, content: '请处理这个问题' }])
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 2289,
+      time: 1001,
+      data: { source: { kind: 'user' }, content: '请处理这个问题' },
+      surfaceOp: 'append',
+    })
+    buffer.onSessionEvent('S-chat', {
+      type: 'assistant/message',
+      seq: 2304,
+      time: 1002,
+      data: {
+        turn: 87,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: '- **A**：先把 T-cec6bc2e-5 标记为中断/取消，再继续后续步骤\n- **B**：继续当前步骤' }],
+        },
+      },
+      surfaceOp: 'append',
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 2306, time: 1003, data: { turn: 87, reason: 'completed' } })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 2307, time: 1004, data: { turn: 88 } })
+    buffer.onPreStepClaimed(88, [{ id: 'u88', source: { kind: 'user' }, content: 'A' }])
+    assert.equal(buffer.snapshot().currentTurnHumanMessages[0].seq, 2290,
+      'before user/message lands, pre-step carries the previous turn watermark')
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 2309,
+      time: 1005,
+      data: { source: { kind: 'user' }, content: 'A' },
+      surfaceOp: 'append',
+    })
+    buffer.onSessionEvent('S-chat', {
+      type: 'assistant/message',
+      seq: 2312,
+      time: 1006,
+      data: {
+        turn: 88,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: '明白，按选项 A 执行：A. 建单派发并修复\nB. 忽略前序' }],
+        },
+      },
+      surfaceOp: 'append',
+    })
+    const snapshot = buffer.snapshot()
+    assert.equal(snapshot.currentTurnHumanMessages[0].seq, 2310, 'real user/message seq backfills the current turn entry')
+    const resolved = resolvePreviousOptionReply(snapshot)
+    assert.equal(resolved?.label, 'A')
+    assert.match(resolved?.text ?? '', /T-cec6bc2e-5/)
+    assert.equal(resolved?.sourceTurn, 87)
+    const noLogSnapshot = {
+      ...snapshot,
+      messages: snapshot.messages.filter(message => message.turn !== 88),
+      currentTurnHumanMessages: snapshot.currentTurnHumanMessages.map(message => ({ ...message, seq: 0 })),
+    }
+    assert.equal(resolvePreviousOptionReply(noLogSnapshot)?.label, 'A',
+      'stale/zero seq falls back to turn ordering')
   }
 
   console.log('29-recent-user-buffer-and-prestep ok')

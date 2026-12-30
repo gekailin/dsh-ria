@@ -78,7 +78,7 @@ function parseAssistantOptions(text: string): Map<string, string[]> {
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
       .replace(/^(?:[-*•]\s*)/, '')
-      .replace(/[*_`]/g, '')
+      .replace(/\*\*|__|\x60/g, '')
     if (line.length === 0 || line.length > 2000) continue
     const match = /^(?:[-*•]\s*)?(?:[（(]\s*([A-Za-z]|\d{1,2})\s*[)）]|([A-Za-z]|\d{1,2})\s*[.、:：)）]|([A-Za-z])\s+)\s*(.+)$/.exec(line)
     if (match === null) continue
@@ -119,8 +119,16 @@ export function resolvePreviousOptionReply(snapshot: RecentUserSnapshot): Resolv
     ?? snapshot.messages.filter(message => message.turn === snapshot.activeTurn)
   const latest = [...messages].reverse().find(message => message.text.trim().length > 0)
   if (latest === undefined) return null
+  const loggedCurrent = snapshot.messages.filter(message =>
+    message.turn === snapshot.activeTurn && message.text.trim().length > 0)
+  const latestLogged = [...loggedCurrent].reverse().find(message => message.text === latest.text)
+    ?? loggedCurrent[loggedCurrent.length - 1]
+  const cutoffSeq = latestLogged !== undefined && latestLogged.seq > 0 ? latestLogged.seq : null
   const assistants = (snapshot.recentAssistantMessages ?? [])
-    .filter(message => message.turn < snapshot.activeTurn && message.seq < latest.seq && message.text.trim().length > 0)
+    .filter(message =>
+      message.turn < snapshot.activeTurn
+      && (cutoffSeq === null || message.seq < cutoffSeq)
+      && message.text.trim().length > 0)
     .sort((left, right) => left.seq - right.seq)
   const assistant = assistants[assistants.length - 1]
   if (assistant === undefined) return null

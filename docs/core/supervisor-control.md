@@ -14,7 +14,7 @@ Supervisor 拆分为 **`judge/`（纯裁决，零库写、零副作用）**、**
 ### 1.1 确定性硬规则快门禁（0 LLM，毫秒级放行）
 - **`ria_chat_tickets(actions: [mark_reviewed])`**：纯 UI 阅读态，校验 `ticketId` 合法直接同步落库，0 LLM；
 - **只转发不得擅自建单**：`ria_chat_forward` 被调用后，本 Chat 回合的 `forwardAttemptedThisTurn` 置真；同回合 `ria_chat_tickets(create)` 只有在用户本轮给出**显式派单/建单指令**（派单、建单、创建工单、改派工单、dispatch、create ticket，或显式选择建单选项）时才放行。转发正文里的“检查/修复/跑/处理”等业务动词不构成授权；无显式授权时直接 `reject(need_user_confirm)`，不进入 Phase A / 语义 Gate。forward 被拒或失败后，Chat 必须如实说明并等待指示；
-- **向 observe 会话派单必须人类明示**：Resolve 完成后若目标执行者为 `mode='observe'`，本回合人类原话/可信选项回答未命中派单授权时，0 LLM 直接 `reject(need_user_confirm)`；支持“在 X 上跑/修复”等非转发指令的宽派单语义，但只要消息是转发指令前缀（转发/转给/传话）就只看转发前的指令部分，转发正文里的业务动词一律不算授权；
+- **向 observe 会话派单必须人类明示**：Resolve 完成后若目标执行者为 `mode='observe'`，本回合人类原话/可信选项回答未命中派单授权时，0 LLM 直接 `reject(need_user_confirm)`；支持“在 X 上跑/修复”等非转发指令的宽派单语义，但只要消息是转发指令前缀（转发/转给/传话/发给，以及“转<对象>：”如“转ria顾问：帮我检查”）就只看转发前的指令部分，转发正文里的业务动词一律不算授权；
 - **系统回调工单动作硬边界**：`!isHumanTurn` 时 `update / reopen / cancel` 必须命中本回合因果唤醒集 `activeTurnWakeTicketIds`（由 `ticket.settled` 通知、`observed` 通知与重启告警的 `ticketIds` 登记），非因果唤醒仍由 preGate 立即 `invalid_intent`；即使命中，**系统回调也严禁自动恢复或变更 blocked 工单**（含 need_clarification / user_paused / choose_executor / executor_interrupted / environment_lost deferred），统一明确 `reject(need_user_confirm)` 等人类确认；同时严禁系统回调改写任何工单的 `goal / acceptance`。不再存在 blocked restore 的 0-LLM 自动放行；
 - **明确目标或最近项目的紧急刹车 `ria_chat_stop(mode='pause')`**：当 `RecentUserBuffer.isHumanTurn === true`（确为用户本轮亲口发话，非系统通知回合）且命中以下任一情况时，**0 LLM 瞬间放行立刻刹车止损**：① `scope='all'`（显式全停）；② 精确命中单张工单、单个会话或单个工作区；③ `scope='workspace'` 且省略 `target`（如用户单发「停」——Chat 若能从近期对话直接明确当前焦点工作区则传该 `target`，否则省略由 Resolve 确定性锁定最近活跃的有在跑/排队任务的工作区，仅暂停该工作区并在回执中列出其他仍在运行的工作区）。仅在显式 `target` 多义/未命中，或涉及 `mode='cancel'` 废单时才进入语义 LLM Gate。
 

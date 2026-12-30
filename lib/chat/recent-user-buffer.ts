@@ -292,6 +292,7 @@ export class RecentUserBuffer {
   private activeTurnWakePlanIds = new Set<string>()
   private activeTurnWakeTicketIds = new Set<string>()
   private currentTurnHumanMessages: RecentUserMessage[] = []
+  private readonly unbackfilledHumanMessages: RecentUserMessage[] = []
   private claimedHumanMessageIds = new Set<string>()
   private usedContextAssistTicketIds = new Set<string>()
   private readonly pendingQuestionCalls = new Map<string, AskQuestionCall>()
@@ -542,6 +543,19 @@ export class RecentUserBuffer {
       ...(classified.origin === undefined ? {} : { origin: classified.origin }),
       ...(attachments === undefined ? {} : { attachments }),
     })
+    if (this.sessionTurn === this.activeTurn && this.activeTurn > 0) {
+      const index = this.unbackfilledHumanMessages.findIndex(entry =>
+        entry.text === classified.text
+        && entry.channel === classified.channel
+        && (entry.origin ?? '') === (classified.origin ?? ''))
+      if (index >= 0) {
+        const [entry] = this.unbackfilledHumanMessages.splice(index, 1)
+        if (entry !== undefined) {
+          entry.seq = seq
+          entry.at = typeof event.time === 'number' ? event.time : entry.at
+        }
+      }
+    }
     this.trimMessages()
   }
 
@@ -588,6 +602,7 @@ export class RecentUserBuffer {
         ...(attachments === undefined ? {} : { attachments }),
       }
       this.currentTurnHumanMessages.push(entry)
+      this.unbackfilledHumanMessages.push(entry)
     }
   }
 
@@ -634,6 +649,7 @@ export class RecentUserBuffer {
     this.activeTurnWakePlanIds.clear()
     this.activeTurnWakeTicketIds.clear()
     this.currentTurnHumanMessages = []
+    this.unbackfilledHumanMessages.length = 0
     this.claimedHumanMessageIds.clear()
     this.usedContextAssistTicketIds.clear()
     if (options.releaseWake) {

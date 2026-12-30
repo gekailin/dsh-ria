@@ -45,10 +45,11 @@ const EXPLICIT_DISPATCH_CUE = /派单|派发|派活|建单|新建(?:工单|任�
 const BROAD_DISPATCH_CUE = /交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|执行|处理|跑|修复|实现|开发|修改|检查|验证|跟进|推进|开工|接手|干活|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check/i
 const NEGATED_DISPATCH = /不(?:要|需|用|必)?(?:派单|派发|派活|建单|新建(?:工单|任务)|创建(?:工单|任务)|改派|立即派|派给|dispatch|create\s+(?:a\s+)?ticket)/gi
 const FORWARD_INSTRUCTION = /转发|转给|转述|转告|传话|发给|forward/i
+const FORWARD_SHORTHAND = /^(?:请|帮我|麻烦)?\s*转(?!换|向|行|移|化|正|折)[^：:]{1,24}$/i
 
 function looksLikeForwardInstruction(text: string): boolean {
   const firstClause = text.split(/[：:]/)[0] ?? text
-  return FORWARD_INSTRUCTION.test(firstClause)
+  return FORWARD_INSTRUCTION.test(firstClause) || FORWARD_SHORTHAND.test(firstClause.trim())
 }
 
 function dispatchInstructionText(text: string): string {

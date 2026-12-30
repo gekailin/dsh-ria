@@ -2,6 +2,7 @@
 // Speaks newline-delimited JSON-RPC on stdio. Behavior is selected by prompt text
 // so each test can exercise normal, hang, permission, cancel and exit paths.
 import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
 
 const env = process.env
 const supportsImages = env.FAKE_ACP_IMAGE !== '0'
@@ -10,10 +11,12 @@ const includeModes = env.FAKE_ACP_MODES === '1'
 const includeModel = env.FAKE_ACP_NO_MODEL !== '1'
 const includeModeOption = env.FAKE_ACP_NO_MODES !== '1'
 const protocolVersion = env.FAKE_ACP_PROTOCOL_VERSION ? Number(env.FAKE_ACP_PROTOCOL_VERSION) : 1
+const traceFile = env.FAKE_ACP_TRACE_FILE
 
 let nextSessionNumber = 1
 let nextClientRequestId = 1000
 let lastPermissionRequestId = 0
+let listCalls = 0
 const sessions = new Map()
 const pendingPrompts = new Map()
 const pendingClientRequests = new Map()
@@ -32,6 +35,18 @@ function respondError(id, code, message) {
 
 function sendUpdate(sessionId, update) {
   send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
+}
+
+function trace(method, params) {
+  if (typeof traceFile !== 'string' || traceFile.length === 0) return
+  try {
+    appendFileSync(traceFile, JSON.stringify({
+      method,
+      sessionId: typeof params?.sessionId === 'string' ? params.sessionId : null,
+    }) + '\n')
+  } catch {
+    // Tracing is a test-only diagnostic; never change protocol behavior for it.
+  }
 }
 
 function sendClientRequest(method, params) {
@@ -213,6 +228,7 @@ async function handleRequest(id, method, params) {
     return
   }
   if (method === 'session/new') {
+    trace(method, params)
     const sessionId = `ses_fake_${nextSessionNumber}`
     nextSessionNumber += 1
     const session = createSession(sessionId, params?.cwd ?? process.cwd())
@@ -223,6 +239,14 @@ async function handleRequest(id, method, params) {
     if (!supportList) {
       respondError(id, -32601, 'session/list is not supported')
       return
+    }
+    if (typeof env.FAKE_ACP_LIST_UPDATE_TITLE === 'string' && env.FAKE_ACP_LIST_UPDATE_TITLE.length > 0) {
+      listCalls += 1
+      const title = `${env.FAKE_ACP_LIST_UPDATE_TITLE} ${listCalls}`
+      for (const session of sessions.values()) {
+        session.title = title
+        sendUpdate(session.sessionId, { sessionUpdate: 'session_info_update', title })
+      }
     }
     respond(id, {
       sessions: [...sessions.values()].map(session => ({
@@ -240,10 +264,22 @@ async function handleRequest(id, method, params) {
       respondError(id, -32004, 'unknown session')
       return
     }
+    if (typeof env.FAKE_ACP_RESUME_TITLE === 'string' && env.FAKE_ACP_RESUME_TITLE.length > 0) {
+      session.title = env.FAKE_ACP_RESUME_TITLE
+      sendUpdate(session.sessionId, { sessionUpdate: 'session_info_update', title: session.title })
+    }
+    if (typeof env.FAKE_ACP_RESUME_MODE === 'string' && env.FAKE_ACP_RESUME_MODE.length > 0) {
+      const modeId = env.FAKE_ACP_RESUME_MODE
+      const option = session.configOptions.find(item => item.id === 'mode')
+      if (option) option.currentValue = modeId
+      if (session.modes) session.modes.currentModeId = modeId
+      sendUpdate(session.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: modeId })
+    }
     respond(id, sessionResult(session))
     return
   }
   if (method === 'session/set_config_option') {
+    trace(method, params)
     const session = sessions.get(params?.sessionId)
     if (!session) {
       respondError(id, -32004, 'unknown session')
@@ -260,6 +296,7 @@ async function handleRequest(id, method, params) {
     return
   }
   if (method === 'session/set_mode') {
+    trace(method, params)
     const session = sessions.get(params?.sessionId)
     if (!session) {
       respondError(id, -32004, 'unknown session')
@@ -272,16 +309,19 @@ async function handleRequest(id, method, params) {
     return
   }
   if (method === 'session/close') {
+    trace(method, params)
     sessions.delete(params?.sessionId)
     respond(id, {})
     return
   }
   if (method === 'session/delete') {
+    trace(method, params)
     sessions.delete(params?.sessionId)
     respond(id, {})
     return
   }
   if (method === 'session/prompt') {
+    trace(method, params)
     void runPrompt(id, params)
     return
   }
@@ -312,6 +352,11 @@ reader.on('line', rawLine => {
 })
 reader.on('close', () => { process.exit(0) })
 
-if (env.FAKE_ACP_PRELOAD === '1') {
-  createSession('ses_preloaded', env.FAKE_ACP_CWD || process.cwd(), 'Preloaded fake session')
+const preloadCount = env.FAKE_ACP_PRELOAD_COUNT
+  ? Math.max(0, Number(env.FAKE_ACP_PRELOAD_COUNT) || 0)
+  : (env.FAKE_ACP_PRELOAD === '1' ? 1 : 0)
+for (let index = 0; index < preloadCount; index += 1) {
+  const sessionId = index === 0 ? 'ses_preloaded' : `ses_preloaded_${index + 1}`
+  const title = index === 0 ? 'Preloaded fake session' : `Preloaded fake session ${index + 1}`
+  createSession(sessionId, env.FAKE_ACP_CWD || process.cwd(), title)
 }

@@ -108,6 +108,8 @@ interface AcpSessionState {
   rawSessionId: string
   executorId: string
   driverId: string
+  /** Only sessions created by this driver instance may be remotely closed/deleted. */
+  origin: 'ria' | 'discovered'
   cwd: string
   title: string
   archived: boolean
@@ -338,12 +340,18 @@ export class AcpDriver implements ExecutorDriver {
     return state
   }
 
-  private createState(rawSessionId: string, cwd: string, title: string): AcpSessionState {
+  private createState(
+    rawSessionId: string,
+    cwd: string,
+    title: string,
+    origin: 'ria' | 'discovered',
+  ): AcpSessionState {
     const now = this.now()
     return {
       rawSessionId,
       executorId: `${this.driverId}:${rawSessionId}`,
       driverId: this.driverId,
+      origin,
       cwd,
       title,
       archived: false,
@@ -1046,7 +1054,12 @@ export class AcpDriver implements ExecutorDriver {
       return
     }
     if (cwd === undefined || cwd.length === 0) return
-    const state = this.createState(rawSessionId, cwd, title !== undefined && title.length > 0 ? title : rawSessionId)
+    const state = this.createState(
+      rawSessionId,
+      cwd,
+      title !== undefined && title.length > 0 ? title : rawSessionId,
+      'discovered',
+    )
     this.sessions.set(rawSessionId, state)
   }
 
@@ -1178,7 +1191,7 @@ export class AcpDriver implements ExecutorDriver {
       throw new AcpDriverError('ACP session/new returned no sessionId')
     }
     const title = spec.title !== undefined && spec.title.length > 0 ? spec.title : rawSessionId
-    const state = this.createState(rawSessionId, spec.cwd, title)
+    const state = this.createState(rawSessionId, spec.cwd, title, 'ria')
     this.sessions.set(rawSessionId, state)
     if (response !== undefined) this.applySessionConfiguration(state, response)
     try {
@@ -1312,7 +1325,14 @@ export class AcpDriver implements ExecutorDriver {
       const abortReason: InteractionAbortReason = { kind: 'turn_aborted' }
       pending.controller.abort(abortReason)
     }
-    if (conn && !conn.isClosed) {
+    // A session discovered through session/list belongs to the user/another
+    // ACP client. Archiving it (or unfollowing it) may only change Ria's local
+    // view: never send session/close or session/delete against the user's
+    // session. Only a session this driver created (session/new, origin='ria')
+    // may be remotely closed/deleted, and only while the process still has
+    // proof of that origin. After a driver restart a rediscovered session is
+    // conservatively treated as user-owned.
+    if (state.origin === 'ria' && conn && !conn.isClosed) {
       try {
         if (permanent && this.hasSessionCapability('delete')) {
           await conn.request('session/delete', { sessionId: state.rawSessionId })

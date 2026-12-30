@@ -1065,6 +1065,43 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
     return ok(null)
   }
 
+  // A session-only takeover/observe has no explicit workspace hint. Bind it
+  // to the workspace at (driverId, cwd), creating one draft when absent so the
+  // adopted executor is not left without a workspace. The draft is shared by
+  // every session in this batch that resolves to the same locator.
+  const ensureSessionWorkspace = (
+    driverId: string,
+    cwd: string,
+  ): { workspaceId: string | null; created: boolean; target: ResolvedWorkspaceTarget | null } => {
+    const existing = input.storage.getWorkspaceByLocator(driverId, cwd)
+    if (existing) return { workspaceId: existing.workspaceId, created: false, target: null }
+    const pending = workspaceTargets.find(target =>
+      target.driverId === driverId && sameLocator(target.driverId, target.cwd, cwd))
+    if (pending) {
+      return { workspaceId: pending.workspaceId ?? pending.draft?.workspaceId ?? null, created: false, target: null }
+    }
+    const normalized = normalizeLocator(driverId, cwd)
+    const draft = makeWorkspaceDraft(
+      allocateId(input, 'workspace', id => workspaceExists(input.storage)(id) || newWorkspaces.has(id)),
+      workspaceNameFromCwd(normalized),
+      driverId,
+      normalized,
+      'project',
+      now,
+    )
+    const target: ResolvedWorkspaceTarget = {
+      workspaceId: draft.workspaceId,
+      driverId,
+      cwd: draft.cwd,
+      name: draft.name,
+      kind: 'project',
+      create: true,
+      draft,
+    }
+    addWorkspaceTarget(target)
+    return { workspaceId: draft.workspaceId, created: true, target }
+  }
+
   for (const op of ops) {
     if (op.action === 'set_observe_auto_approve') {
       if (typeof op.enabled !== 'boolean') {
@@ -1233,9 +1270,23 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
           if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
           continue
         }
-        const change = session.snapshot
+        let sessionWorkspaceId = session.workspaceId
+        if (sessionWorkspaceId === null) {
+          const ensured = ensureSessionWorkspace(session.driverId, session.cwd)
+          sessionWorkspaceId = ensured.workspaceId
+          if (ensured.created) {
+            if (ensured.workspaceId !== null) opWorkspaceIds.push(ensured.workspaceId)
+            if (ensured.target !== null && !opWorkspaceTargets.includes(ensured.target)) {
+              opWorkspaceTargets.push(ensured.target)
+            }
+          }
+        }
+        const baseChange = session.snapshot
           ? hostSessionChange(input, session.snapshot, toMode)
           : (session.existing ? managedExecutorChange(input, session.existing, toMode) : null)
+        const change = baseChange !== null && baseChange.workspaceId === null && sessionWorkspaceId !== null
+          ? { ...baseChange, workspaceId: sessionWorkspaceId }
+          : baseChange
         if (!change) continue
         const res = pushChange(change)
         if (!res.ok) return res.reject

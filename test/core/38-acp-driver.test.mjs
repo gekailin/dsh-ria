@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -38,6 +38,14 @@ function collect(driver) {
 
 function count(collector, type, predicate = () => true) {
   return collector.events.filter(event => event.type === type && predicate(event)).length
+}
+
+function readTrace(file) {
+  if (!existsSync(file)) return []
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(line => line.trim().length > 0)
+    .map(line => JSON.parse(line))
 }
 
 async function waitForCount(collector, type, previous, label, predicate = () => true) {
@@ -189,6 +197,49 @@ try {
     const archiveMeta = await waitForCount(collector, 'meta_changed', archiveBefore, 'archive meta_changed')
     assert.equal(archiveMeta.patch.archived, true)
     assert.equal((await driver.probe(snapshot.executorId)).status, 'archived')
+  }
+
+  // 1b. A user session discovered through session/list is never remotely
+  //     closed or deleted on archive; only sessions created by this driver
+  //     instance (session/new) keep the close/delete behavior.
+  {
+    const cwd = makeRoot('acp-archive-user-cwd-')
+    const traceRoot = makeRoot('acp-archive-trace-')
+    const traceFile = join(traceRoot, 'trace.jsonl')
+    const driver = createDriver('archive', {
+      FAKE_ACP_PRELOAD: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    const collector = collect(driver)
+    const listed = await driver.listSessions()
+    const preloaded = listed.find(item => item.executorId === 'acp:archive:ses_preloaded')
+    assert.ok(preloaded, 'preloaded user session must be discoverable')
+    await driver.probe(preloaded.executorId)
+    const metaBefore = count(collector, 'meta_changed')
+    await driver.archive(preloaded.executorId, { permanent: true })
+    const meta = await waitForCount(collector, 'meta_changed', metaBefore, 'user archive meta_changed')
+    assert.equal(meta.patch.archived, true)
+    assert.equal((await driver.probe(preloaded.executorId)).status, 'archived')
+    assert.deepEqual(readTrace(traceFile), [], 'discovered user ACP session must not be closed or deleted')
+
+    const riaOwned = await driver.create({ cwd, title: 'Ria-owned ACP session' })
+    const riaRaw = riaOwned.executorId.slice('acp:archive:'.length)
+    await driver.archive(riaOwned.executorId)
+    const afterClose = readTrace(traceFile)
+    assert.ok(
+      afterClose.some(entry => entry.method === 'session/close' && entry.sessionId === riaRaw),
+      'Ria-created ACP session is closed on archive',
+    )
+
+    const riaPermanent = await driver.create({ cwd, title: 'Ria-owned ACP permanent' })
+    const permanentRaw = riaPermanent.executorId.slice('acp:archive:'.length)
+    await driver.archive(riaPermanent.executorId, { permanent: true })
+    const afterDelete = readTrace(traceFile)
+    assert.ok(
+      afterDelete.some(entry => entry.method === 'session/delete' && entry.sessionId === permanentRaw),
+      'Ria-created permanent ACP archive uses session/delete',
+    )
   }
 
   // 2. Permission requests go through the interaction bridge; allow-once is the

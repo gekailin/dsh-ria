@@ -111,6 +111,13 @@ export class ScopeCoordinator {
       if (probe && typeof probe.lastSeq === 'number' && Number.isFinite(probe.lastSeq)) {
         adoptedCursorByExecutor.set(change.executorId, probe.lastSeq)
       }
+    }
+
+    // Probe can refresh driver-side metadata (an ACP session learns its model
+    // and mode only after session/resume or session/load). Read snapshots only
+    // after every probe in the batch has finished, otherwise the second ACP
+    // session in the same batch would be adopted from a pre-attach cache.
+    for (const change of plan.sessionChanges) {
       if (change.fromMode !== null) continue
       const driver = this.deps.registry.getDriver(change.driverId)
       if (!driver) {

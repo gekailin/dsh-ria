@@ -82,7 +82,7 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 - **权限、提问与生命周期安全**：
   - `session/request_permission`（`kind: 'approval'`）经 `setInteractionBridge` 上抛给 Supervisor 统一的 `LiveDecisionSlot(state='assessing')`（无 `fallbackToNativeUi` 分支，需人审项由 Chat/微信/看板接单），权限批准一律**硬编码映射为 `allow_once`**（永不选 `allow_always`）；无 bridge/未纳管请求回 `cancelled`，`reject` 仅在存在 `reject_once` 时选它，否则回 `cancelled`；可选 `elicitation/create`（`kind: 'question', intent: 'question'`）当前最小闭环尚未实现（见 §3.1）；收到 Agent 发来的 **`$/cancel_request`** 时立即 abort 对应 `req.signal` 并回 `cancelled`，由 `LiveDecisionSlot` 同步撤卡收口；
   - ACP 子进程异常 `exit / error / stdout close` 立即向该 `driverId` 下**全部活跃 `executorId`** 扇出 `closed` 各自独立结算（明确无副作用瞬态崩溃可触发 ≤1 次自动重试，换新会话发送完整 `TaskBrief`）；
-  - **会话级与传输级生命周期解耦**：`unfollow(E)` 绝不影响所有在途工单与同 ACP 实例上的兄弟会话——用户历史会话（`createdBy='user'`）仅摘除监听、绝不 `session/close` 或 `session/delete`；Ria 新建会话（`createdBy='ria'`）待在途工单全部终结后仅对该会话调 `session/close`（一次性 `inspector` 临时单才额外 `session/delete`，且 `AcpDriver.archive` 完成后发射 `meta_changed(archived=true)` 与 DSH 对称）；**实现现状（2026-12-30）**：活跃会话引用归零自动关闭子进程尚未实现（不引入 idle 定时器），子进程当前在驱动 `dispose()` 时关闭；`probe`/`dispatch` 可按需经 `session/list + session/resume|load` 重连既有会话。
+  - **会话级与传输级生命周期解耦**：`unfollow(E)` 只改 `mode`、摘除监听，不调用 `archive`，绝不影响在途工单与同 ACP 实例上的兄弟会话；`AcpDriver.archive` 仅对**本次驱动进程内**经 `session/new` 创建的会话（`origin='ria'`）按 `permanent` 能力发 `session/close`/`session/delete`，经 `session/list` 发现的既有会话（`origin='discovered'`，包括驱动重启后重新发现的 Ria 历史会话）只标记本地 archived 并发射 `meta_changed(archived=true)`，**绝不向用户会话发 close/delete**；`probe`/`dispatch` 可按需经 `session/list + session/resume|load` 重连既有会话；**实现现状（2026-12-30）**：活跃会话引用归零自动关闭子进程、以及 Ria 自建 ACP 会话在 `unfollow` 后自动 close 尚未接入（不引入 idle 定时器），子进程当前在驱动 `dispose()` 时关闭。
 
 ### 3.1 实现状态（AcpDriver，2026-12-30）
 
@@ -114,28 +114,38 @@ Web GUI 设置页以分块表单提供全局开关与策略配置，所有修改
 - `dispatch`：同步发起 `session/prompt` 并返回 `{ messageId, baseSeq }`；**不发射 `input_committed`**，由 Supervisor 在 `ticket.dispatched` 同步写 `claimedSeq = baseSeq`。`turn_end` 从 `baseSeq + 1` 起递增。停止原因映射：`end_turn → completed`、`max_tokens / max_turn_requests → limit`、`refusal → refusal`、`cancelled → aborted`、JSON-RPC error → `error`。
 - `steer`：`ifBusyOnly: true` 返回 `mid_turn_steer_unsupported`；未确认返回 `interrupt_required`；interrupt→续发事务未结束前返回 `interrupt_in_progress`；确认后非阻塞发 `session/cancel` 并保留中断前段文本；原 prompt 以 `cancelled` 或恰好 `end_turn` 结束时续发新 `session/prompt`，成功后发 `input_committed(origin='ria_steer')` → 最终 `turn_end`；原 prompt 非预期结束或续发失败按序发 `input_discarded` → `turn_end(error)`；外部 `cancel()` 清除 `interruptSteer` 并让位。
 - 权限：`session/request_permission` 只经 `setInteractionBridge`；`allow_once` 只选 `kind='allow_once'` 的 option；`reject` 只选 `reject_once`，无则 `cancelled`；无 bridge、未纳管、超时、取消或其他决策一律 `cancelled`；**绝不选 `allow_always`**。处理期间收到 `$/cancel_request`、外部 cancel 或进程退出会 abort 对应 `req.signal`；若 signal 已 abort，即使 bridge 返回 `allow_once` 也回 `cancelled`。
-- 生命周期：子进程 `exit / error / stdout close` 对所有 attached 会话扇出无 `seq` 的 `closed` 并清理活动 turn；`probe`/`dispatch` 可重新握手并通过 `session/list + resume/load` 附着既有会话。`archive` 标记本地 archived 并发 `meta_changed`，`permanent: true` 优先 `session/delete`，否则 `session/close`（能力不存在时只做本地标记）。`dispose()` 幂等关闭子进程。无服务端 `setTimeout / setInterval`。
+- 生命周期：子进程 `exit / error / stdout close` 对所有 attached 会话扇出无 `seq` 的 `closed` 并清理活动 turn；`probe`/`dispatch` 可重新握手并通过 `session/list + resume/load` 附着既有会话。`archive` 标记本地 archived 并发 `meta_changed`；仅本次驱动进程内 `session/new` 创建的会话（`origin='ria'`）才按 `permanent: true` 优先 `session/delete`、否则 `session/close`，经 `session/list` 发现的既有会话只做本地标记，**绝不 close/delete**（能力不存在时也只做本地标记）。`dispose()` 幂等关闭子进程。无服务端 `setTimeout / setInterval`。
 - 标题与转录：`updateSession({ title })` 只更新驱动本地元数据；`readTranscript` 返回按 turn 分段的文本（含中断前段与续发段），按分段起始 `seq` 选择并支持 `maxChars` 截尾；`replaySince` 只返回带 `seq` 的事件（`meta_changed`/`closed` 不参与）。
+
+**既有 ACP 会话的 scope 纳管与观察（2026-12-30）**
+
+- `ria_chat_scope` 的 `takeover` / `observe` 可按 `session/list` 返回的 `executorId` 或标题发现既有 ACP 会话；`probe` 不发送 prompt，先 `session/resume`（失败回退 `session/load`），把 `configOptions` 中的 model/mode 以及 `session/update` 的标题/模式变化映射进 executor 快照。批量纳管同一驱动时，ScopeCoordinator 在**所有 probe 完成后**统一刷新快照，避免后一个会话拿到 attach 前的陈旧模型/模式。
+- session-only 目标若尚无 `(driverId, cwd)` 的 workspace，resolver 会自动生成 project workspace draft 并按 locator 绑定；同批同 cwd 的多个会话共享同一 workspace。接管后该 executor 可直接参与工单派发与探测。
+- **observe 的能力与降级边界**：Ria 能登记既有 ACP 会话、附着该连接，并处理连接上收到的 `session_info_update / current_mode_update / config_option_update` 元数据通知；但 ACP v1 没有给外部客户端提供“用户消息 / 回合结束”事件。用户在另一个 opencode CLI/UI 会话里发的 prompt 不会推送到 Ria 的 ACP stdio 连接；真实 `session/load` 会回放历史 `user_message_chunk/agent_message_chunk`，本驱动为了不把历史误判成新的 `input_committed(origin='human')`，**故意不把回放映射为实时事件，也不写入 live turn 转录**。因此既有 ACP 会话的 observe 是“登记 + 元数据监听 + 可显式直派”的降级语义，不能像标准 DSH 会话那样自动旁听用户外部回合并建 `origin='observed'` 工单。
+- **非破坏性**：`unfollow` 只移除监听/改 mode，不调用 `archive`；`AcpDriver.archive` 仅对本次驱动进程内 `session/new` 创建的会话（`origin='ria'`）可发 `session/close`/`session/delete`。经 `session/list` 发现的既有会话（`origin='discovered'`），以及驱动重启后重新发现的会话，归档只标记本地 `archived` + `meta_changed`，**绝不关闭或删除用户会话**。
+- 真实 `acp:local_oc` 隔离副本实测（2026-12-30，不调用 prompt）：30 条历史会话；`takeover` 自动建 workspace 并绑定 model=`friday/deepseek-v4-flash`、`permissionPreset=plan`、`sandboxMode=read-only`，`probe` 返回 idle；`observe`/`unfollow` 正确切换 mode；对发现的会话执行 `archive(permanent=true)` 后新连接仍列出原 30 条会话；脚本拦截 `dispatch` 计数为 0。此次实验显式不启用 recon，避免触发摸底；线上正常 `ria_chat_scope` 仍按既有机制调度摸底，`local_oc` 在 plan 模式下 `supportsReadOnlyInspector=true`，摸底会使用 ACP 驱动创建只读临时会话并发送一次模型 prompt。
 
 **当前遗留（最小闭环之外）**
 
 - 未实现 Agent→Client `elicitation/create`（`kind: 'question'`）；对未知 client request 返回 JSON-RPC `-32601`。
 - 未实现 `compact`、`listPresets`、`probeWorkspaceHead`；`updateSession` 的 `reasoningEffort` 只保留在驱动快照元数据，不发送给 ACP；`permission` 仅映射到 ACP mode（只读/plan 与其他/build），没有 mode 能力的 Agent 会拒绝该 patch。`sandboxMode` 非只读在 ACP 侧是本地投影，强只读依赖 plan mode。
 - ACP v1 无客户端改标题方法；`readTranscript` / 事件日志驻留内存，进程重启后通过 `session/list` 可重新发现会话，但历史转录需 Agent 自身保存，`session/load` 的历史回放更新当前不写入转录。
-- 未自动 `authenticate`；需要登录/模型凭据的 Agent 由配置的 `env` 或用户预先登录提供。活跃会话引用归零自动关闭子进程尚未实现。
+- 未自动 `authenticate`；需要登录/模型凭据的 Agent 由配置的 `env` 或用户预先登录提供。活跃会话引用归零自动关闭子进程尚未实现；Ria 自建 ACP 会话在 `unfollow` 后自动 close 尚未接入。
+- 既有 ACP 会话的 observe 仅能登记并监听连接上的元数据更新；外部 opencode CLI/UI 的用户回合不会推送到 Ria 连接，`session/load` 历史回放也不映射为实时事件（避免误建陈年 observed 工单）。
 - 真实 opencode `_meta.steering.supported = true` 暂不启用，`supportsMidTurnSteer` 保持 `false`（ACP v1 基线）。
 
 **真实 opencode 2.6.7 实测（`/usr/share/opencode/opencode-cli acp`）**
 
 - `initialize` 返回 `protocolVersion: 1`、`agentInfo: { name: 'OpenCode', version: '2.6.7' }`、`promptCapabilities: { image: true, embeddedContext: true }`、`sessionCapabilities: { list, delete, close, resume, fork, additionalDirectories }`、`authMethods: [{ id: 'opencode-login', ... }]`。
 - `session/new` 返回 `configOptions`（`id: model, category: model` 与 `id: mode, category: mode`，mode 选项含 `build` / `plan`），**没有**顶层 `modes` 字段；驱动以 `configOptions` 的 mode 识别 `plan` 只读能力。
-- `session/list` 可直接列出会话；该 CLI 需要可写 `HOME`（否则 `~/.local/share/opencode/log` 写失败），smoke 使用临时 `HOME`。
+- `session/list` 可直接列出会话（2026-12-30 隔离副本实测 30 条，带 `nextCursor` 分页，驱动按 cursor 取完）；该 CLI 需要可写 `HOME`（否则 `~/.local/share/opencode/log` 写失败），smoke 使用临时 `HOME`。
+- 对既有会话执行 `session/resume` 实测约 467ms 返回 `configOptions`（model=`friday/deepseek-v4-flash`、mode=`plan`），不发 prompt；`session/load` 除返回配置外还会回放 `user_message_chunk`/`agent_message_chunk` 历史。
 - 默认 smoke 只验证 initialize / list / new / probe，不调用模型，避免认证依赖与 token 费用；真实 `session/prompt` 需在已登录且有模型凭据的环境补充验证。
 
 **测试与命令**
 
-- 可控假 ACP 服务端：`test/support/fake-acp-server.mjs`，支持 normal、`HANG` / `HANG_DELAY`、`PERMISSION` / `PERMISSION_PEER_CANCEL`、`EXIT`、`ERROR`、`LIMIT`、`MAXTOKENS`、`REFUSAL`、图片计数、`session/list`、`session/resume/load`、`set_config_option/set_mode/close/delete`、plan mode 与 preloaded 会话。
-- 自动化测试：`test/core/38-acp-driver.test.mjs`（协议/能力/创建/派发/停止原因/图片/权限/peer cancel/interrupt/外部取消/进程退出/只读与图片 fail-closed/模型与模式更新/Supervisor 工单派发集成/bootstrap 双配置合并）。
+- 可控假 ACP 服务端：`test/support/fake-acp-server.mjs`，支持 normal、`HANG` / `HANG_DELAY`、`PERMISSION` / `PERMISSION_PEER_CANCEL`、`EXIT`、`ERROR`、`LIMIT`、`MAXTOKENS`、`REFUSAL`、图片计数、`session/list`、`session/resume/load`、`set_config_option/set_mode/close/delete`、plan mode 与 preloaded 会话；测试钩子 `FAKE_ACP_TRACE_FILE`（记录 prompt/new/close/delete/set_mode 等）、`FAKE_ACP_PRELOAD_COUNT`、`FAKE_ACP_RESUME_TITLE`、`FAKE_ACP_RESUME_MODE`、`FAKE_ACP_LIST_UPDATE_TITLE`。
+- 自动化测试：`test/core/38-acp-driver.test.mjs`（协议/能力/创建/派发/停止原因/图片/权限/peer cancel/interrupt/外部取消/进程退出/只读与图片 fail-closed/模型与模式更新/Supervisor 工单派发集成/bootstrap 双配置合并/发现会话归档不 close-delete）；`test/core/40-acp-scope.test.mjs`（ACP 既有会话经 `ria_chat_scope` 接管/关注/取关、自动 workspace 绑定与同 cwd 复用、连接后 `session_info_update` 实时更新已纳管 observe executor、接管后工单派发、非破坏性 unfollow/archive）。
 - 可选真实 smoke：`test/optional/opencode-acp-smoke.mjs`；`npm test` 中默认跳过，手动运行 `npm run smoke:opencode-acp`（或 `RUN_OPENCODE_ACP_SMOKE=1 node test/optional/opencode-acp-smoke.mjs`）；环境无 binary 时打印跳过说明并以 0 退出。
 - 本仓库 `npm test`、`npm run typecheck` 均通过；真实 smoke 本地已通过（临时 HOME）。
 

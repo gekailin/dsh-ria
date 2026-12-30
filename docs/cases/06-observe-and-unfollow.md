@@ -159,6 +159,10 @@
 - **审批/问答 `LiveDecisionSlot` 安全脱钩**：
   - 摘除监听时若该会话正有 `waiting_human` 的 `LiveDecisionSlot`，Ria **绝不向宿主返回 `reject`**，而是撤销 Chat/看板待批卡片，把控制权静默留给已打开的原生 UI `next()` 分支，直到用户在原生 UI 点击或宿主自然超时；
   - 对所有未纳管或已取关且无在途工单的 DSH 会话，`approval/request` 与 `user-questions/request` waterfall 在首行 O(1) 调用 `bridge.isManaged()`（即 `isBridgeActive`）返回 `false` 即直接 `return next()`，零性能与交互开销；处于延长监听期的已取关会话若 `!isTicketOwningCurrentTurn(E)`，同样直接 `passthrough_to_native` 透传，绝不转发无关消息（远程 DSH Relay 断网时本地缓存自动 Fail-open 透传 `next()`）。
+- **ACP 实现现状（2026-12-30）**：
+  - `unfollow` 只改 `mode`、摘除监听，不调用 `archive`；当前实现中 Ria 自建 ACP 会话在 `unfollow` 后自动 `session/close` 尚未接入。
+  - `AcpDriver.archive` 仅对本次驱动进程内 `session/new` 创建的会话按 `permanent` 发 `session/close`/`session/delete`；经 `session/list` 发现的既有会话（含驱动重启后重新发现的会话）只做本地 `archived` 标记，**绝不 close/delete**。因此用户 ACP 历史会话的 unfollow / 归档 / 取关操作不会破坏原会话。
+  - ACP 既有会话的 observe 是降级语义：可登记、attach、接收该连接上的 `session_info_update / current_mode_update / config_option_update`；但 ACP v1 不向外部客户端推送其他 opencode CLI/UI 的用户消息或 turn end，`session/load` 的历史回放不会被当作新的 `input_committed(origin='human')`，也不写入 live turn 转录。因此不能自动旁听外部用户回合、为既有 ACP 会话重放历史建 `origin='observed'` 工单；Ria 仍需通过 `takeover` 或显式派发来驱动该会话。
 
 ### 4.3 工作区级取关 vs 会话级取关的精确定义
 - **`unfollow` 单个会话**：仅移出该会话；同工作区下其他已纳管会话照常运行，工作区本身保持纳管与画像可用。

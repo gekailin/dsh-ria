@@ -159,6 +159,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 ### 4.5 `observe`（关注）与 `takeover`（接管）对齐 + 简报示例
 
 - `takeover` 与 `observe` 仅在新增未画像会话或工作区未画像时调用 `ensureWorkspaceRecon()` 顺手摸底（唯一区别：`mode='observe'` 永不参与 Phase B 自动派活）；既有已画像会话的纯模式切换不触发摸底。
+- **session-only 目标缺少工作区时自动绑定**：若 `(driverId, cwd)` 尚无 workspace，resolver 会生成一个 project workspace draft 并由 Runtime 在登记 executor 的同一批中落地；同批同 cwd 的多个会话共享这一个 workspace。既有 ACP 会话经 `acp:<name>` 的 `session/list` 发现时同样适用，接管后可直接参与探测与工单派发（见 [ACP 扩展](../peripheral/board-channels-acp.md)）。
 - **阶段一（Step 5 秒级反馈）**：
   > 已接管 2 个工作区及当前已有的 4 个会话：
   > - **ticket-system**：阿程、阿文、阿测（已由“仅关注”升级为“接管”）

@@ -292,6 +292,33 @@ try {
   ))
   assert.ok(driver.listSessions !== undefined)
 
+  // One approved ticket create can immediately create a dedicated executor and dispatch to it,
+  // instead of first creating an empty executor or reusing a busy preferred executor.
+  const newExecutorTicketOutcome = okOrFail(await service.submit({
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '将 Inspector 会话 preset 固定为 ptc，并让模型跟随 Chat 当前模型',
+      acceptance: 'npm test 全绿',
+      workspaceHint: 'E2E Workspace',
+      newExecutor: { title: 'Ria 开发2', preset: 'reviewer', sandboxMode: 'workspace-write' },
+    }],
+  }, humanTurnSnapshot('新建独立执行者立即派：把 Inspector preset 改成 ptc 并立即派发')), 'ticket create newExecutor')
+  await runtime.drain()
+  const newExecutorTicketId = newExecutorTicketOutcome.result.ticketIds[0]
+  assert.ok(newExecutorTicketId)
+  const newExecutorTicket = storage.getTicket(newExecutorTicketId)
+  assert.ok(newExecutorTicket)
+  assert.ok(newExecutorTicket.executorId)
+  assert.notEqual(newExecutorTicket.executorId, executorId)
+  const newExecutor = storage.getExecutor(newExecutorTicket.executorId)
+  assert.ok(newExecutor)
+  assert.equal(newExecutor.title, 'Ria 开发2')
+  assert.equal(newExecutor.sandboxMode, 'workspace-write')
+  assert.equal(newExecutor.createdBy, 'ria')
+  const newExecutorAgent = fake.getAgent(newExecutorTicket.executorId)
+  assert.ok(newExecutorAgent)
+  assert.equal(newExecutorAgent.session.header.agentPreset, 'reviewer')
+
   const observeOutcome = okOrFail(await service.submit({
     tool: 'ria_chat_scope',
     ops: [{ action: 'observe', targetType: 'sessions', targets: [executorId] }],

@@ -446,6 +446,125 @@ try {
     controller.dispose()
   }
 
+  // 6. Host ask_user_question card selections become trusted human input for the Gate.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+    })
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 100,
+      time: 1000,
+      data: { source: { kind: 'user' }, content: 'Inspector用ptc模式，模型跟随chat' },
+      surfaceOp: 'append',
+    })
+    buffer.onPreStepClaimed(7, [
+      { id: 'u-7', source: { kind: 'user' }, content: 'Inspector用ptc模式，模型跟随chat' },
+    ])
+    buffer.onSessionEvent('S-chat', {
+      type: 'tool/call',
+      seq: 110,
+      time: 1100,
+      data: {
+        turn: 7,
+        step: 2,
+        callId: 'call-ask-1',
+        name: 'ask_user_question',
+        arguments: JSON.stringify({
+          questions: [{
+            id: 'dispatch_choice',
+            header: '派发方式',
+            question: 'Inspector ptc / 模型跟随 Chat 这笔改动，你希望怎么派？',
+            options: [{ label: '新建独立执行者立即派' }],
+          }],
+        }),
+      },
+    })
+    buffer.onSessionEvent('S-chat', {
+      type: 'tool/result',
+      seq: 111,
+      time: 1120,
+      data: {
+        turn: 7,
+        step: 2,
+        message: {
+          role: 'tool',
+          source: { kind: 'tool', callId: 'call-ask-1' },
+          toolCallId: 'call-ask-1',
+          content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'dispatch_choice', selected: ['新建独立执行者立即派'] }] }) }],
+          isError: false,
+        },
+      },
+      surfaceOp: 'append',
+    })
+    let snapshot = buffer.snapshot()
+    assert.equal(snapshot.isHumanTurn, true)
+    assert.equal(snapshot.currentTurnHumanMessages.length, 2)
+    const answer = snapshot.currentTurnHumanMessages[1]
+    assert.equal(answer.origin, 'question_answer')
+    assert.match(answer.text, /用户回答提问 id=dispatch_choice：/)
+    assert.match(answer.text, /新建独立执行者立即派/)
+    assert.ok(snapshot.messages.some(message => message.origin === 'question_answer'))
+
+    // Hydration replays the same trusted tool call/result pair after a Chat resume.
+    const hydrationEvents = [
+      { type: 'turn/start', seq: 1, time: 900, data: { turn: 3 } },
+      { type: 'user/message', seq: 2, time: 901, data: { source: { kind: 'user' }, content: '把 Inspector 改成 ptc' }, surfaceOp: 'append' },
+      {
+        type: 'tool/call',
+        seq: 3,
+        time: 902,
+        data: {
+          turn: 3,
+          step: 1,
+          callId: 'call-ask-2',
+          name: 'ask_user_question',
+          arguments: JSON.stringify({ questions: [{ id: 'q-collect', question: '怎么派？' }] }),
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: 4,
+        time: 903,
+        data: {
+          turn: 3,
+          step: 1,
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call-ask-2' },
+            toolCallId: 'call-ask-2',
+            content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'q-collect', selected: ['新建独立执行者立即派'] }] }) }],
+            isError: false,
+          },
+        },
+      },
+    ]
+    const hydrated = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      host: {
+        async readSessionEvents() { return hydrationEvents },
+        async createSession() { throw new Error('unused') },
+        async resolveAgent() { return undefined },
+        getAgent() { return undefined },
+        async listSessions() { return [] },
+        async renameSession() {},
+        async flushSession() {},
+      },
+      clock: h.clock,
+    })
+    await hydrated.ensureHydrated()
+    assert.ok(hydrated.snapshot().messages.some(message =>
+      message.origin === 'question_answer' && message.text.includes('新建独立执行者立即派'),
+    ))
+
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 112, time: 1200, data: { turn: 7, reason: 'completed' } })
+    snapshot = buffer.snapshot()
+    assert.equal(snapshot.currentTurnHumanMessages.length, 0)
+    assert.ok(snapshot.messages.some(message => message.origin === 'question_answer'))
+  }
+
   console.log('29-recent-user-buffer-and-prestep ok')
 } finally {
   for (const h of harnesses) h.cleanup()

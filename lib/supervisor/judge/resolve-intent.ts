@@ -1848,6 +1848,7 @@ function buildPhaseAInput(
       acceptance: create.acceptance ?? null,
       workspaceHint: create.workspaceHint ?? null,
       executorHint: create.executorHint ?? null,
+      ...(create.newExecutor === undefined ? {} : { newExecutor: create.newExecutor }),
       follows,
       planId,
       attachments: [...(create.attachments ?? [])],
@@ -2121,7 +2122,85 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         if (!modelRes.ok) return modelRes.reject
         if (modelRes.value !== null) normalizedSpec.model = modelRes.value
       }
+      if (dispatchSpec.title !== undefined) {
+        const title = asTrimmed(dispatchSpec.title)
+        if (title.length === 0) return reject({ code: 'invalid_intent', reason: 'dispatchSpec.title 不能为空字符串' })
+        normalizedSpec.title = title
+      }
+      if (dispatchSpec.sandboxMode !== undefined) {
+        if (!isSandboxMode(dispatchSpec.sandboxMode)) {
+          return reject({ code: 'invalid_intent', reason: `非法沙箱模式 ${String(dispatchSpec.sandboxMode)}` })
+        }
+        const support = sandboxSupportIssue(driver, dispatchSpec.sandboxMode)
+        if (!support.ok) return support.reject
+        normalizedSpec.sandboxMode = dispatchSpec.sandboxMode
+      }
       dispatchSpec = Object.keys(normalizedSpec).length > 0 ? normalizedSpec : null
+    }
+    if (create.newExecutor !== undefined) {
+      const explicit = create.newExecutor
+      if (explicit === null || typeof explicit !== 'object' || Array.isArray(explicit)) {
+        return reject({ code: 'invalid_intent', reason: 'newExecutor 必须是对象' })
+      }
+      if (asTrimmed(create.executorHint).length > 0) {
+        return reject({ code: 'invalid_intent', reason: 'newExecutor 与 executorHint 不能同时提供，请只选一种执行者来源' })
+      }
+      const newSpec: DispatchSpec = {}
+      if (explicit.title !== undefined) {
+        if (typeof explicit.title !== 'string') return reject({ code: 'invalid_intent', reason: 'newExecutor.title 必须是字符串' })
+        const title = explicit.title.trim()
+        if (title.length === 0) return reject({ code: 'invalid_intent', reason: 'newExecutor.title 不能为空字符串' })
+        const collisionIds: string[] = []
+        for (const executor of input.storage.listExecutors()) {
+          if (executor.archived) continue
+          if (executor.driverId !== choice.driverId) continue
+          if (!sameLocator(executor.driverId, executor.cwd, choice.cwd)) continue
+          if (executor.title === title) collisionIds.push(executor.executorId)
+        }
+        if (collisionIds.length === 0) {
+          for (const session of await loadDriverSessions(input, choice.driverId, sessionCache)) {
+            if (session.archived) continue
+            if (!sameLocator(session.driverId, session.cwd, choice.cwd)) continue
+            if (session.title === title) collisionIds.push(session.executorId)
+          }
+        }
+        if (collisionIds.length > 0) {
+          return reject({
+            code: 'need_user_confirm',
+            reason: `工作区「${choice.name}」已存在同名会话「${title}」，请更换标题或复用现有会话`,
+            candidates: [...new Set(collisionIds)].sort(),
+          })
+        }
+        newSpec.title = title
+      }
+      if (explicit.sandboxMode !== undefined) {
+        if (!isSandboxMode(explicit.sandboxMode)) {
+          return reject({ code: 'invalid_intent', reason: `非法沙箱模式 ${String(explicit.sandboxMode)}` })
+        }
+        const support = sandboxSupportIssue(driver, explicit.sandboxMode)
+        if (!support.ok) return support.reject
+        if (phaseA.accessMode === 'write' && explicit.sandboxMode === 'read-only') {
+          return reject({ code: 'invalid_intent', reason: '写工单新建的执行者不能使用 read-only 沙箱模式' })
+        }
+        newSpec.sandboxMode = explicit.sandboxMode
+      }
+      if (explicit.preset !== undefined) {
+        if (typeof explicit.preset !== 'string') return reject({ code: 'invalid_intent', reason: 'newExecutor.preset 必须是字符串' })
+        const preset = explicit.preset.trim()
+        if (preset.length === 0) return reject({ code: 'invalid_intent', reason: 'newExecutor.preset 不能为空字符串' })
+        const presetRes = await resolvePresetChoice(input, driver, preset, undefined)
+        if (!presetRes.ok) return presetRes.reject
+        if (presetRes.value !== null) newSpec.preset = presetRes.value
+      }
+      if (explicit.model !== undefined) {
+        if (explicit.model === null || typeof explicit.model !== 'object' || Array.isArray(explicit.model)) {
+          return reject({ code: 'invalid_intent', reason: 'newExecutor.model 必须是对象' })
+        }
+        const modelRes = await resolveModelChoice(input, driver, explicit.model, undefined)
+        if (!modelRes.ok) return modelRes.reject
+        if (modelRes.value !== null) newSpec.model = modelRes.value
+      }
+      dispatchSpec = { ...(dispatchSpec ?? {}), ...newSpec }
     }
     if (phaseA.ruleTargetExecutorId !== null && phaseA.ruleTargetExecutorId !== undefined) {
       if (input.storage.getExecutor(phaseA.ruleTargetExecutorId) === null) {
@@ -2511,6 +2590,19 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         const modelRes = await resolveModelChoice(input, driver, spec.model, undefined)
         if (!modelRes.ok) return modelRes.reject
         if (modelRes.value !== null) normalized.model = modelRes.value
+      }
+      if (spec.title !== undefined) {
+        const title = asTrimmed(spec.title)
+        if (title.length === 0) return reject({ code: 'invalid_intent', reason: 'dispatchSpec.title 不能为空字符串' })
+        normalized.title = title
+      }
+      if (spec.sandboxMode !== undefined) {
+        if (!isSandboxMode(spec.sandboxMode)) {
+          return reject({ code: 'invalid_intent', reason: `非法沙箱模式 ${String(spec.sandboxMode)}` })
+        }
+        const support = sandboxSupportIssue(driver, spec.sandboxMode)
+        if (!support.ok) return support.reject
+        normalized.sandboxMode = spec.sandboxMode
       }
       patch.dispatchSpec = Object.keys(normalized).length > 0 ? normalized : null
     }

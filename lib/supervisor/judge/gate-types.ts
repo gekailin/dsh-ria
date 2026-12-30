@@ -63,6 +63,11 @@ export interface RecentUserMessage {
   channel: 'web' | 'wechat' | 'qq' | 'board'
   text: string
   attachments?: AttachmentRef[]
+  /**
+   * Trusted host-side origin for human input that did not arrive as a regular
+   * user/message. Currently only ask_user_question answers use this marker.
+   */
+  origin?: 'question_answer'
 }
 
 /**
@@ -263,9 +268,22 @@ export interface TicketCreateIntent {
   acceptance?: string
   workspaceHint?: string
   executorHint?: string
+  /**
+   * Explicitly create a dedicated executor for this ticket instead of reusing
+   * the current dispatch pool. This is the single-action path for
+   * "create a new executor and dispatch this task immediately".
+   */
+  newExecutor?: NewExecutorIntent
   followsHint?: string
   planId?: string
   attachments?: AttachmentRef[]
+}
+
+export interface NewExecutorIntent {
+  title?: string
+  preset?: string
+  model?: ModelRef
+  sandboxMode?: SandboxMode
 }
 
 export interface TicketUpdateIntentPatch extends TicketUpdatePatch {
@@ -668,6 +686,7 @@ export interface PhaseATicketCreate {
   acceptance: string | null
   workspaceHint: string | null
   executorHint: string | null
+  newExecutor?: NewExecutorIntent | null
   follows: string[]
   planId: string | null
   attachments: AttachmentRef[]

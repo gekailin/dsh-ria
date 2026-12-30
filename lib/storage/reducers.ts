@@ -57,6 +57,8 @@ function cloneDispatchSpec(spec: Ticket['dispatchSpec']): Ticket['dispatchSpec']
   return {
     ...(spec.model ? { model: { ...spec.model } } : {}),
     ...(spec.preset !== undefined ? { preset: spec.preset } : {}),
+    ...(spec.title !== undefined ? { title: spec.title } : {}),
+    ...(spec.sandboxMode !== undefined ? { sandboxMode: spec.sandboxMode } : {}),
   }
 }
 

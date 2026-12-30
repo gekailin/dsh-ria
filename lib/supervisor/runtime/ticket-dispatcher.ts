@@ -357,12 +357,18 @@ export class TicketDispatcher {
       // and fall back to Chat's current model route.
       const preset = decision.spec?.preset ?? (ticket.inspector && decision.driverId === 'dsh' ? INSPECTOR_DSH_PRESET : undefined)
       const model = decision.spec?.model ?? (ticket.inspector ? await this.resolveInspectorModel() : undefined)
+      const sandboxMode = ticket.inspector
+        ? 'read-only' as const
+        : decision.spec?.sandboxMode
       const snapshot = await this.deps.registry.create(decision.driverId, {
         cwd: ticket.workspaceCwd,
-        title: ticket.inspector ? inspectorSessionTitle(ticket) : firstLinePreview(ticket.goal),
+        title: ticket.inspector
+          ? inspectorSessionTitle(ticket)
+          : (decision.spec?.title ?? firstLinePreview(ticket.goal)),
         ...(preset !== undefined ? { preset } : {}),
         ...(model !== undefined ? { model } : {}),
-        ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
+        ...(sandboxMode !== undefined ? { sandboxMode } : {}),
+        ...(ticket.inspector ? { inspector: true } : {}),
         ...(ticket.inspector && ticket.goal.includes('mode=degraded_transcript')
           ? { allowInheritedTools: [] as const }
           : {}),
@@ -375,7 +381,7 @@ export class TicketDispatcher {
         title: snapshot.title,
         cwd: normalizeCwd(snapshot.driverId, snapshot.cwd),
         mode: ticket.inspector ? 'observe' : 'dispatch',
-        sandboxMode: snapshot.sandboxMode ?? (ticket.inspector ? 'read-only' : null),
+        sandboxMode: snapshot.sandboxMode ?? sandboxMode ?? null,
         permissionPreset: snapshot.permissionPreset ?? null,
         createdBy: 'ria',
         posTags: [],

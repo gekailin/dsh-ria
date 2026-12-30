@@ -19,6 +19,8 @@ export function buildChatSystemPrompt(): string {
     '',
     '## 工作方式',
     '- 全部领域操作通过声明式工具提交给 Supervisor：先读 ria_chat_query，再按需调用 ria_chat_scope / ria_chat_plan / ria_chat_tickets / ria_chat_stop / ria_chat_forward / ria_chat_respond / ria_chat_memory / ria_chat_session。',
+    '- 用户要求「新建执行者并立即派发任务」时，用 ria_chat_tickets({ create: [{ goal, acceptance?, workspaceHint?, newExecutor: { title?, sandboxMode?, preset?, model? } }] }) 一次完成建单并派发给新执行者；不要先单独 create_executor 再另建工单，也不要绕到现有忙执行者。只有用户只要求新建执行者、暂不派任务时，才用 ria_chat_scope(create_executor)。',
+    '- 若新建执行者并派发需要确认，一次提问卡片就同时给出任务摘要、执行者标题/工作区与沙箱权限；用户选定后直接以 newExecutor 建单，不再就同一信息重复确认。',
     '- 严禁绕过 Supervisor 直接修改项目代码、SQLite、state.json 或执行者会话；严禁自行调用 bash / write / edit 等写工具改动业务工作区。',
     '- 严禁把工具返回的拒绝理由改写成成功；拒绝、等待确认与失败都要如实说明。',
     '- 用户已明确目标与授权时不要无谓预调查询；信息不足时用最少的只读查询澄清，再提交写操作。',

@@ -207,6 +207,7 @@ ria_chat_tickets({
    - 若带 `executorHint`：先在已纳管会话（`dispatch` 与 `observe` 均允许接用户显式直派单）中精确/别名匹配；若未命中已纳管池，继续扫描宿主未归档普通会话（排除内部 Chat / Inspector 会话）——**若唯一命中且与 `workspaceHint` 无跨仓冲突，在 `ResolvedBatchPlan` 登记待轻量纳管为 `mode='observe'`（Resolve 期仍对库 0 写入，待 Gate 通过后在 `commitTicketBatch` 同事务落盘 `observe` 并挂监听，不升 `dispatch`、不触发工作区摸底）**，自动带出其 `exact canonicalCwd`；仅当找不到、重名、已归档或跨仓冲突时，才短路返回 `reject(code='need_user_confirm', candidates)`；
    - 若带 `workspaceHint`：经 `workspaceRegistry` 精确匹配工作区；
    - 若带 `followsHint` / `planId`：按优先级确定性预消解——① 已有 `ticketId` / `planId` 精确命中 → ② 自然语言线索（任务描述、已有 Topic 名或 Plan 标题；命中 Topic 时解析到其末端叶节点）交由下方 Phase A 对照 `RecentUserBuffer` 与近期工单解析（多义/找不到时 `reject(code='need_user_confirm', candidates)`）；系统回调回合（`!isHumanTurn`）先硬校是否命中关联 `active Plan`；
+   - 若带 **`newExecutor`**（用户明确要求「新建执行者并立即派发任务」）：按显式规格预解析并写入 `dispatchSpec`（`title / sandboxMode / preset / model`），直接走 P1 新建专用执行者并派发该单，不再进入默认候选池的忙碌/分工漏斗；与 `executorHint` 同时提供 `invalid_intent`，同名会话、非法沙箱或写单只读沙箱等在 Resolve 期 `need_user_confirm / invalid_intent`，零脏单；Chat 侧宿主 `ask_user_question` 卡片的人类选择以可信消息 `origin:'question_answer'` 进入本回合证据；
    - （`syncWorkspaceProfile` 已由 `onTicketSettled` 监听器及 Runtime 入口幂等完成；Resolve 阶段严格保持 `ReadonlyRiaStorage` 只读，若极窄窗恰逢 `T_onb` 刚 `done` 未同步则在内存只读其 `resolution`，绝不写库；）
    - 加载相关上下文：`RecentUserBuffer.snapshot()` + **全部已接管工作区的简明 `overview` 摘要**（用于判断调研是否关联已有项目）+ **近期活跃 `temp` 工作区/Topic/Plan 与近期工单摘要**（用于承接强相关续跑、解析 `followsHint / planId`）+ 命中长期记忆 + 同 `cwd` 在跑工单摘要 + Chat 传入的 `chatContext`。
 2. **Gate & Phase A 合并单次结构化 LLM 裁决（仍对库 0 写入）**：
@@ -228,7 +229,7 @@ ria_chat_tickets({
 
 | 优先级 | 命中条件 | 决策结果 | 是否需 LLM |
 |---|---|---|---|
-| **P1** | 本单 `dispatchSpec` 非空（由 Gate & Phase A 结合原话与自然语言 `rule` 直接产出 `{ model?, preset? }`；事后归档/压缩等收尾步骤由关联 `Plan` + `ria_chat_session` 统一编排；带图片附件且 `ticket.driverId` 的 `supportsImages === false` → `reject(need_user_confirm)`） | `driver.create(ticket.driverId, spec)` | **否（0 次）** |
+| **P1** | 本单 `dispatchSpec` 非空（由 Gate & Phase A 结合原话与自然语言 `rule` 直接产出 `{ model?, preset? }`，或由 `ria_chat_tickets.create.newExecutor` 显式给出 `{ title?, sandboxMode?, preset?, model? }`；事后归档/压缩等收尾步骤由关联 `Plan` + `ria_chat_session` 统一编排；带图片附件且 `ticket.driverId` 的 `supportsImages === false` → `reject(need_user_confirm)`） | `driver.create(ticket.driverId, spec)`（`title/sandboxMode` 随 spec 传入，直接建员并投递本单） | **否（0 次）** |
 | **P2** | `preferredExecutorId` 显式指向唯一匹配的执行者 `E`（命中 `negTags` 且未明示破例先 `reject(need_user_confirm)` 确认破例或换人；`write` 点名只读会话或带图片点名 `supportsImages === false` 驱动属平台/沙箱硬约束不可盲目破例，直接 `reject(need_user_confirm)` 请改只读/调沙箱/去图片或换人） | 直接 `dispatch(E)`（无论 `E` 此刻 `idle` 或 `busy`，交由 Ticket 子系统排队或投递） | **否（0 次）** |
 | **P3** | Phase A 结合目标工作区 `project:<id>` 长期分工规则产出 `ruleTargetExecutorId`（未被排除、沙箱与图片能力兼容） | 同 P2，直接 `dispatch(E)` | **否（0 次）** |
 | **P4** | 原始 `dispatch` 候选池为空（`rawPool.length === 0`，典型如 `create` / 新建 `temp` / 空工作区；带图片附件且驱动 `supportsImages === false` 时 `reject(need_user_confirm)`） | `driver.create(ticket.driverId)`（默认保留会话，需做完归档时由 `Plan` + `ria_chat_session` 承接） | **否（0 次）** |
@@ -323,3 +324,4 @@ ria_chat_tickets({
 | **19. 用户明确要求「先记着、暂不执行，等我发令再做」** | 调用 `ria_chat_plan(create, status='pending')` 写入 `state.sqlite` 轻量 `plans` 表（不设 `plan_events`、不挂 `trigger`、不创建空 `Topic`，与调度器及 `reconcileOnBoot` 物理隔离，内容随时可改，发令时原地切 `'active'`）；若 Chat 误调 `ria_chat_tickets(create)`，Gate 对照 `RecentUserBuffer` 返回 `reject(code='invalid_intent')` 拦截 |
 | **20. 瞬态故障自动重试与 `failed / cancelled` 原单恢复** | 明确瞬态/上下文可恢复故障（投递瞬态失败、`turn_end(limit)`、网络/API 429·5xx/`max_tokens` 导致的 `turn_end(error)` 等）在 `autoRetryCount(T) < 1` 时零定时器原槽自动重试 1 次（记入 `attempts[]`），仍失败则定格 `failed`；未被已生效 `follows` 指向的 `failed / cancelled` 支持用户显式 `reopen` 回到 `open`（先优先复用原存活 Executor，不满足才重走 Phase B P1..P6）；`done` 严格不可变 |
 | **21. 执行者启动后台 `job` / 异步 `subagent` 后结束当前回合，或后台工作在裁决窗已结清** | `TurnVerdict` 判 `waiting_background(waitIds)` 并实时与 `probe(E).activeBackground` 求交集 `liveWaitIds`：非空则留驻 `running` 静默占槽等待 `background_settled`；若交集已空且会话已空闲，则不释放 `activeVerdicts` 以 `allowWaitingBackground=false` 自动重跑 1 次 `TurnVerdict` 防死锁；若后台工作等待期间又收到用户 `steer`，`pendingMessageIds` 优先于 `backgroundWorkIds` 暂缓结算直至 `steer` 完成 |
+| **22. 用户明确要求「新建执行者并立即派发某个任务」但首轮信息不足** | 语义 Gate 一次返回 `need_user_confirm` 与可操作选项；用户在提问卡片选择后，该选择以 `origin:'question_answer'` 进入本回合可信人类消息，Chat 改用 `ria_chat_tickets(create.newExecutor)` 一次建员并派发，不再要求重述任务/标题/权限；用户以短句「新建独立执行者立即派」确认且近期人类消息已给出具体任务时，结合展开后的 `goal` 核验即放行，不在同一授权上反复拦截 |

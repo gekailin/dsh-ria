@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { DshJudgeLlmClient, extractJsonValue, JudgeLlmAbortError, JudgeLlmError, JudgeLlmJsonError, JudgeLlmResponseError, JudgeLlmRouteError } from '../../dist/supervisor/judge/llm-client.js'
 import { LlmJudgePort, createLlmPhaseAPort, createLlmSemanticGatePort, createReadonlyJudgeContext } from '../../dist/supervisor/judge/llm-judge.js'
 import { GuardedJudgePort, JudgeOutputInvalidError } from '../../dist/supervisor/judge/guarded-judge.js'
-import { buildApprovalRiskPrompt, buildObservedTurnPrompt, buildPhaseAPrompt, buildP6Prompt, buildQuestionAssessmentPrompt, buildTurnVerdictPrompt } from '../../dist/supervisor/judge/prompts.js'
+import { buildApprovalRiskPrompt, buildObservedTurnPrompt, buildPhaseAPrompt, buildP6Prompt, buildQuestionAssessmentPrompt, buildSemanticGatePrompt, buildTurnVerdictPrompt } from '../../dist/supervisor/judge/prompts.js'
 import { buildReferenceCollections, createDefaultStateConfig, overviewCollectionId, referenceCollectionId, referenceCollectionKey, workspaceOverviewReference } from '../../dist/index.js'
 import { makeHarness, makeRoot, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { FakeJudgeLlmClient, markdownJson } from '../support/fake-judge-llm.ts'
@@ -684,6 +684,28 @@ function baseFixture() {
   const malformed = await gate.review(baseInput)
   assert.equal(malformed.decision, 'reject')
   assert.equal(malformed.code, 'need_user_confirm')
+
+  // Trusted ask_user_question card selections are marked as human input in the semantic Gate.
+  const cardAnswer = {
+    seq: 2,
+    turn: 1,
+    at: 1001,
+    channel: 'web',
+    text: '用户回答提问 id=dispatch_choice：新建独立执行者立即派',
+    origin: 'question_answer',
+  }
+  const semanticPrompt = buildSemanticGatePrompt({
+    ...baseInput,
+    evidence: {
+      ...baseInput.evidence,
+      recentUserMessages: [cardAnswer],
+      currentTurnHumanMessages: [cardAnswer],
+    },
+  })
+  assert.ok(semanticPrompt.prompt.includes('[提问卡片回答]'))
+  assert.ok(semanticPrompt.prompt.includes('新建独立执行者立即派'))
+  assert.ok(semanticPrompt.prompt.includes('newExecutor'))
+  assert.ok(semanticPrompt.prompt.includes('chatContext 不能替代可信人类输入'))
 
   const phaseAInput = {
     create: { goal: '写文档', acceptance: null, workspaceHint: null, executorHint: null, follows: [], planId: null, attachments: [] },

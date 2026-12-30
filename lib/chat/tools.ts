@@ -205,6 +205,12 @@ const TICKETS_PARAMETERS = objectSchema({
       acceptance: STRING,
       workspaceHint: STRING,
       executorHint: STRING,
+      newExecutor: objectSchema({
+        title: STRING,
+        preset: STRING,
+        model: MODEL_OBJECT,
+        sandboxMode: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+      }),
       followsHint: STRING,
       planId: STRING,
       attachments: ATTACHMENT_ARRAY,
@@ -324,9 +330,9 @@ const OUTCOME_OUTPUT: ChatToolOutputSpec = {
 
 const DOMAIN_TOOL_DESCRIPTIONS: Record<ChatToolName, string> = {
   ria_chat_query: 'Ria 领域只读多视角查询（workspaces / sessions / tickets / topics / plans / cognitions），不过 Gate。',
-  ria_chat_scope: '声明式纳管操作：接管、仅关注、取消关注、切换全局关注代批开关、新建专用执行者。',
+  ria_chat_scope: '声明式纳管操作：接管、仅关注、取消关注、切换全局关注代批开关、新建专用执行者（只建执行者；要同时建单派发请用 ria_chat_tickets.create.newExecutor）。',
   ria_chat_plan: '创建或更新轻量一次性计划（pending / active / paused），设置 schedule / on_boot / on_tickets / on_driver_ready 触发器。',
-  ria_chat_tickets: '批量创建工单或对既有工单执行 update / steer / cancel / reopen / mark_reviewed。',
+  ria_chat_tickets: '批量创建工单或对既有工单执行 update / steer / cancel / reopen / mark_reviewed；create.newExecutor 可在建单时立即新建专用执行者并派发该工单。',
   ria_chat_stop: '高优先级暂停或急停工单、执行者、工作区与全部任务。',
   ria_chat_forward: '将用户原话逐字转发给指定执行者，不改变任何工单状态。',
   ria_chat_respond: '响应执行者的审批、提问或后台续答，必须等待人类明示决定。',

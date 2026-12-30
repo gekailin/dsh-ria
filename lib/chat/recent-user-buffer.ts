@@ -41,6 +41,90 @@ export function chatMessageText(content: unknown): string {
   return parts.join('\n')
 }
 
+interface AskQuestionCall {
+  turn: number
+  questionIds: string[]
+}
+
+interface AskQuestionAnswer {
+  id: string
+  selected: string[]
+  custom: string
+}
+
+function parseAskQuestionIds(args: unknown): string[] {
+  let parsed: unknown = args
+  if (typeof args === 'string') {
+    try { parsed = JSON.parse(args) } catch { return [] }
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.questions)) return []
+  const ids: string[] = []
+  for (const item of parsed.questions) {
+    if (!isRecord(item)) continue
+    const id = asString(item.id) ?? ''
+    if (id.length === 0) continue
+    ids.push(id)
+  }
+  return ids
+}
+
+function resultCallId(data: unknown): string | undefined {
+  if (!isRecord(data) || !isRecord(data.message)) return undefined
+  const message = data.message
+  const source = isRecord(message.source) ? message.source : undefined
+  return asString(message.toolCallId) ?? (source === undefined ? undefined : asString(source.callId))
+}
+
+/** Parse only the host-produced output of a successful ask_user_question tool call. */
+function parseAskQuestionAnswers(message: unknown): AskQuestionAnswer[] | null {
+  if (!isRecord(message) || message.isError === true) return null
+  const text = chatMessageText(message.content)
+  if (text.trim().length === 0) return null
+  let parsed: unknown
+  try { parsed = JSON.parse(text) } catch { return null }
+  if (!isRecord(parsed) || !Array.isArray(parsed.answers)) return null
+  const answers: AskQuestionAnswer[] = []
+  for (const item of parsed.answers) {
+    if (!isRecord(item)) continue
+    const id = asString(item.id) ?? ''
+    const selectedRaw = item.selected
+    const selected = Array.isArray(selectedRaw)
+      ? selectedRaw.filter((value): value is string => typeof value === 'string')
+      : typeof selectedRaw === 'string' ? [selectedRaw] : []
+    const custom = asString(item.custom) ?? ''
+    if (selected.length === 0 && custom.trim().length === 0) continue
+    answers.push({ id, selected, custom })
+  }
+  return answers.length === 0 ? null : answers
+}
+
+function formatAskQuestionAnswers(
+  questionIds: readonly string[],
+  answers: readonly AskQuestionAnswer[],
+): string {
+  const lines: string[] = []
+  for (const answer of answers) {
+    if (questionIds.length > 0 && !questionIds.includes(answer.id)) continue
+    const parts: string[] = []
+    if (answer.selected.length > 0) {
+      parts.push(answer.selected.map(selected => selected.slice(0, 500)).join(' / '))
+    }
+    if (answer.custom.trim().length > 0) parts.push('自定义：' + answer.custom.trim().slice(0, 1000))
+    if (parts.length === 0) continue
+    lines.push('用户回答提问 id=' + (answer.id || 'unknown') + '：' + parts.join('；'))
+  }
+  return lines.join('\n')
+}
+
+function questionAnswerEntry(
+  seq: number,
+  turn: number,
+  at: number,
+  text: string,
+): RecentUserMessage {
+  return { seq, turn, at, channel: 'web', text, origin: 'question_answer' }
+}
+
 function extractAttachments(content: unknown): ChatInboundAttachment[] | undefined {
   if (!Array.isArray(content)) return undefined
   const attachments: ChatInboundAttachment[] = []
@@ -179,6 +263,7 @@ export class RecentUserBuffer {
   private currentTurnHumanMessages: RecentUserMessage[] = []
   private claimedHumanMessageIds = new Set<string>()
   private usedContextAssistTicketIds = new Set<string>()
+  private readonly pendingQuestionCalls = new Map<string, AskQuestionCall>()
   private readonly outboundWakePlans = new Map<string, readonly string[]>()
   private readonly outboundWakeTickets = new Map<string, readonly string[]>()
   private readonly consumedWakeMessageIds = new Set<string>()
@@ -242,10 +327,42 @@ export class RecentUserBuffer {
   private mergeHydratedEvents(events: readonly DshSessionEvent[]): void {
     let turn = 0
     const hydrated: RecentUserMessage[] = []
+    const pendingQuestions = new Map<string, AskQuestionCall>()
     for (const event of events) {
       const data = isRecord(event.data) ? event.data : {}
       if (event.type === 'turn/start' && typeof data.turn === 'number') {
         turn = data.turn
+        continue
+      }
+      if (event.type === 'tool/call') {
+        const name = asString(data.name)
+        const callId = asString(data.callId)
+        if (name === 'ask_user_question' && callId !== undefined) {
+          pendingQuestions.set(callId, {
+            turn: typeof data.turn === 'number' ? data.turn : turn,
+            questionIds: parseAskQuestionIds(data.arguments),
+          })
+        }
+        continue
+      }
+      if (event.type === 'tool/result') {
+        const callId = resultCallId(data)
+        if (callId === undefined) continue
+        const pending = pendingQuestions.get(callId)
+        if (pending === undefined) continue
+        pendingQuestions.delete(callId)
+        const message = isRecord(data) && isRecord(data.message) ? data.message : null
+        const answers = parseAskQuestionAnswers(message)
+        if (answers === null) continue
+        const text = formatAskQuestionAnswers(pending.questionIds, answers)
+        if (text.length === 0) continue
+        const seq = typeof event.seq === 'number' ? event.seq + 1 : hydrated.length + 1
+        hydrated.push(questionAnswerEntry(
+          seq,
+          typeof data.turn === 'number' ? data.turn : pending.turn,
+          typeof event.time === 'number' ? event.time : this.clock.now(),
+          text,
+        ))
         continue
       }
       if (event.type !== 'user/message') continue
@@ -287,6 +404,51 @@ export class RecentUserBuffer {
     }
     if (event.type === 'turn/end') {
       this.clearTurnState({ releaseWake: true, notifyCore: true })
+      return
+    }
+    if (event.type === 'tool/call') {
+      const name = asString(data.name)
+      const callId = asString(data.callId)
+      if (name === 'ask_user_question' && callId !== undefined) {
+        this.pendingQuestionCalls.delete(callId)
+        this.pendingQuestionCalls.set(callId, {
+          turn: typeof data.turn === 'number' ? data.turn : this.sessionTurn,
+          questionIds: parseAskQuestionIds(data.arguments),
+        })
+        while (this.pendingQuestionCalls.size > 200) {
+          const oldest = this.pendingQuestionCalls.keys().next()
+          if (oldest.done) break
+          this.pendingQuestionCalls.delete(oldest.value)
+        }
+      }
+      return
+    }
+    if (event.type === 'tool/result') {
+      const callId = resultCallId(data)
+      if (callId === undefined) return
+      const pending = this.pendingQuestionCalls.get(callId)
+      if (pending === undefined) return
+      this.pendingQuestionCalls.delete(callId)
+      const message = isRecord(data.message) ? data.message : null
+      const answers = parseAskQuestionAnswers(message)
+      if (answers === null) return
+      const text = formatAskQuestionAnswers(pending.questionIds, answers)
+      if (text.length === 0) return
+      const seq = typeof event.seq === 'number' ? event.seq + 1 : (this.messages[this.messages.length - 1]?.seq ?? 0) + 1
+      if (this.messages.some(existing => existing.seq === seq)) return
+      const turn = typeof data.turn === 'number' ? data.turn : pending.turn
+      const entry = questionAnswerEntry(
+        seq,
+        turn,
+        typeof event.time === 'number' ? event.time : this.clock.now(),
+        text,
+      )
+      this.messages.push(entry)
+      this.trimMessages()
+      if (turn === this.activeTurn && this.activeTurn > 0) {
+        this.isHumanTurn = true
+        this.currentTurnHumanMessages.push(entry)
+      }
       return
     }
     if (event.type !== 'user/message') return
@@ -459,6 +621,7 @@ export class RecentUserBuffer {
     this.hydratedSessionId = null
     this.hydrationPromise = null
     this.clearTurnState({ releaseWake: false, notifyCore: false })
+    this.pendingQuestionCalls.clear()
     this.outboundWakePlans.clear()
     this.outboundWakeTickets.clear()
     this.consumedWakeMessageIds.clear()

@@ -43,6 +43,8 @@ export interface AttachmentRef {
 export interface DispatchSpec {
   model?: ModelRef
   preset?: string
+  title?: string
+  sandboxMode?: SandboxMode
 }
 
 export interface AttemptRecord {

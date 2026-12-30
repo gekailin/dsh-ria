@@ -1001,9 +1001,87 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(withSpec.ok, true)
   assert.deepEqual(withSpec.resolvedPlan.creates[0].dispatchSpec, { preset: 'reviewer', model: { provider: 'sim', model: 'sim-model' } })
   assert.equal(withSpec.resolvedPlan.creates[0].executorDecision.kind, 'create')
+  // A trusted ask_user_question card answer is part of the semantic Gate evidence,
+  // and newExecutor forces a dedicated executor even when Phase A prefers a busy one.
+  const cardAnswer = {
+    seq: 2,
+    turn: 1,
+    at: 1001,
+    channel: 'web',
+    text: '用户回答提问 id=dispatch_choice：新建独立执行者立即派',
+    origin: 'question_answer',
+  }
+  const originalRequirement = {
+    seq: 1,
+    turn: 1,
+    at: 1000,
+    channel: 'web',
+    text: 'Inspector用ptc模式，模型配置跟随chat',
+  }
+  const snapshotWithCardAnswer = human('Inspector用ptc模式，模型配置跟随chat', {
+    messages: [originalRequirement, cardAnswer],
+    currentTurnHumanMessages: [originalRequirement, cardAnswer],
+  })
+  const newExecutorGate = makeGate()
+  const newExecutor = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '将 Inspector 会话 preset 固定为 ptc，并让模型跟随 Chat 当前模型',
+      acceptance: 'npm test 全绿',
+      workspaceHint: '工单工作区',
+      newExecutor: { title: 'Ria 开发2', sandboxMode: 'workspace-write' },
+    }],
+  }, snapshotWithCardAnswer, s, env, {
+    semanticGate: newExecutorGate,
+    phaseA: phaseAExisting(workspaceId, null, { preferredExecutorId: 'exec-tk' }),
+  }))
+  assert.equal(newExecutor.ok, true)
+  assert.equal(newExecutorGate.calls.length, 1)
+  assert.ok(newExecutorGate.calls[0].evidence.currentTurnHumanMessages.some(message =>
+    message.origin === 'question_answer' && message.text.includes('新建独立执行者立即派'),
+  ))
+  assert.equal(newExecutor.resolvedPlan.creates[0].executorDecision.kind, 'create')
+  assert.equal(newExecutor.resolvedPlan.creates[0].executorDecision.driverId, 'dsh')
+  assert.equal(newExecutor.resolvedPlan.creates[0].preferredExecutorId, null)
+  assert.deepEqual(newExecutor.resolvedPlan.creates[0].dispatchSpec, {
+    title: 'Ria 开发2',
+    sandboxMode: 'workspace-write',
+  })
   const badSpec = await gateIntent(baseInput(h, { tool: 'ria_chat_tickets', create: [{ goal: '坏 spec' }] }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId, null, { dispatchSpec: { preset: 'missing-preset' } }) }))
   assert.equal(badSpec.ok, false)
   assert.equal(badSpec.code, 'need_user_confirm')
+  const conflictingExecutorSources = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '新建与指定执行者冲突',
+      workspaceHint: '工单工作区',
+      executorHint: 'exec-tk',
+      newExecutor: { title: '另一个执行者' },
+    }],
+  }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId) }))
+  assert.equal(conflictingExecutorSources.ok, false)
+  assert.equal(conflictingExecutorSources.code, 'invalid_intent')
+  const duplicateNewExecutorTitle = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '同名新执行者',
+      workspaceHint: '工单工作区',
+      newExecutor: { title: '工单执行者' },
+    }],
+  }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId) }))
+  assert.equal(duplicateNewExecutorTitle.ok, false)
+  assert.equal(duplicateNewExecutorTitle.code, 'need_user_confirm')
+  assert.deepEqual(duplicateNewExecutorTitle.candidates, ['exec-tk'])
+  const readOnlyNewExecutorForWrite = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{
+      goal: '写工单却要只读新执行者',
+      workspaceHint: '工单工作区',
+      newExecutor: { sandboxMode: 'read-only' },
+    }],
+  }, human(), s, env, { semanticGate: noGate, phaseA: phaseAExisting(workspaceId) }))
+  assert.equal(readOnlyNewExecutorForWrite.ok, false)
+  assert.equal(readOnlyNewExecutorForWrite.code, 'invalid_intent')
   assert.equal(noGate.calls.length, 0)
 
   // update (including executorHint preflight), reopen, cancel, steer

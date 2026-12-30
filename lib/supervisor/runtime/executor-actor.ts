@@ -33,6 +33,8 @@ export interface ExecutorTurnContext {
   heldTurnEnd: TurnEndEvent | null
   expectStoppedAbort: boolean
   deliveredRefKeys: Set<string>
+  /** A plain forward started this turn with no running ticket; never post-hoc attribute it. */
+  forwardTurn: boolean
 }
 
 /** Payload owned by the active observed window, including its cancellation handle. */
@@ -64,6 +66,7 @@ export class ExecutorActor {
     heldTurnEnd: null,
     expectStoppedAbort: false,
     deliveredRefKeys: new Set(),
+    forwardTurn: false,
   }
   private ignoringCurrentTurn = false
   private mailbox: Promise<void> = Promise.resolve()
@@ -99,7 +102,16 @@ export class ExecutorActor {
     this.turn.inputs = []
     this.turn.heldTurnEnd = null
     this.turn.deliveredRefKeys.clear()
+    this.turn.forwardTurn = false
     if (options.keepExpectStoppedAbort !== true) this.turn.expectStoppedAbort = false
+  }
+
+  get forwardTurn(): boolean {
+    return this.turn.forwardTurn
+  }
+
+  set forwardTurn(value: boolean) {
+    this.turn.forwardTurn = value
   }
 
   getDeliveredRefKeys(): Set<string> {

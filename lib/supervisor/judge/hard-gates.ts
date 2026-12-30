@@ -5,7 +5,7 @@
 import { isClaimed } from '../../storage/rules.ts'
 import type { ReadonlyRiaStorage } from '../../storage/storage.ts'
 import type { Executor, PlanItem, RiaSettings, Ticket } from '../../storage/types.ts'
-import { hasId, reject } from './gate-types.ts'
+import { hasId, reject, resolvePreviousOptionReply } from './gate-types.ts'
 import type {
   ChatToolIntent,
   GateRejectDetails,
@@ -39,6 +39,17 @@ export function isEnrolledExecutor(executor: Executor | null | undefined): execu
 export function currentTurnHumanMessages(snapshot: RecentUserSnapshot): RecentUserMessage[] {
   if (snapshot.currentTurnHumanMessages !== undefined) return [...snapshot.currentTurnHumanMessages]
   return snapshot.messages.filter(message => message.turn === snapshot.activeTurn)
+}
+
+const DISPATCH_AUTH_CUE = /派单|派发|派活|建单|新建(?:工单|任务)|创建(?:工单|任务)|交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|执行|处理|跑|修复|实现|开发|修改|检查|验证|跟进|推进|开工|接手|干活|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check/i
+
+/** Has this turn's human input explicitly authorized creating/dispatching a ticket? */
+export function hasExplicitDispatchAuthorization(snapshot: RecentUserSnapshot): boolean {
+  const messages = currentTurnHumanMessages(snapshot)
+  if (messages.some(message => message.origin === 'question_answer')) return true
+  if (messages.some(message => DISPATCH_AUTH_CUE.test(message.text))) return true
+  const optionReply = resolvePreviousOptionReply(snapshot)
+  return optionReply !== null && DISPATCH_AUTH_CUE.test(optionReply.text)
 }
 
 /** Same-turn explicit confirmation that the current running step may be interrupted. */
@@ -120,7 +131,28 @@ function preGate(input: HardGateInput): GateRejectDetails | null {
           if (blocked !== null) return blocked
         }
       }
+      if (!snapshot.isHumanTurn) {
+        for (const action of actions) {
+          if (action.action === 'update' || action.action === 'reopen' || action.action === 'cancel') {
+            if (!hasId(snapshot.activeTurnWakeTicketIds, action.ticketId)) {
+              return reject({
+                code: 'invalid_intent',
+                reason: `系统回调回合仅可恢复/变更本回合因果唤醒的工单（${action.ticketId} 不在 activeTurnWakeTicketIds 中）`,
+              })
+            }
+          }
+        }
+      }
       const creates = intent.create ?? []
+      if (snapshot.isHumanTurn === true && snapshot.forwardAttemptedThisTurn === true
+        && creates.length > 0 && !hasExplicitDispatchAuthorization(snapshot)) {
+        return reject({
+          code: 'need_user_confirm',
+          reason: '本回合用户只要求转发原文，未授权建单或派单；forward 失败/被拒后不得自动改建工单。',
+          question: '是否仍要建单派发？',
+          options: ['只转发原文，不建单', '明确授权建单派发'],
+        })
+      }
       if (!snapshot.isHumanTurn && creates.length > 0) {
         const scheduleTurn = snapshot.isScheduleTurn === true && snapshot.isScheduleChange !== true
         if (!scheduleTurn) {
@@ -364,6 +396,37 @@ function postGate(input: HardGateInput): HardGateDecision {
   if (intent.tool === 'ria_chat_tickets') {
     const plan = resolved as import('./gate-types.ts').ResolvedBatchPlan
     if (plan.markReviewedOnly) return { kind: 'approve' }
+    if (snapshot.isHumanTurn === false && plan.creates.length === 0 && plan.actions.length > 0) {
+      const onlySafeBlockedRestore = plan.actions.every(action => {
+        if (action.type !== 'update' || action.restore !== true) return false
+        const ticket = storage.getTicket(action.ticketId)
+        if (ticket?.status !== 'blocked') return false
+        if (!hasId(snapshot.activeTurnWakeTicketIds, action.ticketId)) return false
+        return Object.keys(action.patch).every(key => key === 'goal' || key === 'acceptance' || key === 'retryNote')
+      })
+      if (onlySafeBlockedRestore) return { kind: 'approve' }
+    }
+    for (const create of plan.creates) {
+      const targetId = create.preferredExecutorId
+        ?? (create.executorDecision.kind === 'dispatch' ? create.executorDecision.executorId : null)
+      if (targetId === null) continue
+      const target = create.observeExecutor?.executorId === targetId
+        ? create.observeExecutor
+        : storage.getExecutor(targetId)
+      if (target === null) continue
+      const isObserve = target.mode === 'observe' || create.observeExecutor?.executorId === targetId
+      if (isObserve && !hasExplicitDispatchAuthorization(snapshot)) {
+        return {
+          kind: 'reject',
+          reject: reject({
+            code: 'need_user_confirm',
+            reason: `目标会话「${target.title}」处于仅关注（observe）模式，本回合用户未明确授权向其派单；仅转发原文不构成派单授权。`,
+            question: '是否授权向该 observe 会话派单？',
+            options: ['只转发原文，不建单', '明确授权向该会话派单（或先 takeover）'],
+          }),
+        }
+      }
+    }
     return { kind: 'semantic' }
   }
   if (intent.tool === 'ria_chat_plan') {

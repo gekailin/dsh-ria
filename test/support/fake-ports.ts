@@ -8,6 +8,7 @@ import type {
   HostScheduleView,
   IdGeneratorPort,
   InteractionCardNotice,
+  InteractionSettledNotice,
   JudgePort,
   ObservedTurnClassification,
   ObservedTurnInput,
@@ -64,6 +65,7 @@ export class RecordingChatOutboundPort implements ChatOutboundPort {
   readonly userMessages: Array<SessionUserMessage & { messageId: string }> = []
   readonly replies: SessionReplyMessage[] = []
   readonly cards: InteractionCardNotice[] = []
+  readonly interactionSettled: InteractionSettledNotice[] = []
   readonly planTriggers: Array<PlanTriggerNotice & { messageId: string }> = []
   readonly planDegraded: PlanWatchDegradedNotice[] = []
   readonly alerts: SystemAlert[] = []
@@ -101,6 +103,10 @@ export class RecordingChatOutboundPort implements ChatOutboundPort {
 
   async notifyInteractionCard(card: InteractionCardNotice): Promise<void> {
     this.cards.push(card)
+  }
+
+  async notifyInteractionSettled(notice: InteractionSettledNotice): Promise<void> {
+    this.interactionSettled.push(notice)
   }
 
   async notifyPlanTrigger(notice: PlanTriggerNotice): Promise<string> {

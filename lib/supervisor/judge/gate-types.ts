@@ -56,6 +56,74 @@ export function idList(collection: IdCollection | undefined | null): string[] {
   return [...(collection as ReadonlySet<string>)]
 }
 
+export interface ResolvedOptionReply {
+  label: string
+  text: string
+  sourceTurn: number
+}
+
+function requestedOptionLabel(reply: string): string | null {
+  const stripped = reply.trim()
+    .replace(/[。.!！\s]+$/g, '')
+    .replace(/^(?:请)?(?:选择|选|第)\s*/u, '')
+    .replace(/^选项\s*/u, '')
+    .replace(/\s*(?:个|项|号)$/u, '')
+  if (/^[A-Za-z]$/.test(stripped)) return stripped.toUpperCase()
+  if (/^[1-9]\d?$/.test(stripped)) return stripped
+  return null
+}
+
+function parseAssistantOptions(text: string): Map<string, string[]> {
+  const options = new Map<string, string[]>()
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.length > 2000) continue
+    const match = /^(?:[-*•]\s*)?(?:[（(]\s*([A-Za-z]|\d{1,2})\s*[)）]|([A-Za-z]|\d{1,2})\s*[.、:：)）]|([A-Za-z])\s+)\s*(.+)$/.exec(line)
+    if (match === null) continue
+    const label = (match[1] ?? match[2] ?? match[3] ?? '').toUpperCase()
+    const optionText = (match[4] ?? '').trim()
+    if (label.length === 0 || optionText.length === 0) continue
+    const values = options.get(label) ?? []
+    values.push(optionText.slice(0, 500))
+    options.set(label, values)
+  }
+  return options
+}
+
+/**
+ * Deterministically resolve a short user reply (A/B/1/选A or the literal option
+ * text) against options shown in the previous assistant message. Duplicate or
+ * ambiguous labels return null so the Gate can ask the user to restate.
+ */
+export function resolveOptionReplyFromAssistant(assistantText: string, userReply: string): ResolvedOptionReply | null {
+  const reply = userReply.trim()
+  if (reply.length === 0 || reply.length > 40) return null
+  const options = parseAssistantOptions(assistantText)
+  if (options.size === 0) return null
+  for (const [label, values] of options) {
+    if (values.length === 1 && values[0] === reply) {
+      return { label, text: values[0] ?? reply, sourceTurn: 0 }
+    }
+  }
+  const label = requestedOptionLabel(reply)
+  if (label === null) return null
+  const values = options.get(label)
+  if (values === undefined || values.length !== 1) return null
+  return { label, text: values[0] ?? '', sourceTurn: 0 }
+}
+
+export function resolvePreviousOptionReply(snapshot: RecentUserSnapshot): ResolvedOptionReply | null {
+  const messages = snapshot.currentTurnHumanMessages
+    ?? snapshot.messages.filter(message => message.turn === snapshot.activeTurn)
+  const latest = [...messages].reverse().find(message => message.text.trim().length > 0)
+  if (latest === undefined) return null
+  const assistants = snapshot.recentAssistantMessages ?? []
+  const assistant = [...assistants].reverse().find(message => message.text.trim().length > 0)
+  if (assistant === undefined) return null
+  const match = resolveOptionReplyFromAssistant(assistant.text, latest.text)
+  return match === null ? null : { ...match, sourceTurn: assistant.turn }
+}
+
 export interface RecentUserMessage {
   seq: number
   turn: number
@@ -70,6 +138,14 @@ export interface RecentUserMessage {
   origin?: 'question_answer'
 }
 
+/** Recent Chat assistant output, used only to resolve references to options it offered. */
+export interface RecentAssistantMessage {
+  seq: number
+  turn: number
+  at: number
+  text: string
+}
+
 /**
  * Snapshot of the Chat-side RecentUserBuffer plus the turn-scoped causal wake sets
  * and DSH scheduler turn flags. All sets may be provided as arrays or Sets.
@@ -77,6 +153,10 @@ export interface RecentUserMessage {
 export interface RecentUserSnapshot {
   /** Recent real human messages, oldest first (bounded by the Chat buffer). */
   messages: readonly RecentUserMessage[]
+  /** Recent assistant messages, oldest first (bounded; never human authorization). */
+  recentAssistantMessages?: readonly RecentAssistantMessage[]
+  /** True once the current Chat turn called ria_chat_forward, even if it failed. */
+  forwardAttemptedThisTurn?: boolean
   /** Current Chat turn number. */
   activeTurn: number
   /** True only when this turn actually claimed at least one real human message. */
@@ -203,6 +283,8 @@ export interface RiaQueryRequest {
   limit?: number
   includeReply?: boolean
   includeLog?: boolean
+  /** Tickets default to compact in Chat; pass false to retrieve full goal/notes/attempts. */
+  compact?: boolean
 }
 
 export interface RiaChatQueryIntent {
@@ -711,6 +793,8 @@ export interface PhaseAInput {
   create: PhaseATicketCreate
   chatContext: string | null
   recentUserMessages: readonly RecentUserMessage[]
+  recentAssistantMessages?: readonly RecentAssistantMessage[]
+  resolvedOptionReply?: ResolvedOptionReply | null
   globalRules: readonly PhaseACognitionEntry[]
   userRules: readonly PhaseACognitionEntry[]
   workspaces: readonly PhaseAWorkspaceProfile[]
@@ -1146,6 +1230,8 @@ export interface SemanticRuleSummary {
 
 export interface SemanticGateEvidence {
   recentUserMessages: readonly RecentUserMessage[]
+  recentAssistantMessages: readonly RecentAssistantMessage[]
+  resolvedOptionReply?: ResolvedOptionReply | null
   currentTurnHumanMessages: readonly RecentUserMessage[]
   activeTopics: ReadonlyArray<{ topicId: string; title: string; updatedAt: number }>
   recentTickets: readonly SemanticTicketSummary[]

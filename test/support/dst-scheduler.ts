@@ -18,6 +18,7 @@ import type {
   ApprovalRiskInput,
   ChatOutboundPort,
   InteractionCardNotice,
+  InteractionSettledNotice,
   JudgePort,
   ObservedTurnClassification,
   ObservedTurnInput,
@@ -343,6 +344,11 @@ export class AdversarialChatPort implements ChatOutboundPort {
   async notifyInteractionCard(card: InteractionCardNotice): Promise<void> {
     await this.scheduler.gate('chat:card')
     await this.inner.notifyInteractionCard(card)
+  }
+
+  async notifyInteractionSettled(notice: InteractionSettledNotice): Promise<void> {
+    await this.scheduler.gate('chat:interaction_settled')
+    await this.inner.notifyInteractionSettled?.(notice)
   }
 
   async notifyPlanTrigger(notice: PlanTriggerNotice): Promise<string> {

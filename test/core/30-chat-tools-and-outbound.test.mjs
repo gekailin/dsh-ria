@@ -8,6 +8,7 @@ import {
   ChatAgentsMdSyncer,
   ChatOutboundAdapter,
   ChatSessionController,
+  createChatTools,
   RecentUserBuffer,
   toLosslessJson,
 } from '../../lib/chat/index.ts'
@@ -132,6 +133,11 @@ try {
   assert.equal(agent.registeredSections[0].text(), promptBefore)
   assert.equal(promptBefore, buildChatSystemPrompt())
   assert.match(promptBefore, /Chat 不继承 read \/ glob \/ grep 等文件读取与搜索工具，仅保留 read_image 查看图片/)
+  assert.match(promptBefore, /多步骤、步骤间有依赖.*先用 ria_chat_plan 建立并维护计划/)
+  assert.match(promptBefore, /只要求转发原文.*严禁自行改用 ria_chat_tickets 建单或派单/)
+  assert.match(promptBefore, /向处于仅关注（observe）模式的会话派单必须得到用户本轮明确指令/)
+  assert.match(promptBefore, /必须传 executorHint/)
+  assert.match(promptBefore, /UNKNOWN_TOOL/)
 
   // 3. ChatAgentsMdSyncer projection, idempotency, escaping, sorting and budget.
   const syncer = new ChatAgentsMdSyncer({
@@ -366,6 +372,22 @@ try {
   assert.match(settledMsg, new RegExp(`executorId: ${seeded.executorId}`))
   assert.ok(!settledMsg.includes('executorId: 未派发'), 'settled ticket must fall back to last attempt executorId')
 
+  const beforeSuppressed = agent.followups.length
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: { ...noticeTicket, version: noticeTicket.version + 1 },
+    at: h.clock.now(),
+    actor: 'ria_chat',
+  })
+  assert.equal(agent.followups.length, beforeSuppressed, 'Chat-originated settlements must not echo back')
+  buffer.recordObservedTicketVersions([{ ticketId: 'T-chat', version: noticeTicket.version + 2 }])
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: { ...noticeTicket, version: noticeTicket.version + 2 },
+    at: h.clock.now(),
+  })
+  assert.equal(agent.followups.length, beforeSuppressed, 'already queried ticket version must not wake Chat again')
+
   // Lossless JSON tool output contract: domain tools strip internal resolvedPlan (which carries Map)
   // and normalize non-JSON values (undefined, Map, Set, -0, NaN, cycles).
   function assertLosslessJson(value, path = 'root') {
@@ -484,6 +506,42 @@ try {
   assert.match(deliveredText, /req-1/)
   assert.match(deliveredText, /继续吗？/)
   assert.match(deliveredText, /ria_chat_respond/)
+  assert.equal(delivered.source.kind, 'notice')
+
+  const approvalDetail = {
+    toolName: 'bash',
+    arguments: { command: 'rm -rf /tmp/example', description: '清理临时目录' },
+  }
+  await outbound.notifyInteractionCard({
+    requestId: 'req-2',
+    executorId: seeded.executorId,
+    kind: 'approval',
+    ticketId: 'T-chat',
+    toolName: 'bash',
+    detail: approvalDetail,
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /RIA_INTERACTION_CARD/)
+  assert.match(deliveredText, /toolName: bash/)
+  assert.match(deliveredText, /rm -rf \/tmp\/example/)
+  assert.match(deliveredText, /清理临时目录/)
+
+  await outbound.notifyInteractionSettled({
+    requestId: 'req-2',
+    executorId: seeded.executorId,
+    kind: 'approval',
+    ticketId: 'T-chat',
+    winner: 'native_ui',
+    outcome: 'allow_once',
+  })
+  delivered = agent.followups[agent.followups.length - 1]
+  deliveredText = delivered.content.map(block => block.text ?? '').join('\n')
+  assert.match(deliveredText, /RIA_INTERACTION_SETTLED/)
+  assert.match(deliveredText, /req-2/)
+  assert.match(deliveredText, /winner: native_ui/)
+  assert.match(deliveredText, /outcome: allow_once/)
+  assert.match(deliveredText, /不要将其描述为 Chat 批准/)
   assert.equal(delivered.source.kind, 'notice')
 
   await outbound.notifyPlanTrigger({
@@ -745,6 +803,117 @@ try {
     )
     controller5.dispose()
     supervisor5.dispose()
+  }
+  // 13. Host query exposes external drivers/unmanaged sessions and their errors;
+  //     Chat ticket queries default to compact and remain opt-out via compact:false.
+  {
+    const hq = fresh()
+    const buffer = new RecentUserBuffer({ getChatSessionId: () => null, clock: hq.clock })
+    const hostSessions = [
+      {
+        executorId: 'acp:remote:s1',
+        driverId: 'acp:remote',
+        title: 'Remote Session',
+        cwd: '/remote',
+        archived: false,
+        managed: false,
+        mode: null,
+        enrolled: false,
+      },
+      {
+        executorId: 'dsh:managed',
+        driverId: 'dsh',
+        title: 'Managed Session',
+        cwd: '/work',
+        archived: false,
+        managed: true,
+        mode: 'dispatch',
+        enrolled: true,
+      },
+    ]
+    const tools = createChatTools({
+      supervisor: { submit: async () => ({ ok: true, result: { results: [] } }) },
+      buffer,
+      getSettings: () => hq.runtime.stateConfig.read().settings,
+      hostQuery: {
+        readTranscript: async () => null,
+        listModels: async () => [],
+        listPresets: async () => [],
+        listDrivers: async () => [{
+          driverId: 'acp:remote',
+          kind: 'acp',
+          capabilities: { supportsMidTurnSteer: false, supportsImages: false, supportsReadOnlyInspector: false },
+        }],
+        listHostSessions: async options => ({
+          sessions: hostSessions.filter(session => options?.driverId === undefined || session.driverId === options.driverId),
+          errors: [{ driverId: 'acp:remote', error: 'upstream offline' }],
+        }),
+      },
+    })
+    const hostQueryTool = tools.find(tool => tool.name === 'ria_host_query')
+    assert.ok(hostQueryTool)
+    const driversResult = await hostQueryTool.execute({ kind: 'drivers' }, {})
+    assert.equal(driversResult.ok, true)
+    assert.equal(driversResult.result[0].driverId, 'acp:remote')
+    assert.equal(driversResult.result[0].capabilities.supportsReadOnlyInspector, false)
+    const sessionsResult = await hostQueryTool.execute({ kind: 'sessions', unmanagedOnly: true }, {})
+    assert.equal(sessionsResult.ok, true)
+    assert.equal(sessionsResult.result.total, 1)
+    assert.equal(sessionsResult.result.sessions[0].executorId, 'acp:remote:s1')
+    assert.equal(sessionsResult.result.errors[0].error, 'upstream offline')
+    const filteredResult = await hostQueryTool.execute({ kind: 'sessions', driverId: 'dsh', limit: 1 }, {})
+    assert.equal(filteredResult.result.total, 1)
+    assert.equal(filteredResult.result.sessions[0].executorId, 'dsh:managed')
+    const legacyTool = createChatTools({
+      supervisor: { submit: async () => ({ ok: true, result: { results: [] } }) },
+      buffer,
+      getSettings: () => hq.runtime.stateConfig.read().settings,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+    }).find(tool => tool.name === 'ria_host_query')
+    const unsupported = await legacyTool.execute({ kind: 'sessions' }, {})
+    assert.equal(unsupported.ok, false)
+    assert.match(unsupported.error, /不支持 sessions/)
+
+    const compactHarness = fresh()
+    seedWorkspaceAndExecutor(compactHarness, { cwd: '/tmp/ticket-compact', executorId: 'exec-compact', title: 'Compact' })
+    const compactSupervisor = new SupervisorService({
+      core: compactHarness.runtime,
+      chat: compactHarness.chat,
+      hostSchedule: compactHarness.schedule,
+    })
+    compactHarness.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-compact',
+        goal: 'G'.repeat(1000),
+        driverId: compactHarness.driver.driverId,
+        workspaceCwd: '/tmp/ticket-compact',
+        accessMode: 'write',
+        at: compactHarness.clock.now(),
+      }],
+    })
+    const snapshot = {
+      messages: [],
+      activeTurn: 0,
+      isHumanTurn: false,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: [],
+      usedContextAssistTicketIds: [],
+    }
+    const compactOutcome = await compactSupervisor.submit({
+      tool: 'ria_chat_query',
+      queries: [{ view: 'tickets', filter: { ticketId: 'T-compact' } }],
+    }, snapshot)
+    assert.equal(compactOutcome.ok, true)
+    const compactItem = compactOutcome.result.results[0].items[0]
+    assert.equal('goal' in compactItem, false)
+    assert.equal(compactItem.goalLength, 1000)
+    assert.ok(compactItem.goalPreview.length <= 160)
+    const fullOutcome = await compactSupervisor.submit({
+      tool: 'ria_chat_query',
+      queries: [{ view: 'tickets', filter: { ticketId: 'T-compact' }, compact: false }],
+    }, snapshot)
+    assert.equal(fullOutcome.result.results[0].items[0].goal.length, 1000)
+    compactSupervisor.dispose()
   }
   console.log('30-chat-tools-and-outbound ok')
 } finally {

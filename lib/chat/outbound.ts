@@ -7,6 +7,7 @@ import type {
   ClockPort,
   IdGeneratorPort,
   InteractionCardNotice,
+  InteractionSettledNotice,
   PlanTriggerNotice,
   PlanWatchDegradedNotice,
   SessionReplyMessage,
@@ -34,6 +35,16 @@ function truncateMiddle(text: string, maxChars: number): string {
   const head = Math.max(1, Math.ceil(maxChars * 0.6))
   const tail = Math.max(0, maxChars - head)
   return text.slice(0, head) + ' ...[omitted]... ' + (tail > 0 ? text.slice(text.length - tail) : '')
+}
+
+function formatInteractionDetail(detail: unknown): string {
+  let text: string
+  try {
+    text = typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2) ?? String(detail)
+  } catch {
+    text = String(detail)
+  }
+  return text.length > 4000 ? truncateMiddle(text, 4000) : text
 }
 
 function firstLine(text: string, limit = 80): string {
@@ -98,6 +109,9 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
   private readonly deliveredLimit: number
   private readonly delivered = new Set<string>()
   private readonly deliveredOrder: string[] = []
+  private readonly bootCoveredSettlementKeys = new Set<string>()
+  private bootCapture: TicketNotification[] | null = null
+  private pendingBootCovered: TicketNotification[] = []
   private readonly runToken = randomBytes(4).toString('hex')
   private counter = 0
 
@@ -114,6 +128,45 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
 
   wasMessageDelivered(messageId: string): boolean {
     return this.delivered.has(messageId)
+  }
+
+  /** Collect blocked settlement notices during boot reconcile so one restart alert can cover them. */
+  beginBootReconcile(): void {
+    if (this.bootCapture === null) this.bootCapture = []
+  }
+
+  /** Deliver uncovered blocked notices and hold covered ones until the restart alert succeeds. */
+  async endBootReconcile(coveredTicketIds: readonly string[]): Promise<void> {
+    const captured = this.bootCapture ?? []
+    this.bootCapture = null
+    const covered = new Set(coveredTicketIds)
+    this.pendingBootCovered = captured.filter(notice => covered.has(notice.ticket.ticketId))
+    for (const notice of captured) {
+      if (!covered.has(notice.ticket.ticketId)) await this.notifyTicketEvent(notice)
+    }
+  }
+
+  commitBootCovered(): void {
+    for (const notice of this.pendingBootCovered) {
+      const key = this.settlementKeyOf(notice)
+      this.bootCoveredSettlementKeys.add(key)
+      while (this.bootCoveredSettlementKeys.size > 500) {
+        const first = this.bootCoveredSettlementKeys.values().next()
+        if (first.done) break
+        this.bootCoveredSettlementKeys.delete(first.value)
+      }
+    }
+    this.pendingBootCovered = []
+  }
+
+  async releaseBootCovered(): Promise<void> {
+    const pending = this.pendingBootCovered
+    this.pendingBootCovered = []
+    for (const notice of pending) await this.notifyTicketEvent(notice)
+  }
+
+  private settlementKeyOf(notice: TicketNotification): string {
+    return `${notice.ticket.ticketId}#${notice.ticket.version}`
   }
 
   private nextMessageId(prefix: string): string {
@@ -182,7 +235,20 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
 
   async notifyTicketEvent(notice: TicketNotification): Promise<void> {
     if (!shouldWakeChatForTicketEvent(notice)) return
+    if (notice.event === 'ticket.settled' && notice.actor === 'ria_chat') return
     const ticket = notice.ticket
+    const settlementKey = notice.event === 'ticket.settled' ? this.settlementKeyOf(notice) : null
+    if (settlementKey !== null) {
+      if (this.bootCapture !== null && ticket.status === 'blocked') {
+        this.bootCapture.push(notice)
+        return
+      }
+      if (this.bootCoveredSettlementKeys.has(settlementKey)) {
+        this.bootCoveredSettlementKeys.delete(settlementKey)
+        return
+      }
+      if (this.buffer.hasObservedTicketVersion(ticket.ticketId, ticket.version)) return
+    }
     const plan = notice.plan
       ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
     // A settled ticket causally wakes pending Plans that explicitly reference
@@ -226,6 +292,7 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       if (!wakePlanIds.includes(pending.planId)) wakePlanIds.push(pending.planId)
     }
     const wakeTicketIds = notice.reason === 'observed' || notice.reason === 'observed_resume'
+      || notice.event === 'ticket.settled'
       ? [ticket.ticketId]
       : []
     await this.deliver('ticket', lines.join('\n'), { planIds: wakePlanIds, ticketIds: wakeTicketIds })
@@ -275,6 +342,7 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       `executorId: ${card.executorId}`,
       ...(card.ticketId === undefined ? [] : [`ticketId: ${card.ticketId}`]),
       ...(card.toolName === undefined ? [] : [`toolName: ${card.toolName}`]),
+      ...(card.detail === undefined ? [] : ['detail:', formatInteractionDetail(card.detail)]),
       ...(card.questions === undefined ? [] : ['questions:', JSON.stringify(card.questions, null, 2)]),
       ...(card.timeoutMode === undefined ? [] : [`timeoutMode: ${card.timeoutMode}`]),
       ...(card.remainingMs === undefined ? [] : [`remainingMs: ${card.remainingMs}`]),
@@ -282,6 +350,21 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       '请向用户呈现上述审批或提问细节，等待人类明示后通过 ria_chat_respond 作答。',
     ]
     await this.deliver('card', lines.join('\n'))
+  }
+
+  async notifyInteractionSettled(notice: InteractionSettledNotice): Promise<void> {
+    const actor = notice.winner === 'native_ui' ? '原生 UI' : notice.winner
+    const lines = [
+      '[RIA_INTERACTION_SETTLED]',
+      `requestId: ${notice.requestId}`,
+      `kind: ${notice.kind}`,
+      `executorId: ${notice.executorId}`,
+      ...(notice.ticketId === undefined ? [] : [`ticketId: ${notice.ticketId}`]),
+      `winner: ${notice.winner}`,
+      `outcome: ${notice.outcome}`,
+      `该${notice.kind === 'approval' ? '审批' : '提问'}已由${actor}先完成，Chat/看板上的待处理卡片已撤回；不要将其描述为 Chat 批准。`,
+    ]
+    await this.deliver('interaction_settled', lines.join('\n'))
   }
 
   async notifyPlanTrigger(notice: PlanTriggerNotice): Promise<string> {
@@ -322,6 +405,6 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
       ...(alert.executorId === undefined ? [] : [`executorId: ${alert.executorId}`]),
       ...(alert.ticketId === undefined ? [] : [`ticketId: ${alert.ticketId}`]),
     ]
-    await this.deliver('alert', lines.join('\n'))
+    await this.deliver('alert', lines.join('\n'), { ticketIds: alert.ticketIds ?? [] })
   }
 }

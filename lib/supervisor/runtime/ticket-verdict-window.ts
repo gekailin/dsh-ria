@@ -62,6 +62,7 @@ export class TicketVerdictWindow {
     executor: Executor,
     effects: Array<() => Promise<void>>,
   ): void {
+    const forwardTurn = this.host.state.forwardTurn.delete(event.executorId)
     const running = this.host.runningTicket(event.executorId)
     const phase = running ? runningPhase(running, this.host.state.activeVerdicts.has(running.ticketId)) : null
 
@@ -77,6 +78,13 @@ export class TicketVerdictWindow {
       const snapshot = snapshotFromTurnEnd(event)
       if (executor.mode === 'unfollowed') {
         this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+        return
+      }
+      if (forwardTurn) {
+        // Plain forwards have no ticket semantics. Reply to Chat directly and
+        // never let a stale failed/blocked ticket hijack the turn via post-hoc.
+        this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+        effects.push(() => this.host.notifier.replyToSession(event.executorId, snapshot.finalText, event.stopReason, event.error))
         return
       }
       const allowPostHoc = event.stopReason !== 'aborted' && event.stopReason !== 'interrupted'

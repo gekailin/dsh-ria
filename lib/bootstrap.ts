@@ -493,6 +493,7 @@ export class RiaBootstrap {
   private startPromise: Promise<void> | null = null
   private restartNoticePending: string | null = null
   private restartNoticeSending: Promise<void> | null = null
+  private restartNoticeTicketIds: string[] = []
   private restartNoticeSent = false
   private disposed = false
 
@@ -652,6 +653,38 @@ export class RiaBootstrap {
       readTranscript: async (target, options) => registry.readTranscript(target, options),
       listModels: async driverId => registry.listModels(driverId ?? 'dsh'),
       listPresets: async driverId => registry.listPresets(driverId ?? 'dsh'),
+      listDrivers: async () => registry.listDrivers()
+        .slice()
+        .sort()
+        .flatMap(driverId => {
+          const driver = registry.getDriver(driverId)
+          return driver === undefined
+            ? []
+            : [{ driverId, kind: driver.kind, capabilities: driver.capabilities }]
+        }),
+      listHostSessions: async options => {
+        const groups = await registry.listSessionsByDriver()
+        const executors = new Map(storage.listExecutors().map(executor => [executor.executorId, executor]))
+        const sessions = []
+        const errors: Array<{ driverId: string; error: string }> = []
+        for (const group of groups) {
+          if (options?.driverId !== undefined && group.driverId !== options.driverId) continue
+          if (group.error !== undefined) errors.push({ driverId: group.driverId, error: group.error })
+          for (const snapshot of group.sessions) {
+            const executor = executors.get(snapshot.executorId)
+            sessions.push({
+              ...snapshot,
+              managed: executor !== undefined,
+              mode: executor?.mode ?? null,
+              enrolled: executor !== undefined && executor.mode !== 'unfollowed' && !executor.archived,
+            })
+          }
+        }
+        sessions.sort((left, right) =>
+          left.driverId.localeCompare(right.driverId) || left.executorId.localeCompare(right.executorId))
+        errors.sort((left, right) => left.driverId.localeCompare(right.driverId))
+        return { sessions, errors }
+      },
     }
     const chatController = new ChatSessionController({
       host: chatHost,
@@ -857,12 +890,30 @@ export class RiaBootstrap {
       if (this.disposed) return
       await this.chatController?.ensureChatSession()
       if (this.disposed) return
+      this.chatOutbound?.beginBootReconcile()
       const reconcileResult = await this.supervisor?.reconcileOnBoot()
       if (this.disposed) return
       if (reconcileResult !== undefined) {
-        try { this.armRestartNotice(reconcileResult, startupStartedAt) } catch (error) {
+        // Flush boot reconciliation effects while blocked-settlement notices are
+        // still captured, so the single restart alert covers all of them.
+        await this.core?.drain()
+        const coveredIds = uniqueTicketIds([
+          ...reconcileResult.drivers.flatMap(report => report.blockedTicketIds),
+          ...reconcileResult.drivers.flatMap(report => report.deferredTicketIds ?? []),
+        ])
+        await this.chatOutbound?.endBootReconcile(coveredIds)
+        try {
+          this.armRestartNotice(reconcileResult, startupStartedAt)
+        } catch (error) {
+          await this.chatOutbound?.releaseBootCovered()
           this.log('warn', `dsh-ria: could not arm restart notice: ${error instanceof Error ? error.message : String(error)}`)
         }
+        if (this.chatOutbound !== undefined
+          && this.restartNoticePending === null && this.restartNoticeSending === null) {
+          await this.chatOutbound.releaseBootCovered()
+        }
+      } else {
+        await this.chatOutbound?.endBootReconcile([])
       }
       await this.migrateLegacyInspectorTitles()
       if (this.disposed) return
@@ -910,6 +961,7 @@ export class RiaBootstrap {
       deferred: deferredIds.map(ticketRef),
       running: runningIds.map(ticketRef),
     })
+    this.restartNoticeTicketIds = uniqueTicketIds([...blockedIds, ...deferredIds, ...runningIds])
     this.restartNoticePending = message
     void this.flushRestartNotice()
   }
@@ -931,12 +983,14 @@ export class RiaBootstrap {
     if (outbound === undefined) return
     if (this.stateConfig.read().chatSessionId === null) return
     const message = this.restartNoticePending
+    const ticketIds = this.restartNoticeTicketIds
     this.restartNoticeSending = (async () => {
       try {
-        await outbound.notifySystemAlert({ kind: 'reconcile', message })
+        await outbound.notifySystemAlert({ kind: 'reconcile', message, ticketIds })
         if (this.restartNoticePending === message) {
           this.restartNoticePending = null
           this.restartNoticeSent = true
+          outbound.commitBootCovered()
           this.writeAudit({
             event: 'restart.notice',
             scope: 'startup',
@@ -947,6 +1001,7 @@ export class RiaBootstrap {
         }
         await this.resumeQueuedChatMessages().catch(() => undefined)
       } catch (error) {
+        await outbound.releaseBootCovered()
         const detail = error instanceof Error ? error.message : String(error)
         this.log('warn', `dsh-ria: restart notice could not be delivered: ${detail}`)
         this.writeAudit({

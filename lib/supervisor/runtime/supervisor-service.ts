@@ -211,6 +211,9 @@ export class SupervisorService {
       ...(query.limit !== undefined ? { limit: query.limit } : {}),
       ...(query.includeReply !== undefined ? { includeReply: query.includeReply } : {}),
       ...(query.includeLog !== undefined ? { includeLog: query.includeLog } : {}),
+      ...(query.compact !== undefined
+        ? { compact: query.compact }
+        : query.view === 'tickets' ? { compact: true } : {}),
     })))
   }
 
@@ -443,6 +446,7 @@ export class SupervisorService {
             ...(action.retryNote != null ? { retryNote: action.retryNote } : {}),
             expectedVersion: action.expectedVersion,
             at: now,
+            actor: 'ria_chat',
           })
           break
         case 'reopen':
@@ -453,6 +457,7 @@ export class SupervisorService {
             ...(action.retryNote != null ? { retryNote: action.retryNote } : {}),
             expectedVersion: action.expectedVersion,
             at: now,
+            actor: 'ria_chat',
           })
           break
         case 'mark_reviewed':
@@ -462,6 +467,7 @@ export class SupervisorService {
             reviewedBy: action.reviewedBy,
             expectedVersion: action.expectedVersion,
             at: now,
+            actor: 'ria_chat',
           })
           break
         case 'cancel':
@@ -471,6 +477,7 @@ export class SupervisorService {
             ...(action.reason !== null ? { reason: action.reason } : {}),
             expectedVersion: action.expectedVersion,
             at: now,
+            actor: 'ria_chat',
           })
           break
         case 'steer':
@@ -593,6 +600,7 @@ export class SupervisorService {
       scope: effectiveScope,
       includeQueued: plan.includeQueued,
       reason: plan.reason,
+      actor: 'ria_chat',
       ...(hasTargets ? { ticketIds: [...plan.targetTicketIds] } : {}),
       ...(effectiveScope === 'executor' && targetExecutorIds.length > 0 ? { executorIds: targetExecutorIds } : {}),
       ...(effectiveScope === 'workspace' && plan.targetWorkspace !== null

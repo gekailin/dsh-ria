@@ -223,6 +223,12 @@ try {
     boot = createRiaBootstrap(host.fake, { stateDir: root })
     seedRestartTickets(boot, cwd)
     patchReconcileProbes(boot)
+    let capturedAlert = null
+    const originalNotifySystemAlert = boot.chatOutbound.notifySystemAlert.bind(boot.chatOutbound)
+    boot.chatOutbound.notifySystemAlert = async alert => {
+      capturedAlert = alert
+      return originalNotifySystemAlert(alert)
+    }
     await boot.start()
     const chatSessionId = boot.stateConfig.read().chatSessionId
     assert.ok(chatSessionId)
@@ -244,6 +250,12 @@ try {
     assert.match(text, /需关注（2）/)
     assert.equal(text.includes('T-restart-normal [blocked] 重启中断'), true)
     assert.equal(text.includes('T-restart-cold [blocked] 待确认（冷日志）'), true)
+    assert.ok(capturedAlert && capturedAlert.ticketIds.includes('T-restart-normal'))
+    assert.ok(capturedAlert.ticketIds.includes('T-restart-cold'))
+    const allNotices = [...chatAgent.inbox.nextTurn, ...chatAgent.inbox.nextStep]
+      .map(message => messageText(message))
+      .filter(text => text.startsWith('[RIA_TICKET_NOTICE]') || text.includes('[RIA_TICKET_NOTICE]'))
+    assert.equal(allNotices.length, 0, 'blocked settlement notices must be merged into the restart alert')
 
     const normal = boot.storage.getTicket('T-restart-normal')
     assert.equal(normal.status, 'blocked')

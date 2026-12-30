@@ -44,6 +44,16 @@ async function makeBlocked(h, executorId, ticketId) {
   return h.storage.getTicket(ticketId)
 }
 
+async function makeFailed(h, executorId, ticketId) {
+  await runningTicket(h, executorId, ticketId)
+  h.judge.verdicts.push({ kind: 'failed', error: 'remote executor failure' })
+  h.clock.advance(100)
+  h.driver.emitTurnEnd(executorId, { finalText: 'failed', at: h.clock.now() })
+  await h.runtime.drain()
+  assert.equal(h.storage.getTicket(ticketId).status, 'failed')
+  return h.storage.getTicket(ticketId)
+}
+
 try {
   // Live human input creates an observed ticket immediately and enters a claimed running attempt.
   {
@@ -445,13 +455,39 @@ try {
     assert.equal(h.storage.getTicket('T-posthoc-queued').status, 'running', 'queued ticket must wake after postHocBusy clears')
   }
 
-  // origin='ria_forward' goes through observedSlot without echoing session_user_message on ignore;
-  // empty finalText without error does not emit session_reply; non-empty carries stopReason.
+  // origin='ria_forward' with no running ticket bypasses observedSlot, is never
+  // post-hoc attributed to an old failed ticket, and replies directly to Chat.
   {
     const { h, executorId } = fresh()
-    h.judge.observedResults.push({ kind: 'ignore' })
+    const failed = await makeFailed(h, executorId, 'T-forward-old-failed')
+    const eventsBefore = h.storage.listTicketEvents(failed.ticketId).length
+    const verdictsBefore = h.judge.verdictInputs.length
+    const observedBefore = h.judge.observedInputs.length
+    h.clock.advance(10)
+    h.driver.emitInputCommitted(executorId, 'F-forward-1', 'original forwarded text', { origin: 'ria_forward', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.judge.observedInputs.length, observedBefore, 'forward must not enter observedSlot')
+    h.clock.advance(10)
+    h.driver.emitTurnEnd(executorId, { finalText: 'forwarded reply', at: h.clock.now() })
+    await h.runtime.drain()
+    const after = h.storage.getTicket(failed.ticketId)
+    assert.equal(after.status, 'failed', 'forward must not settle an old failed ticket')
+    assert.equal(after.latestReply, failed.latestReply)
+    assert.equal(h.storage.listTicketEvents(failed.ticketId).length, eventsBefore, 'forward must not append a post-hoc settlement')
+    assert.equal(h.judge.verdictInputs.length, verdictsBefore, 'forward must not run the post-hoc verdict judge')
+    assert.ok(h.chat.replies.some(reply => reply.text === 'forwarded reply'), 'forward reply must reach Chat via replyToSession')
+    assert.equal(h.storage.listTickets().length, 1)
+    assert.equal(h.chat.userMessages.length, 0)
+  }
+
+  // origin='ria_forward' reply path keeps empty-finalText suppression and
+  // carries stopReason for non-empty output.
+  {
+    const { h, executorId } = fresh()
+    const observedBefore = h.judge.observedInputs.length
     h.driver.emitInputCommitted(executorId, 'fwd-1', 'please check status', { origin: 'ria_forward', at: 1100 })
     await h.runtime.drain()
+    assert.equal(h.judge.observedInputs.length, observedBefore, 'forward must not enter observedSlot')
     assert.equal(h.chat.userMessages.some(m => m.text === 'please check status'), false)
     h.driver.emitTurnEnd(executorId, { stopReason: 'completed', finalText: '   ', at: 1150 })
     await h.runtime.drain()

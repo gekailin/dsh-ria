@@ -75,6 +75,41 @@ export interface HostQueryPort {
     description?: string
     isDefault?: boolean
   }>>
+  /** Registered executor drivers (including external ACP drivers). */
+  listDrivers?(): Promise<ReadonlyArray<HostDriverSummary>>
+  /** Host sessions from all drivers, annotated with Ria management state and list errors. */
+  listHostSessions?(options?: { driverId?: string }): Promise<HostSessionList>
+}
+
+export interface HostDriverSummary {
+  driverId: string
+  kind: 'dsh' | 'acp'
+  capabilities: {
+    supportsMidTurnSteer: boolean
+    supportsImages: boolean
+    supportsReadOnlyInspector: boolean
+  }
+}
+
+export interface HostSessionSummary {
+  executorId: string
+  driverId: string
+  title: string
+  cwd: string
+  archived: boolean
+  preset?: string | null
+  model?: { provider?: string; model?: string; reasoningEffort?: string }
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'
+  permissionPreset?: string | null
+  /** Whether an executors row currently manages this session. */
+  managed: boolean
+  mode: 'dispatch' | 'observe' | 'unfollowed' | null
+  enrolled: boolean
+}
+
+export interface HostSessionList {
+  sessions: HostSessionSummary[]
+  errors: Array<{ driverId: string; error: string }>
 }
 
 export interface ChatToolOutputSpec {

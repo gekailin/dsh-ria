@@ -40,6 +40,12 @@ export interface SessionSnapshot {
   permissionPreset?: string | null
 }
 
+export interface SessionListReport {
+  sessions: SessionSnapshot[]
+  /** Present when a remote connection or session/list refresh failed; sessions may be cached. */
+  error?: string
+}
+
 export interface DispatchPayload {
   messageId: string
   text: string
@@ -234,6 +240,8 @@ export interface ExecutorDriver {
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
+  /** Optional diagnostic listing so callers can expose remote connection failures. */
+  listSessionsReport?(): Promise<SessionListReport>
   probe(executorId: string, opts?: ProbeOptions): Promise<ProbeResult>
   create(spec: {
     cwd: string

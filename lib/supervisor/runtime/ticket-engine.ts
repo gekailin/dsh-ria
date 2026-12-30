@@ -96,6 +96,8 @@ export interface StopTicketsOptions {
   includeQueued?: boolean
   reason?: string
   abortSessions?: string[]
+  /** Actor recorded on settlements; Chat tools use ria_chat so results are not echoed back. */
+  actor?: string
 }
 
 export interface StopTicketsResult {

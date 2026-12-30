@@ -70,7 +70,7 @@ export class TicketEffectExit {
   async emit(events: readonly CommittedDomainEvent[]): Promise<void> {
     for (const event of events) {
       if (event.type === 'ticket.settled') {
-        await this.deps.notifier.emitSettled(event.ticket, event.reason)
+        await this.deps.notifier.emitSettled(event.ticket, event.reason, event.actor)
       } else if (event.type === 'follow.cancelled') {
         await this.deps.notifier.emitSettled(event.ticket, 'superseded_by_follow')
       }

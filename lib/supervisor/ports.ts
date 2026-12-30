@@ -140,6 +140,8 @@ export interface TicketNotification {
   at: number
   messageId?: string
   reason?: string
+  /** Originating actor (e.g. ria_chat for tools whose results the Chat already received). */
+  actor?: string
   plan?: PlanItem | null
   relatedTickets?: Ticket[]
 }
@@ -166,11 +168,22 @@ export interface InteractionCardNotice {
   kind: 'approval' | 'question'
   ticketId?: string
   toolName?: string
+  /** Approval request detail (tool name, arguments, escalation reason) for human review. */
+  detail?: unknown
   questions?: Array<{ id?: string; question: string; options?: Array<{ id: string; kind?: string; label: string }>; multiSelect?: boolean }>
   timeoutMode?: 'continue_in_background' | 'fail_closed'
   remainingMs?: number
   callId?: string
   hint?: string
+}
+
+export interface InteractionSettledNotice {
+  requestId: string
+  executorId: string
+  kind: 'approval' | 'question'
+  ticketId?: string
+  winner: string
+  outcome: string
 }
 
 export interface PlanTriggerNotice {
@@ -191,6 +204,8 @@ export interface SystemAlert {
   message: string
   executorId?: string
   ticketId?: string
+  /** Tickets explicitly described by this alert, used as causal wake ids. */
+  ticketIds?: readonly string[]
 }
 
 export interface ChatOutboundPort {
@@ -198,6 +213,8 @@ export interface ChatOutboundPort {
   notifySessionUserMessage(message: SessionUserMessage): Promise<string>
   notifySessionReply(message: SessionReplyMessage): Promise<void>
   notifyInteractionCard(card: InteractionCardNotice): Promise<void>
+  /** Optional lightweight status when another endpoint (e.g. native UI) settles a card first. */
+  notifyInteractionSettled?(notice: InteractionSettledNotice): Promise<void>
   notifyPlanTrigger(notice: PlanTriggerNotice): Promise<string>
   notifyPlanWatchDegraded(notice: PlanWatchDegradedNotice): Promise<void>
   notifySystemAlert(alert: SystemAlert): Promise<void>

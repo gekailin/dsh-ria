@@ -119,7 +119,9 @@ export class ObservedSlotManager {
   }
 
   /**
-   * Synchronously inspect an incoming human / ria_forward input when no ticket is running.
+   * Synchronously inspect an incoming human input when no ticket is running.
+   * A plain ria_forward turn is deliberately not observed as a task: it is
+   * marked by the ingress and replied to directly at turn_end.
    * Caller must hold withExecutorLock(executorId). Performs zero awaits and zero outbound IO.
    */
   acceptInput(
@@ -127,7 +129,7 @@ export class ObservedSlotManager {
     executor: Executor,
     peekEndedSnapshot: TurnEndSnapshot | null = null,
   ): AcceptObservedResult {
-    if (event.origin !== 'human' && event.origin !== 'ria_forward') return { started: false }
+    if (event.origin !== 'human') return { started: false }
     if (executor.mode === 'unfollowed') return { started: false }
 
     const userNotice = event.origin === 'human'

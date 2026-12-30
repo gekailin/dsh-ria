@@ -63,6 +63,15 @@ function renderCard(card: Extract<ChannelSlotChange, { kind: 'opened' }>['card']
     ...(card.ticketId === null ? [] : [`ticketId: ${card.ticketId}`]),
     ...(card.toolName === undefined ? [] : [`toolName: ${card.toolName}`]),
   ]
+  if (card.detail !== undefined) {
+    let detail: string
+    try {
+      detail = typeof card.detail === 'string' ? card.detail : JSON.stringify(card.detail, null, 2) ?? String(card.detail)
+    } catch {
+      detail = String(card.detail)
+    }
+    lines.push('detail:', detail.length > 4000 ? `${detail.slice(0, 4000)}...` : detail)
+  }
   if (card.questions !== undefined && card.questions.length > 0) {
     lines.push('questions:')
     for (const question of card.questions) {

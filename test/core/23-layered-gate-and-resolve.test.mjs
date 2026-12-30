@@ -2254,5 +2254,148 @@ function diskSnapshot(root) {
   assert.deepEqual(probed, [{ id: 'exec-auto-a', mode: 'fast' }], 'explicit preferredExecutorId must probe only that executor in fast mode')
 }
 
+// 9. Forward-only hard gate, observe explicit authorization, short option replies,
+//    and deterministic system-callback restore of blocked tickets.
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-forward-only'
+  const { workspaceId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-fo', title: 'Forward Subject' })
+  const env = makeEnv(h)
+  const s = settings()
+  const phaseACapture = []
+  const phaseA = phaseAExisting(workspaceId, phaseACapture)
+  const gate = makeGate({ decision: 'approve' })
+  const forwardOnly = human('转发消息给 Forward Subject：原来的31现在叫啥？', { forwardAttemptedThisTurn: true })
+  const blockedCreate = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '排查 31 的问题', workspaceHint: workspaceId }],
+  }, forwardOnly, s, env, { semanticGate: gate, phaseA }))
+  assert.equal(blockedCreate.ok, false)
+  assert.equal(blockedCreate.code, 'need_user_confirm')
+  assert.equal(gate.calls.length, 0, 'forward-only create must be rejected before LLM gate')
+  assert.equal(phaseACapture.length, 0, 'forward-only create must not reach Phase A')
+
+  const explicit = human('让 Forward Subject 修复这个问题', { forwardAttemptedThisTurn: true })
+  const allowed = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复问题', workspaceHint: workspaceId, executorHint: 'Forward Subject' }],
+  }, explicit, s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
+  assert.equal(allowed.ok, true, JSON.stringify(allowed))
+}
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-observe-explicit'
+  const { executorId: observeId, workspaceId } = seedWorkspaceAndExecutor(h, {
+    cwd, executorId: 'exec-observe-only', title: 'Observe Session', mode: 'observe',
+  })
+  const env = makeEnv(h)
+  const s = settings()
+  const phaseA = phaseAExisting(workspaceId, [], { preferredExecutorId: observeId })
+  const gate = makeGate({ decision: 'approve' })
+  const generic = human('转发消息给 Observe Session：帮我看看日志')
+  const observeBlocked = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '排查日志', workspaceHint: workspaceId, executorHint: 'exec-observe-only' }],
+  }, generic, s, env, { semanticGate: gate, phaseA }))
+  assert.equal(observeBlocked.ok, false)
+  assert.equal(observeBlocked.code, 'need_user_confirm')
+  assert.equal(gate.calls.length, 0, 'unconfirmed observe dispatch must be rejected before semantic gate')
+  assert.match(observeBlocked.reason, /observe/)
+
+  const pickedDispatch = human('B', {
+    recentAssistantMessages: [{
+      seq: 0,
+      turn: 0,
+      at: 900,
+      text: 'A. 只转发原文，不建单\nB. 明确授权向该 observe 会话派单并修复',
+    }],
+  })
+  const g2 = makeGate({ decision: 'approve' })
+  const observeAllowed = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '排查日志', workspaceHint: workspaceId, executorHint: 'exec-observe-only' }],
+  }, pickedDispatch, s, env, { semanticGate: g2, phaseA }))
+  assert.equal(observeAllowed.ok, true, JSON.stringify(observeAllowed))
+  assert.equal(g2.calls.length, 1)
+  assert.equal(g2.calls[0].evidence.resolvedOptionReply.label, 'B')
+  assert.match(g2.calls[0].evidence.resolvedOptionReply.text, /observe/)
+}
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-system-restore'
+  const { executorId } = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-sys-restore', title: 'Restore Executor' })
+  createTicket(h, { ticketId: 'T-SYS-BLOCK', cwd, executorId, at: 1000 })
+  settleTicket(h, 'T-SYS-BLOCK', 'blocked', { blockerMessage: '等待输入', at: 1200 })
+  assert.equal(h.storage.getTicket('T-SYS-BLOCK').status, 'blocked')
+  const env = makeEnv(h)
+  const s = settings()
+  const rejectingGate = makeGate({ decision: 'reject', code: 'need_user_confirm', reason: 'should not be called' })
+  const restore = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-SYS-BLOCK', patch: { acceptance: '新的验收标准' } }],
+  }, system({ activeTurnWakeTicketIds: ['T-SYS-BLOCK'] }), s, env, { semanticGate: rejectingGate }))
+  assert.equal(restore.ok, true, JSON.stringify(restore))
+  assert.equal(restore.resolvedPlan.actions[0].restore, true)
+  assert.equal(rejectingGate.calls.length, 0, 'woken blocked restore is deterministically approved')
+
+  const notWoken = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-SYS-BLOCK', patch: { acceptance: '越权标准' } }],
+  }, system(), s, env, { semanticGate: makeGate() }))
+  assert.equal(notWoken.ok, false)
+  assert.equal(notWoken.code, 'invalid_intent')
+  const unrelatedCancel = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'cancel', ticketId: 'T-SYS-BLOCK', reason: 'system guess' }],
+  }, system({ activeTurnWakeTicketIds: ['T-OTHER'] }), s, env, { semanticGate: makeGate() }))
+  assert.equal(unrelatedCancel.ok, false)
+  assert.equal(unrelatedCancel.code, 'invalid_intent')
+}
+{
+  const h = fresh()
+  const env = makeEnv(h)
+  const s = settings()
+  const gate = makeGate({ decision: 'approve' })
+  const optionSnapshot = human('A', {
+    recentAssistantMessages: [{
+      seq: 0,
+      turn: 0,
+      at: 900,
+      text: 'A. 只转发原文，不建单\nB. 建单派发并修复',
+    }],
+  })
+  const planResult = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', notes: '选项解析测试计划' }],
+  }, optionSnapshot, s, env, { semanticGate: gate }))
+  assert.equal(planResult.ok, true, JSON.stringify(planResult))
+  assert.equal(gate.calls.length, 1)
+  assert.equal(gate.calls[0].evidence.resolvedOptionReply.label, 'A')
+  assert.equal(gate.calls[0].evidence.resolvedOptionReply.text, '只转发原文，不建单')
+  assert.ok(gate.calls[0].evidence.recentAssistantMessages.some(message => message.text.includes('B. 建单派发并修复')))
+}
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-executor-hint'
+  const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-consult', title: 'Ria 顾问' })
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-dev', title: 'Ria 开发', workspaceId: seeded.workspaceId })
+  const env = makeEnv(h)
+  const s = settings()
+  const phaseA = phaseAExisting(seeded.workspaceId, [], { preferredExecutorId: 'exec-dev' })
+  const resolved = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '只读复核方案', workspaceHint: seeded.workspaceId, executorHint: 'Ria 顾问' }],
+  }, human('请让 Ria 顾问复核方案'), s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
+  assert.equal(resolved.ok, true, JSON.stringify(resolved))
+  assert.equal(resolved.resolvedPlan.creates[0].preferredExecutorId, 'exec-consult',
+    'explicit executorHint must override Phase A preferred executor')
+  const missing = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '只读复核方案', workspaceHint: seeded.workspaceId, executorHint: '不存在的执行者' }],
+  }, human('请让这个执行者复核'), s, env, { semanticGate: makeGate({ decision: 'approve' }), phaseA }))
+  assert.equal(missing.ok, false)
+  assert.equal(missing.code, 'need_user_confirm')
+}
+
 for (const h of harnesses) h.cleanup()
 console.log('23-layered-gate-and-resolve ok')

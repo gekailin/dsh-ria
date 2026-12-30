@@ -223,7 +223,9 @@ try {
     // Native UI wins; a late chat response returns already_decided with winner native_ui.
     const nativeWin = deferred()
     const called2 = deferred()
+    const nativeDetail = { toolName: 'bash', arguments: { command: 'echo hi' }, reason: '提权审批' }
     const req2 = approval(executorId, {
+      detail: nativeDetail,
       fallbackToNativeUi: async () => {
         called2.resolve()
         return await nativeWin.promise
@@ -231,8 +233,13 @@ try {
     })
     const pending2 = h.runtime.onInteraction(req2)
     await called2.promise
+    assert.deepEqual(h.chat.cards.find(item => item.requestId === req2.requestId)?.detail, nativeDetail)
     nativeWin.resolve({ kind: 'allow_once' })
     assert.equal((await pending2).kind, 'allow_once')
+    assert.ok(h.chat.interactionSettled.some(item => item.requestId === req2.requestId
+      && item.winner === 'native_ui'
+      && item.outcome === 'allow_once'))
+    assert.equal(h.chat.interactionSettled.some(item => item.requestId === req1.requestId), false)
     const late2 = await h.runtime.respondInteraction(req2.requestId, { kind: 'reject' })
     assert.equal(late2.ok, false)
     assert.equal(late2.code, 'already_decided')

@@ -663,6 +663,75 @@ try {
     ))
   }
 
+  // Assistant option context survives turn/end, while forwardAttemptedThisTurn is turn-scoped.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 100, time: 1000, data: { turn: 7 } })
+    buffer.onSessionEvent('S-chat', {
+      type: 'assistant/message',
+      seq: 101,
+      time: 1001,
+      data: {
+        turn: 7,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: '请选择：A. 只转发原文，不建单；B. 建单派发并修复' }],
+        },
+      },
+      surfaceOp: 'append',
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 102, time: 1002, data: { turn: 7, reason: 'completed' } })
+    assert.ok(buffer.snapshot().recentAssistantMessages.some(message => message.text.includes('A. 只转发原文')))
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 103, time: 1003, data: { turn: 8 } })
+    buffer.onSessionEvent('S-chat', {
+      type: 'user/message',
+      seq: 104,
+      time: 1004,
+      data: { source: { kind: 'user' }, content: 'A' },
+      surfaceOp: 'append',
+    })
+    buffer.onPreStepClaimed(8, [{ id: 'human-a', source: { kind: 'user' }, content: 'A' }])
+    assert.equal(buffer.snapshot().forwardAttemptedThisTurn, false)
+    buffer.noteForwardAttempt()
+    assert.equal(buffer.snapshot().forwardAttemptedThisTurn, true)
+    assert.ok(buffer.snapshot().recentAssistantMessages.some(message => message.text.includes('B. 建单派发并修复')))
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 105, time: 1005, data: { turn: 8, reason: 'completed' } })
+    assert.equal(buffer.snapshot().forwardAttemptedThisTurn, false)
+    buffer.reset()
+    assert.deepEqual(buffer.snapshot().recentAssistantMessages, [])
+
+    const hydrated = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      host: {
+        async readSessionEvents() {
+          return [
+            { type: 'turn/start', seq: 1, time: 1100, data: { turn: 9 } },
+            {
+              type: 'assistant/message',
+              seq: 2,
+              time: 1101,
+              data: {
+                turn: 9,
+                message: {
+                  role: 'assistant',
+                  content: [{ type: 'text', text: '恢复后的选项 A / B' }],
+                },
+              },
+              surfaceOp: 'append',
+            },
+          ]
+        },
+      },
+      clock: h.clock,
+    })
+    await hydrated.ensureHydrated()
+    assert.ok(hydrated.snapshot().recentAssistantMessages.some(message => message.text.includes('恢复后的选项')))
+  }
+
   console.log('29-recent-user-buffer-and-prestep ok')
 } finally {
   for (const h of harnesses) h.cleanup()

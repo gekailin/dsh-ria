@@ -178,7 +178,10 @@ export class ReconManager {
     if (!driver) {
       return { action: 'skipped', decision: 'skip', workspace, ticketId: null, reason: 'driver_missing' }
     }
-    const supportsInspector = driver.capabilities.supportsReadOnlyInspector === true
+    // ACP v1 agents cannot mount Ria's inspector tools, and their workspace may
+    // be on another host. Never pass the Master inspectorRoot to an ACP process;
+    // use the local DSH degraded_transcript path instead.
+    const supportsInspector = driver.capabilities.supportsReadOnlyInspector === true && driver.kind !== 'acp'
     const localDriver = isLocalDriver(locator.driverId)
     const targetSessions = this.collectTargetSessions(workspace, request.sessionIds)
     const newSessionIds = targetSessions.filter(session => session.eligible && session.profiledAt === null).map(session => session.executorId)

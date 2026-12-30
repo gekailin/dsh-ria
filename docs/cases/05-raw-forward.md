@@ -10,7 +10,8 @@
 >   - Chat 擅自改写/润色/扩写用户的原话后再调 `ria_chat_forward`
 >
 > **状态**：已定稿（与 [architecture.md](../architecture.md) 同步）
-> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、**`settings.contextAssist` 合法链路**（Chat 发起 `ria_chat_tickets(actions:[steer, kind='context_assist'])` + Supervisor 双层门控含 `activeTurnWakeTicketIds` / `isClaimed(T)` / 同回合每单至多 1 条占位 + `ifBusyOnly` DSH `agent.inject()` 绝不误唤醒且异常 `turn/end` 同步 `inbox.remove()`、`supportsMidTurnSteer===false` 零打断）、**无原生 `steer` 执行者（`supportsMidTurnSteer===false`）用户显式 `steer` 的当轮确认式 `interruptAndContinue`（工单保持 `running` 不按取消处理）**、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、转发消息与用户原生直发等价走 `observedSlot` 实时建 `origin='observed'` 工单 + `turn_end` 观察回传（零合并窗口定时器）、**forward 不设 capability 门槛（所有驱动必须实现）；DSH 以 `steer` 模式、ACP 以既有 `session/prompt`（忙时事件驱动排队，不打断当前回合）原样送达**及与在跑工单的无污染边界、以及全链路审计记录。
+> **涉及要点**：正交工具 **`ria_chat_forward({ target, content, attachments?, chatContext? })`**、**两级 Gate 防绕过铁律（硬规则 + LLM 原文忠实度核验）**、严防借 `forward` 绕过 `contextAssist=false` 或跳过工单派发、**`settings.contextAssist` 合法链路**（Chat 发起 `ria_chat_tickets(actions:[steer, kind='context_assist'])` + Supervisor 双层门控含 `activeTurnWakeTicketIds` / `isClaimed(T)` / 同回合每单至多 1 条占位 + `ifBusyOnly` DSH `agent.inject()` 绝不误唤醒且异常 `turn/end` 同步 `inbox.remove()`、`supportsMidTurnSteer===false` 零打断）、**无原生 `steer` 执行者（`supportsMidTurnSteer===false`）用户显式 `steer` 的当轮确认式 `interruptAndContinue`（工单保持 `running` 不按取消处理）**、对未纳管普通会话唯一命中时自动轻量纳管为 `mode='observe'`（不升 `dispatch`、不跑工作区摸底）、**转发回合不进入 `observedSlot`**（无运行工单时以 `forwardTurn` 标记在 `turn_end` 直接 `session_reply` 回传 Chat，落在运行工单时仅作为其输入）、**forward 不设 capability 门槛（所有驱动必须实现）；DSH 以 `steer` 模式、ACP 以既有 `session/prompt`（忙时事件驱动排队，不打断当前回合）原样送达**及与在跑工单的无污染边界、以及全链路审计记录。
+> **2026-12-30 语义更新**：**无运行中工单的 `ria_chat_forward` 回合不再进入 `observedSlot`，也不参与 post-hoc 候选归因**；该回合以 `forwardTurn` 标记并在 `turn_end` 直接经 `session_reply` 回传 Chat，绝不改写历史 `failed` 工单。只有转发落在运行中工单时才作为该工单输入记录。下文旧流程中“forward 建 observed 工单/走事后归因”的描述均以此新语义为准。
 
 ---
 
@@ -92,9 +93,9 @@ ria_chat_forward({
   │
   └─ [Step 4] 后续观察、自动建单协同与回复回传（零特判，复用统一事件流）
        · 输入实际被会话领取时（DSH 为模型步骤落盘；ACP 为开始 session/prompt 前），驱动发出 input_committed(origin='ria_forward', messageId='ria_fwd_<uuid>')：
-           - 因 forward 本身零额外状态，若该会话此刻无活跃 Ria 工单 → 自动走统一的 §5 observedSlot 实时分类路径（分类期间不推进持久化 lastObservedSeq）：
-               · 属于实质可交付任务或命中已有 blocked(blockerOwner='user') 老单 → 建 origin='observed' 新单（new_task）或原地恢复老单（resume_existing，置 trigger='human_direct', claimedAt=now, claimedSeq=event.seq）进入 running；回合结算将执行者回复原文记入 Ticket.latestReply（≤64 KiB 上限）+ resolution，走完全统一的标准工单通知，由 Chat 如实转告用户（与普通派单零区别）；
-               · 未被任何工单收录（observedSlot 判 ignore 且事后归因 unrelated）→ 因本条消息由 Chat 自己转发（origin='ria_forward'，而非 origin='human'），Chat 已天然知情，**不回推 `session_user_message` 回声**；执行者 turn_end 回复仍按已纳管执行者统一规则，直接经 `session_reply` 交给 Chat 如实转告用户！
+           - 若该会话此刻有活跃 Ria 工单 → 转发原文仅作为该工单的输入记录，不改工单状态、不新建 observed 工单，也不写入 pendingMessageIds；
+           - 若此刻无活跃 Ria 工单 → **不进入 observedSlot、不触发事后归因**；本轮标记 forwardTurn，turn_end 直接经 session_reply 把执行者回复/错误回传 Chat；
+           - 历史 failed 工单不会被该转发回合改写或补结算；若该会话后续有真实人类原生直发，仍按统一 observedSlot / session_reply 规则处理。
 ```
 
 ---
@@ -132,7 +133,7 @@ ria_chat_forward({
 
 假设阿程此刻正在运行工单 `T-204(running)`，而用户发「把这句话直接转给阿程：先别动数据库 schema，先只把接口契约写出来给我看」：
 - **底层投递方式**：`driver.forward()` 由各驱动按自身能力原样投递，且不改系统提示/会话模型配置、不重建会话；ACP 的忙时队列仅存活于当前驱动连接，断线/重启/归档会丢弃尚未提交的排队项。DSH 使用 **`steer` 模式**（`sessionController.prompt({ mode: 'steer', ... })`）以便**尽快送达**：会话空闲时立即开启新回合；正在运行回合时进入 `next-step`，在当前步骤结束后**最近的 step 边界立刻插入**。ACP v1 无 mid-turn steer，`AcpDriver.forward()` 对既有会话发 **`session/prompt`**：空闲时立即开回合；当前 prompt 在跑时进入驱动内部事件驱动队列，等当前回合结束/取消后再按序发送（不主动 `session/cancel` 打断当前回合）。两者都不把非工单消息混入 `T-204.pendingMessageIds`，`forward` 层仍保持零状态：
-  1. 对 DSH：`T-204.pendingMessageIds` 保持 100% 干净；若 `T-204` 仍在跑，该转发原话会在最近 step 边界立即被看到，并随 `T-204` 本轮 `TurnVerdict` 统一结算把最终回复带回给用户；若 `T-204` 恰在送达前收尾，则由 `steer` 立即开启新回合走统一 `observedSlot / session_reply` 路径。对 ACP：转发在当前 prompt 结束后才发送，不打断正在跑的本轮，也不写入 `T-204.pendingMessageIds`，随后按统一 `observedSlot / session_reply` 或仍在跑工单的事件归属路径处理；
+  1. 对 DSH：`T-204.pendingMessageIds` 保持 100% 干净；若 `T-204` 仍在跑，该转发原话会在最近 step 边界立即被看到，并随 `T-204` 本轮 `TurnVerdict` 统一结算把最终回复带回给用户；若 `T-204` 恰在送达前收尾，则由 `steer` 立即开启新回合，按无运行工单的 forwardTurn 直回 `session_reply` 路径处理。对 ACP：转发在当前 prompt 结束后才发送，不打断正在跑的本轮，也不写入 `T-204.pendingMessageIds`，随后按有运行工单时作为工单输入、无运行工单时 `session_reply` 直回处理；
   2. 如果用户实质上是想给正在跑的 `T-204` 纠偏，Gate 在审核时仍能看到 `sess_cheng` 正跑着相关工单 `T-204`——
      - 若用户只是说「告诉阿程别动数据库」（未要求原文直转）→ Gate 判为工单纠偏，`reject(code='invalid_intent', reason='阿程正在跑相关工单 T-204，请使用 ria_chat_tickets(actions:[steer])')`；
      - 若用户明确强调「**原话直转**」→ 放行 `driver.forward`；DSH 以 `steer` 模式原样尽快送达，ACP 以 `session/prompt` 在当前回合结束后发送。
@@ -140,10 +141,10 @@ ria_chat_forward({
 
 ### 4.4 转发后的回复回传（`forward` 零状态，复用已纳管执行者统一规则）
 
-- **`forward` 本身完全无状态**（不维护独立转发状态表）：转发目标必已处于 `dispatch / observe`（未纳管者已自动轻量登记 `observe`），与全系统动向完备不变量精确对齐：
-  - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`input_committed.origin === 'ria_forward'`），Chat 已天然知道发了什么，因此即便未建单也**绝不回推 `session_user_message`**（该事件仅用于用户绕过 Chat 在原生会话直接发消息或中途 `steer` `origin === 'human'` 但未建单的场景）；
-  - **出口 A（被工单收录）**：若被 `observedSlot` 建为 `origin='observed'` 新单、原地续接 `blocked` 老单或事后归因命中老单，执行者完整回复原文与结论统一记入 **`Ticket.latestReply` + `resolution`**，走统一标准工单通知由 Chat 如实转告用户（不分 `forward` 还是普通派单）；
-  - **出口 B（未被任何工单收录）**：对所有 `mode = 'dispatch' | 'observe'` 的已纳管执行者，凡 `turn_end` 未被任何工单收录且有非空回复或错误，统一经 **`session_reply`**（内联 `finalText`，超长提示经 `ria_host_query(transcript)` 补读）由 Chat 如实转告用户。
+- **`forward` 回合不进入 `observedSlot`，也不做 post-hoc 候选归因**：转发目标必已处于 `dispatch / observe`（未纳管者已自动轻量登记 `observe`）：
+  - **发消息侧不回声**：`ria_chat_forward` 本身由 Chat 发起（`input_committed.origin === 'ria_forward'`），Chat 已天然知道发了什么，**绝不回推 `session_user_message`**；
+  - **落在运行中工单**：仅作为该工单输入参与既有 TurnVerdict 结算，执行者回复原文与结论记入 **`Ticket.latestReply` + `resolution`**，走标准工单通知；
+  - **无运行中工单**：本轮以 `forwardTurn` 标记，`turn_end` 直接经 **`session_reply`**（内联 `finalText`/错误，超长提示经 `ria_host_query(transcript)` 补读）回传 Chat；不会新建 observed 工单，也不会把该回合归因到历史 `failed` 工单。
 - **不引入防抖定时器**：严格遵守 `AGENTS.md` 零定时器红线——以 `turn_end` 作为唯一回传边界，不使用合并窗口定时器。
 
 ### 4.5 `settings.contextAssist === true` 时的合法补充路径（Chat 发起 + Supervisor 双层门控）
@@ -176,5 +177,5 @@ ria_chat_forward({
 | **9. 转发消息携带图片/文件附件** | 校验 `capabilities.supportsImages` 与路径安全后随原话一并投递；目标不支持图片时提前拒绝并提示 |
 | **10. 目标会话转发投递失败（如会话刚被关闭/失联）** | `driver.forward` 报错同步返回给 Chat，记录 `audit.jsonl(outcome='failed')`，绝不假报已送达 |
 | **11. 转发发出后目标会话触发工具审批或 `ask_user_question`** | 因目标会话已挂接统一 `DshSessionDriver` 监听，审批/问答无缝走统一 `LiveDecisionSlot` 多端竞速并通知 Chat |
-| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若已进入 `origin='observed'` 工单，由 `reconcileDriver` 按已落库水位 `lastObservedSeq` 统一回放对账；若为未建单短问答，因 `forward` 保持极简无状态，重启不伪造状态（若期间有 `askTimed` 超时转 `continued`，`continued_questions` 允许 `ticketId = null` 经 `reconcileDriver` 双向对账承接），用户可随时通过 `ria_host_query({ kind: 'transcript' })` 查看最新回复 |
+| **12. 转发后目标会话正在执行期间 `dsh web` 重启** | 若该转发落在运行工单，由 `reconcileDriver` 按已落库水位 `lastObservedSeq` 统一回放对账；若无运行工单的短问答不建单、不伪造状态（若期间有 `askTimed` 超时转 `continued`，`continued_questions` 允许 `ticketId = null` 经 `reconcileDriver` 双向对账承接），用户可随时通过 `ria_host_query({ kind: 'transcript' })` 查看最新回复 |
 | **13. `contextAssist=true` 时 Chat 想给未领取（`!isClaimed(T)`）、已结束、已取关或无原生 `steer` 能力的会话发 `context_assist`** | `!isClaimed(T)` / 非 `running` / `activeVerdicts` / `!isEnrolled(E)` / 未命中 `activeTurnWakeTicketIds` / 同回合超 1 条均由 Level 1 硬门禁瞬间拒绝；目标会话恰好回合闭合或属 `supportsMidTurnSteer === false` 驱动时 `ifBusyOnly` 返回 `{ delivered: false }`，零误唤醒、零打断、零 `pendingMessageIds` 挂死 |

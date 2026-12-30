@@ -26,7 +26,7 @@
 
 | 工具 | 定位 | 签名与防误用规则 |
 |---|---|---|
-| `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'plans' \| 'cognitions', filter?, limit?, includeReply?, includeLog? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
+| `ria_chat_query` | **复合只读查询** | `ria_chat_query({ queries: QuerySpec[] })`，每条 `QuerySpec = { view: 'workspaces' \| 'sessions' \| 'tickets' \| 'topics' \| 'plans' \| 'cognitions', filter?, limit?, includeReply?, includeLog?, compact? }`（支持一次同查多个视角，如发 `s` 时一次查 `workspaces + sessions + tickets`；Chat 入口的 `tickets` 默认 `compact:true` 返回 `goalPreview/goalLength` 等摘要，需完整 goal/notes/attempts 时传 `compact:false`）。<br>仅用于纯信息询问或模糊指代定位；用户已直呼名称时**不先调用**。 |
 | `ria_chat_scope` | **声明式批量纳管与建员 Intent** | `ria_chat_scope({ ops: ScopeOp[], chatContext?: string })`，每条 `ScopeOp = { action: 'takeover' \| 'observe' \| 'unfollow' \| 'set_observe_auto_approve' \| 'create_executor', targetType?: 'all_workspaces' \| 'workspaces' \| 'sessions' \| 'auto', targets?: string[], forceRecon?: boolean, enabled?: boolean, workspaceHint?: string, driverHint?: string, title?: string, presetHint?: string, preset?: string, posTags?: string[], negTags?: string[], modelHint?: string, model?: ModelRef, sandboxMode?: 'read-only' \| 'workspace-write' \| 'danger-full-access', mode?: 'dispatch' \| 'observe' }`（其中 `set_observe_auto_approve` 为单一全局开关 `settings.observeAutoApprove`，仅传 `enabled`，不按单会话配置；`create_executor` 支持指定会话名 `title` 与 Agent `presetHint / preset`，DSH 仅新建会话可设 `preset`）<br>① 复合命令（如“接管 xx 工作区和 yy 会话，关注 zz 工作区和 ww 会话，取关 uu”）**合并为一次调用**；<br>② 严禁 Chat 自己把工作区展开成 `sessionIds`；若误展开，Gate 直接 `reject` 并写明原因让 Chat 重新调用；<br>③ **统一可选 `chatContext?: string`（自然语言，≤300 字）**：供 Chat 补充长对话里掌握的别名/背景线索（如“用户之前把「xxx文档管理」(sess_wen) 称为阿文”），由 Gate 结合 `RecentUserBuffer` + 长期记忆 + 宿主真实列表交叉核实。 |
 
 ### 先展开到具体 Session 再过 Gate 二元裁决（`approve / reject`）
@@ -120,7 +120,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 `takeover`、`observe` 仅在出现新工作区或未画像会话时调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ locator, sessionIds, force? })`；显式“重新调研”（`forceRecon`）始终调用。对既有已画像会话做 `observe` / `takeover` / `unfollow` 等纯模式变更不调度 recon，即使仓库 `HEAD` 已前进也不得借此触发 `full`：
 
 #### 第一步：先补齐再算增量（零 LLM、零定时器）
-先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（非本机 `'dsh'` 驱动——远程 DSH `'dsh:<name>'` 与统一连接命令的 ACP `'acp:<name>'`——严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗，且按 `capabilities.supportsReadOnlyInspector` 分档：支持强只读则在目标驱动开只读临时会话，否则降级为无本机 FS 工具的轻量会话回查画像）：
+先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（非本机 `'dsh'` 驱动——远程 DSH `'dsh:<name>'` 与统一连接命令的 ACP `'acp:<name>'`——严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗；远程 DSH 若 `capabilities.supportsReadOnlyInspector` 为真则在目标驱动开只读临时会话，**ACP 一律降级为本机 DSH 的 `degraded_transcript` 回查会话画像**，不把本机 `<riaRoot>/inspectors` 路径传给 ACP，也不要求 ACP 调用 `ria_inspector_*` 工具）：
 
 | 需求类型 | 判定条件 | 含义 |
 |---|---|---|

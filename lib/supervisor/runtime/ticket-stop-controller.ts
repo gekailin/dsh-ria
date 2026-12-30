@@ -174,6 +174,7 @@ export class TicketStopController {
     cancelReason: string,
     includeQueued: boolean,
   ): { phaseATickets: Ticket[]; pausedPlanIds: string[]; releasedOpenExecutors: Set<string>; deferredToPhaseB: Ticket[] } {
+    const stopActor = opts.actor ?? 'system:stop'
     const pausedPlanIds: string[] = []
     const phaseATickets: Ticket[] = []
     const releasedOpenExecutors = new Set<string>()
@@ -203,7 +204,7 @@ export class TicketStopController {
             ticket.ticketId,
             'blocked',
             { blockerCode: 'user_paused', blockerMessage: pauseReason, attemptMode: 'none', summary: pauseReason },
-            'system:stop',
+            stopActor,
             at,
             ticket.version,
           ))
@@ -213,7 +214,7 @@ export class TicketStopController {
             ticket.ticketId,
             'cancelled',
             { resolution: { outcome: 'cancelled', reason: cancelReason }, attemptMode: 'none', reviewedBy: 'user' },
-            'system:stop',
+            stopActor,
             at,
             ticket.version,
           ))
@@ -252,6 +253,7 @@ export class TicketStopController {
     pauseReason: string,
     cancelReason: string,
   ): Promise<{ ticket: Ticket; executorId: string | null; wasClaimed: boolean; releasedOpenExecutorId?: string | null } | null> {
+    const stopActor = opts.actor ?? 'system:stop'
     let settled: Ticket | null = null
     let stoppedExecutorId: string | null = null
     let releasedOpenExecutorId: string | null = null
@@ -267,7 +269,7 @@ export class TicketStopController {
             fresh.ticketId,
             'blocked',
             { blockerCode: 'user_paused', blockerMessage: pauseReason, attemptMode: 'none', summary: pauseReason },
-            'system:stop',
+            stopActor,
             effectiveAt,
             fresh.version,
           )
@@ -277,7 +279,7 @@ export class TicketStopController {
             fresh.ticketId,
             'cancelled',
             { resolution: { outcome: 'cancelled', reason: cancelReason }, attemptMode: 'none', reviewedBy: 'user' },
-            'system:stop',
+            stopActor,
             effectiveAt,
             fresh.version,
           )
@@ -321,7 +323,7 @@ export class TicketStopController {
               latestReply: activeEntry?.snapshot.finalText,
               summary: pauseReason,
             },
-            'system:stop',
+            stopActor,
             effectiveAt,
             current.version,
             cursor,
@@ -338,7 +340,7 @@ export class TicketStopController {
               latestReply: activeEntry?.snapshot.finalText,
               reviewedBy: 'user',
             },
-            'system:stop',
+            stopActor,
             effectiveAt,
             current.version,
             cursor,

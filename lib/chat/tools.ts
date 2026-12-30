@@ -140,6 +140,7 @@ const QUERY_PARAMETERS = objectSchema({
       limit: INTEGER,
       includeReply: BOOLEAN,
       includeLog: BOOLEAN,
+      compact: BOOLEAN,
     }, ['view']),
   },
 }, ['queries'])
@@ -204,7 +205,7 @@ const TICKETS_PARAMETERS = objectSchema({
       goal: STRING,
       acceptance: STRING,
       workspaceHint: STRING,
-      executorHint: STRING,
+      executorHint: { type: 'string', description: '可选：指定既有纳管执行者的准确 ID 或唯一标题；与 newExecutor 互斥。' },
       newExecutor: objectSchema({
         title: STRING,
         preset: STRING,
@@ -308,10 +309,12 @@ const SESSION_PARAMETERS = objectSchema({
 }, ['ops'])
 
 const HOST_QUERY_PARAMETERS = objectSchema({
-  kind: { type: 'string', enum: ['transcript', 'models', 'presets'] },
+  kind: { type: 'string', enum: ['transcript', 'models', 'presets', 'drivers', 'sessions'] },
   target: STRING,
   maxChars: INTEGER,
   driverId: STRING,
+  limit: INTEGER,
+  unmanagedOnly: BOOLEAN,
 }, ['kind'])
 
 const CHANNEL_SEND_PARAMETERS = objectSchema({
@@ -329,7 +332,7 @@ const OUTCOME_OUTPUT: ChatToolOutputSpec = {
 }
 
 const DOMAIN_TOOL_DESCRIPTIONS: Record<ChatToolName, string> = {
-  ria_chat_query: 'Ria 领域只读多视角查询（workspaces / sessions / tickets / topics / plans / cognitions），不过 Gate。',
+  ria_chat_query: 'Ria 领域只读多视角查询（workspaces / sessions / tickets / topics / plans / cognitions），不过 Gate；tickets 默认 compact 摘要（goalPreview/goalLength），需要完整 goal/notes/attempts 时显式 compact:false，完整回复用 includeReply:true。',
   ria_chat_scope: '声明式纳管操作：接管、仅关注、取消关注、切换全局关注代批开关、新建专用执行者（只建执行者；要同时建单派发请用 ria_chat_tickets.create.newExecutor）。',
   ria_chat_plan: '创建或更新轻量一次性计划（pending / active / paused），设置 schedule / on_boot / on_tickets / on_driver_ready 触发器。',
   ria_chat_tickets: '批量创建工单或对既有工单执行 update / steer / cancel / reopen / mark_reviewed；create.newExecutor 可在建单时立即新建专用执行者并派发该工单。',
@@ -357,7 +360,17 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
       if (!isRecord(args)) return { ok: false, code: 'invalid_intent', reason: '工具参数必须是对象' }
       await deps.buffer.ensureHydrated(exec?.signal)
       const intent = { ...args, tool: name } as unknown as ChatToolIntent
-      return formatSupervisorToolOutcome(await deps.supervisor.submit(intent, deps.buffer.snapshot()))
+      if (name === 'ria_chat_forward') deps.buffer.noteForwardAttempt()
+      const outcome = await deps.supervisor.submit(intent, deps.buffer.snapshot())
+      if (name === 'ria_chat_query' && isRecord(outcome) && outcome.ok === true && isRecord(outcome.result)
+        && Array.isArray(outcome.result.results)) {
+        for (const result of outcome.result.results) {
+          if (isRecord(result) && result.view === 'tickets' && Array.isArray(result.items)) {
+            deps.buffer.recordObservedTicketVersions(result.items as Array<{ ticketId?: unknown; version?: unknown }>)
+          }
+        }
+      }
+      return formatSupervisorToolOutcome(outcome)
     },
   })
 
@@ -375,7 +388,7 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
 
   tools.push({
     name: CHAT_HOST_QUERY_TOOL_NAME,
-    description: '宿主只读查询（不过 Gate）：kind=transcript 读取执行者会话原文；kind=models 查询模型目录；kind=presets 查询 Agent Preset 目录。',
+    description: '宿主只读查询（不过 Gate）：kind=transcript 读取执行者会话原文；kind=models 查询模型目录；kind=presets 查询 Agent Preset 目录；kind=drivers 查看已注册驱动与能力；kind=sessions 查看包含外部驱动未纳管会话在内的宿主会话及列表错误（可 driverId / unmanagedOnly / limit）。',
     parameters: HOST_QUERY_PARAMETERS,
     output: OUTCOME_OUTPUT,
     isConcurrencySafe: () => true,
@@ -400,7 +413,34 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
           const driverId = typeof args.driverId === 'string' && args.driverId.trim().length > 0 ? args.driverId.trim() : undefined
           return toLosslessJson({ ok: true, kind, driverId: driverId ?? null, result: await deps.hostQuery.listPresets(driverId) })
         }
-        return { ok: false, error: 'kind 必须是 transcript、models 或 presets' }
+        if (kind === 'drivers') {
+          if (deps.hostQuery.listDrivers === undefined) return { ok: false, error: '当前宿主查询端口不支持 drivers' }
+          return toLosslessJson({ ok: true, kind, result: await deps.hostQuery.listDrivers() })
+        }
+        if (kind === 'sessions') {
+          if (deps.hostQuery.listHostSessions === undefined) return { ok: false, error: '当前宿主查询端口不支持 sessions' }
+          const driverId = typeof args.driverId === 'string' && args.driverId.trim().length > 0 ? args.driverId.trim() : undefined
+          const raw = await deps.hostQuery.listHostSessions(driverId === undefined ? undefined : { driverId })
+          const filtered = args.unmanagedOnly === true
+            ? raw.sessions.filter(session => !session.managed)
+            : raw.sessions
+          const limit = typeof args.limit === 'number' && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+            : 50
+          const shown = filtered.slice(0, limit)
+          return toLosslessJson({
+            ok: true,
+            kind,
+            driverId: driverId ?? null,
+            result: {
+              sessions: shown,
+              total: filtered.length,
+              limited: filtered.length > shown.length,
+              errors: raw.errors,
+            },
+          })
+        }
+        return { ok: false, error: 'kind 必须是 transcript、models、presets、drivers 或 sessions' }
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }

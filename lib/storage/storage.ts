@@ -568,6 +568,7 @@ export class RiaStorage implements ReadonlyRiaStorage {
           type: 'ticket.settled',
           ticket: next,
           reason: notificationReason ?? this.settlementReason(next),
+          ...(draft.actor === undefined ? {} : { actor: draft.actor }),
         })
       }
       if (advanceCursor) {
@@ -962,7 +963,12 @@ export class RiaStorage implements ReadonlyRiaStorage {
       },
       expected,
     )
-    this.recordDomainEvent({ type: 'ticket.settled', ticket: settled, reason: this.settlementReason(settled) })
+    this.recordDomainEvent({
+      type: 'ticket.settled',
+      ticket: settled,
+      reason: this.settlementReason(settled),
+      actor,
+    })
     this.control.deleteContinuedForTicket(action.ticketId)
     touched.set(settled.ticketId, settled)
   }

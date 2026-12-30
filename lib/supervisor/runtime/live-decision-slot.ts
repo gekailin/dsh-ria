@@ -509,6 +509,7 @@ export class LiveDecisionSlotManager {
         kind: request.kind,
         ticketId: slot.ticketId ?? undefined,
         toolName: request.kind === 'approval' ? request.toolName : undefined,
+        ...(request.kind === 'approval' && request.detail !== undefined ? { detail: request.detail } : {}),
         questions: request.kind === 'question' ? request.questions : undefined,
         timeoutMode: request.timeout?.mode,
         remainingMs: request.timeout?.remainingMs,
@@ -561,6 +562,21 @@ export class LiveDecisionSlotManager {
         ticketId: slot.ticketId,
         winner,
       })
+    }
+    if (winner === 'native_ui' && slot.cardNotified) {
+      try {
+        const notify = this.deps.chat.notifyInteractionSettled
+        if (notify !== undefined) {
+          void notify.call(this.deps.chat, {
+            requestId: slot.request.requestId,
+            executorId: slot.request.executorId,
+            kind: slot.request.kind,
+            ...(slot.ticketId !== null ? { ticketId: slot.ticketId } : {}),
+            winner,
+            outcome: decision.kind,
+          }).catch(() => { /* Chat sync must not block settlement */ })
+        }
+      } catch { /* optional notification channel */ }
     }
     slot.resolve(decision)
   }

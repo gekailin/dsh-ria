@@ -260,6 +260,13 @@ export class TicketIngress {
         this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
         return
       }
+      if (event.origin === 'ria_forward') {
+        // A forwarded user message is not a user task: keep it out of observedSlot
+        // and reply directly at turn_end instead of creating/resuming a ticket.
+        this.host.state.forwardTurn.add(event.executorId)
+        this.host.deps.storage.updateExecutorObservedSeq(event.executorId, event.seq, event.at)
+        return
+      }
       if (this.host.observed && enrolled) {
         const peekSnapshot = this.host.peekDeferredTurnEnd(event.executorId)
         const accepted = this.host.observed.acceptInput(event, executor, peekSnapshot)

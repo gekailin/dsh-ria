@@ -17,6 +17,7 @@ import type {
   ProbeOptions,
   ProbeResult,
   SandboxMode,
+  SessionListReport,
   SessionSnapshot,
   SteerOptions,
   TurnStopReason,
@@ -1130,14 +1131,21 @@ export class AcpDriver implements ExecutorDriver {
     return { state, conn }
   }
 
-  async listSessions(): Promise<SessionSnapshot[]> {
+  async listSessionsReport(): Promise<SessionListReport> {
+    let error: string | undefined
     try {
       const conn = await this.ensureConnection()
       await this.refreshRemoteSessions(conn)
-    } catch {
+    } catch (caught) {
       // A configured but currently unreachable agent must not break the registry list.
+      error = errorMessage(caught)
     }
-    return [...this.sessions.values()].map(state => this.snapshot(state))
+    const sessions = [...this.sessions.values()].map(state => this.snapshot(state))
+    return error === undefined ? { sessions } : { sessions, error }
+  }
+
+  async listSessions(): Promise<SessionSnapshot[]> {
+    return (await this.listSessionsReport()).sessions
   }
 
   async listModels(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>> {

@@ -115,6 +115,17 @@ export class TicketRuntimeState {
     },
   }
 
+  readonly forwardTurn = {
+    has: (executorId: string): boolean => this.actors.get(executorId)?.forwardTurn ?? false,
+    add: (executorId: string): void => { this.actor(executorId).forwardTurn = true },
+    delete: (executorId: string): boolean => {
+      const actor = this.actors.get(executorId)
+      if (!actor || !actor.forwardTurn) return false
+      actor.forwardTurn = false
+      return true
+    },
+  }
+
   readonly turnInputs = {
     get: (executorId: string): TurnInput[] | undefined => {
       const actor = this.actors.get(executorId)

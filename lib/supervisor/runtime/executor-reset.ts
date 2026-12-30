@@ -79,6 +79,7 @@ export function applyExecutorReset(
     actor.clearObserved()
   }
   actor.clearIgnoringCurrentTurn()
+  actor.forwardTurn = false
   if (policy.clearDeferred) {
     actor.deferredEvents = []
     actor.overflowNeedsReplay = false

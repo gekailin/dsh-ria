@@ -26,7 +26,7 @@ export class TicketNotifier {
     try { this.deps.audit?.(entry) } catch { /* audit failure must not break state machine */ }
   }
 
-  async notifyTicket(event: string, ticket: Ticket, reason?: string): Promise<void> {
+  async notifyTicket(event: string, ticket: Ticket, reason?: string, actor?: string): Promise<void> {
     try {
       const plan = ticket.planId !== null ? this.deps.storage.getPlan(ticket.planId) : undefined
       const relatedTickets = ticket.planId !== null ? this.deps.storage.listTicketsByPlan(ticket.planId) : undefined
@@ -35,13 +35,14 @@ export class TicketNotifier {
         ticket,
         at: this.deps.clock.now(),
         reason,
+        ...(actor === undefined ? {} : { actor }),
         ...(ticket.planId !== null ? { plan, relatedTickets } : {}),
       })
     } catch { /* outbound notification must never break state machine */ }
   }
 
-  async emitSettled(ticket: Ticket, reason?: string): Promise<void> {
-    const tasks: Array<Promise<unknown>> = [this.notifyTicket('ticket.settled', ticket, reason)]
+  async emitSettled(ticket: Ticket, reason?: string, actor?: string): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [this.notifyTicket('ticket.settled', ticket, reason, actor)]
     if (this.deps.onTicketSettled) tasks.push(Promise.resolve(this.deps.onTicketSettled(ticket)))
     await Promise.allSettled(tasks)
   }

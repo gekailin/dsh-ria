@@ -3,6 +3,7 @@ import type {
   CancelOptions,
   DispatchPayload,
   ExecutorDriver,
+  ExecutorDriverKind,
   ExecutorEvent,
   ExecutorInteractionRequest,
   InteractionDecision,
@@ -12,6 +13,13 @@ import type {
   SessionSnapshot,
   SteerOptions,
 } from './types.ts'
+
+export interface DriverSessionList {
+  driverId: string
+  kind: ExecutorDriverKind
+  sessions: SessionSnapshot[]
+  error?: string
+}
 
 export class ExecutorRegistryError extends Error {
   override readonly name = 'ExecutorRegistryError'
@@ -124,14 +132,32 @@ export class ExecutorRegistry {
   }
 
   async listSessions(): Promise<SessionSnapshot[]> {
-    const results = await Promise.allSettled(
-      [...this.drivers.values()].map(driver => Promise.resolve().then(() => driver.listSessions())),
-    )
-    const sessions: SessionSnapshot[] = []
-    for (const result of results) {
-      if (result.status === 'fulfilled') sessions.push(...result.value)
-    }
-    return sessions
+    const groups = await this.listSessionsByDriver()
+    return groups.flatMap(group => group.sessions)
+  }
+
+  /** Per-driver listing with unavailability/connection errors preserved for read-only diagnostics. */
+  async listSessionsByDriver(): Promise<DriverSessionList[]> {
+    return Promise.all([...this.drivers.values()].map(async (driver): Promise<DriverSessionList> => {
+      try {
+        const report = driver.listSessionsReport !== undefined
+          ? await driver.listSessionsReport()
+          : { sessions: await driver.listSessions() }
+        return {
+          driverId: driver.driverId,
+          kind: driver.kind,
+          sessions: report.sessions,
+          ...(report.error === undefined ? {} : { error: report.error }),
+        }
+      } catch (caught) {
+        return {
+          driverId: driver.driverId,
+          kind: driver.kind,
+          sessions: [],
+          error: caught instanceof Error ? caught.message : String(caught),
+        }
+      }
+    }))
   }
 
   async probe(executorId: string, opts?: ProbeOptions): Promise<ProbeResult> {

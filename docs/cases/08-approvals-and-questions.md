@@ -107,7 +107,7 @@ ria_chat_respond({
   │    · 入口 1（原生 Web UI）：用派生的 downstreamAbort 包装调用 fallbackToNativeUi({ signal: downstreamAbort.signal })；
   │        - ★ 关键保活：若用户此刻关了浏览器只在手机微信，底层 next() 会瞬间返回 'unavailable'；
   │          Slot 检测到 'unavailable' **绝不立刻结束槽位**，而是静默保持 'waiting_human' 等待入口 2/3 或上游 signal 超时！
-  │    · 入口 2（Chat + 微信/QQ 通道）：推送简洁待批卡片（工单号、执行者、风险摘要、完整命令、受影响目标，并按 req.timeout 透传 remainingMs 与超时后果提示）
+  │    · 入口 2（Chat + 微信/QQ 通道）：推送简洁待批卡片（工单号、执行者、风险摘要、完整命令、受影响目标，并按 req.timeout 透传 remainingMs 与超时后果提示）；`[RIA_INTERACTION_CARD]` 会携带并渲染 `approval.request.detail`（toolName、arguments、提权理由等，JSON 格式化并做长度截断），Chat 不再盲审 bash
   │    · 入口 3（看板 UI）：经 SSE 推送一键「允许一次 / 拒绝」待批卡片（源自 LiveDecisionSlot 内存投影；若含 mode='fail_closed' 且提供 hold()，用户点击进入卡片时对称调用 req.timeout.hold() 取消本次过期倒计时）
   │
   ├─ [Step 3A] 情形 1：用户在微信回复「允许阿程跑那个迁移」（Chat 先赢）
@@ -118,8 +118,9 @@ ria_chat_respond({
   │    · 从内存 LiveDecisionSlot 移除对应 requestId 槽位，向宿主返回 allow_once，记审计 audit.jsonl，Chat 回复「已放行（仅本次）」。
   │
   └─ [Step 3B] 情形 2：用户在阿程原生窗口先点了「允许」，2 秒后又在微信发「允许」（原生 UI 先赢）
-       · fallbackToNativeUi() 先 resolve({ kind: 'allow_once' }) → slot.trySettle(winner='native_ui', outcome='allow_once') 同步 CAS 胜出！
-       · 立即撤回看板与 Chat 待批状态、移出内存 LiveDecisionSlot 对应 requestId，记入有界 settledApprovals；
+      · fallbackToNativeUi() 先 resolve({ kind: 'allow_once' }) → slot.trySettle(winner='native_ui', outcome='allow_once') 同步 CAS 胜出！
+      · 立即撤回看板与 Chat 待批状态、移出内存 LiveDecisionSlot 对应 requestId，记入有界 settledApprovals；
+      · 若该卡片此前已通知 Chat，Supervisor 另发一条轻量 `[RIA_INTERACTION_SETTLED]`（requestId/kind/executorId/ticketId/winner/outcome），明确 winner=native_ui 且提示“不要把原生 UI 决定描述成 Chat 批准”；
        · 2 秒后微信消息触发 Chat 调 ria_chat_respond → 命中 settledApprovals 返回可读结果：
          `{ ok: false, code: 'already_decided', winner: 'native_ui', outcome: { kind: 'allow_once' } }`
        · Chat 自然告知：「这个审批你刚才已经在「阿程」原生界面允许过了，阿程正在继续执行。」

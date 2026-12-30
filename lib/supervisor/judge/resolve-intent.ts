@@ -45,6 +45,7 @@ import {
   normalizePhaseAResult,
   normalizeSemanticGateDecision,
   reject,
+  resolvePreviousOptionReply,
   scopeSessionChangeNeedsRecon,
   scopeWorkspaceNeedsRecon,
   semanticGateReject,
@@ -1917,6 +1918,8 @@ function buildPhaseAInput(
     },
     chatContext,
     recentUserMessages: input.snapshot.messages,
+    recentAssistantMessages: input.snapshot.recentAssistantMessages ?? [],
+    resolvedOptionReply: resolvePreviousOptionReply(input.snapshot),
     globalRules: activeCognitions(input, cognition => cognition.scope === 'global'),
     userRules: activeCognitions(input, cognition => cognition.scope === 'user'),
     workspaces,
@@ -2297,9 +2300,42 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       }
     }
     let executorCandidates = input.storage.listExecutors()
+    const explicitExecutorHint = asTrimmed(create.executorHint)
     let preferredForResolve: string | null = create.newExecutor === undefined
       ? (phaseA.preferredExecutorId ?? null)
       : null
+    if (create.newExecutor === undefined && explicitExecutorHint.length > 0) {
+      const managed = resolveExecutorByHint(input, explicitExecutorHint, 'executorHint')
+      if (managed.ok) {
+        const checked = validateExecutorForTicket(
+          input,
+          { driverId: choice.driverId, workspaceCwd: choice.cwd, accessMode: phaseA.accessMode, attachments },
+          managed.value,
+          phaseA.accessMode,
+          attachments,
+        )
+        if (!checked.ok) return checked.reject
+        preferredForResolve = managed.value.executorId
+      } else {
+        const sessions = await loadDriverSessions(input, choice.driverId, sessionCache)
+        const matches = [...new Map(
+          sessions
+            .filter(session => session.executorId === explicitExecutorHint || session.title === explicitExecutorHint)
+            .map(session => [session.executorId, session]),
+        ).values()]
+        if (matches.length === 1) {
+          preferredForResolve = matches[0]?.executorId ?? null
+        } else if (matches.length > 1) {
+          return reject({
+            code: 'need_user_confirm',
+            reason: `executorHint「${explicitExecutorHint}」命中多个宿主会话，请指明具体执行者`,
+            candidates: matches.map(session => session.executorId).sort(),
+          })
+        } else {
+          return managed.reject
+        }
+      }
+    }
     let observeExecutor: Executor | null = null
     const hostPreferred = preferredForResolve !== null && input.storage.getExecutor(preferredForResolve) === null
       ? preferredForResolve
@@ -2344,7 +2380,6 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       observeExecutors.set(observeExecutor.executorId, observeExecutor)
       preconditions.expectedExecutorSnapshots.set(host.executorId, expectedAbsentExecutor(host))
     }
-    const explicitExecutorHint = asTrimmed(create.executorHint)
     const activeElevationPlans = input.storage.listActivePlans()
       .filter(activePlan => activePlan.planId !== planId && detectHighRiskSessionSteps(activePlan.notes, input.storage).highRisk)
     const isTemporarilyElevatedByOtherPlan = (executor: Executor): boolean => {
@@ -4040,6 +4075,8 @@ function buildSemanticGateEvidence(input: ResolveIntentBase, intent: ChatToolInt
     .map(semanticTicket)
   return {
     recentUserMessages: [...input.snapshot.messages],
+    recentAssistantMessages: [...(input.snapshot.recentAssistantMessages ?? [])],
+    resolvedOptionReply: resolvePreviousOptionReply(input.snapshot),
     currentTurnHumanMessages: currentTurnHumanMessages(input.snapshot),
     activeTopics,
     recentTickets,

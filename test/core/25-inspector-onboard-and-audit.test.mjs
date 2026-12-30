@@ -1160,9 +1160,10 @@ try {
     assert.equal('model' in throwCall.spec, false, 'throwing getChatModel must omit model without blocking creation')
     void seeded
   }
-  // 11. ACP Inspector sessions must not inherit Chat's model; the ACP agent is
-  //     created with its own default model, and ACP recon completes without the
-  //     "does not offer/advertise model" failure.
+  // 11. ACP workspaces must never be used as Ria's Inspector: the ACP process
+  //     has no ria_inspector_* tools and its cwd may be remote. Recon must
+  //     downgrade to the local DSH degraded_transcript path, with no ACP
+  //     session/new and no Master inspectorRoot passed to the ACP driver.
   {
     const chatModel = { provider: 'mccodex', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
     const h = fresh({ getChatModel: async () => chatModel })
@@ -1177,20 +1178,22 @@ try {
     const recon = makeRecon(h)
     const result = await recon.ensureWorkspaceRecon({ locator: { driverId: 'acp:inspector-model', cwd } })
     assert.equal(result.action, 'created')
-    assert.equal(result.decision, 'full')
+    assert.equal(result.decision, 'degraded_transcript')
+    assert.equal(acpDriver.createCalls.length, 0, 'ACP must not create a Ria Inspector session')
     const ticket = h.storage.getTicket(result.ticketId)
     assert.ok(ticket)
-    const inspectorExecutorId = executorOfTicket(h, result.ticketId)
-    const createCall = acpDriver.createCalls.find(call => call.executorId === inspectorExecutorId)
+    assert.equal(ticket.inspector, true)
+    assert.equal(ticket.driverId, 'dsh')
+    assert.match(ticket.goal, /mode=degraded_transcript/)
+    const createCall = h.driver.createCalls.at(-1)
     assert.ok(createCall)
     assert.equal(createCall.spec.inspector, true)
-    assert.equal('model' in createCall.spec, false, 'ACP Inspector must not inherit Chat model')
-    assert.equal(createCall.spec.model, undefined)
-    assert.equal(ticket.inspector, true)
-    assert.equal(ticket.driverId, 'acp:inspector-model')
+    assert.deepEqual(createCall.spec.allowInheritedTools, [], 'degraded inspector must block local FS tools')
+    const inspectorExecutorId = executorOfTicket(h, result.ticketId)
     await h.runtime.drain()
     h.clock.advance(10)
-    acpDriver.emitTurnEnd(inspectorExecutorId, {
+    h.driver.claimNext(inspectorExecutorId, h.clock.now())
+    h.driver.emitTurnEnd(inspectorExecutorId, {
       finalText: '\`\`\`json\n{"overview":"ACP-INSPECTED","onboardedHead":"sim-head-0","sessionTags":{},"cognitions":[]}\n\`\`\`',
       at: h.clock.now(),
     })

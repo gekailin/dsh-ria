@@ -1,5 +1,5 @@
 import type { ClockPort } from '../supervisor/ports.ts'
-import type { RecentUserMessage, RecentUserSnapshot } from '../supervisor/judge/gate-types.ts'
+import type { RecentAssistantMessage, RecentUserMessage, RecentUserSnapshot } from '../supervisor/judge/gate-types.ts'
 import type { AttachmentRef } from '../storage/types.ts'
 import {
   CHAT_RPC_PREFIX,
@@ -262,6 +262,10 @@ function toAttachmentRefs(attachments: ChatInboundAttachment[] | undefined): Att
   }))
 }
 
+function truncateAssistantText(text: string): string {
+  return text.length <= 4000 ? text : '…' + text.slice(-3999)
+}
+
 /**
  * Bounded in-memory Chat human-message buffer plus turn-scoped causal wake
  * sets. It hydrates from the session log once per Chat session, then follows
@@ -278,7 +282,9 @@ export class RecentUserBuffer {
   private readonly maxChars: number
   private readonly wakeMapLimit: number
   private messages: RecentUserMessage[] = []
+  private assistantMessages: RecentAssistantMessage[] = []
   private activeTurn = 0
+  private forwardAttemptedTurn: number | null = null
   private sessionTurn = 0
   private isHumanTurn = false
   private isScheduleTurn = false
@@ -292,6 +298,7 @@ export class RecentUserBuffer {
   private readonly outboundWakePlans = new Map<string, readonly string[]>()
   private readonly outboundWakeTickets = new Map<string, readonly string[]>()
   private readonly consumedWakeMessageIds = new Set<string>()
+  private readonly observedTicketVersions = new Map<string, number>()
   private hydrated = false
   private hydratedSessionId: string | null = null
   private hydrationPromise: Promise<void> | null = null
@@ -352,6 +359,7 @@ export class RecentUserBuffer {
   private mergeHydratedEvents(events: readonly DshSessionEvent[]): void {
     let turn = 0
     const hydrated: RecentUserMessage[] = []
+    const hydratedAssistants: RecentAssistantMessage[] = []
     const pendingQuestions = new Map<string, AskQuestionCall>()
     for (const event of events) {
       const data = isRecord(event.data) ? event.data : {}
@@ -392,6 +400,19 @@ export class RecentUserBuffer {
         ))
         continue
       }
+      if (event.type === 'assistant/message') {
+        if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
+        const message = isRecord(data.message) ? data.message : undefined
+        const text = message === undefined ? '' : chatMessageText(message.content).trim()
+        if (text.length === 0) continue
+        hydratedAssistants.push({
+          seq: typeof event.seq === 'number' ? event.seq + 1 : hydrated.length + 1,
+          turn: typeof data.turn === 'number' ? data.turn : (turn > 0 ? turn : 1),
+          at: typeof event.time === 'number' ? event.time : this.clock.now(),
+          text: truncateAssistantText(text),
+        })
+        continue
+      }
       if (event.type !== 'user/message') continue
       const classified = classifyChatMessage({
         source: data.source,
@@ -424,6 +445,7 @@ export class RecentUserBuffer {
     }
     this.messages.sort((a, b) => a.seq - b.seq)
     this.trimMessages()
+    for (const message of hydratedAssistants) this.rememberAssistantMessage(message)
   }
 
   private rememberQuestionCall(callId: string, call: AskQuestionCall): void {
@@ -486,6 +508,19 @@ export class RecentUserBuffer {
         this.isHumanTurn = true
         this.currentTurnHumanMessages.push(entry)
       }
+      return
+    }
+    if (event.type === 'assistant/message') {
+      if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return
+      const message = isRecord(data.message) ? data.message : undefined
+      const text = message === undefined ? '' : chatMessageText(message.content).trim()
+      if (text.length === 0) return
+      this.rememberAssistantMessage({
+        seq: typeof event.seq === 'number' ? event.seq + 1 : (this.assistantMessages[this.assistantMessages.length - 1]?.seq ?? 0) + 1,
+        turn: typeof data.turn === 'number' ? data.turn : this.sessionTurn,
+        at: typeof event.time === 'number' ? event.time : this.clock.now(),
+        text: truncateAssistantText(text),
+      })
       return
     }
     if (event.type !== 'user/message') return
@@ -592,6 +627,7 @@ export class RecentUserBuffer {
   }
 
   private clearTurnState(options: { releaseWake: boolean; notifyCore: boolean }): void {
+    this.forwardAttemptedTurn = null
     this.isHumanTurn = false
     this.isScheduleTurn = false
     this.isScheduleChange = false
@@ -625,8 +661,47 @@ export class RecentUserBuffer {
     }
   }
 
+  private rememberAssistantMessage(message: RecentAssistantMessage): void {
+    if (this.assistantMessages.some(existing => existing.seq === message.seq)) return
+    this.assistantMessages.push(message)
+    this.assistantMessages.sort((a, b) => a.seq - b.seq)
+    while (this.assistantMessages.length > 4) this.assistantMessages.shift()
+    let total = this.assistantMessages.reduce((sum, item) => sum + item.text.length, 0)
+    while (total > 6000 && this.assistantMessages.length > 1) {
+      const removed = this.assistantMessages.shift()
+      if (removed !== undefined) total -= removed.text.length
+    }
+  }
+
   markContextAssistUsed(ticketId: string): void {
     this.usedContextAssistTicketIds.add(ticketId)
+  }
+
+  /** Record that this turn invoked ria_chat_forward (including rejected/failed attempts). */
+  noteForwardAttempt(): void {
+    if (this.activeTurn > 0) this.forwardAttemptedTurn = this.activeTurn
+  }
+
+  /** Remember ticket versions the Chat model has already seen in ria_chat_query results. */
+  recordObservedTicketVersions(items: readonly { ticketId?: unknown; version?: unknown }[]): void {
+    for (const item of items) {
+      if (typeof item.ticketId !== 'string' || typeof item.version !== 'number') continue
+      const current = this.observedTicketVersions.get(item.ticketId)
+      if (current === undefined || item.version > current) {
+        this.observedTicketVersions.delete(item.ticketId)
+        this.observedTicketVersions.set(item.ticketId, item.version)
+      }
+    }
+    while (this.observedTicketVersions.size > 500) {
+      const oldest = this.observedTicketVersions.keys().next()
+      if (oldest.done) break
+      this.observedTicketVersions.delete(oldest.value)
+    }
+  }
+
+  hasObservedTicketVersion(ticketId: string, version: number): boolean {
+    const observed = this.observedTicketVersions.get(ticketId)
+    return observed !== undefined && observed >= version
   }
 
   turnWakePlanIds(): Set<string> {
@@ -638,6 +713,8 @@ export class RecentUserBuffer {
     for (const ticketId of this.getUsedContextAssistTickets?.() ?? []) used.add(ticketId)
     return {
       messages: [...this.messages],
+      recentAssistantMessages: [...this.assistantMessages],
+      forwardAttemptedThisTurn: this.forwardAttemptedTurn !== null && this.forwardAttemptedTurn === this.activeTurn,
       activeTurn: this.activeTurn,
       isHumanTurn: this.isHumanTurn,
       activeTurnWakePlanIds: new Set(this.activeTurnWakePlanIds),
@@ -654,8 +731,10 @@ export class RecentUserBuffer {
   reset(): void {
     this.generation += 1
     this.messages = []
+    this.assistantMessages = []
     this.activeTurn = 0
     this.sessionTurn = 0
+    this.forwardAttemptedTurn = null
     this.hydrated = false
     this.hydratedSessionId = null
     this.hydrationPromise = null
@@ -664,6 +743,7 @@ export class RecentUserBuffer {
     this.outboundWakePlans.clear()
     this.outboundWakeTickets.clear()
     this.consumedWakeMessageIds.clear()
+    this.observedTicketVersions.clear()
   }
 
   isHydrated(): boolean {

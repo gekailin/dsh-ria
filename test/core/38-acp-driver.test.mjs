@@ -722,6 +722,22 @@ try {
     )
   }
 
+  // 11. ACP session/list failures are observable through listSessionsReport while
+  //     the legacy listSessions contract still returns an array without throwing.
+  {
+    const cwd = makeRoot('acp-list-error-')
+    const broken = new AcpDriver({
+      name: 'broken',
+      command: join(cwd, 'missing-acp-agent'),
+      args: [],
+    })
+    drivers.push(broken)
+    const report = await broken.listSessionsReport()
+    assert.ok(report.error && report.error.length > 0, 'missing ACP command must expose the connection error')
+    assert.deepEqual(report.sessions, [])
+    assert.deepEqual(await broken.listSessions(), [])
+  }
+
   console.log('38-acp-driver ok')
 } finally {
   await cleanup()

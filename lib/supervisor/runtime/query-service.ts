@@ -58,6 +58,8 @@ export interface QueryRequest {
   limit?: number
   includeReply?: boolean
   includeLog?: boolean
+  /** Return bounded previews instead of multi-KB ticket bodies; low-level default is full. */
+  compact?: boolean
 }
 
 export interface WorkspaceQueryItem extends Workspace {
@@ -75,11 +77,46 @@ export interface TicketQueryItem extends Omit<Ticket, 'latestReply'> {
   events?: TicketEvent[]
 }
 
+/** Chat-safe ticket projection: keeps state and bounded previews, never full goal/acceptance/notes/attempts. */
+export interface CompactTicketQueryItem {
+  ticketId: string
+  topicId: string
+  status: TicketStatus
+  version: number
+  origin: Ticket['origin']
+  driverId: string
+  workspaceCwd: string
+  accessMode: Ticket['accessMode']
+  inspector: boolean
+  planId: string | null
+  preferredExecutorId: string | null
+  executorId: string | null
+  resolution: TicketResolution | null
+  blockerCode: string | null
+  blockerMessage: string | null
+  reviewedAt: number | null
+  reviewedBy: string | null
+  finishedAt: number | null
+  createdAt: number
+  updatedAt: number
+  needsReview: boolean
+  goalPreview: string
+  goalLength: number
+  acceptancePreview: string | null
+  acceptanceLength: number
+  planNotesPreview: string | null
+  planNotesLength: number
+  attachmentCount: number
+  attemptCount: number
+  latestReply?: string | null
+  events?: TicketEvent[]
+}
+
 export type TopicQueryItem = Topic
 
 export interface PlanQueryItem extends PlanItem {
   displayTitle: string
-  tickets: Array<Pick<Ticket, 'ticketId' | 'goal' | 'status' | 'executorId' | 'updatedAt'>>
+  tickets: Array<Pick<Ticket, 'ticketId' | 'goal' | 'status' | 'executorId' | 'updatedAt'> & { goalLength?: number }>
 }
 
 export interface CognitionQueryItem extends Cognition {
@@ -89,7 +126,7 @@ export interface CognitionQueryItem extends Cognition {
 export type QueryViewResult =
   | { view: 'workspaces'; items: WorkspaceQueryItem[]; total: number; limited: boolean }
   | { view: 'sessions'; items: SessionQueryItem[]; total: number; limited: boolean }
-  | { view: 'tickets'; items: TicketQueryItem[]; total: number; limited: boolean }
+  | { view: 'tickets'; items: Array<TicketQueryItem | CompactTicketQueryItem>; total: number; limited: boolean }
   | { view: 'topics'; items: TopicQueryItem[]; total: number; limited: boolean }
   | { view: 'plans'; items: PlanQueryItem[]; total: number; limited: boolean }
   | { view: 'cognitions'; items: CognitionQueryItem[]; total: number; limited: boolean }
@@ -219,7 +256,7 @@ export class SupervisorQueryService {
       case 'sessions': return this.querySessions(filter, limit)
       case 'tickets': return this.queryTickets(filter, limit, request)
       case 'topics': return this.queryTopics(filter, limit)
-      case 'plans': return this.queryPlans(filter, limit)
+      case 'plans': return this.queryPlans(filter, limit, request)
       case 'cognitions': return this.queryCognitions(filter, limit, request)
       default: throw new Error(`unknown query view: ${String(request.view)}`)
     }
@@ -455,6 +492,42 @@ export class SupervisorQueryService {
       .map(ticket => {
         const review = needsReview(ticket, allTickets)
         const events = request.includeLog === true ? this.storage.listTicketEvents(ticket.ticketId) : undefined
+        if (request.compact === true) {
+          const compact: CompactTicketQueryItem = {
+            ticketId: ticket.ticketId,
+            topicId: ticket.topicId,
+            status: ticket.status,
+            version: ticket.version,
+            origin: ticket.origin,
+            driverId: ticket.driverId,
+            workspaceCwd: ticket.workspaceCwd,
+            accessMode: ticket.accessMode,
+            inspector: ticket.inspector,
+            planId: ticket.planId,
+            preferredExecutorId: ticket.preferredExecutorId,
+            executorId: ticket.executorId,
+            resolution: ticket.resolution,
+            blockerCode: ticket.blockerCode,
+            blockerMessage: ticket.blockerMessage,
+            reviewedAt: ticket.reviewedAt,
+            reviewedBy: ticket.reviewedBy,
+            finishedAt: ticket.finishedAt,
+            createdAt: ticket.createdAt,
+            updatedAt: ticket.updatedAt,
+            needsReview: review,
+            goalPreview: firstLinePreview(ticket.goal, 160),
+            goalLength: ticket.goal.length,
+            acceptancePreview: ticket.acceptance === null ? null : firstLinePreview(ticket.acceptance, 160),
+            acceptanceLength: ticket.acceptance?.length ?? 0,
+            planNotesPreview: ticket.planNotes === null ? null : firstLinePreview(ticket.planNotes, 160),
+            planNotesLength: ticket.planNotes?.length ?? 0,
+            attachmentCount: ticket.attachments.length,
+            attemptCount: ticket.attempts.length,
+          }
+          if (request.includeReply === true) compact.latestReply = ticket.latestReply
+          if (events !== undefined) compact.events = events
+          return compact
+        }
         if (request.includeReply !== true) {
           const { latestReply: _latestReply, ...withoutReply } = ticket
           return { ...withoutReply, needsReview: review, ...(events !== undefined ? { events } : {}) }
@@ -485,7 +558,7 @@ export class SupervisorQueryService {
     return firstLine ? firstLine.slice(0, 80) : '未命名计划'
   }
 
-  private queryPlans(filter: QueryFilter, limit: number): QueryViewResult {
+  private queryPlans(filter: QueryFilter, limit: number, request: QueryRequest): QueryViewResult {
     const items = this.storage.listPlans().filter(plan => {
       if (filter.id !== undefined && plan.planId !== filter.id) return false
       if (filter.planId !== undefined && plan.planId !== filter.planId) return false
@@ -506,7 +579,8 @@ export class SupervisorQueryService {
       displayTitle: this.planDisplayTitle(plan),
       tickets: this.storage.listTicketsByPlan(plan.planId).map(ticket => ({
         ticketId: ticket.ticketId,
-        goal: ticket.goal,
+        goal: request.compact === true ? firstLinePreview(ticket.goal, 160) : ticket.goal,
+        ...(request.compact === true ? { goalLength: ticket.goal.length } : {}),
         status: ticket.status,
         executorId: ticket.executorId,
         updatedAt: ticket.updatedAt,

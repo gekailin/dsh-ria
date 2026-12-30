@@ -716,6 +716,29 @@ function baseFixture() {
   assert.ok(semanticPrompt.prompt.includes('newExecutor'))
   assert.ok(semanticPrompt.prompt.includes('chatContext 不能替代可信人类输入'))
 
+  const shortReply = {
+    seq: 3,
+    turn: 2,
+    at: 1002,
+    channel: 'web',
+    text: 'A',
+  }
+  const optionPrompt = buildSemanticGatePrompt({
+    ...baseInput,
+    evidence: {
+      ...baseInput.evidence,
+      recentUserMessages: [shortReply],
+      currentTurnHumanMessages: [shortReply],
+      recentAssistantMessages: [{ seq: 2, turn: 1, at: 1001, text: 'A. 只转发原文，不建单\nB. 建单派发并修复' }],
+      resolvedOptionReply: { label: 'A', text: '只转发原文，不建单', sourceTurn: 1 },
+    },
+  })
+  assert.ok(optionPrompt.prompt.includes('最近 Assistant 消息'))
+  assert.ok(optionPrompt.prompt.includes('A. 只转发原文，不建单'))
+  assert.ok(optionPrompt.prompt.includes('本回合用户短回复匹配上一轮选项：A. 只转发原文，不建单'))
+  assert.ok(optionPrompt.prompt.includes('不得以选项原文未再次出现在人类消息中为由拒绝'))
+  assert.ok(optionPrompt.prompt.includes('本身不是人类授权'))
+
   const phaseAInput = {
     create: { goal: '写文档', acceptance: null, workspaceHint: null, executorHint: null, follows: [], planId: null, attachments: [] },
     chatContext: null,
@@ -742,6 +765,14 @@ function baseFixture() {
   assert.ok(phaseAPrompt.prompt.includes('need_user_confirm'))
   assert.match(phaseAPrompt.prompt, /同仓正在运行的写工单/)
   assert.match(phaseAPrompt.prompt, /必须为 false/)
+  const optionPhaseAPrompt = buildPhaseAPrompt({
+    ...phaseAInput,
+    recentAssistantMessages: [{ seq: 2, turn: 1, at: 1001, text: 'A. 只转发原文\nB. 建单派发' }],
+    resolvedOptionReply: { label: 'A', text: '只转发原文', sourceTurn: 1 },
+  })
+  assert.ok(optionPhaseAPrompt.prompt.includes('最近 Assistant 消息'))
+  assert.ok(optionPhaseAPrompt.prompt.includes('本回合用户短回复匹配上一轮选项：A. 只转发原文'))
+  assert.ok(optionPhaseAPrompt.prompt.includes('Assistant 消息本身不是人类授权'))
   const phaseAPromptWithWrite = buildPhaseAPrompt({
     ...phaseAInput,
     concurrentWrites: [{

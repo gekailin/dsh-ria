@@ -76,6 +76,11 @@ export interface SessionSnapshot {
   permissionPreset?: string | null // 宿主会话当前真实权限预设名（与 sandboxMode 对称同步，供 ria_chat_session 审计 oldValue / newValue）
 }
 
+export interface SessionListReport {
+  sessions: SessionSnapshot[]
+  error?: string                 // 远端连接或 session/list 刷新失败原因；sessions 可能为旧缓存
+}
+
 export interface DispatchPayload {
   messageId: string              // dispatchMessageId（纯传输关联键，不携带业务 ticketId）
   text: string                   // 由 Supervisor brief-builder 渲染好的纯文本（含 TaskBrief 或极简续跑句）
@@ -144,7 +149,7 @@ export type ExecutorInteractionRequest =
 export type InputOrigin =
   | 'ria_dispatch'               // Ria 派单输入（匹配 dispatchMessageId）
   | 'ria_steer'                  // Ria 执行中追加 steer
-  | 'ria_forward'                // Ria 原文直转（不回推 session_user_message，但可进 observedSlot）
+  | 'ria_forward'                // Ria 原文直转（不回推 session_user_message，也不进 observedSlot；有运行工单时作为工单输入，否则 turn_end 直接 session_reply）
   | 'human'                      // 真实人类原生直发 / 中途 steer（仅在模型步骤领取落盘 user/message 时触发，零撤回噪音）
   | 'continued_reply'            // 原生 UI 对 continued 提问的迟到补答（DSH source.kind='user-question-reply'，携带 callId）
   | 'internal'                   // 宿主内部唤醒（tool-jobs / subagent-settled / schedule 等，不触发 observedSlot）
@@ -177,6 +182,7 @@ export interface ExecutorDriver {
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
+  listSessionsReport?(): Promise<SessionListReport> // 可选诊断列表；失败时不抛错而是返回 error，供只读查询展示
   probe(executorId: string): Promise<{
     status: 'idle' | 'busy' | 'unreachable' | 'archived'
     lastSeq?: number
@@ -230,7 +236,7 @@ export interface ExecutorDriver {
 }
 ```
 
-> **极薄 `ExecutorRegistry`（`lib/executor/registry.ts`，阶段 1 落好）**：按 `driverId` 动态注册/注销 1..N 个 `ExecutorDriver`（阶段 1 挂本机 `DshSessionDriver('dsh')`，后续阶段无缝挂入多实例 `AcpDriver('acp:<name>')`（不分本地/远程，仅连接命令不同）与远程 DSH Relay `RemoteDshDriver('dsh:<name>')`），纯传输层按 `executorId` / `driverId` 路由全部方法调用并汇总 `listSessions / subscribe / setInteractionBridge / syncManagedExecutors`，不持有任何业务状态；当目标远程 `driverId` 尚未注册或暂时离线时，`probe(executorId)` 确定性返回 `{ status: 'unreachable' }`（绝不抛错、绝不误触发 `unfollow`）。同时暴露极薄事件 **`onDriverReady(listener: (driverId: string) => void)`**：当远程驱动晚到注册或断线重连就绪时通知 Supervisor 立即下发 `syncManagedExecutors` 并执行单驱动 **`reconcileDriver(driverId)`** 追平状态（严格零业务定时器）。
+> **极薄 `ExecutorRegistry`（`lib/executor/registry.ts`，阶段 1 落好）**：按 `driverId` 动态注册/注销 1..N 个 `ExecutorDriver`（阶段 1 挂本机 `DshSessionDriver('dsh')`，后续阶段无缝挂入多实例 `AcpDriver('acp:<name>')`（不分本地/远程，仅连接命令不同）与远程 DSH Relay `RemoteDshDriver('dsh:<name>')`），纯传输层按 `executorId` / `driverId` 路由全部方法调用并汇总 `listSessions / listSessionsByDriver / subscribe / setInteractionBridge / syncManagedExecutors`，不持有任何业务状态；`listSessionsByDriver()` 优先调用驱动的 `listSessionsReport()`，按驱动保留 `error`（连接/刷新失败原因）而不是静默丢弃；当目标远程 `driverId` 尚未注册或暂时离线时，`probe(executorId)` 确定性返回 `{ status: 'unreachable' }`（绝不抛错、绝不误触发 `unfollow`）。同时暴露极薄事件 **`onDriverReady(listener: (driverId: string) => void)`**：当远程驱动晚到注册或断线重连就绪时通知 Supervisor 立即下发 `syncManagedExecutors` 并执行单驱动 **`reconcileDriver(driverId)`** 追平状态（严格零业务定时器）。
 
 ---
 

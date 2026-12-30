@@ -54,6 +54,12 @@ function createFakeDom() {
       this.textContent = ""
       this.title = ""
     }
+    get nextElementSibling() {
+      if (!this.parentElement) return null
+      const siblings = this.parentElement.children
+      const index = siblings.indexOf(this)
+      return index >= 0 ? siblings[index + 1] ?? null : null
+    }
     setAttribute(name, value) { this.attributes.set(name, String(value)) }
     getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null }
     appendChild(child) {
@@ -247,8 +253,11 @@ function createMiniReact(options = {}) {
 }
 
 function createFakeSidebar(document) {
+  const entry = document.createElement("div")
+  entry.setAttribute("class", "aa_panelEntry")
   const row = document.createElement("button")
   row.setAttribute("class", "aa_panelRow")
+  entry.appendChild(row)
   const glyph = document.createElement("span")
   glyph.setAttribute("class", "aa_panelGlyph")
   row.appendChild(glyph)
@@ -258,12 +267,18 @@ function createFakeSidebar(document) {
   row.appendChild(title)
   const trailing = document.createElement("span")
   trailing.setAttribute("class", "aa_panelTrailing")
+  trailing.style.marginLeft = "auto"
   row.appendChild(trailing)
+  const unpin = document.createElement("button")
+  unpin.setAttribute("class", "aa_panelUnpin")
+  entry.appendChild(unpin)
   return {
+    entry,
     row,
     glyph,
     title,
     trailing,
+    unpin,
     group() {
       return row.children.find(child => child.getAttribute("data-ria-chip-group") === "1") ?? null
     },
@@ -698,14 +713,33 @@ function makeSettingsFetch(state) {
   assert.equal(group.parentElement, client.sidebar.row)
   assert.equal(
     client.sidebar.row.children.indexOf(group),
-    client.sidebar.row.children.indexOf(client.sidebar.trailing) + 1,
-    "chips must sit after the row trailing slot so DSH's auto margin keeps them right-aligned",
+    client.sidebar.row.children.indexOf(client.sidebar.trailing) - 1,
+    "chips must sit immediately before the row trailing slot that reserves the unpin button area",
+  )
+  assert.match(group.style.cssText, /margin-left:auto/)
+  assert.equal(
+    client.sidebar.trailing.style.marginLeft,
+    "0",
+    "the trailing slot must yield its auto margin so it can reserve space for the unpin button",
+  )
+  assert.equal(
+    client.sidebar.entry.children.map(child => child.getAttribute("class")).join(","),
+    "aa_panelRow,aa_panelUnpin",
+    "DSH's unpin button must remain a sibling after the row, not covered by chips",
   )
   client.triggerSidebarMutation()
   assert.equal(
     client.sidebar.row.children.filter(child => child.getAttribute("data-ria-chip-group") === "1").length,
     1,
     "repeated mutations must not duplicate the chip group",
+  )
+  // a rerender that moves our node after the trailing slot must be corrected
+  client.sidebar.row.appendChild(group)
+  client.triggerSidebarMutation()
+  assert.equal(
+    client.sidebar.row.children.indexOf(client.sidebar.group()),
+    client.sidebar.row.children.indexOf(client.sidebar.trailing) - 1,
+    "observer must put chips back before the unpin-reserving trailing slot",
   )
   assert.equal(client.sidebar.chip("open-dashboard").getAttribute("aria-label"), "打开任务看板")
   assert.equal(client.sidebar.chip("open-settings").getAttribute("aria-label"), "打开 Ria 设置")
@@ -714,9 +748,19 @@ function makeSettingsFetch(state) {
   client.sidebar.title.remove()
   client.triggerSidebarMutation()
   assert.equal(client.sidebar.group(), null, "collapsed sidebar must hide the chips")
+  assert.equal(
+    client.sidebar.trailing.style.marginLeft,
+    "auto",
+    "collapsed cleanup must restore DSH's trailing auto margin",
+  )
   client.sidebar.row.insertBefore(client.sidebar.title, client.sidebar.trailing)
   client.triggerSidebarMutation()
   assert.ok(client.sidebar.group(), "chips return when the sidebar expands again")
+  assert.equal(
+    client.sidebar.row.children.indexOf(client.sidebar.group()),
+    client.sidebar.row.children.indexOf(client.sidebar.trailing) - 1,
+  )
+  assert.equal(client.sidebar.trailing.style.marginLeft, "0")
 
   const settingsEvent = clickSidebarChip(client, "open-settings")
   assert.equal(settingsEvent.prevented, true)
@@ -728,6 +772,7 @@ function makeSettingsFetch(state) {
   assert.equal(boardEvent.stopped, true)
   sidebarMounted.unmount()
   assert.equal(client.sidebar.group(), null, "unmounting the sidebar entry must clean up injected chips")
+  assert.equal(client.sidebar.trailing.style.marginLeft, "auto")
 
   const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
   const overlayElement = overlay.component({})

@@ -18,6 +18,7 @@ import type {
 } from '../supervisor/runtime/plan-coordinator.ts'
 import type {
   ChatHostPort,
+  ChatHostSessionSummary,
   ChatInboundAttachment,
   HostQueryPort,
   SubmitHumanMessageInput,
@@ -35,9 +36,17 @@ import {
 import type { ChannelSendPort } from '../channels/types.ts'
 
 const IMAGE_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const CHAT_LOCK_MESSAGE_PREFIX = 'ria:chat-lock:'
+const CHAT_LOCK_SOURCE_KIND = 'ria-chat-lock'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Internal one-shot wake used to mark a blank Chat session as started without adding a visible message. */
+function isChatLockMessage(message: PlanPreStepMessage): boolean {
+  if (!message.id.startsWith(CHAT_LOCK_MESSAGE_PREFIX)) return false
+  return isRecord(message.source) && message.source.kind === CHAT_LOCK_SOURCE_KIND
 }
 
 function messageText(message: PlanPreStepMessage): string {
@@ -112,11 +121,19 @@ export class ChatSessionController {
     return this.deps.supervisor.core.stateConfig.read().chatSessionId
   }
 
-  private async sessionExists(sessionId: string): Promise<boolean> {
+  /** Whether this pre-step was claimed only by the internal blank-session lock wake. */
+  isLockOnlyPreStep(payload: PlanPreStepPayload): boolean {
+    const chatSessionId = this.getChatSessionId()
+    if (chatSessionId === null || payload.agent.id !== chatSessionId) return false
+    const claimed = payload.messages ?? []
+    return claimed.length > 0 && claimed.every(isChatLockMessage)
+  }
+
+  private async findSession(sessionId: string): Promise<ChatHostSessionSummary | undefined> {
     const signal = new AbortController().signal
     const sessions = await this.deps.host.listSessions(signal)
     const found = sessions.find(session => session.sessionId === sessionId)
-    return found !== undefined && !found.archived
+    return found !== undefined && !found.archived ? found : undefined
   }
 
   private async attachWorkspace(sessionId: string): Promise<void> {
@@ -125,6 +142,44 @@ export class ChatSessionController {
     try {
       await attach.call(this.deps.host, sessionId, this.deps.riaRoot)
     } catch { /* workspace membership is best-effort; keeping the session usable comes first */ }
+  }
+
+  /**
+   * Make a brand-new or still-blank Chat session non-blank so the UI cannot
+   * re-target its preset or workspace. The synthetic message is removed by a
+   * prepended agent/pre-step short-circuit, so it never becomes visible input
+   * or reaches the model; only the real turn boundary remains. An empty first
+   * turn ends without draining later queued input, so resume any concurrent
+   * human message once the lock wake settles.
+   */
+  private async lockBlankChat(sessionId: string, agent: DshAgent | undefined): Promise<void> {
+    if (agent === undefined || agent.status === 'running') return
+    if (agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) return
+    const message: DshUserMessage = {
+      id: CHAT_LOCK_MESSAGE_PREFIX + sessionId,
+      role: 'user',
+      content: [{ type: 'text', text: '[RIA_CHAT_LOCK]' }],
+      source: { kind: CHAT_LOCK_SOURCE_KIND },
+    }
+    let queued = false
+    try {
+      agent.followup(message)
+      queued = true
+    } catch { /* the lock wake is best-effort; ensure must still return the session */ }
+    let whenIdle: (() => Promise<void>) | undefined
+    try {
+      const candidate = agent.whenIdle
+      whenIdle = typeof candidate === 'function' ? candidate.bind(agent) : undefined
+    } catch { /* optional host capability */ }
+    if (whenIdle === undefined || !queued) return
+    try {
+      await whenIdle()
+    } catch { /* the agent may be disposed before it becomes idle */ return }
+    const lockId = CHAT_LOCK_MESSAGE_PREFIX + sessionId
+    try { agent.inbox.remove(lockId) } catch { /* stale-lock cleanup is best-effort */ }
+    if (agent.status !== 'idle') return
+    if (agent.inbox.nextTurn.length === 0 && agent.inbox.nextStep.length === 0) return
+    try { agent.wake() } catch { /* host wake failure must not break ensure */ }
   }
 
   async ensureChatSession(): Promise<string> {
@@ -140,10 +195,15 @@ export class ChatSessionController {
   private async ensureChatSessionInternal(): Promise<string> {
     const config = this.deps.supervisor.core.stateConfig.read()
     const existing = config.chatSessionId
-    if (existing !== null && await this.sessionExists(existing)) {
-      const agent = this.deps.host.getAgent(existing)
+    const existingSummary = existing === null ? undefined : await this.findSession(existing)
+    if (existing !== null && existingSummary !== undefined) {
+      let agent = this.deps.host.getAgent(existing)
+      if (agent === undefined && existingSummary.blank === true) {
+        agent = await this.deps.host.resolveAgent(existing)
+      }
       if (agent !== undefined) this.onAgentCreated(agent)
       await this.attachWorkspace(existing)
+      if (existingSummary.blank === true) await this.lockBlankChat(existing, agent)
       return existing
     }
     const created = await this.deps.host.createSession({
@@ -162,6 +222,7 @@ export class ChatSessionController {
     })
     this.deps.buffer.reset()
     this.onAgentCreated(agent)
+    await this.lockBlankChat(sessionId, agent)
     return sessionId
   }
 
@@ -227,13 +288,22 @@ export class ChatSessionController {
       ...payload,
       activeTurnWakePlanIds: this.deps.buffer.beginTurn(turn),
     }
+    if (this.isLockOnlyPreStep(payload)) {
+      this.deps.buffer.onPreStepClaimed(turn, [])
+      return { kind: 'enter', messages: [] }
+    }
     const decision = await this.planHandler.handle(planPayload, async () => {
       const downstream = await next()
       if (downstream.kind !== 'enter' || downstream.messages === undefined) return downstream
       let filtered = [...downstream.messages]
       let removedReflection = false
+      let removedLock = false
       const kept: PlanPreStepMessage[] = []
       for (const message of filtered) {
+        if (isChatLockMessage(message)) {
+          removedLock = true
+          continue
+        }
         if (isReflectionMessage(message)) {
           removedReflection = true
           try {
@@ -248,11 +318,11 @@ export class ChatSessionController {
         }
         kept.push(message)
       }
-      if (!removedReflection) return downstream
+      if (!removedReflection && !removedLock) return downstream
       filtered = kept
       const onlyRuntime = filtered.length === 0 || filtered.every(isRuntimeContextMessage)
       if (onlyRuntime) {
-        this.wakeQueueIfNeeded(payload.agent)
+        if (removedReflection) this.wakeQueueIfNeeded(payload.agent)
         return { ...downstream, messages: [] }
       }
       return { ...downstream, messages: filtered }

@@ -62,6 +62,10 @@ try {
   assert.deepEqual(host.renameCalls[0], { sessionId, title: '阿汐 (Ria)' })
   const agent = host.getAgent(sessionId)
   assert.ok(agent)
+  const lockMessage = agent.inbox.nextTurn[0]
+  assert.ok(lockMessage, 'a blank Chat session must queue a lock wake')
+  assert.equal(lockMessage.id, 'ria:chat-lock:' + sessionId)
+  assert.equal(lockMessage.source.kind, 'ria-chat-lock')
   assert.ok(agent.session.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
   assert.ok(host.flushCalls >= 1)
   assert.equal(h.runtime.stateConfig.read().chatSessionId, sessionId)
@@ -424,6 +428,11 @@ try {
     assert.equal(firstId, secondId)
     await controller2.ensureChatSession()
     assert.equal(createCalls, 1)
+    assert.equal(
+      host2.getAgent(firstId).followups.filter(message => message.source.kind === 'ria-chat-lock').length,
+      1,
+      'ensure must not queue a second lock wake while the first is pending',
+    )
     controller2.dispose()
     supervisor2.dispose()
   }

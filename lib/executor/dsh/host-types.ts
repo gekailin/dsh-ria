@@ -176,6 +176,7 @@ export interface DshAgent {
   steer(input: DshUserMessage): void
   inject(input: DshUserMessage): void
   wake(): void
+  whenIdle?(): Promise<void>
   cancel(cause: DshAgentCancelCause, options?: { keepInbox?: boolean }): void
   runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T>
 }

@@ -284,6 +284,7 @@ function createChatHostPort(ctx: RiaPluginContext): ChatHostPort {
       return listed.items.map(item => ({
         sessionId: item.sessionId,
         archived: archived.has(item.sessionId) || item.projections?.values?.archived === true,
+        ...(item.blank === undefined ? {} : { blank: item.blank }),
       }))
     },
     async renameSession(sessionId, title) {
@@ -564,6 +565,15 @@ export class RiaBootstrap {
           next as unknown as PlanPreStepNext,
         ) as unknown as Promise<PlanPreStepDecision>
       }))
+      // Run before context-producing pre-step handlers so the internal lock wake
+      // ends as an empty turn instead of collecting DSH context and starting a step.
+      listeners.push(ctx.on('agent/pre-step', (payload, next) => {
+        const controller = this.chatController
+        if (controller !== undefined && controller.isLockOnlyPreStep(payload as unknown as PlanPreStepPayload)) {
+          return Promise.resolve({ kind: 'enter', messages: [] } as PlanPreStepDecision)
+        }
+        return next()
+      }, { prepend: true }))
       listeners.push(ctx.on('session/event', (session, event) => {
         const chatSessionId = getChatSessionId()
         if (chatSessionId === null || session.id !== chatSessionId) return

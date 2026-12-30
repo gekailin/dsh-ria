@@ -35,6 +35,7 @@ export function decodeSysRpcId(rpcId: string | undefined): { kind: string; messa
 export interface ChatHostSessionSummary {
   sessionId: string
   archived: boolean
+  blank?: boolean
 }
 
 /**

@@ -112,6 +112,11 @@ try {
   assert.ok(chatSession.events.some(event => event.type === 'sandbox/mode' && event.data.mode === 'read-only'))
   const chatAgent = fake.getAgent(chatSessionId)
   assert.ok(chatAgent)
+  assert.equal(
+    chatAgent.inbox.nextTurn.filter(message => message.source.kind === 'ria-chat-lock').length,
+    1,
+    'a blank Chat session must queue one lock wake',
+  )
   const riaWorkspace = fake.workspaceRegistry.getWorkspace(riaRoot)
   assert.ok(riaWorkspace, 'Chat session must be accounted by a Ria workspace')
   assert.deepEqual(riaWorkspace.sessionIds, [chatSessionId])
@@ -178,6 +183,11 @@ try {
   const ensured = await invoke(apiRoute, 'POST', '/chat/ensure', {}, { 'x-dsh-ria': '1' })
   assert.equal(ensured.status, 200)
   assert.equal(ensured.body.chatSessionId, chatSessionId)
+  assert.equal(
+    chatAgent.inbox.nextTurn.filter(message => message.source.kind === 'ria-chat-lock').length,
+    1,
+    'ensure must not queue a second lock wake while the first is pending',
+  )
   assert.equal(
     riaWorkspace.attachCalls.filter(sessionId => sessionId === chatSessionId).length,
     2,

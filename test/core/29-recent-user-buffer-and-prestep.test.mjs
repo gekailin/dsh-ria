@@ -398,6 +398,47 @@ try {
     controller.dispose()
   }
 
+  // 5. The internal blank-session lock wake is dropped without dropping claimed human input.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+      clock: h.clock,
+      clearTurnScopedSets: () => { h.runtime.clearTurnScopedSets() },
+    })
+    const controller = new ChatSessionController({
+      host: {},
+      supervisor: { core: h.runtime, runReflection: async () => ({ ok: true }), submit: async () => ({ ok: true }) },
+      buffer,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+      riaRoot: h.root,
+    })
+    const agent = { id: 'S-chat', status: 'running', inbox: { nextTurn: [], nextStep: [] } }
+    const lock = {
+      id: 'ria:chat-lock:S-chat',
+      role: 'user',
+      source: { kind: 'ria-chat-lock' },
+      content: [{ type: 'text', text: '[RIA_CHAT_LOCK]' }],
+    }
+    const human = {
+      id: 'human-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'hello' }],
+    }
+    const lockOnly = await controller.handlePreStep(
+      { agent, messages: [lock], turn: 5, step: 0 },
+      async () => ({ kind: 'enter', messages: [lock] }),
+    )
+    assert.deepEqual(lockOnly, { kind: 'enter', messages: [] })
+    const mixed = await controller.handlePreStep(
+      { agent, messages: [lock, human], turn: 6, step: 0 },
+      async () => ({ kind: 'enter', messages: [lock, human] }),
+    )
+    assert.deepEqual(mixed.messages, [human])
+    controller.dispose()
+  }
+
   console.log('29-recent-user-buffer-and-prestep ok')
 } finally {
   for (const h of harnesses) h.cleanup()

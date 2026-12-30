@@ -139,10 +139,14 @@ export class FakeChatHost {
   }
 
   async listSessions() {
-    return [...this.sessions.values()].map(session => ({
-      sessionId: session.sessionId,
-      archived: session.archived || this.archived.has(session.sessionId),
-    }))
+    return [...this.sessions.values()].map(session => {
+      const agent = this.agents.get(session.sessionId)
+      return {
+        sessionId: session.sessionId,
+        archived: session.archived || this.archived.has(session.sessionId),
+        blank: !(agent?.session.events.some(event => event.type === 'turn/start') ?? false),
+      }
+    })
   }
 
   async renameSession(sessionId, title) {

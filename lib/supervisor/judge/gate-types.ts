@@ -798,6 +798,28 @@ export interface ResolvedScopePlan extends ResolvedPreconditions {
   forceRecon: boolean
 }
 
+/**
+ * A scope operation only needs workspace recon when the session is newly
+ * adopted or still has no profile. Pure mode changes of already-profiled
+ * sessions stay out of the onboarding path, including when the workspace HEAD
+ * drifted.
+ */
+export function scopeSessionChangeNeedsRecon(
+  change: Pick<ResolvedScopeSessionChange, 'fromMode' | 'toMode'>,
+  profiledAt: number | null | undefined,
+): boolean {
+  if (change.toMode === 'unfollowed') return false
+  if (change.fromMode === null) return true
+  return profiledAt === null
+}
+
+/** A persisted workspace needs recon when it has never completed onboarding. */
+export function scopeWorkspaceNeedsRecon(
+  workspace: Pick<Workspace, 'onboardedAt'> | null | undefined,
+): boolean {
+  return workspace === null || workspace === undefined || workspace.onboardedAt === null
+}
+
 export type ResolvedPlanTrigger =
   | {
       kind: 'schedule'

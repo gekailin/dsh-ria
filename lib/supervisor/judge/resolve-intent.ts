@@ -45,6 +45,8 @@ import {
   normalizePhaseAResult,
   normalizeSemanticGateDecision,
   reject,
+  scopeSessionChangeNeedsRecon,
+  scopeWorkspaceNeedsRecon,
   semanticGateReject,
   type ChatToolIntent,
   type ChatToolName,
@@ -1014,13 +1016,21 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
   let observeAutoApprove: boolean | null = null
   let forceRecon = false
 
+  const changeNeedsRecon = (change: ResolvedScopeSessionChange): boolean => {
+    if (change.toMode === 'unfollowed') return false
+    const executor = input.storage.getExecutor(change.executorId)
+    return scopeSessionChangeNeedsRecon(change, executor?.profiledAt ?? null)
+  }
   const addLocator = (driverId: string, cwd: string): void => {
     const normalized = normalizeLocator(driverId, cwd)
     locatorMap.set(`${driverId}|${normalized}`, { driverId, cwd: normalized })
   }
   const addWorkspaceTarget = (target: ResolvedWorkspaceTarget): void => {
     workspaceTargets.push(target)
-    addLocator(target.driverId, target.cwd)
+    const workspace = target.create || target.workspaceId === null
+      ? null
+      : input.storage.getWorkspace(target.workspaceId)
+    if (target.create || scopeWorkspaceNeedsRecon(workspace)) addLocator(target.driverId, target.cwd)
     if (target.workspaceId !== null) touchedWorkspaceIds.add(target.workspaceId)
     if (target.draft) {
       newWorkspaces.set(target.draft.workspaceId, target.draft)
@@ -1044,7 +1054,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
       })
     }
     if (!previous) allChanges.set(change.executorId, change)
-    addLocator(change.driverId, change.cwd)
+    if (changeNeedsRecon(change)) addLocator(change.driverId, change.cwd)
     if (change.workspaceId !== null) touchedWorkspaceIds.add(change.workspaceId)
     return ok(null)
   }
@@ -1071,6 +1081,8 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
       if (!createRes.ok) return createRes.reject
       const { create, workspaceTarget, workspace } = createRes.value
       addWorkspaceTarget(workspaceTarget)
+      // A new executor always needs its profile even when the workspace is fresh.
+      addLocator(create.driverId, create.cwd)
       createExecutors.push(create)
       const opRule: ResolvedScopeRule | null = create.ruleTitle !== null && create.ruleBody !== null
         ? {
@@ -1100,6 +1112,8 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
     if (onForce) forceRecon = true
     const opChanges: ResolvedScopeSessionChange[] = []
     const opWorkspaceIds: string[] = []
+    const opWorkspaceTargets: ResolvedWorkspaceTarget[] = []
+    const opSessionLocators: Array<{ driverId: string; cwd: string }> = []
     const driverHint = asTrimmed(op.driverHint).length > 0 ? asTrimmed(op.driverHint) : undefined
     const rawTargetType = op.targetType ?? (op.workspaceHint !== undefined ? 'workspaces' : (op.targets !== undefined ? 'sessions' : 'auto'))
     const hasTargets = Array.isArray(op.targets) && op.targets.length > 0
@@ -1117,7 +1131,6 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
           const res = pushChange(change)
           if (!res.ok) return res.reject
           opChanges.push(change)
-          addLocator(change.driverId, change.cwd)
           if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
         }
       } else {
@@ -1125,12 +1138,12 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
           if (driverHint !== undefined && workspace.driverId !== driverHint) continue
           const target = managedWorkspaceTarget(workspace)
           addWorkspaceTarget(target)
+          opWorkspaceTargets.push(target)
           opWorkspaceIds.push(workspace.workspaceId)
           for (const change of await workspaceSessionChanges(input, target, op.action, cache)) {
             const res = pushChange(change)
             if (!res.ok) return res.reject
             opChanges.push(change)
-            addLocator(change.driverId, change.cwd)
           }
         }
       }
@@ -1145,12 +1158,12 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
         if (!targetRes.ok) return targetRes.reject
         const target = targetRes.value
         addWorkspaceTarget(target)
+        opWorkspaceTargets.push(target)
         if (target.workspaceId !== null) opWorkspaceIds.push(target.workspaceId)
         for (const change of await workspaceSessionChanges(input, target, op.action, cache)) {
           const res = pushChange(change)
           if (!res.ok) return res.reject
           opChanges.push(change)
-          addLocator(change.driverId, change.cwd)
           if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
         }
       }
@@ -1165,6 +1178,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
         if (!wsRes.ok) return wsRes.reject
         workspaceLocator = { driverId: wsRes.value.driverId, cwd: wsRes.value.cwd }
         addWorkspaceTarget(wsRes.value)
+        opWorkspaceTargets.push(wsRes.value)
         if (wsRes.value.workspaceId !== null) opWorkspaceIds.push(wsRes.value.workspaceId)
       }
       for (const target of targets) {
@@ -1175,12 +1189,12 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
             if (wsFallback.ok) {
               const wsTarget = wsFallback.value
               addWorkspaceTarget(wsTarget)
+              opWorkspaceTargets.push(wsTarget)
               if (wsTarget.workspaceId !== null) opWorkspaceIds.push(wsTarget.workspaceId)
               for (const change of await workspaceSessionChanges(input, wsTarget, op.action, cache)) {
                 const res = pushChange(change)
                 if (!res.ok) return res.reject
                 opChanges.push(change)
-                addLocator(change.driverId, change.cwd)
                 if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
               }
               continue
@@ -1197,6 +1211,7 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
           return sessionRes.reject
         }
         const session = sessionRes.value
+        opSessionLocators.push({ driverId: session.driverId, cwd: session.cwd })
         const toMode = scopeTargetMode(op.action)
         if (op.action === 'unfollow') {
           if (!session.existing) {
@@ -1208,7 +1223,6 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
           const res = pushChange(change)
           if (!res.ok) return res.reject
           opChanges.push(change)
-          addLocator(change.driverId, change.cwd)
           if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
           continue
         }
@@ -1219,12 +1233,15 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
         const res = pushChange(change)
         if (!res.ok) return res.reject
         opChanges.push(change)
-        addLocator(change.driverId, change.cwd)
         if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
         if (session.snapshot) {
           preconditions.expectedExecutorSnapshots.set(session.executorId, expectedAbsentExecutor(session.snapshot))
         }
       }
+    }
+    if (onForce) {
+      for (const workspace of opWorkspaceTargets) addLocator(workspace.driverId, workspace.cwd)
+      for (const session of opSessionLocators) addLocator(session.driverId, session.cwd)
     }
     resolvedOps.push({
       action: op.action,

@@ -37,7 +37,7 @@
 | **原文直转**（`ria_chat_forward`） | ✅ 允许 | ✅ 允许（不自动升级） | ✅ 唯一命中时自动轻量登记为 `observe` 后转发（案例 05） |
 | **用户在原生会话直发任务 / 中途 `steer`** | ✅ 仅监听模型领取落盘 `input_committed(origin='human')`（零 QueueDock 撤回噪音）：`observedSlot` 实时建 `origin='observed'` 单或原地续跑 `blocked` 老单（走 Ticket 通知）；**未建单的用户原生直发 / 分类窗暂存 `deferredEvents[E]` 排空补推的同回合追加 `steer` / `running` 期插话**即时经 **`session_user_message`** 通知 Chat（仅在 `isClaimed(T) && !activeVerdicts.has(T)` 时附 `runningTicketId`，均进入 `activeTurnWakeTicketIds` 供 `settings.contextAssist === true` 时经双层门控按需 `ifBusyOnly` 补充；`TurnVerdict` 按 `[claimedSeq, endSeq]` 最新修正意图结算）；执行者回复走 Ticket 或 `session_reply` | ✅ **完全一致**（建单/续跑走 Ticket 通知，未建单直发与中途 `steer` 走 `session_user_message`，同样覆盖 `settings.contextAssist` 双层门控，回复走 Ticket 或 `session_reply`） | ❌ 零监听、零建单、零通知 |
 | **审批 / 问答多端桥接**（`LiveDecisionSlot`） | ✅ 接管桥接（统一 `LiveDecisionSlot(state='assessing')`：工具审批走 `assessApprovalRisk` 自动代批 + 提问 `intent='question'` 走 `assessQuestion` 纯参考资料静默答复 + 多端竞速） | ✅ **接管桥接（会话事件一视同仁）**：工具审批默认不代批，受单一全局开关 `settings.observeAutoApprove` 控制（默认 `false`，跳过自动代批直入 `ask_human`，不做单会话独立开关；开启后对全部 `observe` 会话统一启用低风险代批）；**但 `assessQuestion` 纯粹索取允许范围内只读参考资料目录条目的静默答复零副作用、不受 `settings.observeAutoApprove` 限制**（详见 [案例 08](08-approvals-and-questions.md)） | ❌ **无在途工单时 `isBridgeActive`（即 `bridge.isManaged`）返回 `false`，waterfall 瞬间透传 `next()`，零干预（有在途工单时保持桥接直至完结；延长监听期由 `isTicketOwningCurrentTurn(E)` 判定，非当前工单拥有回合直接 `passthrough_to_native` 透传 `next()`）** |
-| **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ `ria_chat_scope` 触发 | ✅ `ria_chat_scope` 触发（即使仅 `observe` 单个会话也触发其所在工作区的 Lazy 摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
+| **Lazy 增量摸底**（`ensureWorkspaceRecon`） | ✅ 仅新工作区/未画像会话/显式 `forceRecon` 时由 `ria_chat_scope` 触发 | ✅ 同上（已画像会话的 `observe` / `takeover` 等纯模式变更不触发摸底；直派单与 `forward` 顺手轻量 `observe` 均不触发） | ❌ 不摸底 |
 
 ---
 
@@ -94,7 +94,7 @@
   │    · withExecutorLock('sess_cheng') + RiaStorage.transaction()：
   │        1. sess_cheng.mode: 'dispatch' → 'observe'（不再参与后续 Phase B 自动派活，仍允许用户显式直派与观察回传）
   │        2. T-204(running) 与已排队 T-205(open, executorId='sess_cheng')：原封不动、照常排队跑完结算（善始善终！）
-  │    · 不重复跑摸底（sess_cheng 已有 profiledAt 且工作区新鲜 → ensureWorkspaceRecon 判定 skip）
+  │    · 不触发摸底（sess_cheng 已有 profiledAt 且工作区已画像 → scope 不调度 ensureWorkspaceRecon，HEAD 漂移也不影响纯模式变更）
   │
   └─ [Step 4] Chat 回复用户（标准工单通知协同）
        · 「已将阿程改为仅关注（后续不再自动派活）。已在跑的 T-204 和已排队的 T-205 不受影响，都会继续跑完并向你汇报；如需改派或暂停随时告诉我。」
@@ -168,7 +168,7 @@
 ### 4.4 摸底防复活与重新纳管
 - 取关期间若后台摸底单 `T_onb` 自然结算，`syncWorkspaceProfile` 写回前重检每个会话的当前纳管状态，已取关会话直接跳过绝不复活（案例 01 §5 #10），若该工作区此时已无在管会话则静默落盘 `overview` 不再发简报打扰 Chat；
 - 历史 `done / failed / cancelled` 工单、Topic 与审计日志永久保留；
-- 日后用户再次 `observe` 或 `takeover` 同一会话时，重新挂接监听（以宿主会话当前最新 `seq` 初始化 `lastObservedSeq`，不重放取关期间的旧历史以免误建一堆陈年 `origin='observed'` 工单！），再走 `ensureWorkspaceRecon` 按需补画像。
+- 日后用户再次 `observe` 或 `takeover` 同一会话时，重新挂接监听（以宿主会话当前最新 `seq` 初始化 `lastObservedSeq`，不重放取关期间的旧历史以免误建一堆陈年 `origin='observed'` 工单！）；仅当工作区/会话尚未画像或显式 `forceRecon` 时才调用 `ensureWorkspaceRecon` 补画像。
 
 ---
 

@@ -117,7 +117,7 @@
 
 Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 'temp')`、`activeProfileTicketId`、`onboardedAt`、`onboardedHead`、`overview`（`workspaceProfileStatus(W) = activeProfileTicketId !== null ? 'profiling' : onboardedAt !== null ? 'ready' : 'unprofiled'` 纯函数派生，不存冗余列）；会话仅记 `profiledAt: number | null`。
 
-`takeover`、`observe` 与显式“重新调研”统一调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ locator, sessionIds, force? })`：
+`takeover`、`observe` 仅在出现新工作区或未画像会话时调用工作区层的 Lazy 摸底入口 `ensureWorkspaceRecon({ locator, sessionIds, force? })`；显式“重新调研”（`forceRecon`）始终调用。对既有已画像会话做 `observe` / `takeover` / `unfollow` 等纯模式变更不调度 recon，即使仓库 `HEAD` 已前进也不得借此触发 `full`：
 
 #### 第一步：先补齐再算增量（零 LLM、零定时器）
 先执行 `syncWorkspaceProfile(locator)`，确保不存在“工单已终态但结论未写回”的陈旧状态，再计算增量需求（非本机 `'dsh'` 驱动——远程 DSH `'dsh:<name>'` 与统一连接命令的 ACP `'acp:<name>'`——严禁调本机 `git`，优先调驱动 `probeWorkspaceHead?(cwd)` 或走时间窗，且按 `capabilities.supportsReadOnlyInspector` 分档：支持强只读则在目标驱动开只读临时会话，否则降级为无本机 FS 工具的轻量会话回查画像）：
@@ -125,7 +125,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 | 需求类型 | 判定条件 | 含义 |
 |---|---|---|
 | **`skip`** | `!force` **且** Workspace 已新鲜（`overview` 非空，非 Git 仓在新鲜窗口内 / Git `HEAD === onboardedHead`）**且** 传入会话均已 `profiledAt != null` | 沿用现有画像，不建工单 |
-| **`sessions_only`** | Workspace 本身新鲜，但存在 `profiledAt == null` 的新纳管会话（无论 `dispatch` 还是 `observe`） | 仅补齐缺失会话的自动 `tags`，跳过重扫项目文档 |
+| **`sessions_only`** | Workspace 本身新鲜，但存在 `profiledAt == null` 的纳管会话（含新纳管，无论 `dispatch` 还是 `observe`） | 仅补齐缺失会话的自动 `tags`，跳过重扫项目文档 |
 | **`full` / `refresh`** | `force === true`、或从未摸底、或上次摸底失败、或仓库 `HEAD` 已变化且超出新鲜窗口 | 全量/刷新项目 `overview` + 补齐未画像会话 |
 
 #### 第二步：同工作区只有两种状态（极简，零额外分支）
@@ -158,7 +158,7 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 
 ### 4.5 `observe`（关注）与 `takeover`（接管）对齐 + 简报示例
 
-- `takeover` 与 `observe` 均统一调用 `ensureWorkspaceRecon()` 顺手摸底（唯一区别：`mode='observe'` 永不参与 Phase B 自动派活）。
+- `takeover` 与 `observe` 仅在新增未画像会话或工作区未画像时调用 `ensureWorkspaceRecon()` 顺手摸底（唯一区别：`mode='observe'` 永不参与 Phase B 自动派活）；既有已画像会话的纯模式切换不触发摸底。
 - **阶段一（Step 5 秒级反馈）**：
   > 已接管 2 个工作区及当前已有的 4 个会话：
   > - **ticket-system**：阿程、阿文、阿测（已由“仅关注”升级为“接管”）
@@ -190,8 +190,8 @@ Workspace 按 `UNIQUE(driver_id, cwd)` 唯一索引，维护 `kind ('project' | 
 |---|---|
 | **1. Chat 调用方式出错**（如把工作区误展开成 `sessionIds`） | Gate 返回 `reject(code='invalid_intent')` 并写明原因，由 Chat 当轮改用正确参数重调 |
 | **2. 用户原话里任一名字发错/找不到/重名或有歧义** | **暂缓整个操作（不部分落地）**；Gate 返回 `reject(code='need_user_confirm', candidates)`，禁止 Chat 猜测重调，由 Chat 一次性列出全部存疑项向用户确认后再一起开始 |
-| **3. 复合命令混合接管/关注/取关** | 单次 `ria_chat_scope({ ops, chatContext? })` 先完成工作区/会话扫描展开并算 Net Diff 生成精确到 `sessionId` 的清单 → 过 Gate 审核 `approve(resolvedPlan)` → 按工作区独立照单登记并调 `ensureWorkspaceRecon()`；`unfollow` 不中止正在跑的摸底单（跑完沉淀 `overview` 并跳过已取关会话绝不复活） |
-| **4. 工作区曾调研过且无新会话 / 新增会话** | `ensureWorkspaceRecon()` 先调 `syncWorkspaceProfile`，再自动判定 `skip` 或 `sessions_only` 增量单 |
+| **3. 复合命令混合接管/关注/取关** | 单次 `ria_chat_scope({ ops, chatContext? })` 先完成工作区/会话扫描展开并算 Net Diff 生成精确到 `sessionId` 的清单 → 过 Gate 审核 `approve(resolvedPlan)` → 按工作区独立照单登记，仅对需画像的工作区调 `ensureWorkspaceRecon()`；`unfollow` 不中止正在跑的摸底单（跑完沉淀 `overview` 并跳过已取关会话绝不复活） |
+| **4. 工作区曾调研过且无新会话 / 新增会话** | 无新未画像会话时纯模式变更不调度 recon；有新增会话时 `ensureWorkspaceRecon()` 先调 `syncWorkspaceProfile`，再自动判定 `skip` 或 `sessions_only` 增量单 |
 | **5. 同一工作区摸底正在跑时又有新调研/新会话接入** | 只分「正在跑 / 没在跑」两态：正在跑直接 `steer` 给 `activeProfileTicketId`，没在跑则新建单；`steer` 与 `turn/end` 等竞态由 Ticket 子系统内部锁与事务透明解决 |
 | **6. 摸底单已 `done`，但结论尚未写回 Workspace（含崩溃重启窗口）或摸底单被 `user_paused`** | `WorkspaceProfileSyncer` 通过幂等 `syncWorkspaceProfile(locator)` 闭环：`done` 立即补写后清空 `activeProfileTicketId`；`blocked(user_paused)` 保留锚点避免对 `blocked` 单误调 `steer`，非 `user_paused` 异常卡点清空锚点允许重开摸底；由 `onTicketSettled` 监听器、Runtime `ensureWorkspaceRecon`、Runtime 执行期读画像前与 `reconcileOnBoot` 执行（Resolve 严格零写库），零撕裂、零重跑、不耦合 Ticket 事务 |
 | **7. 多工作区同时接管** | 不同工作区的 `onboard` 工单直接**并行执行**（各自一次性只读 Inspector 会话，做完归档） |

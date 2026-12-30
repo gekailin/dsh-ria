@@ -4,7 +4,11 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { CognitionEventDraft, CognitionScope, Executor, Workspace } from '../../storage/types.ts'
 import { normalizeCwd } from '../../storage/rules.ts'
 import type { ClockPort, IdGeneratorPort } from '../ports.ts'
-import { verifyResolvedPreconditions } from '../judge/gate-types.ts'
+import {
+  scopeSessionChangeNeedsRecon,
+  scopeWorkspaceNeedsRecon,
+  verifyResolvedPreconditions,
+} from '../judge/gate-types.ts'
 import type { GateRejectDetails, ResolvedScopeCreateExecutor, ResolvedScopePlan, ResolvedScopeRule, ResolvedScopeSessionChange } from '../judge/gate-types.ts'
 import { reject } from '../judge/gate-types.ts'
 import { CoordinatorReject } from './coordinator-reject.ts'
@@ -407,11 +411,29 @@ export class ScopeCoordinator {
     for (const workspace of plan.newWorkspaces) {
       if (insertedWorkspaceIds.has(workspace.workspaceId)) push(workspace.driverId, workspace.cwd)
     }
+    for (const create of plan.createExecutors) {
+      push(create.driverId, create.cwd)
+    }
+    for (const workspaceId of plan.touchedWorkspaceIds) {
+      const workspace = this.deps.storage.getWorkspace(workspaceId)
+      if (workspace !== null && scopeWorkspaceNeedsRecon(workspace)) push(workspace.driverId, workspace.cwd)
+    }
     for (const change of plan.sessionChanges) {
       if (change.toMode === 'unfollowed') continue
       const executor = this.deps.storage.getExecutor(change.executorId)
+      if (!scopeSessionChangeNeedsRecon(change, executor?.profiledAt ?? null)) continue
       const cwd = executor?.cwd ?? change.cwd
       push(change.driverId, cwd)
+    }
+    if (plan.forceRecon) {
+      for (const workspaceId of plan.touchedWorkspaceIds) {
+        const workspace = this.deps.storage.getWorkspace(workspaceId)
+        if (workspace !== null) push(workspace.driverId, workspace.cwd)
+      }
+      for (const change of plan.sessionChanges) {
+        const executor = this.deps.storage.getExecutor(change.executorId)
+        push(change.driverId, executor?.cwd ?? change.cwd)
+      }
     }
     return locators
   }

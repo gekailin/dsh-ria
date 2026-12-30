@@ -46,6 +46,7 @@
 3. **两态极简入口（`ensureWorkspaceRecon`）**：
    - **已有活跃摸底单（`open / running`）**：直接 `steer` 给 `activeProfileTicketId` 追加新接入会话或范围（若为 `blocked(user_paused)` 则跳过 `steer` 并提示用户已暂停）；
    - **无活跃摸底单（`activeProfileTicketId == null`）**：按新鲜度（`driverId === 'dsh'` 走本机 Git `HEAD === onboardedHead` 或非 Git 时间窗；`driverId !== 'dsh'` 严禁调本机 `git`，优先调用驱动可选 `probeWorkspaceHead?(cwd)` 获取远端 HEAD，未实现则走时间窗）与会话 `profiledAt` 判定 `skip` / `sessions_only` 增量单 / `full` 完整单；
+   - **scope 调度边界**：`ria_chat_scope` 仅在目标工作区尚未完成画像、出现未画像会话或显式 `forceRecon` 时才调度上述入口；对既有已画像会话做 `observe` / `takeover` / `unfollow` 等纯模式变更不调度 recon，不应因仓库 `HEAD` 前进而误发 `full` 摸底单；
    - `unfollow` 整个工作区时**不中止**正在运行的摸底单 `activeProfileTicketId`（零例外：自然跑完幂等沉淀 `overview`、跳过已取关会话绝不复活、由 `inspector: true` 内部终态回收机制自动归档一次性 Inspector 会话，若该工作区已无在管会话则静默落盘不发简报）；遭遇紧急全停时随业务单统一 `pause` 落 `blocked(user_paused)`（不提前回收，零特判）。
 4. **多主机 / 异构驱动工作区摸底按 `driverId` 与 `capabilities.supportsReadOnlyInspector` 分档**：
    - **本机 DSH 工作区（`driverId === 'dsh'`）**：直接复用本机一次性只读 DSH Inspector，单张摸底单同时完成本地代码库 `overview` 与会话画像；所有本机 DSH Inspector 会话（涵盖 `onboard` 的 `full / sessions_only / degraded_transcript` 与定期反思 `audit`）由 `TicketDispatcher.createExecutorAndDispatch` 创建时默认固定使用 **`preset: 'ptc'`**，模型通过 `CoreRuntime / TicketEngine / TicketDispatcher` 注入的 `getChatModel`（`bootstrap` 接入 `resolveChatModelRoute`）跟随 Chat 当前模型路由（`provider / model / reasoningEffort`；Chat 路由暂不可解析时省略 `model`、绝不阻塞创建）；接线已预留 `decision.spec` / 解析器优先级以便后续设置页无缝扩展为「`Inspector 配置 ?? Chat 配置`」与「`Supervisor 配置 ?? Chat 配置`」；

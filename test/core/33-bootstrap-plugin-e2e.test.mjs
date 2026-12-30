@@ -357,6 +357,13 @@ try {
     model: 'deepseek-reasoner',
     reasoningEffort: 'high',
   })
+  const bootInspectorAgent = fake.getAgent(inspectorTicket.executorId)
+  assert.ok(bootInspectorAgent)
+  const inspectorBriefText = bootInspectorAgent.inbox.nextTurn
+    .flatMap(message => message.content.map(block => block.type === 'text' ? block.text : ''))
+    .join('\n')
+  assert.ok(inspectorBriefText.includes('## 可用的参考资料'))
+  assert.ok(inspectorBriefText.includes('[REF-col-global-rule] 全局规则合集'))
   await boot.core.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-boot-inspector-ptc'] })
   await boot.core.drain()
 

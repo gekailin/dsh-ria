@@ -5,7 +5,7 @@ import { DshJudgeLlmClient, extractJsonValue, JudgeLlmAbortError, JudgeLlmError,
 import { LlmJudgePort, createLlmPhaseAPort, createLlmSemanticGatePort, createReadonlyJudgeContext } from '../../dist/supervisor/judge/llm-judge.js'
 import { GuardedJudgePort, JudgeOutputInvalidError } from '../../dist/supervisor/judge/guarded-judge.js'
 import { buildApprovalRiskPrompt, buildObservedTurnPrompt, buildPhaseAPrompt, buildP6Prompt, buildQuestionAssessmentPrompt, buildTurnVerdictPrompt } from '../../dist/supervisor/judge/prompts.js'
-import { createDefaultStateConfig, workspaceOverviewReference } from '../../dist/index.js'
+import { buildReferenceCollections, createDefaultStateConfig, overviewCollectionId, referenceCollectionId, referenceCollectionKey, workspaceOverviewReference } from '../../dist/index.js'
 import { makeHarness, makeRoot, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { FakeJudgeLlmClient, markdownJson } from '../support/fake-judge-llm.ts'
 import { FakeJudgePort } from '../support/fake-ports.ts'
@@ -438,7 +438,10 @@ function baseFixture() {
   assert.deepEqual(await guard.assessQuestion(questionInput), { kind: 'reference_request', cognitionIds: ['C-P'], reason: '索取项目规则' })
   assert.equal(fake.calls.at(-1)?.request.signal, signal)
   const questionPrompt = fake.lastPrompt()
-  assert.ok(questionPrompt.includes('目标项目规则'))
+  assert.ok(questionPrompt.includes('[REF-col-project-workspace-1-rule] 项目规则合集'))
+  assert.ok(questionPrompt.includes('成员 1'))
+  assert.equal(questionPrompt.includes('目标项目规则'), false)
+  assert.equal(questionPrompt.includes('修改前先读文件'), false)
   assert.equal(questionPrompt.includes('待审草稿秘密标题'), false)
   assert.equal(questionPrompt.includes('待审草稿秘密正文'), false)
 
@@ -450,6 +453,14 @@ function baseFixture() {
   assert.equal((await guard.assessQuestion(questionInput)).kind, 'ask_human')
   fake.enqueue({ kind: 'reference_request', cognitionIds: ['C-P'] })
   assert.equal((await guard.assessQuestion({ ...questionInput, deliveredRefKeys: [`C-P@${allowed.version}`] })).kind, 'ask_human')
+
+  // Collection ids are accepted; exact member ids remain compatible with same-version dedup.
+  const ruleCollection = buildReferenceCollections([allowed])[0]
+  assert.ok(ruleCollection)
+  fake.enqueue({ kind: 'reference_request', cognitionIds: [ruleCollection.collectionId] })
+  assert.equal((await guard.assessQuestion(questionInput)).kind, 'reference_request')
+  fake.enqueue({ kind: 'reference_request', cognitionIds: [ruleCollection.collectionId] })
+  assert.equal((await guard.assessQuestion({ ...questionInput, deliveredRefKeys: [referenceCollectionKey(ruleCollection)] })).kind, 'ask_human')
 
   // 5.5 selectExecutorP6
   const p6Input = {
@@ -500,6 +511,7 @@ function baseFixture() {
   }
   assert.equal(p6Direct.prompt.includes('全局审批规则'), false)
   assert.equal(questionDirect.prompt.includes('目标项目规则'), false)
+  assert.equal(questionDirect.prompt.includes('项目规则合集'), false, 'all-member delivered collection is hidden')
   const observedDirect = buildObservedTurnPrompt({
     executorId: executor.executorId,
     executor,
@@ -550,9 +562,20 @@ function baseFixture() {
     allowedCognitions: [allowed, userPriv, pending, overviewRef],
     deliveredRefKeys: [],
   })
-  assert.ok(verdictWithCatalog.prompt.includes(`1. [${overviewRef.cognitionId}] 项目概览（ProjP）`))
-  assert.ok(verdictWithCatalog.prompt.includes(`2. [${allowed.cognitionId}]`))
+  const overviewCollection = buildReferenceCollections([allowed, overviewRef]).find(collection => collection.overview)
+  const projectRuleCollection = buildReferenceCollections([allowed, overviewRef]).find(collection => !collection.overview)
+  assert.ok(overviewCollection)
+  assert.ok(projectRuleCollection)
+  const overviewCollectionIdValue = overviewCollection.collectionId
+  const projectRuleCollectionIdValue = projectRuleCollection.collectionId
+  assert.equal(overviewCollectionIdValue, overviewCollectionId('ws-p'))
+  assert.equal(projectRuleCollectionIdValue, referenceCollectionId('project:workspace-1', 'rule'))
+  assert.ok(verdictWithCatalog.prompt.includes(`1. [${overviewCollectionIdValue}] 项目概览合集`))
+  assert.ok(verdictWithCatalog.prompt.includes(`2. [${projectRuleCollectionIdValue}] 项目规则合集`))
+  assert.ok(verdictWithCatalog.prompt.includes('成员 1'))
   assert.equal(verdictWithCatalog.prompt.includes('SECRET-OVERVIEW-FULL-BODY'), false, 'TurnVerdict catalog must list title/ID only')
+  assert.equal(verdictWithCatalog.prompt.includes('目标项目规则'), false)
+  assert.equal(verdictWithCatalog.prompt.includes('修改前先读文件'), false)
   assert.equal(verdictWithCatalog.prompt.includes('用户私密偏好标题'), false)
   assert.equal(verdictWithCatalog.prompt.includes('待审草稿秘密标题'), false)
   const verdictAfterDelivered = buildTurnVerdictPrompt({
@@ -564,19 +587,62 @@ function baseFixture() {
     allowedCognitions: [allowed, overviewRef],
     deliveredRefKeys: [`${overviewRef.cognitionId}@${overviewRef.version}`],
   })
-  assert.equal(verdictAfterDelivered.prompt.includes(overviewRef.cognitionId), false, 'delivered overview version must be excluded')
+  assert.equal(verdictAfterDelivered.prompt.includes(overviewCollectionIdValue), false, 'overview collection must be excluded when its only member was delivered')
+  assert.ok(verdictAfterDelivered.prompt.includes(projectRuleCollectionIdValue))
+  const verdictAfterCollectionDelivered = buildTurnVerdictPrompt({
+    ticket,
+    executor,
+    snapshot,
+    humanSteers: [],
+    contextAssistSeen: false,
+    allowedCognitions: [allowed, overviewRef],
+    deliveredRefKeys: [referenceCollectionKey(overviewCollection)],
+  })
+  assert.equal(verdictAfterCollectionDelivered.prompt.includes(overviewCollectionIdValue), false)
+  assert.ok(verdictAfterCollectionDelivered.prompt.includes(projectRuleCollectionIdValue))
 
   const questionWithOverview = buildQuestionAssessmentPrompt({
     ...questionInput,
     allowedCognitions: [allowed, userPriv, pending, overviewRef],
     deliveredRefKeys: [],
   })
-  assert.ok(questionWithOverview.prompt.includes(`1. [${overviewRef.cognitionId}] 项目概览（ProjP）`))
-  assert.ok(questionWithOverview.prompt.includes(`2. [${allowed.cognitionId}]`))
+  assert.ok(questionWithOverview.prompt.includes(`1. [${overviewCollectionIdValue}] 项目概览合集`))
+  assert.ok(questionWithOverview.prompt.includes(`2. [${projectRuleCollectionIdValue}] 项目规则合集`))
+  assert.equal(questionWithOverview.prompt.includes('SECRET-OVERVIEW-FULL-BODY'), false)
+  assert.equal(questionWithOverview.prompt.includes('目标项目规则'), false)
+  assert.equal(questionWithOverview.prompt.includes('修改前先读文件'), false)
   assert.equal(questionWithOverview.prompt.includes('用户私密偏好标题'), false)
   assert.equal(questionWithOverview.prompt.includes('待审草稿秘密标题'), false)
   // Fake client records prompts for leak assertions too.
   fake.assertNoLeak(leakSecrets)
+
+  // Deterministic scope+kind grouping covers all four kinds and readable titles.
+  const allKinds = ['rule', 'fact', 'preference', 'experience']
+  const groupedCollections = buildReferenceCollections([
+    ...allKinds.map((kind, index) => ({ cognitionId: `C-g-${kind}`, version: 1, scope: 'global', kind, source: 'user', status: 'active', important: false, title: `Global ${kind}`, body: `GLOBAL-${kind}`, replacedBy: null, createdAt: 1, updatedAt: 100 + index })),
+    ...allKinds.map((kind, index) => ({ cognitionId: `C-p-${kind}`, version: 1, scope: 'project:workspace-1', kind, source: 'user', status: 'active', important: false, title: `Project ${kind}`, body: `PROJECT-${kind}`, replacedBy: null, createdAt: 1, updatedAt: 200 + index })),
+  ])
+  assert.deepEqual(groupedCollections.map(collection => collection.collectionId), [
+    'REF-col-project-workspace-1-rule',
+    'REF-col-project-workspace-1-fact',
+    'REF-col-project-workspace-1-preference',
+    'REF-col-project-workspace-1-experience',
+    'REF-col-global-rule',
+    'REF-col-global-fact',
+    'REF-col-global-preference',
+    'REF-col-global-experience',
+  ])
+  assert.deepEqual(groupedCollections.map(collection => collection.title), [
+    '项目规则合集',
+    '项目事实合集',
+    '项目偏好合集',
+    '项目经验合集',
+    '全局规则合集',
+    '全局事实合集',
+    '全局偏好合集',
+    '全局经验合集',
+  ])
+  assert.equal(groupedCollections.every(collection => collection.members.length === 1), true)
 }
 
 // ---------------------------------------------------------------------------

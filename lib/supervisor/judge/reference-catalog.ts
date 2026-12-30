@@ -7,6 +7,33 @@
 import type { Cognition, Workspace } from '../../storage/types.ts'
 
 export const WORKSPACE_OVERVIEW_REF_PREFIX = 'REF-overview-'
+export const REFERENCE_COLLECTION_PREFIX = 'REF-col-'
+const REFERENCE_OVERVIEW_COLLECTION_PREFIX = `${REFERENCE_COLLECTION_PREFIX}overview-`
+export const REFERENCE_KIND_ORDER = ['rule', 'fact', 'preference', 'experience'] as const
+export type ReferenceKind = (typeof REFERENCE_KIND_ORDER)[number]
+
+const REFERENCE_KIND_TITLES: Record<ReferenceKind, string> = {
+  rule: '规则',
+  fact: '事实',
+  preference: '偏好',
+  experience: '经验',
+}
+
+/** In-memory collection of allowed active references for one scope+kind pair. */
+export interface ReferenceCollection {
+  readonly collectionId: string
+  readonly scope: string
+  readonly kind: ReferenceKind
+  readonly title: string
+  readonly version: number
+  readonly updatedAt: number
+  readonly members: readonly Cognition[]
+  readonly overview: boolean
+}
+
+function isReferenceKind(value: string): value is ReferenceKind {
+  return (REFERENCE_KIND_ORDER as readonly string[]).includes(value)
+}
 
 export function workspaceOverviewRefId(workspaceId: string): string {
   return `${WORKSPACE_OVERVIEW_REF_PREFIX}${workspaceId}`
@@ -22,18 +49,170 @@ export function workspaceIdFromOverviewRefId(cognitionId: string): string | null
   return cognitionId.slice(WORKSPACE_OVERVIEW_REF_PREFIX.length)
 }
 
-/**
- * Deterministic positive 31-bit FNV-1a version derived from the trimmed overview
- * text so unchanged overviews keep the exact same `<id>@<version>` dedup key
- * while updated overviews advance to a new deliverable version.
- */
-function overviewContentVersion(overview: string): number {
+/** Deterministic positive 31-bit FNV-1a version over normalized content. */
+function contentVersion(text: string): number {
   let hash = 0x811c9dc5
-  for (let i = 0; i < overview.length; i += 1) {
-    hash ^= overview.charCodeAt(i)
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
     hash = Math.imul(hash, 0x01000193)
   }
   return (hash & 0x7fffffff) || 1
+}
+
+/** Stable per-reference dedup key used by both individual and collection delivery. */
+export function referenceKey(reference: Pick<Cognition, 'cognitionId' | 'version'>): string {
+  return `${reference.cognitionId}@${reference.version}`
+}
+
+export function referenceCollectionId(scope: string, kind: ReferenceKind): string {
+  if (scope === 'global') return `${REFERENCE_COLLECTION_PREFIX}global-${kind}`
+  if (scope.startsWith('project:')) {
+    return `${REFERENCE_COLLECTION_PREFIX}project-${scope.slice('project:'.length)}-${kind}`
+  }
+  throw new Error(`unsupported reference collection scope: ${scope}`)
+}
+
+export function overviewCollectionId(workspaceId: string): string {
+  return `${REFERENCE_OVERVIEW_COLLECTION_PREFIX}${workspaceId}`
+}
+
+export function isReferenceCollectionId(collectionId: string): boolean {
+  return collectionId.startsWith(REFERENCE_COLLECTION_PREFIX)
+    && collectionId.length > REFERENCE_COLLECTION_PREFIX.length
+}
+
+export function isOverviewCollectionId(collectionId: string): boolean {
+  return collectionId.startsWith(REFERENCE_OVERVIEW_COLLECTION_PREFIX)
+    && collectionId.length > REFERENCE_OVERVIEW_COLLECTION_PREFIX.length
+}
+
+/** Resolve the whitelist scope encoded in a collection id, or null when malformed. */
+export function referenceCollectionScopeOf(collectionId: string): string | null {
+  if (!collectionId.startsWith(REFERENCE_COLLECTION_PREFIX) || collectionId.length === REFERENCE_COLLECTION_PREFIX.length) {
+    return null
+  }
+  if (collectionId.startsWith(REFERENCE_OVERVIEW_COLLECTION_PREFIX)) {
+    const workspaceId = collectionId.slice(REFERENCE_OVERVIEW_COLLECTION_PREFIX.length)
+    return workspaceId.length > 0 ? `project:${workspaceId}` : null
+  }
+  const rest = collectionId.slice(REFERENCE_COLLECTION_PREFIX.length)
+  if (rest.startsWith('global-')) {
+    return isReferenceKind(rest.slice('global-'.length)) ? 'global' : null
+  }
+  if (rest.startsWith('project-')) {
+    const tail = rest.slice('project-'.length)
+    const separator = tail.lastIndexOf('-')
+    if (separator <= 0) return null
+    const kind = tail.slice(separator + 1)
+    const workspaceId = tail.slice(0, separator)
+    return isReferenceKind(kind) && workspaceId.length > 0 ? `project:${workspaceId}` : null
+  }
+  return null
+}
+
+export function referenceCollectionKey(collection: Pick<ReferenceCollection, 'collectionId' | 'version'>): string {
+  return `${collection.collectionId}@${collection.version}`
+}
+
+function referenceCollectionVersion(members: readonly Cognition[]): number {
+  const material = members
+    .slice()
+    .sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
+    .map(member => referenceKey(member))
+    .join('|')
+  return contentVersion(material)
+}
+
+function referenceCollectionTitle(scope: string, kind: ReferenceKind): string {
+  return `${scope === 'global' ? '全局' : '项目'}${REFERENCE_KIND_TITLES[kind]}合集`
+}
+
+/**
+ * Group allowed active references by scope and kind for the compact catalog.
+ * Overview references stay in their own project overview collection. Inputs
+ * are expected to already be whitelisted (global + target project); user and
+ * pending entries are defensively dropped.
+ */
+export function buildReferenceCollections(references: readonly Cognition[]): ReferenceCollection[] {
+  const overviewGroups = new Map<string, Cognition[]>()
+  const groups = new Map<string, { scope: string; kind: ReferenceKind; members: Cognition[] }>()
+  for (const cognition of references) {
+    if (cognition.status !== 'active' || cognition.scope === 'user') continue
+    if (isWorkspaceOverviewRefId(cognition.cognitionId)) {
+      const workspaceId = workspaceIdFromOverviewRefId(cognition.cognitionId)
+      if (workspaceId === null) continue
+      const list = overviewGroups.get(workspaceId) ?? []
+      list.push(cognition)
+      overviewGroups.set(workspaceId, list)
+      continue
+    }
+    if (cognition.scope !== 'global' && !cognition.scope.startsWith('project:')) continue
+    if (!isReferenceKind(cognition.kind)) continue
+    const key = `${cognition.scope}|${cognition.kind}`
+    const group = groups.get(key) ?? { scope: cognition.scope, kind: cognition.kind, members: [] }
+    group.members.push(cognition)
+    groups.set(key, group)
+  }
+  const collections: ReferenceCollection[] = []
+  for (const [workspaceId, rawMembers] of overviewGroups) {
+    const members = rawMembers.slice().sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
+    collections.push({
+      collectionId: overviewCollectionId(workspaceId),
+      scope: `project:${workspaceId}`,
+      kind: 'fact',
+      title: '项目概览合集',
+      version: referenceCollectionVersion(members),
+      updatedAt: Math.max(...members.map(member => member.updatedAt)),
+      members,
+      overview: true,
+    })
+  }
+  for (const group of groups.values()) {
+    const members = group.members.slice().sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
+    collections.push({
+      collectionId: referenceCollectionId(group.scope, group.kind),
+      scope: group.scope,
+      kind: group.kind,
+      title: referenceCollectionTitle(group.scope, group.kind),
+      version: referenceCollectionVersion(members),
+      updatedAt: Math.max(...members.map(member => member.updatedAt)),
+      members,
+      overview: false,
+    })
+  }
+  return orderReferenceCollections(collections)
+}
+
+const REFERENCE_KIND_ORDER_INDEX: Record<ReferenceKind, number> = {
+  rule: 0,
+  fact: 1,
+  preference: 2,
+  experience: 3,
+}
+
+/** Stable catalog order: overview first, then project groups, then global groups. */
+export function orderReferenceCollections(collections: readonly ReferenceCollection[]): ReferenceCollection[] {
+  return collections.slice().sort((left, right) => {
+    const leftRank = left.overview ? 0 : left.scope === 'global' ? 2 : 1
+    const rightRank = right.overview ? 0 : right.scope === 'global' ? 2 : 1
+    if (leftRank !== rightRank) return leftRank - rightRank
+    const kindDiff = REFERENCE_KIND_ORDER_INDEX[left.kind] - REFERENCE_KIND_ORDER_INDEX[right.kind]
+    if (kindDiff !== 0) return kindDiff
+    return left.collectionId.localeCompare(right.collectionId)
+  })
+}
+
+/**
+ * A collection is considered delivered when its own version was delivered or
+ * every member version has already been delivered individually.
+ */
+export function referenceCollectionDelivered(
+  collection: Pick<ReferenceCollection, 'collectionId' | 'version' | 'members'>,
+  delivered: ReadonlySet<string>,
+): boolean {
+  if (delivered.has(referenceCollectionKey(collection))) return true
+  return collection.members.length > 0
+    && collection.members.every(member => delivered.has(referenceKey(member)))
 }
 
 /**
@@ -49,7 +228,7 @@ export function workspaceOverviewReference(workspace: Workspace | null | undefin
   const createdAt = workspace.onboardedAt ?? workspace.createdAt
   return {
     cognitionId: workspaceOverviewRefId(workspace.workspaceId),
-    version: overviewContentVersion(body),
+    version: contentVersion(body),
     scope: `project:${workspace.workspaceId}`,
     kind: 'fact',
     source: 'inspector_onboard',

@@ -11,7 +11,12 @@ import { deliveredRefKeys, runningPhase } from '../../storage/rules.ts'
 import type { Executor, RiaSettings, Ticket } from '../../storage/types.ts'
 import type { ChatOutboundPort, ClockPort, JudgePort } from '../ports.ts'
 import type { PendingInteractionSummary } from '../judge/gate-types.ts'
-import { allowedCognitionsFor, formatReferenceAnswer, selectReferenceDeliveries } from './question-reference-policy.ts'
+import {
+  allowedCognitionsFor,
+  formatSelectedReferenceAnswer,
+  selectReferenceDeliveries,
+  selectedReferenceIds,
+} from './question-reference-policy.ts'
 
 export type SlotState = 'assessing' | 'waiting_human' | 'settled'
 export type SlotWinner = 'assessing' | 'chat' | 'board' | 'native_ui' | 'signal' | 'stop' | 'unfollow' | 'timeout'
@@ -481,9 +486,9 @@ export class LiveDecisionSlotManager {
     }
     if (selection.kind !== 'ok') return null
     const chosen = selection.chosen
-    this.addTurnRefKeys(executor.executorId, chosen.map(cognition => `${cognition.cognitionId}@${cognition.version}`))
-    const text = formatReferenceAnswer(chosen)
-    this.audit({ event: 'question.reference_delivery', requestId: request.requestId, executorId: executor.executorId, cognitionIds: chosen.map(cognition => cognition.cognitionId) })
+    this.addTurnRefKeys(executor.executorId, selection.keys)
+    const text = formatSelectedReferenceAnswer(chosen)
+    this.audit({ event: 'question.reference_delivery', requestId: request.requestId, executorId: executor.executorId, cognitionIds: selectedReferenceIds(chosen) })
     return { kind: 'answer', answers: text }
   }
 

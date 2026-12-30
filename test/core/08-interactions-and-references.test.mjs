@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readDailyLogs, utcDate, workspaceOverviewRefId } from '../../dist/index.js'
+import { overviewCollectionId, readDailyLogs, referenceCollectionId, utcDate, workspaceOverviewRefId } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 const harnesses = []
@@ -708,6 +708,124 @@ try {
     const foreignBlocked = h.storage.getTicket('T-overview-verdict')
     assert.equal(foreignBlocked.status, 'blocked')
     assert.match(foreignBlocked.blockerMessage, /超出允许范围/)
+  }
+
+  // Reference collections: grouped delivery across both request paths, overview collection,
+  // same-version dedup, member-update refresh, foreign-scope isolation and exact-id compatibility.
+  {
+    const { h, executorId, workspaceId } = fresh()
+    const ws = h.storage.getWorkspace(workspaceId)
+    h.storage.updateWorkspace({ ...ws, name: 'Collections', overview: 'COLLECTION-OVERVIEW-V1', onboardedAt: 1000, updatedAt: 1000 })
+    const other = seedWorkspaceAndExecutor(h, { cwd: '/tmp/collection-other', executorId: 'exec-collection-other', workspaceName: 'Other' })
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [
+        cognitionCreated('C-col-rule-1', { scope: `project:${workspaceId}`, kind: 'rule', title: 'Rule One', body: 'RULE-ONE-BODY' }),
+        cognitionCreated('C-col-rule-2', { scope: `project:${workspaceId}`, kind: 'rule', title: 'Rule Two', body: 'RULE-TWO-BODY' }),
+        cognitionCreated('C-col-global-rule', { scope: 'global', kind: 'rule', title: 'Global Rule', body: 'GLOBAL-RULE-BODY' }),
+        cognitionCreated('C-col-user', { scope: 'user', kind: 'preference', title: 'User Secret', body: 'USER-COLLECTION-SECRET' }),
+        cognitionCreated('C-col-other-rule', { scope: `project:${other.workspaceId}`, kind: 'rule', title: 'Other Rule', body: 'OTHER-COLLECTION-BODY' }),
+      ],
+    })
+    const overviewCollection = overviewCollectionId(workspaceId)
+    const projectRuleCollection = referenceCollectionId(`project:${workspaceId}`, 'rule')
+    const foreignRuleCollection = referenceCollectionId(`project:${other.workspaceId}`, 'rule')
+    await runningTicket(h, executorId, 'T-collection-refs')
+
+    // 1) assessQuestion: overview collection and multi-member collection return all member bodies.
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [overviewCollection] })
+    const overviewAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-overview' }))
+    assert.equal(overviewAnswer.kind, 'answer')
+    assert.ok(overviewAnswer.answers.includes('[' + overviewCollection + '] 项目概览合集'))
+    assert.ok(overviewAnswer.answers.includes('COLLECTION-OVERVIEW-V1'))
+
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [projectRuleCollection] })
+    const collectionAnswer = await h.runtime.onInteraction(question(executorId, { requestId: 'q-col-rules' }))
+    assert.equal(collectionAnswer.kind, 'answer')
+    assert.ok(collectionAnswer.answers.includes('[' + projectRuleCollection + '] 项目规则合集（成员 2）'))
+    assert.ok(collectionAnswer.answers.includes('RULE-ONE-BODY'))
+    assert.ok(collectionAnswer.answers.includes('RULE-TWO-BODY'))
+    assert.equal(collectionAnswer.answers.includes('GLOBAL-RULE-BODY'), false)
+    assert.equal(collectionAnswer.answers.includes('USER-COLLECTION-SECRET'), false)
+    assert.equal(collectionAnswer.answers.includes('OTHER-COLLECTION-BODY'), false)
+    const lastQuestionInput = h.judge.questionInputs.at(-1)
+    assert.equal(lastQuestionInput.allowedCognitions.some(item => item.cognitionId === 'C-col-user'), false)
+    assert.equal(lastQuestionInput.allowedCognitions.some(item => item.cognitionId === 'C-col-other-rule'), false)
+
+    // 2) Same-version duplicate collection question fails closed to a human card.
+    const dupQuestion = question(executorId, { requestId: 'q-col-dup' })
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [projectRuleCollection] })
+    const dupPending = h.runtime.onInteraction(dupQuestion)
+    await waitUntil(() => h.chat.cards.some(item => item.requestId === dupQuestion.requestId), 'duplicate collection question must fall back to ask_human')
+    await h.runtime.respondInteraction(dupQuestion.requestId, { kind: 'cancelled' })
+    assert.equal((await dupPending).kind, 'cancelled')
+
+    // 3) Foreign-project collection question fails closed to a human card.
+    const foreignQuestion = question(executorId, { requestId: 'q-col-foreign' })
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [foreignRuleCollection] })
+    const foreignPending = h.runtime.onInteraction(foreignQuestion)
+    await waitUntil(() => h.chat.cards.some(item => item.requestId === foreignQuestion.requestId), 'foreign collection question must fall back to ask_human')
+    await h.runtime.respondInteraction(foreignQuestion.requestId, { kind: 'cancelled' })
+    assert.equal((await foreignPending).kind, 'cancelled')
+
+    // 4) Updating one member changes the collection version and TurnVerdict returns all current members again.
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [{
+        cognitionId: 'C-col-rule-1',
+        type: 'cognition.updated',
+        source: 'user',
+        reason: 'update collection member',
+        at: 2,
+        payload: { patch: { body: 'RULE-ONE-BODY-V2' } },
+      }],
+    })
+    assert.equal(h.storage.getCognition('C-col-rule-1').version, 2)
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [projectRuleCollection], summary: 'need project rules collection' })
+    h.clock.advance(100)
+    h.driver.emitTurnEnd(executorId, { finalText: 'please send the project rules collection', at: h.clock.now() })
+    await h.runtime.drain()
+    const delivered = h.storage.getTicket('T-collection-refs')
+    assert.equal(delivered.status, 'running')
+    assert.equal(delivered.attempts.length, 2)
+    assert.equal(delivered.attempts[0].outcome, 'reference_requested')
+    assert.equal(delivered.attempts[1].trigger, 'reference_delivery')
+    assert.ok(delivered.attempts[1].deliveredRefKeys.some(key => key.startsWith(projectRuleCollection + '@')))
+    assert.ok(delivered.attempts[1].deliveredRefKeys.includes('C-col-rule-1@2'))
+    assert.ok(delivered.attempts[1].deliveredRefKeys.includes('C-col-rule-2@1'))
+    const deliveredText = h.driver.getSession(executorId).inbox.at(-1).text
+    assert.ok(deliveredText.includes('[' + projectRuleCollection + '] 项目规则合集（成员 2）'))
+    assert.ok(deliveredText.includes('RULE-ONE-BODY-V2'))
+    assert.ok(deliveredText.includes('RULE-TWO-BODY'))
+    assert.equal(deliveredText.includes('OTHER-COLLECTION-BODY'), false)
+
+    // 5) Repeating the same collection version is blocked.
+    h.driver.claimNext(executorId)
+    await h.runtime.drain()
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [projectRuleCollection], summary: 'duplicate collection' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need the collection again', at: h.clock.now() })
+    await h.runtime.drain()
+    const dupBlocked = h.storage.getTicket('T-collection-refs')
+    assert.equal(dupBlocked.status, 'blocked')
+    assert.ok(dupBlocked.blockerMessage.includes('同版本已交付'))
+
+    // 6) Exact single-member ids remain compatible; foreign collection ids stay out of scope.
+    await runningTicket(h, executorId, 'T-collection-single')
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: ['C-col-rule-2'], summary: 'need one member' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need just C-col-rule-2', at: h.clock.now() })
+    await h.runtime.drain()
+    const singleDelivered = h.storage.getTicket('T-collection-single')
+    assert.equal(singleDelivered.status, 'running')
+    assert.ok(singleDelivered.attempts[1].deliveredRefKeys.includes('C-col-rule-2@1'))
+    h.driver.claimNext(executorId)
+    await h.runtime.drain()
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [foreignRuleCollection], summary: 'foreign collection' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need foreign collection', at: h.clock.now() })
+    await h.runtime.drain()
+    const foreignBlocked = h.storage.getTicket('T-collection-single')
+    assert.equal(foreignBlocked.status, 'blocked')
+    assert.ok(foreignBlocked.blockerMessage.includes('超出允许范围'))
   }
 
   console.log('interaction, racing, abort, continued and reference tests passed')

@@ -2,13 +2,17 @@ import type { ExecutorEvent } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, currentAttempt, deliveredRefKeys, pendingSteerMessageIds, runningPhase } from '../../storage/rules.ts'
 import type { CursorAdvance } from '../../storage/storage.ts'
-import type { BlockerCode, Cognition, Executor, Ticket } from '../../storage/types.ts'
+import type { BlockerCode, Executor, Ticket } from '../../storage/types.ts'
 import type { TurnEndSnapshot, TurnVerdict, TurnVerdictInput } from '../ports.ts'
 import { isRetryableTurnEnd } from './ticket-dispatcher.ts'
 import { invalidTurnVerdictReason } from '../judge/validators.ts'
 import {
   allowedCognitionsFor,
-  formatReferenceAnswer,
+  buildReferenceCollections,
+  formatSelectedReferenceAnswer,
+  isReferenceCollectionId,
+  referenceCollectionScopeOf,
+  selectReferenceDeliveries,
   workspaceIdFromOverviewRefId,
 } from './question-reference-policy.ts'
 import { decideRunningTurnEnd, planVerdict, snapshotFromTurnEnd } from './ticket-transitions.ts'
@@ -445,40 +449,56 @@ export class TicketVerdictWindow {
     }
     const { allowed, scopes } = allowedCognitionsFor(this.host.deps.storage, executor)
     const allowedById = new Map(allowed.map(cognition => [cognition.cognitionId, cognition]))
+    const collectionsById = new Map(
+      buildReferenceCollections(allowed).map(collection => [collection.collectionId, collection]),
+    )
     const delivered = deliveredRefKeys(current)
     const turnKeys = this.host.deps.liveDecision.getTurnDeliveredRefKeys(entry.executorId)
-    const seenKeys = new Set<string>([...delivered, ...turnKeys])
-    const requested: Cognition[] = []
-    for (const cognitionId of verdict.cognitionIds) {
-      const allowedCognition = allowedById.get(cognitionId)
-      if (allowedCognition !== undefined) {
-        const key = `${allowedCognition.cognitionId}@${allowedCognition.version}`
-        if (seenKeys.has(key)) {
-          return blockWith('need_clarification', `参考资料同版本已交付，重复索取：${key}`)
-        }
-        seenKeys.add(key)
-        requested.push(allowedCognition)
-        continue
+    const selection = selectReferenceDeliveries({
+      cognitionIds: verdict.cognitionIds,
+      allowedById,
+      collectionsById,
+      delivered: new Set<string>([...delivered, ...turnKeys]),
+      retiredReplacement: cognitionId => {
+        const existing = this.host.deps.storage.getCognition(cognitionId)
+        return existing?.status === 'retired' && existing.replacedBy ? existing.replacedBy : null
+      },
+    })
+    if (selection.kind === 'retired') {
+      return blockWith('need_clarification', `请求的参考资料不可用：${selection.cognitionId}，已由 ${selection.replacedBy} 替代`)
+    }
+    if (selection.kind === 'rejected') {
+      if (selection.reason === 'duplicate') {
+        return blockWith('need_clarification', `参考资料同版本已交付，重复索取：${selection.duplicateKey ?? selection.referenceId}`)
       }
-      const overviewWsId = workspaceIdFromOverviewRefId(cognitionId)
+      const referenceId = selection.referenceId
+      if (isReferenceCollectionId(referenceId)) {
+        const scope = referenceCollectionScopeOf(referenceId)
+        if (scope !== null && !scopes.has(scope)) {
+          return blockWith('need_clarification', `请求的参考资料超出允许范围：${referenceId}`)
+        }
+        return blockWith('need_clarification', `请求的参考资料不存在：${referenceId}`)
+      }
+      const overviewWsId = workspaceIdFromOverviewRefId(referenceId)
       if (overviewWsId !== null) {
         const targetWorkspace = this.host.deps.storage.getWorkspace(overviewWsId)
         if (targetWorkspace !== null && !scopes.has(`project:${targetWorkspace.workspaceId}`)) {
-          return blockWith('need_clarification', `请求的参考资料超出允许范围：${cognitionId}`)
+          return blockWith('need_clarification', `请求的参考资料超出允许范围：${referenceId}`)
         }
-        return blockWith('need_clarification', `请求的参考资料不存在：${cognitionId}`)
+        return blockWith('need_clarification', `请求的参考资料不存在：${referenceId}`)
       }
-      const stored = this.host.deps.storage.getCognition(cognitionId)
-      if (!stored) return blockWith('need_clarification', `请求的参考资料不存在：${cognitionId}`)
+      const stored = this.host.deps.storage.getCognition(referenceId)
+      if (!stored) return blockWith('need_clarification', `请求的参考资料不存在：${referenceId}`)
       if (stored.status !== 'active') {
         const hint = stored.replacedBy ? `，已由 ${stored.replacedBy} 替代` : ''
-        return blockWith('need_clarification', `请求的参考资料不可用：${cognitionId}${hint}`)
+        return blockWith('need_clarification', `请求的参考资料不可用：${referenceId}${hint}`)
       }
       if (!scopes.has(stored.scope)) {
-        return blockWith('need_clarification', `请求的参考资料超出允许范围：${cognitionId}`)
+        return blockWith('need_clarification', `请求的参考资料超出允许范围：${referenceId}`)
       }
-      return blockWith('need_clarification', `请求的参考资料不可用：${cognitionId}`)
+      return blockWith('need_clarification', `请求的参考资料不可用：${referenceId}`)
     }
+    const requested = selection.chosen
     if (requested.length === 0) return blockWith('need_clarification', '资料索取为空')
 
     let probeStatus: 'idle' | 'busy' | 'unreachable' | 'archived' = 'busy'
@@ -487,8 +507,8 @@ export class TicketVerdictWindow {
       return blockWith('need_clarification', '执行者在结算窗内仍忙碌，无法交付参考资料')
     }
 
-    const deliveredList = [...new Set<string>([...delivered, ...turnKeys, ...requested.map(c => `${c.cognitionId}@${c.version}`)])].sort()
-    const text = formatReferenceAnswer(requested)
+    const deliveredList = [...new Set<string>([...delivered, ...turnKeys, ...selection.keys])].sort()
+    const text = formatSelectedReferenceAnswer(requested)
     const wal = await this.host.dispatcher.continueInSlot({
       ticket: current,
       executor,

@@ -207,7 +207,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
    - `evaluateTurnVerdict`：结合 `ticket / executor / snapshot / humanSteers / contextAssistSeen / allowWaitingBackground` 裁决 `done / failed / blocked / waiting_background / request_references / unrelated`；显式指令约束：**若 `humanSteers` 非空，必须以用户最新修正意图为准；若 `contextAssistSeen` 为 true，不得因未采纳可选参考判失败/阻塞；`allowWaitingBackground === false` 时禁止返回 `waiting_background`**。
    - `classifyObservedTurn`：传入 `messages / endedSnapshot / blockedTickets / settings`，输出 `new_task | resume_existing | ignore`（`new_task` 必须给出 `goal / accessMode`，不确定取 `'read'`）。
    - `assessApprovalRisk`：注入 `global / user / project:<id>` 的审批相关 `active rule` 与 `request`，输出 `allow_once | ask_human | hard_deny`（任何不确定返回 `ask_human`）。
-   - `assessQuestion`：注入 `allowedCognitions`（不含 `deliveredRefKeys`），仅当执行者**纯粹**索取目录内参考资料且不夹带业务问题时返回 `reference_request(cognitionIds)`，否则 `ask_human`。
+   - `assessQuestion`：注入 `allowedCognitions` 与 `deliveredRefKeys`（目录按 scope+kind 汇总为合集，仅列合集 ID/标题/成员数/更新时间，不逐条列成员；兼容单个成员/概览 ID），仅当执行者**纯粹**索取合集目录内合集或兼容的单条 ID、且不夹带业务问题时返回 `reference_request(cognitionIds)`，否则 `ask_human`；合集请求会展开全部成员并同时记录合集键与成员键做同版本去重。
    - `selectExecutorP6`：在过滤后候选池上参考 `posTags / negTags / tags / project:<id> rule / sandboxMode / probes / 同仓 write 摘要`，输出 `dispatch(executorId) | create(driverId, model?) | ask`。
 
 ### 4.3 分层 Gate 与只读 `Resolve` 预解析细则（全 8+1 写工具）

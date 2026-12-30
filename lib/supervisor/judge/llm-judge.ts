@@ -20,6 +20,13 @@ import type { Cognition, Ticket } from '../../storage/types.ts'
 import type { JudgeLlmClient } from './llm-client.ts'
 import { JudgeLlmError } from './llm-client.ts'
 import {
+  buildReferenceCollections,
+  isReferenceCollectionId,
+  referenceCollectionDelivered,
+  referenceCollectionKey,
+  referenceKey,
+} from './reference-catalog.ts'
+import {
   buildApprovalRiskPrompt,
   buildObservedTurnPrompt,
   buildPhaseAPrompt,
@@ -171,16 +178,32 @@ export class LlmJudgePort implements JudgePort {
     const assessment = await this.call<QuestionAssessment>(prompt, input.ticket?.ticketId ?? null, input.executor.executorId, input.request.signal)
     if (isRecord(assessment) && assessment.kind === 'reference_request') {
       const delivered = new Set(input.deliveredRefKeys)
-      const allowed = new Set(input.allowedCognitions
-        .filter(cognition =>
-          cognition.status === 'active'
-          && cognition.scope !== 'user'
-          && !delivered.has(`${cognition.cognitionId}@${cognition.version}`)
-        )
-        .map(cognition => cognition.cognitionId))
+      const allowedIndividuals = new Map(input.allowedCognitions
+        .filter(cognition => cognition.status === 'active' && cognition.scope !== 'user')
+        .map(cognition => [cognition.cognitionId, cognition]))
+      const collections = new Map(
+        buildReferenceCollections(input.allowedCognitions).map(collection => [collection.collectionId, collection]),
+      )
+      const seen = new Set(delivered)
       const ids = assessment.cognitionIds
-      if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string' && allowed.has(id))) {
+      if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string')) {
         return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
+      }
+      for (const id of ids) {
+        if (isReferenceCollectionId(id)) {
+          const collection = collections.get(id)
+          if (!collection || referenceCollectionDelivered(collection, seen)) {
+            return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
+          }
+          seen.add(referenceCollectionKey(collection))
+          for (const member of collection.members) seen.add(referenceKey(member))
+          continue
+        }
+        const cognition = allowedIndividuals.get(id)
+        if (!cognition) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
+        const key = referenceKey(cognition)
+        if (seen.has(key)) return { kind: 'ask_human', reason: '索取的参考资料不在当前允许目录或已交付版本内' }
+        seen.add(key)
       }
     }
     return assessment

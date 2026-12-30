@@ -147,7 +147,7 @@ lib/storage/
 长期记忆全量自持在 **`cognition_events`（只追加不可变日志） + `cognitions`（同步物化投影）** 中，全部以纯自然语言 `title + body` 存储、不引入模式匹配 DSL（开关型全局配置如 `settings.observeAutoApprove`、`settings.reflection` 直接存放于 `<riaRoot>/state.json` 的 `settings` 段并在设置页配置）：
 
 - **物化投影当前态结构（`cognitions` 表，不含 `sourceRef`）**：
-  `Cognition = { cognitionId, version, scope, kind, source, status, important, title, body, replacedBy, createdAt, updatedAt }`（`cognitionId` 统一采用稳定短 ID，如 `C-01`，与工单 `T-101` 对称，直接用于 `brief-builder` 参考资料目录与按需索取）
+  `Cognition = { cognitionId, version, scope, kind, source, status, important, title, body, replacedBy, createdAt, updatedAt }`（`cognitionId` 统一采用稳定短 ID，如 `C-01`，与工单 `T-101` 对称；`cognitionId` 仍用于精确索取，`brief-builder` 参考资料合集目录按 scope+kind 汇总为合集（项目概览独立为 `REF-col-overview-*`），不逐条列出成员）
   - `scope`: `'global' | 'user' | 'project:<id>'`
     - **`'global'`**：跨用户、跨项目的全局通用认知与经验（如 Agent 常犯的错误、通用工程/工具避坑经验与协作通病）；
     - **`'user'`**：当前用户的个人偏好、快捷口令、沟通习惯与跨项目个人约定；
@@ -155,7 +155,7 @@ lib/storage/
   - `kind`: `'preference' | 'rule' | 'fact' | 'experience'`
   - `source`: `'user' | 'inspector_onboard' | 'inspector_audit'`（条目当前权威归属来源；**`source='user'` 与 `posTags / negTags` 优先级严格高于自动产出**，任何自动流程严禁改写、合并或废弃 `source='user'` 条目）
   - `status`: `'pending_review' | 'active' | 'retired'` + `replacedBy: string | null`（软废弃/被替代/被合并入的目标 `cognitionId`，单纯删除或驳回草稿时为 `null`；**`Inspector audit` 反思产出的 `experience` 由设置页三态策略 `settings.reflection.audit.experiences`（`'review' | 'auto' | 'off'`，默认 `'review'`）控制：`'review'` 先落 `pending_review` 经用户审查确认后才转 `active`，`'auto'` 直接落 `active` 生效，`'off'` 关闭提炼**）
-  - `important`: `boolean`（默认 `false`，**完全由用户控制**；仅 `event.source === 'user'` 可置 `true` 或修改，任何 Inspector 自动摸底/反思严禁置 `important=true` 或改动用户重要性标记；向执行者渲染 `TaskBrief` 时，`important=true` 的 `active` 条目直接内联，同时全部 `active` 条目（含已内联的重要条目）均列入「可用参考资料目录」供执行者随时按需索取最新完整正文）
+  - `important`: `boolean`（默认 `false`，**完全由用户控制**；仅 `event.source === 'user'` 可置 `true` 或修改，任何 Inspector 自动摸底/反思严禁置 `important=true` 或改动用户重要性标记；向执行者渲染 `TaskBrief` 时，`important=true` 的 `active` 条目直接内联，同时全部 `active` 条目（含已内联的重要条目）按 scope+kind 汇总为「可用参考资料合集目录」（项目概览独立为 `项目概览合集`，目录只列合集 ID/标题/成员数/更新时间、不逐条列成员），执行者按合集 ID 索取时返回组内全部成员完整正文，也兼容按单个 `cognitionId` / `REF-overview-*` 精确索取）
   - `title`、`body`（**投影表不存 `sourceRef`**，所有操作的来源、溯源指针与缘由完整保留在 `cognition_events` 日志中，投影保持轻量纯净）
 - **Append-Only 日志表 `cognition_events` 与 5 类归约事件（覆盖增、改、合并、审查转正、软删除/废弃全操作）**：
   - 表结构：`cognition_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, cognition_id TEXT NOT NULL, version INTEGER NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, source TEXT NOT NULL, source_ref TEXT, reason TEXT NOT NULL, at INTEGER NOT NULL, UNIQUE(cognition_id, version))`，配 `BEFORE UPDATE / BEFORE DELETE` 触发器物理禁止改删；
@@ -294,7 +294,7 @@ lib/storage/
    - `currentAttempt(T)` / `isClaimed(T)`: `T.status === 'running' ? T.attempts.at(-1) ?? null : null`；`isClaimed(T) = currentAttempt(T)?.claimedSeq != null`（活跃尝试的 `dispatchMessageId / claimedAt / claimedSeq` 均由此派生）；
    - `runningPhase(T, isVerdictActive)`、`unclaimedDispatchMessageId(T)` 与 `pendingSteerMessageIds(T)`：`runningPhase` 对 `T.status === 'running'` 按 `'unclaimed' > 'verdict' > 'steering' > 'waiting_background' > 'executing'` 纯派生兼容展示子阶段（对外与数据库严格保持 6 状态）；状态机入站匹配与启动对账则按正交投影 `unclaimedDispatchMessageId(T)`、`pendingSteerMessageIds(T)` 与 `backgroundWorkIds` 独立核验（确保后台等待期叠加中途 `steer` 时绝不互相遮蔽）；
    - `autoRetryCount(T)`: 从 `T.attempts` 末尾向前统计本轮内 `trigger === 'auto_retry'` 的条数（穿透 `'reference_delivery'`，遇轮次边界 `'ria' | 'reopen' | 'human_direct'` 终止；`reopen` 开启新尝试时自然归零）；
-   - `deliveredRefKeys(T)`: 从 `T.attempts` 末尾向前汇总直至遇到轮次边界 `trigger ∈ {'ria', 'reopen', 'human_direct'}`（穿过 `'reference_delivery'` 与 `'auto_retry'`，避免瞬态重试意外清零）已交付的 `${cognitionId}@${version}` 集合，并在运行期与归属 `ExecutorActor.turn.deliveredRefKeys` 的进程内回合集合（由 `LiveDecisionSlot` 经窄接口 `TurnRefKeyStore` 写入、随 `ExecutorActor.resetTurnContext()` 单点清零，`ObservedSlot` 与 Chat 回合结束均不介入）取并集实现零新表、无硬步数上限的确定性同版本防循环保护（资料更新致 `version` 递增或工单开启新轮次时自动允许重取最新版）；
+   - `deliveredRefKeys(T)`: 从 `T.attempts` 末尾向前汇总直至遇到轮次边界 `trigger ∈ {'ria', 'reopen', 'human_direct'}`（穿过 `'reference_delivery'` 与 `'auto_retry'`，避免瞬态重试意外清零）已交付的 `${referenceId}@${version}` 集合（单个成员/项目概览用 `<cognitionId>@<version>`，合集用 `<collectionId>@<collectionVersion>`；按合集交付时同时记录合集键与全部成员键），并在运行期与归属 `ExecutorActor.turn.deliveredRefKeys` 的进程内回合集合（由 `LiveDecisionSlot` 经窄接口 `TurnRefKeyStore` 写入、随 `ExecutorActor.resetTurnContext()` 单点清零，`ObservedSlot` 与 Chat 回合结束均不介入）取并集实现零新表、无硬步数上限的确定性同版本防循环保护（成员/合集版本递增或工单开启新轮次时自动允许重取最新版；单个成员更新使合集版本变化）；
    - `isTriggerFired(trigger)`: `trigger.firedAt != null`（`null` 即 `armed`，非 `null` 即 `fired`）。
 2. **`follows`、`planId ↔ planNotes` 与 `PlanItem / PlanTrigger` 校验**：
    - `follows` 仅允许指向已存在且不等于自身的真实 `ticketId`（天然无环）；

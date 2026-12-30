@@ -46,9 +46,22 @@ export class TicketReconciler {
     this.deps = deps
   }
 
-  private async probeFresh(executorId: string): Promise<ProbeResult> {
+  /**
+   * Boot reconciliation must not read whole cold session logs for idle executors.
+   * Full probes are reserved for executors with in-flight work whose inbox and
+   * continued-question state must be exact; fast probes rely only on stat() and
+   * the projection cache.
+   */
+  private reconcileProbeMode(executorId: string): 'full' | 'fast' {
+    if (this.deps.storage.listRunningTicketsForExecutor(executorId).length > 0) return 'full'
+    if (this.deps.storage.listPendingDispatchesByExecutor(executorId).length > 0) return 'full'
+    if (this.deps.storage.listContinuedQuestionsByExecutor(executorId).length > 0) return 'full'
+    return 'fast'
+  }
+
+  private async probeFresh(executorId: string, mode?: 'full' | 'fast'): Promise<ProbeResult> {
     try {
-      return await this.deps.registry.probe(executorId)
+      return await this.deps.registry.probe(executorId, mode === undefined ? undefined : { mode })
     } catch {
       return { status: 'unreachable' }
     }
@@ -332,7 +345,7 @@ export class TicketReconciler {
     await this.deps.registry.syncManagedExecutors(this.deps.liveDecision.managedExecutorIds(), driverId)
 
     for (const executor of executors) {
-      const initialProbe = await this.probeFresh(executor.executorId)
+      const initialProbe = await this.probeFresh(executor.executorId, this.reconcileProbeMode(executor.executorId))
       const isRemoteDsh = executor.driverId.startsWith('dsh:')
       const isAcp = driverKindOf(executor.driverId) === 'acp'
 
@@ -370,7 +383,7 @@ export class TicketReconciler {
       }
 
       // 3. Re-probe fresh state after replay and inspect each remaining running ticket by runningPhase.
-      const freshProbe = await this.probeFresh(executor.executorId)
+      const freshProbe = await this.probeFresh(executor.executorId, this.reconcileProbeMode(executor.executorId))
       const runningAfter = this.deps.storage.listRunningTicketsForExecutor(executor.executorId)
       for (const ticket of runningAfter) {
         if (this.deps.hasActiveVerdict(ticket.ticketId)) continue

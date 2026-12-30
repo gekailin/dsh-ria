@@ -364,8 +364,32 @@ try {
     const { h, executorId } = fresh()
     h.driver.getSession(executorId).seq = 7
     assert.equal(h.storage.getExecutor(executorId).lastObservedSeq, 0)
+    const probes = []
+    const originalProbe = h.driver.probe.bind(h.driver)
+    h.driver.probe = async (id, opts) => {
+      probes.push({ id, mode: opts?.mode ?? 'full' })
+      return originalProbe(id, opts)
+    }
     await h.runtime.reconcileDriver('dsh')
     assert.equal(h.storage.getExecutor(executorId).lastObservedSeq, 7)
+    assert.ok(probes.length > 0, 'idle executor should still be probed')
+    assert.ok(probes.every(call => call.id === executorId && call.mode === 'fast'), 'idle boot reconciliation must use fast probes')
+  }
+
+  // Executors with in-flight work still get full probes at boot so inbox and
+  // continued-question state are exact; they are the only ones allowed to read logs.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-reconcile-running-full')
+    await claimNext(h, executorId)
+    const probes = []
+    const originalProbe = h.driver.probe.bind(h.driver)
+    h.driver.probe = async (id, opts) => {
+      probes.push({ id, mode: opts?.mode ?? 'full' })
+      return originalProbe(id, opts)
+    }
+    await h.runtime.reconcileDriver('dsh')
+    assert.ok(probes.some(call => call.id === executorId && call.mode === 'full'), 'executor with running work must use a full probe')
   }
 
   // An open ticket with executorId=null is rescued by reconcileOnBoot through the normal dispatch funnel.

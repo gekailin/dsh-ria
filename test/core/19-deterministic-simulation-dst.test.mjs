@@ -28,8 +28,9 @@ import {
 import { assertCausalTimeline, assertSystemInvariants, attachNotificationTimeline } from '../support/oracle.ts'
 
 // Include pinned regression seeds that previously uncovered real concurrency/liveness bugs
-// (24582: replaySince window overlap, 10018: posthoc queue wakeup, 10037: WAL stop race, 20014: active follow upstream).
-const DEFAULT_SEEDS = [0x1001, 0x2002, 0x3003, 0x4004, 0x5005, 24582, 10018, 10037, 20014]
+// (14: waiting Follow queue stranded behind a settled upstream, 24582: replaySince window
+// overlap, 10018: posthoc queue wakeup, 10037: WAL stop race, 20014: active follow upstream).
+const DEFAULT_SEEDS = [0x1001, 0x2002, 0x3003, 0x4004, 0x5005, 14, 24582, 10018, 10037, 20014]
 
 function parseSeeds() {
   if (process.env.DST_SEED) return [Number(process.env.DST_SEED) >>> 0]

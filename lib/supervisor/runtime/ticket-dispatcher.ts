@@ -328,23 +328,65 @@ export class TicketDispatcher {
     }
   }
 
-  /** Park Follow tickets whose upstream settled non-done after they were created. */
-  async blockWaitingFollowersOf(ticketId: string, upstreamStatus: string): Promise<void> {
-    const upstream = this.deps.storage.getTicket(ticketId)
-    if (!upstream) return
+  /** True when an open Follow ticket recorded that it was queued while an upstream was still active. */
+  private wasWaitingOnUpstream(ticketId: string): boolean {
+    const events = this.deps.storage.listTicketEvents(ticketId)
+    let waitingSeq = -1
+    let restoredSeq = -1
+    for (const event of events) {
+      if (event.type === 'ticket.queued' && event.payload.waitingUpstream === true) waitingSeq = event.seq
+      if (event.type === 'ticket.updated' && event.payload.restore === true) restoredSeq = event.seq
+    }
+    return waitingSeq > restoredSeq
+  }
+
+  /** True when this ticket's follows still include an open/running upstream. */
+  private hasActiveUpstream(ticket: Ticket): boolean {
+    if (ticket.followAppliedAt !== null) return false
+    return ticket.follows.some(upstreamId => {
+      const upstream = this.deps.storage.getTicket(upstreamId)
+      return upstream !== null && (upstream.status === 'open' || upstream.status === 'running')
+    })
+  }
+
+  /**
+   * Park every still-open Follow waiting on a non-done settled upstream.
+   * This is an explicit event-driven transition: it never compares mutable
+   * timestamps, so a human restore (or Case 04 replacement) cannot be
+   * re-parked merely because the upstream's updatedAt moved.
+   */
+  async blockWaitingFollowersOf(ticketId: string): Promise<void> {
+    const upfront = this.deps.storage.getTicket(ticketId)
+    if (!upfront) return
+    if (upfront.status === 'open' || upfront.status === 'running' || upfront.status === 'done') return
     const followers = this.deps.storage.listTickets().filter(ticket =>
       ticket.status === 'open'
       && ticket.follows.includes(ticketId)
       && ticket.followAppliedAt === null
-      && ticket.createdAt < upstream.updatedAt)
+      && this.wasWaitingOnUpstream(ticket.ticketId))
     for (const follower of followers) {
       try {
-        await this.tryAutoDispatch(follower.ticketId)
+        await this.deps.locks.withTicketLock(follower.ticketId, async () => {
+          const current = this.deps.storage.getTicket(follower.ticketId)
+          if (!current || current.status !== 'open' || current.followAppliedAt !== null) return
+          if (!current.follows.includes(ticketId)) return
+          if (!this.wasWaitingOnUpstream(current.ticketId)) return
+          const upstream = this.deps.storage.getTicket(ticketId)
+          if (!upstream || upstream.status === 'open' || upstream.status === 'running' || upstream.status === 'done') return
+          const message = `前置工单 ${ticketId} 已处于 ${upstream.status}，不自动派发或取消，等待人工决策`
+          this.deps.storage.settleTicket(
+            current.ticketId,
+            'blocked',
+            { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
+            'system:dispatch',
+            Math.max(this.deps.clock.now(), current.updatedAt),
+            current.version,
+          )
+        })
       } catch {
-        // Individual dispatch failures are audited/settled inside the dispatcher.
+        // Individual settlement failures must not stop the remaining followers.
       }
     }
-    void upstreamStatus
   }
 
   /**
@@ -507,16 +549,20 @@ export class TicketDispatcher {
       if (ticket.inspector) await this.refreshLegacyInspectorTitle(ticket, executor)
 
       const enqueue = (): void => {
-        if (ticket.executorId !== executorId) {
+        const waitingUpstream = this.hasActiveUpstream(ticket)
+        const needsMarker = waitingUpstream && !this.wasWaitingOnUpstream(ticketId)
+        if (ticket.executorId !== executorId || needsMarker) {
           const queued = this.deps.storage.appendTicketEvent({
             ticketId,
             type: 'ticket.queued',
-            payload: { executorId },
+            payload: { executorId, ...(waitingUpstream ? { waitingUpstream: true as const } : {}) },
             actor: 'system:dispatch',
             at,
           }, ticket.version)
           outcome = { kind: 'queued', ticket: queued }
-          effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+          if (ticket.executorId !== executorId) {
+            effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+          }
         } else {
           outcome = { kind: 'queued', ticket }
         }
@@ -555,16 +601,20 @@ export class TicketDispatcher {
       }
 
       if (probe.status === 'unreachable') {
-        if (latestAfterProbe.executorId !== executorId) {
+        const waitingUpstream = this.hasActiveUpstream(latestAfterProbe)
+        const needsMarker = waitingUpstream && !this.wasWaitingOnUpstream(ticketId)
+        if (latestAfterProbe.executorId !== executorId || needsMarker) {
           const queued = this.deps.storage.appendTicketEvent({
             ticketId,
             type: 'ticket.queued',
-            payload: { executorId },
+            payload: { executorId, ...(waitingUpstream ? { waitingUpstream: true as const } : {}) },
             actor: 'system:dispatch',
             at: Math.max(at, latestAfterProbe.updatedAt),
           }, latestAfterProbe.version)
           outcome = { kind: 'queued', ticket: queued }
-          effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+          if (latestAfterProbe.executorId !== executorId) {
+            effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+          }
         } else {
           outcome = { kind: 'skipped', ticket: latestAfterProbe }
         }
@@ -591,43 +641,29 @@ export class TicketDispatcher {
           .filter((upstream): upstream is Ticket => upstream !== null)
         const activeUpstream = upstreamTickets.find(upstream =>
           upstream.status === 'open' || upstream.status === 'running')
-        const settledAfterCreation = upstreamTickets.find(upstream =>
-          (upstream.status === 'blocked' || upstream.status === 'failed' || upstream.status === 'cancelled')
-          && upstream.updatedAt > activeTicket.createdAt)
-        const blockingUpstream = activeUpstream ?? null
-        if (blockingUpstream) {
+        if (activeUpstream) {
           // Keep the follow ticket waiting in the open queue instead of
-          // blocking it. Only a done upstream wakes it; a blocked/failed/
-          // cancelled upstream that changed after creation waits for a human
-          // decision and must never be silently superseded.
-          if (latestAfterProbe.executorId !== executorId) {
+          // blocking it. A non-done settlement parks waiting followers via
+          // blockWaitingFollowersOf; a done upstream wakes them via
+          // wakeFollowersOf. Never infer "settled after creation" from mutable
+          // updatedAt: a human-restored Follow or a Case 04 replacement is
+          // intentionally allowed to proceed and apply normal Follow effects.
+          const needsMarker = !this.wasWaitingOnUpstream(ticketId)
+          if (latestAfterProbe.executorId !== executorId || needsMarker) {
             const queued = this.deps.storage.appendTicketEvent({
               ticketId,
               type: 'ticket.queued',
-              payload: { executorId },
+              payload: { executorId, waitingUpstream: true },
               actor: 'system:dispatch',
               at: Math.max(at, latestAfterProbe.updatedAt),
             }, latestAfterProbe.version)
             outcome = { kind: 'waiting_upstream', ticket: queued }
-            effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+            if (latestAfterProbe.executorId !== executorId) {
+              effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
+            }
           } else {
             outcome = { kind: 'waiting_upstream', ticket: latestAfterProbe }
           }
-          return
-        }
-        if (settledAfterCreation) {
-          // The upstream became blocked/failed/cancelled after this Follow
-          // was created: never dispatch or supersede it; park on human input.
-          const message = `前置工单 ${settledAfterCreation.ticketId} 已处于 ${settledAfterCreation.status}，不自动派发或取消，等待人工决策`
-          const blocked = this.deps.storage.settleTicket(
-            ticketId,
-            'blocked',
-            { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
-            'system:dispatch',
-            Math.max(at, latestAfterProbe.updatedAt),
-            latestAfterProbe.version,
-          )
-          outcome = { kind: 'blocked', ticket: blocked }
           return
         }
       }

@@ -76,11 +76,11 @@ export class TicketEffectExit {
         if (event.ticket.status === 'done') {
           await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
         } else {
-          await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId, event.ticket.status)
+          await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId)
         }
       } else if (event.type === 'follow.cancelled') {
         await this.deps.notifier.emitSettled(event.ticket, 'superseded_by_follow')
-        await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId, 'cancelled')
+        await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId)
       }
     }
   }

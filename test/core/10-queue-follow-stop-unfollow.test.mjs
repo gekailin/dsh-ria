@@ -241,6 +241,110 @@ try {
     assert.equal(child.followAppliedAt, null)
   }
 
+  // A parked Follow explicitly restored by a human must dispatch and finish;
+  // it must not be re-parked by stale createdAt/updatedAt comparisons.
+  {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const followerExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-follow-restore',
+      title: 'Follow Restore',
+      workspaceId,
+    }).executorId
+    await createTicket(h, upstreamExecutor, 'T-follow-restore-upstream')
+    h.driver.claimNext(upstreamExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, followerExecutor, 'T-follow-restore-child', {
+      follows: ['T-follow-restore-upstream'],
+    })
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'upstream blocked' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(upstreamExecutor, { finalText: 'upstream blocked', at: h.clock.now() })
+    await h.runtime.drain()
+    const parked = h.storage.getTicket('T-follow-restore-child')
+    assert.equal(parked.status, 'blocked')
+    assert.equal(parked.blockerCode, 'need_clarification')
+    assert.equal(parked.followAppliedAt, null)
+    assert.equal(h.storage.getTicket('T-follow-restore-upstream').status, 'blocked')
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'update', ticketId: 'T-follow-restore-child', patch: {}, restore: true }],
+    })
+    await h.runtime.drain()
+    const restored = h.storage.getTicket('T-follow-restore-child')
+    assert.equal(restored.status, 'running', 'human-restored Follow must dispatch, not re-park')
+    assert.equal(restored.blockerCode, null)
+    assert.notEqual(restored.followAppliedAt, null)
+    const superseded = h.storage.getTicket('T-follow-restore-upstream')
+    assert.equal(superseded.status, 'cancelled')
+    assert.equal(superseded.resolution?.reason, 'superseded_by_follow')
+    await claimAndTurnEnd(h, followerExecutor, 'restored child done')
+    assert.equal(h.storage.getTicket('T-follow-restore-child').status, 'done')
+  }
+
+  // A same-millisecond upstream -> blocked settlement must still park the
+  // waiting Follow, never misclassify it as Case 04 or supersede the upstream.
+  {
+    const { h, executorId } = fresh()
+    await createTicket(h, executorId, 'T-follow-samems-upstream')
+    h.driver.claimNext(executorId, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, executorId, 'T-follow-samems-child', {
+      follows: ['T-follow-samems-upstream'],
+    })
+    const upstreamBefore = h.storage.getTicket('T-follow-samems-upstream')
+    const childBefore = h.storage.getTicket('T-follow-samems-child')
+    assert.equal(childBefore.createdAt, upstreamBefore.updatedAt, 'test must align Follow creation and upstream mtime')
+    h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'same-ms blocked' })
+    h.driver.emitTurnEnd(executorId, { finalText: 'upstream same-ms blocked', at: h.clock.now() })
+    await h.runtime.drain()
+    const upstream = h.storage.getTicket('T-follow-samems-upstream')
+    assert.equal(upstream.status, 'blocked')
+    assert.equal(upstream.updatedAt, childBefore.createdAt)
+    assert.notEqual(upstream.resolution?.reason, 'superseded_by_follow')
+    const child = h.storage.getTicket('T-follow-samems-child')
+    assert.equal(child.status, 'blocked')
+    assert.equal(child.blockerCode, 'need_clarification')
+    assert.equal(child.followAppliedAt, null)
+  }
+
+  // Case 04: a Follow created against an already-blocked upstream stays queued
+  // behind a busy executor and must still dispatch after that upstream is marked reviewed.
+  {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const followerExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-case04-review',
+      title: 'Case04 Review',
+      workspaceId,
+    }).executorId
+    await makeBlocked(h, upstreamExecutor, 'T-case04-review-upstream')
+    await createTicket(h, followerExecutor, 'T-case04-review-runner')
+    assert.equal(h.storage.getTicket('T-case04-review-runner').status, 'running')
+    await createTicket(h, followerExecutor, 'T-case04-review-child', {
+      follows: ['T-case04-review-upstream'],
+    })
+    const queued = h.storage.getTicket('T-case04-review-child')
+    assert.equal(queued.status, 'open')
+    assert.equal(queued.followAppliedAt, null)
+    h.clock.advance(100)
+    await h.runtime.submitTicketBatch({
+      ticketActions: [{ type: 'mark_reviewed', ticketId: 'T-case04-review-upstream', reviewedBy: 'user' }],
+    })
+    await h.runtime.drain()
+    const reviewed = h.storage.getTicket('T-case04-review-upstream')
+    assert.equal(reviewed.reviewedBy, 'user')
+    assert.ok(reviewed.updatedAt > queued.createdAt, 'mark_reviewed moves upstream mtime beyond Follow creation')
+    await claimAndTurnEnd(h, followerExecutor, 'runner done')
+    const child = h.storage.getTicket('T-case04-review-child')
+    assert.equal(child.status, 'running', 'Case 04 replacement must dispatch after human review')
+    assert.notEqual(child.followAppliedAt, null)
+    const superseded = h.storage.getTicket('T-case04-review-upstream')
+    assert.equal(superseded.status, 'cancelled')
+    assert.equal(superseded.resolution?.reason, 'superseded_by_follow')
+    await claimAndTurnEnd(h, followerExecutor, 'case04 child done')
+    assert.equal(h.storage.getTicket('T-case04-review-child').status, 'done')
+  }
+
   // Queue head waiting upstream must not starve independent or ready-follow tickets behind it.
   {
     const { h, executorId: slowExecutor, workspaceId } = fresh()

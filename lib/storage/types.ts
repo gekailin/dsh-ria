@@ -154,6 +154,8 @@ export interface TicketUpdatedPayload {
 
 export interface TicketQueuedPayload {
   executorId: string
+  /** Internal marker: this open Follow was queued while an upstream was still open/running. */
+  waitingUpstream?: true
 }
 
 export interface TicketDispatchedPayload {

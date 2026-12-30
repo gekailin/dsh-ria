@@ -339,6 +339,10 @@ export class ControlHttpRouter {
         writeJson(res, 200, { chatSessionId })
         return
       }
+      if (relative === '/chat/session' && method === 'GET') {
+        writeJson(res, 200, { chatSessionId: this.deps.getChatSessionId() })
+        return
+      }
       if (relative === '/dashboard' && method === 'GET') {
         writeJson(res, 200, this.deps.supervisor.dashboard())
         return

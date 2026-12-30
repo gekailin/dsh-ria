@@ -114,7 +114,15 @@ function createMiniReact() {
           mounted = false
           cleanupAll()
           Component = null
+          props = null
           tree = null
+          stateSlots.length = 0
+          refSlots.length = 0
+          effectSlots.length = 0
+          effectCandidates = []
+          hookIndex = 0
+          rendering = false
+          dirty = false
         },
       }
     },
@@ -147,6 +155,7 @@ function loadClient() {
     throw new Error("unexpected client import: " + id)
   })
   const registrations = []
+  const settingsNavCalls = []
   const ctx = {
     slots: {
       inject(_name, register) { return register() },
@@ -154,10 +163,14 @@ function loadClient() {
     },
     sessions: {},
     uiWorkspace: {},
+    settingsNavigation: {
+      open(target) { settingsNavCalls.push(target) },
+    },
   }
   mod.apply(ctx)
   return {
     registrations,
+    settingsNavCalls,
     mini,
     timers,
     setFetch(impl) { fetchImpl = impl },
@@ -167,11 +180,28 @@ function loadClient() {
   }
 }
 
-function pageComponent(client, key) {
-  const registration = client.registrations.find(entry => entry.options.name === "main" && entry.options.key === key)
-  assert.ok(registration, "missing main registration " + key)
-  const element = registration.component({})
+function registrationOf(client, name, id) {
+  const registration = client.registrations.find(entry => entry.options.name === name && entry.options.id === id)
+  assert.ok(registration, "missing registration " + name + ":" + id)
+  return registration
+}
+
+function settingsPage(client) {
+  const registration = registrationOf(client, "settings.section", "ria")
+  const element = registration.component({ id: "ria", close() {} })
   return { Page: element.type, props: element.props }
+}
+
+async function mountRiaDashboard(client) {
+  const header = registrationOf(client, "conversation.session.header.actions", "ria-chat-actions")
+  const headerElement = header.component({ sessionId: "session-ria-test" })
+  const headerMounted = client.mini.mount(headerElement.type, headerElement.props)
+  await client.flush()
+  button(headerMounted.tree(), "open-dashboard").props.onClick()
+  headerMounted.unmount()
+  const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
+  const overlayElement = overlay.component({})
+  return client.mini.mount(overlayElement.type, overlayElement.props)
 }
 
 function walk(node, visit) {
@@ -308,10 +338,10 @@ function makeSettingsFetch(state) {
   const calls = []
   client.setFetch(async (url, init = {}) => {
     calls.push({ url, method: (init.method || "GET").toUpperCase() })
+    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
     return response(sampleDashboard())
   })
-  const page = pageComponent(client, "ria-dashboard")
-  const mounted = client.mini.mount(page.Page, page.props)
+  const mounted = await mountRiaDashboard(client)
   assert.match(textOf(mounted.tree()), /正在加载看板/)
   await client.flush()
   const text = textOf(mounted.tree())
@@ -324,17 +354,28 @@ function makeSettingsFetch(state) {
   assert.match(text, /Sample Plan/)
   assert.match(text, /Sample Memory/)
   assert.match(text, /重要/)
-  assert.equal(calls[0].url, API + "/dashboard")
-  assert.equal(calls[0].method, "GET")
+  assert.ok(calls.some(call => call.url === API + "/chat/session" && call.method === "GET"))
+  const dashboardCall = calls.find(call => call.url === API + "/dashboard")
+  assert.ok(dashboardCall)
+  assert.equal(dashboardCall.method, "GET")
+  const dashboardPage = findElement(mounted.tree(), element => element.props && element.props["data-ria-dashboard-page"] === "1")
+  assert.ok(dashboardPage)
+  assert.equal(dashboardPage.props.style.overflowY, "auto")
+  assert.equal(dashboardPage.props.style.minHeight, 0)
+  assert.equal(dashboardPage.props.style.height, "100%")
+  assert.equal(dashboardPage.props.style.width, "100%")
+  assert.equal(dashboardPage.props.style.boxSizing, "border-box")
   mounted.unmount()
 }
 
 // 2. Dashboard surfaces fetch errors and offers retry.
 {
   const client = loadClient()
-  client.setFetch(async () => response({ error: "看板加载失败" }, false, 500))
-  const page = pageComponent(client, "ria-dashboard")
-  const mounted = client.mini.mount(page.Page, page.props)
+  client.setFetch(async url => {
+    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
+    return response({ error: "看板加载失败" }, false, 500)
+  })
+  const mounted = await mountRiaDashboard(client)
   await client.flush()
   const text = textOf(mounted.tree())
   assert.match(text, /看板加载失败/)
@@ -347,9 +388,12 @@ function makeSettingsFetch(state) {
   const client = loadClient()
   const state = { settings: sampleSettings(), channels: sampleChannels(), calls: [], failSettingsSave: false }
   client.setFetch(makeSettingsFetch(state))
-  const page = pageComponent(client, "ria-settings")
+  const page = settingsPage(client)
   const mounted = client.mini.mount(page.Page, page.props)
   assert.match(textOf(mounted.tree()), /正在加载设置/)
+  assert.equal(mounted.tree().props["data-ria-settings-page"], "1")
+  assert.equal(mounted.tree().props.style.overflowY, "auto")
+  assert.equal(mounted.tree().props.style.minHeight, 0)
   await client.flush()
   let text = textOf(mounted.tree())
   assert.match(text, /Ria 设置/)
@@ -415,6 +459,51 @@ function makeSettingsFetch(state) {
   await client.flush()
   assert.ok(state.calls.some(call => call.path === "/channels/qq-bot/reconnect" && call.method === "POST"))
   mounted.unmount()
+}
+
+// 4. Only the Ria Chat header exposes dashboard/settings chips; settings opens
+// the DSH settings section and the dashboard opens/closes through the shell overlay.
+{
+  const client = loadClient()
+  const calls = []
+  client.setFetch(async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase()
+    calls.push({ url, method })
+    if (url.endsWith("/chat/session")) return response({ chatSessionId: "session-ria-test" })
+    if (url.endsWith("/dashboard")) return response(sampleDashboard())
+    throw new Error("unexpected fetch " + method + " " + url)
+  })
+  const header = registrationOf(client, "conversation.session.header.actions", "ria-chat-actions")
+
+  const otherElement = header.component({ sessionId: "session-other" })
+  const otherMounted = client.mini.mount(otherElement.type, otherElement.props)
+  await client.flush()
+  assert.equal(findElement(otherMounted.tree(), element =>
+    element.props && (element.props["data-action"] === "open-dashboard" || element.props["data-action"] === "open-settings")), null)
+  otherMounted.unmount()
+
+  const riaElement = header.component({ sessionId: "session-ria-test" })
+  const riaMounted = client.mini.mount(riaElement.type, riaElement.props)
+  await client.flush()
+  const actions = findElement(riaMounted.tree(), element => element.props && element.props["data-ria-chat-actions"] === "1")
+  assert.ok(actions)
+  button(riaMounted.tree(), "open-settings").props.onClick()
+  assert.equal(client.settingsNavCalls.length, 1)
+  assert.equal(client.settingsNavCalls[0].section, "ria")
+  button(riaMounted.tree(), "open-dashboard").props.onClick()
+  riaMounted.unmount()
+
+  const overlay = registrationOf(client, "shell.overlay", "ria-dashboard")
+  const overlayElement = overlay.component({})
+  const dashboardMounted = client.mini.mount(overlayElement.type, overlayElement.props)
+  assert.match(textOf(dashboardMounted.tree()), /正在加载看板/)
+  await client.flush()
+  assert.match(textOf(dashboardMounted.tree()), /Ria 看板/)
+  assert.ok(calls.some(call => call.url === API + "/dashboard" && call.method === "GET"))
+  button(dashboardMounted.tree(), "close-dashboard").props.onClick()
+  await client.flush()
+  assert.equal(textOf(dashboardMounted.tree()), "")
+  dashboardMounted.unmount()
 }
 
 console.log("client dashboard/settings/channels ok")

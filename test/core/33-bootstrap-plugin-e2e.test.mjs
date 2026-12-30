@@ -181,6 +181,9 @@ try {
   assert.equal(meta.body.role, 'master')
   assert.equal(meta.body.chatModel.provider, 'deepseek')
   assert.equal(meta.body.chatModel.model, 'deepseek-chat')
+  const chatSessionRoute = await invoke(apiRoute, 'GET', '/chat/session')
+  assert.equal(chatSessionRoute.status, 200)
+  assert.equal(chatSessionRoute.body.chatSessionId, chatSessionId)
 
   const unauth = await invoke(apiRoute, 'POST', '/chat/ensure', {})
   assert.equal(unauth.status, 403)

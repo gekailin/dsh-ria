@@ -154,10 +154,21 @@ function applyCreated(payload: Extract<TicketEvent, { type: 'ticket.created' }>[
   return ticket
 }
 
+function isPlanIdOnlyPatch(patch: TicketUpdatePatch): boolean {
+  const keys = Object.keys(patch)
+  return patch.planId !== undefined && keys.every(key => key === 'planId' || key === 'planNotes')
+}
+
 function applyUpdated(ticket: Ticket, payload: Extract<TicketEvent, { type: 'ticket.updated' }>['payload'], event: TicketEvent): Ticket {
-  assertInvariant(ticket.status === 'open' || ticket.status === 'blocked', `ticket ${ticket.ticketId}: update is only allowed while open or blocked`)
-  if (ticket.status === 'blocked' || payload.restore === true) {
-    assertInvariant(payload.restore === true, `ticket ${ticket.ticketId}: blocked ticket update requires restore`)
+  const planIdOnly = isPlanIdOnlyPatch(payload.patch)
+  assertInvariant(
+    ticket.status === 'open' || ticket.status === 'blocked' || (ticket.status === 'running' && planIdOnly),
+    `ticket ${ticket.ticketId}: update is only allowed while open or blocked (running requires planId-only binding)`,
+  )
+  if (ticket.status === 'blocked' && payload.restore !== true && !planIdOnly) {
+    assertInvariant(false, `ticket ${ticket.ticketId}: blocked ticket update requires restore or planId-only binding`)
+  }
+  if (ticket.status === 'blocked' && payload.restore === true) {
     ticket.status = 'open'
     ticket.blockerCode = null
     ticket.blockerMessage = null

@@ -13,6 +13,8 @@ export interface RestartNoticeInput {
   startupMs: number
   recoveredCount: number
   blocked: readonly RestartNoticeTicketRef[]
+  /** Blocked tickets that already existed before this boot (not newly interrupted). */
+  existingBlocked?: readonly RestartNoticeTicketRef[]
   deferred: readonly RestartNoticeTicketRef[]
   running: readonly RestartNoticeTicketRef[]
 }
@@ -35,7 +37,8 @@ export function formatRestartNotice(input: RestartNoticeInput): string {
   // once with the stronger 'needs confirmation' label.
   for (const ref of input.deferred) add(ref, '待确认（冷日志）', 0)
   for (const ref of input.blocked) add(ref, '重启中断', 1)
-  for (const ref of input.running) add(ref, '需关注', 2)
+  for (const ref of input.existingBlocked ?? []) add(ref, '既有阻塞（待确认）', 2)
+  for (const ref of input.running) add(ref, '需关注', 3)
   const tickets = [...byId.values()].sort((left, right) =>
     left.priority - right.priority || left.ref.ticketId.localeCompare(right.ref.ticketId))
   const pid = Number.isSafeInteger(input.pid) && input.pid > 0 ? input.pid : '?'

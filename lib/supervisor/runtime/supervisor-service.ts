@@ -442,7 +442,7 @@ export class SupervisorService {
             type: 'update',
             ticketId: action.ticketId,
             patch: action.patch,
-            ...(action.restore ? { restore: true } : {}),
+            restore: action.restore,
             ...(action.retryNote != null ? { retryNote: action.retryNote } : {}),
             expectedVersion: action.expectedVersion,
             at: now,

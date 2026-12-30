@@ -926,6 +926,20 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   }, human(), s, env))
   assert.equal(reviewPlan.ok, true, JSON.stringify(reviewPlan))
   assert.equal(reviewPlan.resolvedPlan.ops[0].requiresHighRiskOps, false)
+  const reviewByReadOnlyMode = await resolvePlanIntent(baseInput(h, {
+    tool: 'ria_chat_plan',
+    ops: [{ action: 'create', status: 'active', notes: '由 Ria 顾问以只读模式复查修复结果' }],
+  }, human(), s, env))
+  assert.equal(reviewByReadOnlyMode.ok, true, JSON.stringify(reviewByReadOnlyMode))
+  assert.equal(reviewByReadOnlyMode.resolvedPlan.ops[0].requiresHighRiskOps, false)
+  for (const notes of ['将会话切回只读', '将阿程改为 read-only', '锁为只读']) {
+    const risk = await resolvePlanIntent(baseInput(h, {
+      tool: 'ria_chat_plan',
+      ops: [{ action: 'create', status: 'active', notes }],
+    }, human(), s, env))
+    assert.equal(risk.ok, false, `${notes} must be high risk`)
+    assert.equal(risk.code, 'need_user_confirm')
+  }
   const restoreReadOnly = await resolvePlanIntent(baseInput(h, {
     tool: 'ria_chat_plan',
     ops: [{ action: 'create', status: 'active', notes: '完成后恢复只读权限' }],
@@ -2522,6 +2536,50 @@ function diskSnapshot(root) {
   const bound = h.storage.getTicket('T-link')
   assert.equal(bound.planId, 'P-ACTIVE-LINK')
   assert.equal(bound.planNotes, '等待 T-link 完成后继续推进')
+  const runningTicket = createTicket(h, { ticketId: 'T-bind-running', cwd, executorId, at: 1001 })
+  dispatchTicket(h, 'T-bind-running', executorId, 1002)
+  assert.equal(h.storage.getTicket('T-bind-running').status, 'running')
+  const runningBind = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-bind-running', patch: { planId: 'P-ACTIVE-LINK' } }],
+  }, human('把运行中的 T-bind-running 补绑到计划'), settings(), makeEnv(h), { semanticGate: makeGate({ decision: 'approve' }) }))
+  assert.equal(runningBind.ok, true, JSON.stringify(runningBind))
+  assert.equal(runningBind.resolvedPlan.actions[0].restore, false)
+  h.storage.commitTicketBatch({
+    ticketActions: [{
+      type: 'update',
+      ticketId: 'T-bind-running',
+      patch: runningBind.resolvedPlan.actions[0].patch,
+      expectedVersion: runningBind.resolvedPlan.actions[0].expectedVersion,
+      at: h.clock.now(),
+    }],
+  })
+  const boundRunning = h.storage.getTicket('T-bind-running')
+  assert.equal(boundRunning.status, 'running')
+  assert.equal(boundRunning.planId, 'P-ACTIVE-LINK')
+  assert.equal(boundRunning.planNotes, '等待 T-link 完成后继续推进')
+  const blockedTicket = createTicket(h, { ticketId: 'T-bind-blocked', cwd, executorId, at: 1003 })
+  settleTicket(h, 'T-bind-blocked', 'blocked', { blockerMessage: '等待确认', at: 1004 })
+  const blockedBind = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'update', ticketId: 'T-bind-blocked', patch: { planId: 'P-ACTIVE-LINK' } }],
+  }, human('把阻塞的 T-bind-blocked 补绑到计划'), settings(), makeEnv(h), { semanticGate: makeGate({ decision: 'approve' }) }))
+  assert.equal(blockedBind.ok, true, JSON.stringify(blockedBind))
+  assert.equal(blockedBind.resolvedPlan.actions[0].restore, false, 'planId-only binding on blocked must not restore')
+  h.storage.commitTicketBatch({
+    ticketActions: [{
+      type: 'update',
+      ticketId: 'T-bind-blocked',
+      patch: blockedBind.resolvedPlan.actions[0].patch,
+      expectedVersion: blockedBind.resolvedPlan.actions[0].expectedVersion,
+      restore: blockedBind.resolvedPlan.actions[0].restore,
+      at: h.clock.now(),
+    }],
+  })
+  const boundBlocked = h.storage.getTicket('T-bind-blocked')
+  assert.equal(boundBlocked.status, 'blocked')
+  assert.equal(boundBlocked.planId, 'P-ACTIVE-LINK')
+  assert.equal(boundBlocked.blockerMessage, '等待确认')
   const missingPlan = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
     actions: [{ action: 'update', ticketId: 'T-link', patch: { planId: 'P-NOPE' } }],
@@ -2538,15 +2596,28 @@ function diskSnapshot(root) {
   assert.equal(housekeeping.ok, false)
   assert.equal(housekeeping.code, 'need_user_confirm')
   assert.match(housekeeping.reason, /仅要求清理/)
+  const housekeepingIds = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复登录', workspaceHint: workspaceId }],
+  }, human('清理 T-8af8b162-3 和 T-8af8b162-7'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(housekeepingIds.ok, false)
+  assert.equal(housekeepingIds.code, 'need_user_confirm')
+  assert.match(housekeepingIds.reason, /仅要求清理/)
+  const chatGate = makeGate({ decision: 'reject', code: 'need_user_confirm', reason: '无关闲聊，未授权新建工单' })
   const unrelated = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
     create: [{ goal: '修复登录', workspaceHint: workspaceId }],
   }, human('现在几点了'), settings(), makeEnv(h), {
-    semanticGate: makeGate({ decision: 'approve' }),
+    semanticGate: chatGate,
     phaseA: phaseAExisting(workspaceId, null),
   }))
   assert.equal(unrelated.ok, false)
   assert.equal(unrelated.code, 'need_user_confirm')
+  assert.equal(chatGate.calls.length, 1, 'open-ended unrelated chat must reach Semantic Gate, not be hard-rejected by a verb whitelist')
+  assert.match(unrelated.reason, /无关闲聊/)
   const mixed = await gateIntent(baseInput(h, {
     tool: 'ria_chat_tickets',
     create: [{ goal: '修复登录', workspaceHint: workspaceId }],
@@ -2555,6 +2626,22 @@ function diskSnapshot(root) {
     phaseA: phaseAExisting(workspaceId, null),
   }))
   assert.equal(mixed.ok, true, JSON.stringify(mixed))
+  const shortConfirm = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '修复登录', workspaceHint: workspaceId }],
+  }, human('好的'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(shortConfirm.ok, true, JSON.stringify(shortConfirm))
+  const normalRequest = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '重启 DSH Web', workspaceHint: workspaceId }],
+  }, human('重启一下 DSH Web'), settings(), makeEnv(h), {
+    semanticGate: makeGate({ decision: 'approve' }),
+    phaseA: phaseAExisting(workspaceId, null),
+  }))
+  assert.equal(normalRequest.ok, true, JSON.stringify(normalRequest))
 }
 // 11. System callbacks may record trigger-less pending TODO plans.
 {

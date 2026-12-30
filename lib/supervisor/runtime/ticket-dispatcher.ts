@@ -23,7 +23,7 @@ import type { LockManager, TaskTracker } from './locks.ts'
 import type { ChatOutboundPort, ClockPort, IdGeneratorPort, JudgePort } from '../ports.ts'
 
 export interface DispatchOutcome {
-  kind: 'dispatched' | 'queued' | 'blocked' | 'failed' | 'skipped'
+  kind: 'dispatched' | 'queued' | 'blocked' | 'failed' | 'skipped' | 'waiting_upstream'
   ticket: Ticket | null
 }
 
@@ -328,6 +328,25 @@ export class TicketDispatcher {
     }
   }
 
+  /** Park Follow tickets whose upstream settled non-done after they were created. */
+  async blockWaitingFollowersOf(ticketId: string, upstreamStatus: string): Promise<void> {
+    const upstream = this.deps.storage.getTicket(ticketId)
+    if (!upstream) return
+    const followers = this.deps.storage.listTickets().filter(ticket =>
+      ticket.status === 'open'
+      && ticket.follows.includes(ticketId)
+      && ticket.followAppliedAt === null
+      && ticket.createdAt < upstream.updatedAt)
+    for (const follower of followers) {
+      try {
+        await this.tryAutoDispatch(follower.ticketId)
+      } catch {
+        // Individual dispatch failures are audited/settled inside the dispatcher.
+      }
+    }
+    void upstreamStatus
+  }
+
   /**
    * Resolve the model for a newly created Inspector session.
    * Future Settings page can layer `inspectorConfig.model ?? getChatModel()`;
@@ -567,13 +586,20 @@ export class TicketDispatcher {
 
       const activeTicket = latestAfterProbe
       if (activeTicket.follows.length > 0 && activeTicket.followAppliedAt === null) {
-        const activeUpstream = activeTicket.follows
+        const upstreamTickets = activeTicket.follows
           .map(upstreamId => this.deps.storage.getTicket(upstreamId))
-          .find(upstream => upstream !== null && (upstream.status === 'open' || upstream.status === 'running'))
-        if (activeUpstream) {
+          .filter((upstream): upstream is Ticket => upstream !== null)
+        const activeUpstream = upstreamTickets.find(upstream =>
+          upstream.status === 'open' || upstream.status === 'running')
+        const settledAfterCreation = upstreamTickets.find(upstream =>
+          (upstream.status === 'blocked' || upstream.status === 'failed' || upstream.status === 'cancelled')
+          && upstream.updatedAt > activeTicket.createdAt)
+        const blockingUpstream = activeUpstream ?? null
+        if (blockingUpstream) {
           // Keep the follow ticket waiting in the open queue instead of
-          // blocking it. The upstream settlement wakes waiting followers so
-          // the chain advances without requiring a human restore of blocked.
+          // blocking it. Only a done upstream wakes it; a blocked/failed/
+          // cancelled upstream that changed after creation waits for a human
+          // decision and must never be silently superseded.
           if (latestAfterProbe.executorId !== executorId) {
             const queued = this.deps.storage.appendTicketEvent({
               ticketId,
@@ -582,11 +608,26 @@ export class TicketDispatcher {
               actor: 'system:dispatch',
               at: Math.max(at, latestAfterProbe.updatedAt),
             }, latestAfterProbe.version)
-            outcome = { kind: 'queued', ticket: queued }
+            outcome = { kind: 'waiting_upstream', ticket: queued }
             effects.push(() => this.deps.notifyTicket('ticket.queued', queued))
           } else {
-            outcome = { kind: 'queued', ticket: latestAfterProbe }
+            outcome = { kind: 'waiting_upstream', ticket: latestAfterProbe }
           }
+          return
+        }
+        if (settledAfterCreation) {
+          // The upstream became blocked/failed/cancelled after this Follow
+          // was created: never dispatch or supersede it; park on human input.
+          const message = `前置工单 ${settledAfterCreation.ticketId} 已处于 ${settledAfterCreation.status}，不自动派发或取消，等待人工决策`
+          const blocked = this.deps.storage.settleTicket(
+            ticketId,
+            'blocked',
+            { blockerCode: 'need_clarification', blockerMessage: message, attemptMode: 'none', summary: message },
+            'system:dispatch',
+            Math.max(at, latestAfterProbe.updatedAt),
+            latestAfterProbe.version,
+          )
+          outcome = { kind: 'blocked', ticket: blocked }
           return
         }
       }
@@ -696,11 +737,13 @@ export class TicketDispatcher {
   }
 
   async wakeExecutorQueue(executorId: string): Promise<void> {
-    for (let guard = 0; guard < 100; guard += 1) {
+    const candidates = this.deps.storage.listOpenTicketsForExecutor(executorId)
+    for (let index = 0; index < candidates.length && index < 100; index += 1) {
       if (this.deps.hasOccupancy(executorId)) return
-      const head = this.deps.storage.listOpenTicketsForExecutor(executorId)[0]
-      if (!head) return
-      const result = await this.dispatchOpenTicketToExecutor(head.ticketId, executorId)
+      const candidate = candidates[index]
+      if (!candidate) continue
+      const result = await this.dispatchOpenTicketToExecutor(candidate.ticketId, executorId)
+      if (result.kind === 'waiting_upstream') continue
       if (result.kind === 'dispatched' || result.kind === 'queued' || result.kind === 'skipped') return
     }
   }

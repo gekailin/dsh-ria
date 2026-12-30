@@ -209,6 +209,95 @@ try {
     assert.equal(h.storage.getTicket('T-follow-cross-child').status, 'done')
   }
 
+  // Upstream running -> blocked / failed must not wake the waiting Follow or supersede upstream.
+  for (const outcome of ['blocked', 'failed']) {
+    const { h, executorId: upstreamExecutor, workspaceId } = fresh()
+    const follower = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: `exec-follow-${outcome}`,
+      title: `Follow ${outcome}`,
+      workspaceId,
+    })
+    await createTicket(h, upstreamExecutor, `T-follow-upstream-${outcome}`)
+    h.driver.claimNext(upstreamExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, follower.executorId, `T-follow-child-${outcome}`, {
+      follows: [`T-follow-upstream-${outcome}`],
+    })
+    if (outcome === 'blocked') {
+      h.judge.verdicts.push({ kind: 'blocked', blockerCode: 'need_clarification', blockerMessage: 'need input' })
+    } else {
+      h.judge.verdicts.push({ kind: 'failed', error: 'upstream failed' })
+    }
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(upstreamExecutor, { finalText: `upstream ${outcome}`, at: h.clock.now() })
+    await h.runtime.drain()
+    const upstream = h.storage.getTicket(`T-follow-upstream-${outcome}`)
+    assert.equal(upstream.status, outcome)
+    assert.notEqual(upstream.resolution?.reason, 'superseded_by_follow', `${outcome} upstream must not be silently superseded`)
+    const child = h.storage.getTicket(`T-follow-child-${outcome}`)
+    assert.equal(child.status, 'blocked', `follow child must park on a human decision while upstream is ${outcome}`)
+    assert.equal(child.blockerCode, 'need_clarification')
+    assert.equal(child.followAppliedAt, null)
+  }
+
+  // Queue head waiting upstream must not starve independent or ready-follow tickets behind it.
+  {
+    const { h, executorId: slowExecutor, workspaceId } = fresh()
+    const queueExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-queue-head',
+      title: 'Queue Head',
+      workspaceId,
+    }).executorId
+    await createTicket(h, slowExecutor, 'T-slow-head')
+    h.driver.claimNext(slowExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, queueExecutor, 'T-hold-head')
+    h.driver.claimNext(queueExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, queueExecutor, 'T-wait-head', { follows: ['T-slow-head'] })
+    await createTicket(h, queueExecutor, 'T-indep-head')
+    assert.deepEqual(
+      h.storage.listOpenTicketsForExecutor(queueExecutor).map(ticket => ticket.ticketId),
+      ['T-wait-head', 'T-indep-head'],
+    )
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(queueExecutor, { finalText: 'hold done', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-wait-head').status, 'open')
+    assert.equal(h.storage.getTicket('T-indep-head').status, 'running', 'independent ticket must not be starved by waiting follow head')
+    assert.equal(h.storage.getTicket('T-slow-head').status, 'running')
+  }
+  {
+    const { h, executorId: slowExecutor, workspaceId } = fresh()
+    const queueExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-queue-follow',
+      title: 'Queue Follow',
+      workspaceId,
+    }).executorId
+    const fastExecutor = seedWorkspaceAndExecutor(h, {
+      cwd: '/tmp/ticket-queue',
+      executorId: 'exec-queue-fast',
+      title: 'Queue Fast',
+      workspaceId,
+    }).executorId
+    await createTicket(h, slowExecutor, 'T-wait2-slow')
+    h.driver.claimNext(slowExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, fastExecutor, 'T-wait2-fast')
+    h.driver.claimNext(fastExecutor, h.clock.now())
+    await h.runtime.drain()
+    await createTicket(h, queueExecutor, 'T-wait2-first', { follows: ['T-wait2-slow'] })
+    await createTicket(h, queueExecutor, 'T-wait2-second', { follows: ['T-wait2-fast'] })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(fastExecutor, { finalText: 'fast done', at: h.clock.now() })
+    await h.runtime.drain()
+    assert.equal(h.storage.getTicket('T-wait2-first').status, 'open')
+    assert.equal(h.storage.getTicket('T-wait2-second').status, 'running', 'ready follow behind waiting head must be dispatched')
+  }
+
   // stop(pause, scope=executor) freezes open queue, pauses an active plan, and disables its schedule.
   {
     const { h, executorId } = fresh()

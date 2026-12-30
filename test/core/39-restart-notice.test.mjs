@@ -182,6 +182,7 @@ try {
         { ticketId: 'T-blocked', status: 'blocked' },
         { ticketId: 'T-deferred', status: 'blocked' },
       ],
+      existingBlocked: [{ ticketId: 'T-existing', status: 'blocked' }],
       deferred: [{ ticketId: 'T-deferred', status: 'blocked' }],
       running: [
         { ticketId: 'T-running', status: 'running' },
@@ -193,9 +194,10 @@ try {
     assert.match(text, /bootId boot-test/)
     assert.match(text, /启动耗时 1\.2 s/)
     assert.match(text, /恢复工单 3 张/)
-    assert.match(text, /需关注（3）/)
+    assert.match(text, /需关注（4）/)
     assert.equal(text.includes('T-deferred [blocked] 待确认（冷日志）'), true)
     assert.equal(text.includes('T-blocked [blocked] 重启中断'), true)
+    assert.equal(text.includes('T-existing [blocked] 既有阻塞（待确认）'), true)
     assert.equal(text.includes('T-running [running] 需关注'), true)
     assert.equal(text.split('T-deferred').length - 1, 1, 'deferred ticket must be rendered once')
     assert.equal(text.includes('需关注：无'), false)
@@ -273,7 +275,7 @@ try {
     assert.match(text, /需关注（3）/)
     assert.equal(text.includes('T-restart-normal [blocked] 重启中断'), true)
     assert.equal(text.includes('T-restart-cold [blocked] 待确认（冷日志）'), true)
-    assert.equal(text.includes('T-restart-existing-blocked [blocked] 重启中断'), true)
+    assert.equal(text.includes('T-restart-existing-blocked [blocked] 既有阻塞（待确认）'), true)
     assert.ok(capturedAlert && capturedAlert.ticketIds.includes('T-restart-normal'))
     assert.ok(capturedAlert.ticketIds.includes('T-restart-cold'))
     assert.ok(capturedAlert.ticketIds.includes('T-restart-existing-blocked'))

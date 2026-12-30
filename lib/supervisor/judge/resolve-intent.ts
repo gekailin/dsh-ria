@@ -2640,6 +2640,14 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       return reject({ code: 'invalid_intent', reason: `未知工单操作 ${String(action.action)}` })
     }
     const rawPatch = action.patch ?? {}
+    const planIdBindingOnly = rawPatch.planId !== undefined
+      && rawPatch.planId !== null
+      && Object.keys(rawPatch).every(key => key === 'planId')
+      && action.accessMode === undefined
+      && action.attachments === undefined
+      && action.follows === undefined
+      && action.retryNote === undefined
+      && action.preferredExecutorId === undefined
     const rawExecutorHint = typeof rawPatch.executorHint === 'string' ? rawPatch.executorHint.trim() : ''
     const { executorHint: _ignoredExecutorHint, planNotes: _ignoredPlanNotes, ...restPatch } = rawPatch
     void _ignoredExecutorHint
@@ -2761,11 +2769,18 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       }
       patch.dispatchSpec = Object.keys(normalized).length > 0 ? normalized : null
     }
+    if (ticket.status !== 'open' && ticket.status !== 'blocked'
+      && !(planIdBindingOnly && ticket.status === 'running')) {
+      return reject({
+        code: 'invalid_intent',
+        reason: `工单 ${ticketId} 当前状态为 ${ticket.status}；update 仅支持 open/blocked，running 仅允许仅 planId 补绑`,
+      })
+    }
     const resolvedUpdate: Extract<ResolvedTicketAction, { type: 'update' }> = {
       type: 'update',
       ticketId,
       patch,
-      restore: ticket.status === 'blocked',
+      restore: ticket.status === 'blocked' && !planIdBindingOnly,
       ...(action.retryNote !== undefined ? { retryNote: action.retryNote } : {}),
       reason: asTrimmed(action.reason).length > 0 ? action.reason ?? null : null,
       expectedVersion: ticket.version,

@@ -71,10 +71,16 @@ export class TicketEffectExit {
     for (const event of events) {
       if (event.type === 'ticket.settled') {
         await this.deps.notifier.emitSettled(event.ticket, event.reason, event.actor)
-        await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
+        // Only a completed upstream authorizes automatic follow progress.
+        // blocked/failed/cancelled outcomes require an explicit human decision.
+        if (event.ticket.status === 'done') {
+          await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
+        } else {
+          await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId, event.ticket.status)
+        }
       } else if (event.type === 'follow.cancelled') {
         await this.deps.notifier.emitSettled(event.ticket, 'superseded_by_follow')
-        await this.deps.dispatcher.wakeFollowersOf(event.ticket.ticketId)
+        await this.deps.dispatcher.blockWaitingFollowersOf(event.ticket.ticketId, 'cancelled')
       }
     }
   }

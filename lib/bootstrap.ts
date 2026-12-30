@@ -502,10 +502,15 @@ export class RiaBootstrap {
     })
     this.chatOutbound = outbound
 
+    // Shared Chat model resolver; future Settings page can layer
+    // `supervisorConfig.model ?? resolveChatModel(signal)` and
+    // `inspectorConfig.model ?? resolveChatModel(signal)` here.
+    const resolveChatModel = (signal?: AbortSignal): Promise<JudgeLlmRoute | null> =>
+      resolveChatModelRoute(ctx, getChatSessionId, signal)
     const judgeClient = new DshJudgeLlmClient({
       riaRoot: this.riaRoot,
       host: host as unknown as DshJudgeLlmHost,
-      resolveRoute: signal => resolveChatModelRoute(ctx, getChatSessionId, signal),
+      resolveRoute: signal => resolveChatModel(signal),
       logRetentionDays: () => getSettings().logRetentionDays,
     })
     const judge = new LlmJudgePort(judgeClient, { context: createReadonlyJudgeContext(storage) })
@@ -518,6 +523,7 @@ export class RiaBootstrap {
       schedule: hostSchedule,
       stateConfig: this.stateConfig,
       bootId: this.bootId,
+      getChatModel: () => resolveChatModel(),
       wasMessageDelivered: messageId => outbound.wasMessageDelivered(messageId),
     })
     this.core = core

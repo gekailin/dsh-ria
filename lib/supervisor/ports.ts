@@ -39,6 +39,10 @@ export interface TurnVerdictInput {
   humanSteers: Array<{ seq: number; text: string; origin: 'human' | 'ria_steer' | 'ria_forward'; messageId?: string }>
   contextAssistSeen: boolean
   allowWaitingBackground?: boolean
+  /** Allowed active reference catalog (global + project cognitions and virtual project overview). */
+  allowedCognitions?: readonly Cognition[]
+  /** Already delivered `<cognitionId>@<version>` keys for this ticket and current turn. */
+  deliveredRefKeys?: readonly string[]
 }
 
 export type TurnVerdict =

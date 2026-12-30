@@ -115,6 +115,18 @@ export class SimExecutorDriver implements ExecutorDriver {
   readonly compactionCalls: string[] = []
   readonly selectedModels: Array<{ executorId: string; model?: ModelRef }> = []
   readonly cancelCalls: Array<{ executorId: string; opts?: CancelOptions }> = []
+  readonly createCalls: Array<{
+    executorId: string
+    spec: {
+      cwd: string
+      title?: string
+      preset?: string
+      inspector?: boolean
+      model?: ModelRef
+      sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'
+      allowInheritedTools?: readonly string[]
+    }
+  }> = []
 
   constructor(options: SimDriverOptions) {
     this.driverId = options.driverId
@@ -270,6 +282,7 @@ export class SimExecutorDriver implements ExecutorDriver {
     inspector?: boolean
     model?: ModelRef
     sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access'
+    allowInheritedTools?: readonly string[]
   }): Promise<SessionSnapshot> {
     const session = this.addSession({
       cwd: spec.cwd,
@@ -278,6 +291,7 @@ export class SimExecutorDriver implements ExecutorDriver {
       model: spec.model,
       permissionPreset: null,
     })
+    this.createCalls.push({ executorId: session.executorId, spec: { ...spec } })
     return this.snapshot(session)
   }
 

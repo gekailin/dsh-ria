@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { buildDispatchBrief, buildFollowsContext, resolveExecutor } from '../../dist/index.js'
+import { buildDispatchBrief, buildFollowsContext, resolveExecutor, workspaceOverviewRefId } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 function makeTicket(overrides = {}) {
@@ -135,7 +135,9 @@ const brief = buildDispatchBrief({
   cognitions,
   concurrentPeers: [peer],
 })
-assert.match(brief, /OVERVIEW-TEXT/)
+assert.equal(brief.includes('## 项目概览'), false, 'overview must no longer be inlined as a standalone section')
+assert.equal(brief.includes('OVERVIEW-TEXT'), false, 'overview body must be on-demand rather than inlined')
+assert.match(brief, new RegExp(`1\\. \\[${workspaceOverviewRefId('w1')}\\] 项目概览（W1）`))
 assert.match(brief, /IMPORTANT-GLOBAL/)
 assert.match(brief, /\[C-01\]/)
 assert.match(brief, /\[C-02\]/)
@@ -159,7 +161,19 @@ const readBrief = buildDispatchBrief({
   cognitions: [],
 })
 assert.match(readBrief, /只读工单，禁止修改代码或文件/)
+assert.match(readBrief, /## 可用的参考资料/)
+assert.match(readBrief, new RegExp(`1\\. \\[${workspaceOverviewRefId('w1')}\\] 项目概览（W1）`))
+assert.equal(readBrief.includes('OVERVIEW-TEXT'), false)
 assert.equal(readBrief.includes('git reset --hard'), false)
+
+const noOverviewBrief = buildDispatchBrief({
+  ticket: makeTicket({ accessMode: 'read' }),
+  workspace: { ...workspace, overview: '   ' },
+  executorId: 'exec-1',
+  cognitions: [],
+})
+assert.equal(noOverviewBrief.includes('## 可用的参考资料'), false)
+assert.equal(noOverviewBrief.includes(workspaceOverviewRefId('w1')), false)
 
 const transientBrief = buildDispatchBrief({
   ticket,

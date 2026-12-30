@@ -1,4 +1,4 @@
-import type { ExecutorEvent, ExecutorInteractionRequest, InteractionDecision, InteractionResolution } from '../../executor/types.ts'
+import type { ExecutorEvent, ExecutorInteractionRequest, InteractionDecision, InteractionResolution, ModelRef } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { RiaSettings, Ticket } from '../../storage/types.ts'
@@ -39,6 +39,8 @@ export interface TicketEngineDeps {
   ids: IdGeneratorPort
   chat: ChatOutboundPort
   getSettings: () => RiaSettings
+  /** Optional Chat model lookup for Inspector session creation (`inspectorConfig ?? getChatModel`). */
+  getChatModel?: () => Promise<ModelRef | null> | ModelRef | null
   liveDecision: LiveDecisionSlotManager
   inspectorLifecycle: InspectorLifecycle
   audit?: (entry: Record<string, unknown>) => void
@@ -146,6 +148,7 @@ export class TicketEngine implements TicketEngineHost {
       clock: deps.clock,
       ids: deps.ids,
       chat: deps.chat,
+      ...(deps.getChatModel !== undefined ? { getChatModel: deps.getChatModel } : {}),
       hasOccupancy: executorId => this.hasOccupancy(executorId),
       syncManagedForDriver: driverId => this.syncManagedForDriver(driverId),
       notifyTicket: (event, ticket, reason) => this.notifier.notifyTicket(event, ticket, reason),

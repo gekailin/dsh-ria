@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readDailyLogs, utcDate } from '../../dist/index.js'
+import { readDailyLogs, utcDate, workspaceOverviewRefId } from '../../dist/index.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 
 const harnesses = []
@@ -607,6 +607,107 @@ try {
     assert.equal(h.runtime.liveDecision.activeSlots(executorId)[0].ticketId, created.ticketId)
     await h.runtime.respondInteraction('req-backfill-slot', { kind: 'allow_once' })
     await pending
+  }
+
+  // Project overview virtual reference: on-demand delivery across assessQuestion and
+  // TurnVerdict.request_references, with same-version dedup, update refresh, and scope isolation.
+  {
+    const { h, executorId, workspaceId } = fresh()
+    const ws = h.storage.getWorkspace(workspaceId)
+    h.storage.updateWorkspace({ ...ws, name: 'Alpha', overview: 'ALPHA-OVERVIEW-V1', onboardedAt: 1000, updatedAt: 1000 })
+    const otherSeeded = seedWorkspaceAndExecutor(h, { cwd: '/tmp/other-ws-ref', executorId: 'exec-other-ws', workspaceId: 'ws-other', workspaceName: 'Other' })
+    const otherWs = h.storage.getWorkspace(otherSeeded.workspaceId)
+    h.storage.updateWorkspace({ ...otherWs, overview: 'OTHER-SECRET-OVERVIEW', onboardedAt: 1000, updatedAt: 1000 })
+    h.storage.commitCognitionBatch({
+      cognitionEvents: [
+        cognitionCreated('C-priv-user', { scope: 'user', body: 'PRIVATE-USER-SECRET' }),
+        cognitionCreated('C-alpha-fact', { scope: `project:${workspaceId}`, body: 'ALPHA-FACT' }),
+      ],
+    })
+    const overviewId = workspaceOverviewRefId(workspaceId)
+    const otherOverviewId = workspaceOverviewRefId(otherSeeded.workspaceId)
+    await runningTicket(h, executorId, 'T-overview-ref')
+
+    // 1) assessQuestion delivers overview silently in-turn and excludes user/other-project items.
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [overviewId] })
+    const q1 = await h.runtime.onInteraction(question(executorId, { requestId: 'q-overview-1' }))
+    assert.equal(q1.kind, 'answer')
+    assert.match(q1.answers, new RegExp(`\\[${overviewId}\\] 项目概览（Alpha）`))
+    assert.match(q1.answers, /ALPHA-OVERVIEW-V1/)
+    const qAllowedIds = h.judge.questionInputs.at(-1).allowedCognitions.map(item => item.cognitionId)
+    assert.equal(qAllowedIds[0], overviewId, 'project overview must appear first in allowedCognitions')
+    assert.equal(qAllowedIds.includes('C-priv-user'), false, 'user-scoped cognition must never leak into allowedCognitions')
+    assert.equal(qAllowedIds.includes(otherOverviewId), false, 'other workspace overview must never leak into allowedCognitions')
+
+    // 2) Same-version duplicate in assessQuestion fails closed to ask_human.
+    const dupQ = question(executorId, { requestId: 'q-overview-dup' })
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [overviewId] })
+    const dupQPending = h.runtime.onInteraction(dupQ)
+    await waitUntil(() => h.chat.cards.some(item => item.requestId === dupQ.requestId), 'duplicate overview question must fall back to ask_human')
+    await h.runtime.respondInteraction(dupQ.requestId, { kind: 'cancelled' })
+    assert.equal((await dupQPending).kind, 'cancelled')
+
+    // 3) Requesting another workspace's overview in assessQuestion fails closed to ask_human.
+    const foreignQ = question(executorId, { requestId: 'q-overview-foreign' })
+    h.judge.questions.push({ kind: 'reference_request', cognitionIds: [otherOverviewId] })
+    const foreignQPending = h.runtime.onInteraction(foreignQ)
+    await waitUntil(() => h.chat.cards.some(item => item.requestId === foreignQ.requestId), 'foreign overview question must fail closed to ask_human')
+    await h.runtime.respondInteraction(foreignQ.requestId, { kind: 'cancelled' })
+    assert.equal((await foreignQPending).kind, 'cancelled')
+
+    // 4) Requesting the already-delivered same overview version via TurnVerdict.request_references in the same turn is blocked (anti-loop across both paths).
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [overviewId], summary: 'dup across paths' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'please send overview again', at: h.clock.now() })
+    await h.runtime.drain()
+    const blockedDup = h.storage.getTicket('T-overview-ref')
+    assert.equal(blockedDup.status, 'blocked')
+    assert.match(blockedDup.blockerMessage, /同版本已交付/)
+    // Verify evaluateTurnVerdict also received allowedCognitions containing overviewId without user/foreign leaks.
+    const lastVerdictInput = h.judge.verdictInputs.at(-1)
+    assert.ok(lastVerdictInput.allowedCognitions.some(item => item.cognitionId === overviewId))
+    assert.equal(lastVerdictInput.allowedCognitions.some(item => item.cognitionId === 'C-priv-user'), false)
+    assert.equal(lastVerdictInput.allowedCognitions.some(item => item.cognitionId === otherOverviewId), false)
+
+    // 5) Fresh ticket: TurnVerdict.request_references delivers overview body, blocks duplicate,
+    //    then allows one new delivery after workspace.overview text actually changes, and blocks foreign overview.
+    await h.runtime.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-overview-ref'] })
+    await h.runtime.drain()
+    await runningTicket(h, executorId, 'T-overview-verdict')
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [overviewId], summary: 'needs project overview' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need overview', at: h.clock.now() })
+    await h.runtime.drain()
+    const afterFirstDelivery = h.storage.getTicket('T-overview-verdict')
+    assert.equal(afterFirstDelivery.status, 'running')
+    assert.equal(afterFirstDelivery.attempts.length, 2)
+    const deliveredPayload = h.driver.getSession(executorId).inbox.at(-1).text
+    assert.match(deliveredPayload, /ALPHA-OVERVIEW-V1/)
+    h.driver.claimNext(executorId)
+    await h.runtime.drain()
+
+    // Updating workspace.overview text changes the content-derived version so one updated delivery succeeds.
+    h.storage.updateWorkspace({ ...h.storage.getWorkspace(workspaceId), overview: 'ALPHA-OVERVIEW-V2', onboardedAt: 2000, updatedAt: 2000 })
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [overviewId], summary: 'needs updated overview' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need v2 overview', at: h.clock.now() })
+    await h.runtime.drain()
+    const afterV2Delivery = h.storage.getTicket('T-overview-verdict')
+    assert.equal(afterV2Delivery.status, 'running')
+    assert.equal(afterV2Delivery.attempts.length, 3)
+    const deliveredV2 = h.driver.getSession(executorId).inbox.at(-1).text
+    assert.match(deliveredV2, /ALPHA-OVERVIEW-V2/)
+    h.driver.claimNext(executorId)
+    await h.runtime.drain()
+
+    // Requesting a foreign workspace's overview via TurnVerdict.request_references is rejected as out of scope.
+    h.judge.verdicts.push({ kind: 'request_references', cognitionIds: [otherOverviewId], summary: 'foreign overview' })
+    h.clock.advance(50)
+    h.driver.emitTurnEnd(executorId, { finalText: 'need other workspace overview', at: h.clock.now() })
+    await h.runtime.drain()
+    const foreignBlocked = h.storage.getTicket('T-overview-verdict')
+    assert.equal(foreignBlocked.status, 'blocked')
+    assert.match(foreignBlocked.blockerMessage, /超出允许范围/)
   }
 
   console.log('interaction, racing, abort, continued and reference tests passed')

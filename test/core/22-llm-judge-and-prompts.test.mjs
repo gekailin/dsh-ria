@@ -5,7 +5,7 @@ import { DshJudgeLlmClient, extractJsonValue, JudgeLlmAbortError, JudgeLlmError,
 import { LlmJudgePort, createLlmPhaseAPort, createLlmSemanticGatePort, createReadonlyJudgeContext } from '../../dist/supervisor/judge/llm-judge.js'
 import { GuardedJudgePort, JudgeOutputInvalidError } from '../../dist/supervisor/judge/guarded-judge.js'
 import { buildApprovalRiskPrompt, buildObservedTurnPrompt, buildPhaseAPrompt, buildP6Prompt, buildQuestionAssessmentPrompt, buildTurnVerdictPrompt } from '../../dist/supervisor/judge/prompts.js'
-import { createDefaultStateConfig } from '../../dist/index.js'
+import { createDefaultStateConfig, workspaceOverviewReference } from '../../dist/index.js'
 import { makeHarness, makeRoot, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { FakeJudgeLlmClient, markdownJson } from '../support/fake-judge-llm.ts'
 import { FakeJudgePort } from '../support/fake-ports.ts'
@@ -511,6 +511,70 @@ function baseFixture() {
   assert.equal(observedDirect.prompt.includes('待审草稿秘密标题'), false)
   const verdictDirect = buildTurnVerdictPrompt({ ticket, executor, snapshot, humanSteers: [], contextAssistSeen: false })
   assert.equal(verdictDirect.prompt.includes('待审草稿秘密标题'), false)
+
+  // Project overview reference appears first in both TurnVerdict and assessQuestion reference catalogs,
+  // excludes user/pending/already-delivered versions, and never leaks overview body into TurnVerdict.
+  const overviewRef = workspaceOverviewReference({
+    workspaceId: 'ws-p',
+    name: 'ProjP',
+    driverId: 'dsh',
+    cwd,
+    kind: 'project',
+    activeProfileTicketId: null,
+    onboardedAt: 2000,
+    onboardedHead: null,
+    overview: 'SECRET-OVERVIEW-FULL-BODY',
+    createdAt: 1000,
+    updatedAt: 2000,
+  })
+  const userPriv = {
+    cognitionId: 'C-USER-PRIV',
+    version: 1,
+    scope: 'user',
+    kind: 'preference',
+    source: 'user',
+    status: 'active',
+    important: false,
+    title: '用户私密偏好标题',
+    body: '用户私密偏好正文',
+    replacedBy: null,
+    createdAt: 1,
+    updatedAt: 1,
+  }
+  const verdictWithCatalog = buildTurnVerdictPrompt({
+    ticket,
+    executor,
+    snapshot,
+    humanSteers: [],
+    contextAssistSeen: false,
+    allowedCognitions: [allowed, userPriv, pending, overviewRef],
+    deliveredRefKeys: [],
+  })
+  assert.ok(verdictWithCatalog.prompt.includes(`1. [${overviewRef.cognitionId}] 项目概览（ProjP）`))
+  assert.ok(verdictWithCatalog.prompt.includes(`2. [${allowed.cognitionId}]`))
+  assert.equal(verdictWithCatalog.prompt.includes('SECRET-OVERVIEW-FULL-BODY'), false, 'TurnVerdict catalog must list title/ID only')
+  assert.equal(verdictWithCatalog.prompt.includes('用户私密偏好标题'), false)
+  assert.equal(verdictWithCatalog.prompt.includes('待审草稿秘密标题'), false)
+  const verdictAfterDelivered = buildTurnVerdictPrompt({
+    ticket,
+    executor,
+    snapshot,
+    humanSteers: [],
+    contextAssistSeen: false,
+    allowedCognitions: [allowed, overviewRef],
+    deliveredRefKeys: [`${overviewRef.cognitionId}@${overviewRef.version}`],
+  })
+  assert.equal(verdictAfterDelivered.prompt.includes(overviewRef.cognitionId), false, 'delivered overview version must be excluded')
+
+  const questionWithOverview = buildQuestionAssessmentPrompt({
+    ...questionInput,
+    allowedCognitions: [allowed, userPriv, pending, overviewRef],
+    deliveredRefKeys: [],
+  })
+  assert.ok(questionWithOverview.prompt.includes(`1. [${overviewRef.cognitionId}] 项目概览（ProjP）`))
+  assert.ok(questionWithOverview.prompt.includes(`2. [${allowed.cognitionId}]`))
+  assert.equal(questionWithOverview.prompt.includes('用户私密偏好标题'), false)
+  assert.equal(questionWithOverview.prompt.includes('待审草稿秘密标题'), false)
   // Fake client records prompts for leak assertions too.
   fake.assertNoLeak(leakSecrets)
 }

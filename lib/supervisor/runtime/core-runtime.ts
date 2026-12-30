@@ -7,7 +7,7 @@ import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import { StateConfigStore } from '../../storage/state-config.ts'
 import type { CommitTicketBatchInput, CommitTicketBatchResult, NewTicketInput, RiaSettings, Ticket } from '../../storage/types.ts'
 import { ExecutorRegistry } from '../../executor/registry.ts'
-import type { ExecutorEvent, ExecutorInteractionRequest, InteractionDecision, InteractionResolution } from '../../executor/types.ts'
+import type { ExecutorEvent, ExecutorInteractionRequest, InteractionDecision, InteractionResolution, ModelRef } from '../../executor/types.ts'
 import { buildDispatchBrief } from './brief-builder.ts'
 import { LockManager, TaskTracker } from './locks.ts'
 import { LiveDecisionSlotManager } from './live-decision-slot.ts'
@@ -42,6 +42,11 @@ export interface CoreRuntimeOptions {
   bootId?: string
   settings?: RiaSettings
   getSettings?: () => RiaSettings
+  /**
+   * Optional callback returning Chat's current model route for Inspector creation.
+   * Future Settings can layer `inspectorConfig.model ?? getChatModel()` here.
+   */
+  getChatModel?: () => Promise<ModelRef | null> | ModelRef | null
   stateConfig?: StateConfigStore
   wasMessageDelivered?: (messageId: string) => boolean
 }
@@ -194,6 +199,7 @@ export class CoreRuntime {
       ids: this.ids,
       chat: options.chat,
       getSettings: this.getSettings,
+      ...(options.getChatModel !== undefined ? { getChatModel: options.getChatModel } : {}),
       liveDecision: this.liveDecision,
       inspectorLifecycle: this.inspectorLifecycle,
       audit: writeAudit,

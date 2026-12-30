@@ -1,5 +1,6 @@
 import type { Cognition, Ticket, Workspace } from '../../storage/types.ts'
 import { currentAttempt, isClaimed } from '../../storage/rules.ts'
+import { collectAvailableReferences } from './question-reference-policy.ts'
 
 export interface BuildDispatchBriefInput {
   ticket: Ticket
@@ -111,22 +112,9 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
   if (ticket.retryNote) parts.push(`- 上一轮补充说明：${ticket.retryNote}`)
   if (executorId) parts.push(`- 当前执行者：${executorId}`)
 
-  if (input.workspace?.overview) {
-    parts.push('')
-    parts.push('## 项目概览')
-    parts.push(input.workspace.overview)
-  }
+  const availableReferences = collectAvailableReferences(input.cognitions, input.workspace)
 
-  const workspaceScope = input.workspace ? `project:${input.workspace.workspaceId}` : null
-  const activeCognitions = input.cognitions
-    .filter(cognition =>
-      cognition.status === 'active'
-      && (cognition.scope === 'global' || (workspaceScope !== null && cognition.scope === workspaceScope))
-    )
-    .slice()
-    .sort((left, right) => left.cognitionId.localeCompare(right.cognitionId))
-
-  const inline = activeCognitions.filter(cognition => cognition.important)
+  const inline = availableReferences.filter(cognition => cognition.important)
   if (inline.length > 0) {
     parts.push('')
     parts.push('## 重要参考资料（内联）')
@@ -136,11 +124,11 @@ export function buildDispatchBrief(input: BuildDispatchBriefInput): string {
     }
   }
 
-  if (activeCognitions.length > 0) {
+  if (availableReferences.length > 0) {
     parts.push('')
     parts.push('## 可用的参考资料')
-    parts.push('如需完整内容，请按编号或短 ID 向我索取；以下目录包含已内联的重要条目。')
-    activeCognitions.forEach((cognition, index) => {
+    parts.push('如需完整内容（含项目概览与项目/全局参考条目），请按编号或短 ID 向我索取；以下目录包含已内联的重要条目。')
+    availableReferences.forEach((cognition, index) => {
       parts.push(`${index + 1}. [${cognition.cognitionId}] ${cognition.title}（最后更新时间 ${formatTime(cognition.updatedAt)}）`)
     })
   }

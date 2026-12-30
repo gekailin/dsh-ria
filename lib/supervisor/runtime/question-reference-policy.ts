@@ -1,16 +1,33 @@
 import type { SupervisorStorage } from '../../storage/supervisor-storage.ts'
 import type { Cognition, Executor } from '../../storage/types.ts'
+import {
+  WORKSPACE_OVERVIEW_REF_PREFIX,
+  collectAvailableReferences,
+  isWorkspaceOverviewRefId,
+  orderReferenceCatalog,
+  workspaceIdFromOverviewRefId,
+  workspaceOverviewRefId,
+  workspaceOverviewReference,
+} from '../judge/reference-catalog.ts'
+
+export {
+  WORKSPACE_OVERVIEW_REF_PREFIX,
+  collectAvailableReferences,
+  isWorkspaceOverviewRefId,
+  orderReferenceCatalog,
+  workspaceIdFromOverviewRefId,
+  workspaceOverviewRefId,
+  workspaceOverviewReference,
+}
 
 export function allowedCognitionsFor(
   storage: SupervisorStorage,
   executor: Executor,
-): { allowed: ReturnType<SupervisorStorage['listCognitions']>; scopes: Set<string> } {
+): { allowed: Cognition[]; scopes: Set<string> } {
   const workspace = storage.getWorkspaceByLocator(executor.driverId, executor.cwd)
   const scopes = new Set<string>(['global'])
   if (workspace) scopes.add(`project:${workspace.workspaceId}`)
-  const allowed = storage.listCognitions().filter(cognition =>
-    cognition.status === 'active' && scopes.has(cognition.scope),
-  )
+  const allowed = collectAvailableReferences(storage.listCognitions(), workspace)
   return { allowed, scopes }
 }
 

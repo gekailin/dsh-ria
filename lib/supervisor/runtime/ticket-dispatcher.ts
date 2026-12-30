@@ -1,4 +1,4 @@
-import type { ExecutorCapabilities, SessionSnapshot, TurnStopReason } from '../../executor/types.ts'
+import type { ExecutorCapabilities, ModelRef, SessionSnapshot, TurnStopReason } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import { autoRetryCount, firstLinePreview, normalizeCwd } from '../../storage/rules.ts'
 import { executorCompatibilityIssue } from './executor-compat.ts'
@@ -59,6 +59,8 @@ export interface ContinueInSlotInput {
   attachments?: AttachmentRef[]
 }
 
+export const INSPECTOR_DSH_PRESET = 'ptc'
+
 export interface TicketDispatcherDeps {
   storage: SupervisorStorage
   registry: ExecutorRegistry
@@ -68,6 +70,11 @@ export interface TicketDispatcherDeps {
   clock: ClockPort
   ids: IdGeneratorPort
   chat: ChatOutboundPort
+  /**
+   * Returns Chat's current model route so newly created Inspector sessions follow Chat by default.
+   * Future Settings can resolve `inspectorConfig.model ?? getChatModel()` before falling back here.
+   */
+  getChatModel?: () => Promise<ModelRef | null> | ModelRef | null
   hasOccupancy: (executorId: string) => boolean
   syncManagedForDriver: (driverId: string) => Promise<void>
   notifyTicket: (event: string, ticket: Ticket, reason?: string) => Promise<void>
@@ -306,6 +313,38 @@ export class TicketDispatcher {
     await this.blockOpenUnassigned(ticketId, 'choose_executor', decision.reason)
   }
 
+  /**
+   * Resolve the model for a newly created Inspector session.
+   * Future Settings page can layer `inspectorConfig.model ?? getChatModel()`;
+   * when Chat's model is temporarily unavailable, omit model without blocking creation.
+   */
+  private async resolveInspectorModel(): Promise<ModelRef | undefined> {
+    const getter = this.deps.getChatModel
+    if (getter === undefined) return undefined
+    try {
+      const route = await getter()
+      if (
+        route === null
+        || route === undefined
+        || typeof route.provider !== 'string'
+        || route.provider.length === 0
+        || typeof route.model !== 'string'
+        || route.model.length === 0
+      ) {
+        return undefined
+      }
+      return {
+        provider: route.provider,
+        model: route.model,
+        ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort.length > 0
+          ? { reasoningEffort: route.reasoningEffort }
+          : {}),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
   private async createExecutorAndDispatch(
     ticketId: string,
     ticket: Ticket,
@@ -313,11 +352,16 @@ export class TicketDispatcher {
   ): Promise<void> {
     let created: SessionSnapshot | null = null
     try {
+      // Future Settings can inject Inspector preset/model through decision.spec or a dedicated
+      // resolver (`inspectorConfig ?? chatConfig`); today local DSH Inspectors default to 'ptc'
+      // and fall back to Chat's current model route.
+      const preset = decision.spec?.preset ?? (ticket.inspector && decision.driverId === 'dsh' ? INSPECTOR_DSH_PRESET : undefined)
+      const model = decision.spec?.model ?? (ticket.inspector ? await this.resolveInspectorModel() : undefined)
       const snapshot = await this.deps.registry.create(decision.driverId, {
         cwd: ticket.workspaceCwd,
         title: ticket.inspector ? inspectorSessionTitle(ticket) : firstLinePreview(ticket.goal),
-        ...(decision.spec?.preset !== undefined ? { preset: decision.spec.preset } : {}),
-        model: decision.spec?.model,
+        ...(preset !== undefined ? { preset } : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(ticket.inspector ? { inspector: true, sandboxMode: 'read-only' as const } : {}),
         ...(ticket.inspector && ticket.goal.includes('mode=degraded_transcript')
           ? { allowInheritedTools: [] as const }

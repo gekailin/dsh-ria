@@ -43,6 +43,7 @@ export * from './supervisor/judge/hard-gates.ts'
 export * from './supervisor/judge/llm-client.ts'
 export * from './supervisor/judge/llm-judge.ts'
 export * from './supervisor/judge/prompts.ts'
+export * from './supervisor/judge/reference-catalog.ts'
 export {
   createRegistryResolveEnvironment,
   gateIntent,

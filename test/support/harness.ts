@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CoreRuntime, ExecutorRegistry, RiaStorage, createDefaultStateConfig } from '../../dist/index.js'
 import type { ExecutorCapabilities } from '../../lib/executor/types.ts'
-import type { RiaSettings } from '../../lib/storage/types.ts'
+import type { ModelRef, RiaSettings } from '../../lib/storage/types.ts'
 import { FakeHostSchedulePort, FakeJudgePort, ManualClock, RecordingChatOutboundPort, SequentialIds } from './fake-ports.ts'
 import { SimExecutorDriver } from './sim-driver.ts'
 
@@ -13,6 +13,7 @@ export interface HarnessOptions {
   settings?: Partial<RiaSettings>
   bootId?: string
   withDriver?: boolean
+  getChatModel?: () => Promise<ModelRef | null> | ModelRef | null
 }
 
 export interface Harness {
@@ -58,6 +59,7 @@ export function makeHarness(options: HarnessOptions = {}): Harness {
     ids,
     bootId: options.bootId ?? 'boot-1',
     settings,
+    ...(options.getChatModel !== undefined ? { getChatModel: options.getChatModel } : {}),
   })
   return {
     root,

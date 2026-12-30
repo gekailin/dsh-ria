@@ -285,10 +285,77 @@ try {
   assert.equal(pause.body.paused, true)
   assert.deepEqual(channelCalls, ['login:wechat-claw', 'poll:wechat-claw', 'logout:wechat-claw', 'reconnect:qq-bot'])
 
-  // Live / cold / blank Chat model resolution used by the Judge client.
+  // Live / cold / blank Chat model resolution used by both Judge client and Inspector creation.
   chatAgent.model.select({ provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' })
   const liveRoute = await resolveChatModelRoute(fake, () => chatSessionId, new AbortController().signal)
   assert.deepEqual(liveRoute, { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' })
+
+  // Supervisor Judge (LlmJudgePort / DshJudgeLlmClient) follows Chat's current model route.
+  const prepareCallsBefore = fake.llm.prepareCalls.length
+  fake.llm.scriptResponse([
+    { type: 'text-delta', text: JSON.stringify({ decision: 'ask_human', reason: 'route check' }) },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const judgeCheck = await boot.core.judge.assessApprovalRisk({
+    request: {
+      kind: 'approval',
+      requestId: 'req-route-check',
+      executorId: chatSessionId,
+      toolName: 'bash',
+      detail: { command: 'echo hi' },
+      signal: new AbortController().signal,
+    },
+    ticket: null,
+    executor: {
+      executorId: chatSessionId,
+      driverId: 'dsh',
+      title: 'Check',
+      cwd: riaRoot,
+      mode: 'dispatch',
+      sandboxMode: 'workspace-write',
+      permissionPreset: null,
+      createdBy: 'user',
+      posTags: [],
+      negTags: [],
+      tags: [],
+      profiledAt: null,
+      lastObservedSeq: 0,
+      model: null,
+      archived: false,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    settings: boot.stateConfig.read().settings,
+  })
+  assert.equal(judgeCheck.decision, 'ask_human')
+  const lastPrepare = fake.llm.prepareCalls[fake.llm.prepareCalls.length - 1]
+  assert.ok(fake.llm.prepareCalls.length > prepareCallsBefore)
+  assert.equal(lastPrepare.provider, 'deepseek')
+  assert.equal(lastPrepare.model, 'deepseek-reasoner')
+  assert.equal(lastPrepare.reasoningEffort, 'high')
+
+  // Inspector ticket created through bootstrap CoreRuntime receives preset='ptc' and Chat's model route.
+  const inspectorTicket = await boot.core.createTicket({
+    ticketId: 'T-boot-inspector-ptc',
+    goal: '[RIA_ONBOARD] mode=full driver=dsh cwd=/tmp/boot-ptc\n- workspaceName: BootPTC',
+    driverId: 'dsh',
+    workspaceCwd: join(riaRoot, 'inspectors'),
+    accessMode: 'read',
+    inspector: true,
+    origin: 'ria',
+  })
+  assert.ok(inspectorTicket)
+  assert.ok(inspectorTicket.executorId)
+  const bootInspectorSession = fake.getSession(inspectorTicket.executorId)
+  assert.equal(bootInspectorSession.header.agentPreset, 'ptc')
+  assert.deepEqual(fake.recordedModel(inspectorTicket.executorId), {
+    provider: 'deepseek',
+    model: 'deepseek-reasoner',
+    reasoningEffort: 'high',
+  })
+  await boot.core.stopTickets({ mode: 'cancel', scope: 'ticket', ticketIds: ['T-boot-inspector-ptc'] })
+  await boot.core.drain()
+
   const coldCtx = {
     agents: { get: () => undefined },
     sessions: { get: () => ({ requestHeader: () => ({ config: { provider: 'cold', model: 'cold-model' } }) }) },

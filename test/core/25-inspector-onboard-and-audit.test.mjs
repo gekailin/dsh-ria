@@ -1033,6 +1033,124 @@ try {
     assert.equal(isLegacyInspectorSessionTitle('[RIA_ONBOARD] mode=full'), true)
     assert.equal(isLegacyInspectorSessionTitle('摸底 · app'), false)
   }
+
+  // 10. Inspector creation uses preset='ptc' (local DSH) and follows Chat's current model route,
+  //     across onboard (full / sessions_only / degraded_transcript) and reflection audit,
+  //     while gracefully omitting model when Chat's route is unavailable or throws.
+  {
+    const chatModel = { provider: 'mccodex', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+    let currentRoute = chatModel
+    const h = fresh({ getChatModel: async () => currentRoute })
+    const cwd = '/tmp/inspector-ptc-full'
+    const seeded = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-ptc-1', title: 'Main' })
+    const recon = makeRecon(h)
+
+    // 10a) onboard full
+    const full = await recon.ensureWorkspaceRecon({ locator: { driverId: 'dsh', cwd } })
+    assert.equal(full.action, 'created')
+    assert.equal(full.decision, 'full')
+    const fullCall = h.driver.createCalls.at(-1)
+    assert.equal(fullCall.spec.inspector, true)
+    assert.equal(fullCall.spec.preset, 'ptc')
+    assert.deepEqual(fullCall.spec.model, chatModel)
+    const fullInspectorId = executorOfTicket(h, full.ticketId)
+    await claimAndEnd(h, fullInspectorId, '```json\n{"overview":"PTC-FULL","onboardedHead":"sim-head-0","sessionTags":{"exec-ptc-1":["core"]},"cognitions":[]}\n```')
+
+    // 10b) onboard sessions_only
+    seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-ptc-2', title: 'Second' })
+    const switchedRoute = { provider: 'anthropic', model: 'claude-sonnet-4', reasoningEffort: 'medium' }
+    currentRoute = switchedRoute
+    const sessionsOnly = await recon.ensureWorkspaceRecon({ locator: { driverId: 'dsh', cwd }, sessionIds: ['exec-ptc-2'] })
+    assert.equal(sessionsOnly.action, 'created')
+    assert.equal(sessionsOnly.decision, 'sessions_only')
+    const sessionsCall = h.driver.createCalls.at(-1)
+    assert.equal(sessionsCall.spec.preset, 'ptc')
+    assert.deepEqual(sessionsCall.spec.model, switchedRoute)
+    await claimAndEnd(h, executorOfTicket(h, sessionsOnly.ticketId), '```json\n{"overview":"PTC-FULL","sessionTags":{"exec-ptc-2":["extra"]},"cognitions":[]}\n```')
+
+    // 10c) onboard degraded_transcript (runs on local 'dsh' with allowInheritedTools: [])
+    const acpDriver = new SimExecutorDriver({
+      driverId: 'acp:remote-ptc',
+      kind: 'acp',
+      capabilities: { supportsReadOnlyInspector: false },
+    })
+    h.registry.registerDriver(acpDriver)
+    seedWorkspaceAndExecutor(h, { driver: acpDriver, cwd: '/remote/acp-ptc', executorId: 'acp:remote-ptc:s1' })
+    const degraded = await recon.ensureWorkspaceRecon({ locator: { driverId: 'acp:remote-ptc', cwd: '/remote/acp-ptc' } })
+    assert.equal(degraded.action, 'created')
+    assert.equal(degraded.decision, 'degraded_transcript')
+    const degradedCall = h.driver.createCalls.at(-1)
+    assert.equal(degradedCall.spec.preset, 'ptc')
+    assert.deepEqual(degradedCall.spec.allowInheritedTools, [])
+    assert.deepEqual(degradedCall.spec.model, switchedRoute)
+    await claimAndEnd(h, executorOfTicket(h, degraded.ticketId), '```json\n{"overview":"REMOTE","sessionTags":{},"cognitions":[]}\n```')
+
+    // 10d) reflection audit
+    const applier10 = new ReflectionResultApplier({
+      core: h.runtime,
+      storage: h.storage,
+      clock: h.clock,
+      getSettings: () => h.runtime.stateConfig.read().settings,
+      chat: h.chat,
+    })
+    const audit = new InspectorAuditController({
+      core: h.runtime,
+      storage: h.storage,
+      clock: h.clock,
+      ids: h.ids,
+      stateConfig: h.runtime.stateConfig,
+      getSettings: () => h.runtime.stateConfig.read().settings,
+    })
+    const started = await audit.startAudit({ force: true })
+    assert.equal(started.started, true)
+    const auditCall = h.driver.createCalls.at(-1)
+    assert.equal(auditCall.spec.inspector, true)
+    assert.equal(auditCall.spec.preset, 'ptc')
+    assert.deepEqual(auditCall.spec.model, switchedRoute)
+    await claimAndEnd(h, executorOfTicket(h, started.ticketId), '```json\n{"summary":"ok","experiences":[],"cognitionSuggestions":[],"systemHealth":[],"devSuggestions":[]}\n```')
+    applier10.dispose()
+
+    // 10e) remote DSH driver does not get forced local 'ptc' preset
+    const remoteDsh = new SimExecutorDriver({
+      driverId: 'dsh:remote-ptc',
+      kind: 'dsh',
+      capabilities: { supportsReadOnlyInspector: true },
+    })
+    h.registry.registerDriver(remoteDsh)
+    seedWorkspaceAndExecutor(h, { driver: remoteDsh, cwd: '/remote/dsh-ptc', executorId: 'dsh:remote-ptc:s1' })
+    const remoteRecon = await recon.ensureWorkspaceRecon({ locator: { driverId: 'dsh:remote-ptc', cwd: '/remote/dsh-ptc' } })
+    assert.equal(remoteRecon.action, 'created')
+    const remoteCall = remoteDsh.createCalls.at(-1)
+    assert.equal(remoteCall.spec.preset, undefined, 'remote driver must not be forced into local ptc preset')
+    assert.deepEqual(remoteCall.spec.model, switchedRoute)
+
+    // 10f) unavailable (null) and throwing getChatModel omit model without blocking Inspector creation
+    currentRoute = null
+    h.clock.advance(24 * 60 * 60 * 1000)
+    const nullModelRun = await audit.startAudit({ force: true })
+    assert.equal(nullModelRun.started, true)
+    const nullModelCall = h.driver.createCalls.at(-1)
+    assert.equal(nullModelCall.spec.preset, 'ptc')
+    assert.equal('model' in nullModelCall.spec, false, 'unavailable Chat model must omit model field')
+    assert.equal(nullModelCall.spec.model, undefined)
+    await claimAndEnd(h, executorOfTicket(h, nullModelRun.ticketId), '```json\n{"summary":"ok","experiences":[],"cognitionSuggestions":[],"systemHealth":[],"devSuggestions":[]}\n```')
+
+    const hThrow = fresh({ getChatModel: async () => { throw new Error('chat route unavailable') } })
+    const auditThrow = new InspectorAuditController({
+      core: hThrow.runtime,
+      storage: hThrow.storage,
+      clock: hThrow.clock,
+      ids: hThrow.ids,
+      stateConfig: hThrow.runtime.stateConfig,
+      getSettings: () => hThrow.runtime.stateConfig.read().settings,
+    })
+    const throwRun = await auditThrow.startAudit({ force: true })
+    assert.equal(throwRun.started, true)
+    const throwCall = hThrow.driver.createCalls.at(-1)
+    assert.equal(throwCall.spec.preset, 'ptc')
+    assert.equal('model' in throwCall.spec, false, 'throwing getChatModel must omit model without blocking creation')
+    void seeded
+  }
   console.log('inspector onboarding, audit controller and reflection applier tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

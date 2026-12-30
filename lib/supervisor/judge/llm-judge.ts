@@ -172,7 +172,11 @@ export class LlmJudgePort implements JudgePort {
     if (isRecord(assessment) && assessment.kind === 'reference_request') {
       const delivered = new Set(input.deliveredRefKeys)
       const allowed = new Set(input.allowedCognitions
-        .filter(cognition => cognition.status === 'active' && !delivered.has(`${cognition.cognitionId}@${cognition.version}`))
+        .filter(cognition =>
+          cognition.status === 'active'
+          && cognition.scope !== 'user'
+          && !delivered.has(`${cognition.cognitionId}@${cognition.version}`)
+        )
         .map(cognition => cognition.cognitionId))
       const ids = assessment.cognitionIds
       if (!Array.isArray(ids) || ids.length === 0 || !ids.every(id => typeof id === 'string' && allowed.has(id))) {

@@ -25,6 +25,8 @@ export interface ScopeCoordinatorDeps {
   clock: ClockPort
   ids: IdGeneratorPort
   recon?: ScopeReconPort
+  /** When provided, post-commit workspace recon runs asynchronously without blocking Chat. */
+  backgroundTasks?: { track(promise: Promise<unknown>): void }
   unfollowExecutor: (executorId: string) => Promise<boolean>
   syncManagedForDriver: (driverId: string) => Promise<void>
   setObserveAutoApprove: (enabled: boolean) => void
@@ -37,6 +39,7 @@ export interface ScopeApplySuccess {
   updatedExecutorIds: string[]
   unfollowedExecutorIds: string[]
   reconResults: unknown[]
+  reconScheduled?: boolean
 }
 
 export type ScopeApplyResult = ScopeApplySuccess | GateRejectDetails
@@ -92,7 +95,10 @@ export class ScopeCoordinator {
     const adoptedCursorByExecutor = new Map<string, number>()
     for (const change of plan.sessionChanges) {
       let probe: ProbeResult | null = null
-      try { probe = await this.deps.registry.probe(change.executorId) } catch { /* unreachable */ }
+      try { probe = await this.deps.registry.probe(change.executorId, { mode: 'fast' }) } catch { /* unreachable */ }
+      if (change.fromMode === null && probe?.status !== 'archived' && typeof probe?.lastSeq !== 'number') {
+        try { probe = await this.deps.registry.probe(change.executorId, { mode: 'full' }) } catch { /* unreachable */ }
+      }
       if (change.toMode !== 'unfollowed' && probe?.status === 'archived') {
         return reject({ code: 'need_user_confirm', reason: `会话 ${change.executorId} 已归档，无法纳管，请重新确认`, candidates: [change.executorId] })
       }
@@ -348,12 +354,27 @@ export class ScopeCoordinator {
       try { await this.deps.syncManagedForDriver(driverId) } catch { /* optional driver capability */ }
     }
     const reconResults: unknown[] = []
-    if (this.deps.recon) {
-      for (const locator of outcome.reconLocators) {
-        try {
-          reconResults.push(await this.deps.recon.ensureWorkspaceRecon({ locator, force: plan.forceRecon }))
-        } catch (error) {
-          reconResults.push({ ok: false, error: error instanceof Error ? error.message : String(error) })
+    let reconScheduled = false
+    if (this.deps.recon && outcome.reconLocators.length > 0) {
+      const reconPort = this.deps.recon
+      const locators = outcome.reconLocators
+      const force = plan.forceRecon
+      if (this.deps.backgroundTasks !== undefined) {
+        reconScheduled = true
+        this.deps.backgroundTasks.track((async () => {
+          for (const locator of locators) {
+            try {
+              await reconPort.ensureWorkspaceRecon({ locator, force })
+            } catch { /* recon failures are audited/reported inside ReconManager */ }
+          }
+        })())
+      } else {
+        for (const locator of locators) {
+          try {
+            reconResults.push(await reconPort.ensureWorkspaceRecon({ locator, force }))
+          } catch (error) {
+            reconResults.push({ ok: false, error: error instanceof Error ? error.message : String(error) })
+          }
         }
       }
     }
@@ -364,6 +385,7 @@ export class ScopeCoordinator {
       updatedExecutorIds: outcome.updatedExecutorIds,
       unfollowedExecutorIds: unfollowed,
       reconResults,
+      ...(reconScheduled ? { reconScheduled: true } : {}),
     }
   }
 

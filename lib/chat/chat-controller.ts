@@ -39,10 +39,18 @@ import type { ChannelSendPort } from '../channels/types.ts'
 const IMAGE_TYPES: readonly DshImageMediaType[] = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const CHAT_TITLE = '阿汐・Ria'
 const LEGACY_CHAT_TITLE = '阿汐 (Ria)'
+const CHAT_SYSTEM_HEAD_PREFIX = 'ria:chat-system-head:'
 const CHAT_GREETING_PREFIX = 'ria:chat-greeting:'
 const CHAT_GREETING = '你好，我是阿汐。有什么想聊的或需要我帮忙的，直接说就好。'
 const CHAT_LOCK_MESSAGE_PREFIX = 'ria:chat-lock:'
 const CHAT_LOCK_SOURCE_KIND = 'ria-chat-lock'
+const SURFACE_EVENT_TYPES = new Set([
+  'system/message',
+  'developer/message',
+  'user/message',
+  'assistant/message',
+  'tool/result',
+])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -139,13 +147,16 @@ export class ChatSessionController {
     if (!Number.isInteger(turn) || turn <= 0 || !Number.isInteger(step) || step <= 0) return
     const session = agent.session
     const greetingId = CHAT_GREETING_PREFIX + agent.id
+    let hasSurface = false
     try {
-      const exists = session.snapshotEvents().some(event => {
+      const events = session.snapshotEvents()
+      const exists = events.some(event => {
         if (event.type !== 'assistant/message' || !isRecord(event.data)) return false
         const message = event.data.message
         return isRecord(message) && message.id === greetingId
       })
       if (exists) return
+      hasSurface = events.some(event => SURFACE_EVENT_TYPES.has(event.type))
     } catch { return }
     let provider = 'ria'
     let model = 'greeting'
@@ -160,6 +171,21 @@ export class ChatSessionController {
     try {
       session.append('step/start', { turn, step })
       opened = true
+      if (!hasSurface) {
+        // DSH v4 format requires system/message to own surface[0] (protectedHead) before any
+        // assistant/message appears; omitting source.sections marks needsRebuild so the first
+        // real model step replaces this empty placeholder in place with the full system prompt.
+        session.append('system/message', {
+          turn,
+          step,
+          message: {
+            id: CHAT_SYSTEM_HEAD_PREFIX + agent.id,
+            role: 'system',
+            content: [],
+            source: { kind: 'system-prompt' },
+          },
+        }, { surfaceOp: 'append' })
+      }
       session.append('assistant/message', {
         turn,
         step,

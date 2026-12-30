@@ -44,6 +44,70 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+type LosslessJson = null | boolean | number | string | LosslessJson[] | { [key: string]: LosslessJson }
+
+/**
+ * Materialize a plain, cycle-safe, lossless JSON value acceptable to DSH's
+ * `snapshotJsonValue` (no Map/Set/class instances, no undefined property values,
+ * no NaN/Infinity/-0).
+ */
+export function toLosslessJson(value: unknown, ancestors = new WeakSet<object>()): LosslessJson {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return null
+    return Object.is(value, -0) ? 0 : value
+  }
+  if (typeof value === 'bigint') return value.toString()
+  if (typeof value !== 'object') return String(value)
+  if (ancestors.has(value)) return '[Circular]'
+  ancestors.add(value)
+  try {
+    if (Array.isArray(value)) {
+      const out: LosslessJson[] = []
+      for (let i = 0; i < value.length; i += 1) {
+        out.push(toLosslessJson(value[i], ancestors))
+      }
+      return out
+    }
+    if (value instanceof Set) {
+      const out: LosslessJson[] = []
+      for (const item of value) out.push(toLosslessJson(item, ancestors))
+      return out
+    }
+    if (value instanceof Map) {
+      const out: { [key: string]: LosslessJson } = {}
+      for (const [k, v] of value.entries()) {
+        if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue
+        out[String(k)] = toLosslessJson(v, ancestors)
+      }
+      return out
+    }
+    if (value instanceof Date) {
+      return Number.isFinite(value.getTime()) ? value.toISOString() : null
+    }
+    if (value instanceof Error) {
+      return { name: value.name, message: value.message }
+    }
+    const out: { [key: string]: LosslessJson } = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue
+      out[k] = toLosslessJson(v, ancestors)
+    }
+    return out
+  } finally {
+    ancestors.delete(value)
+  }
+}
+
+function formatSupervisorToolOutcome(outcome: unknown): LosslessJson {
+  if (isRecord(outcome) && outcome.ok === true && 'resolvedPlan' in outcome) {
+    const { resolvedPlan: _internalPlan, ...publicOutcome } = outcome
+    return toLosslessJson(publicOutcome)
+  }
+  return toLosslessJson(outcome)
+}
+
 function objectSchema(
   properties: Record<string, unknown>,
   required: readonly string[] = [],
@@ -287,7 +351,7 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
       if (!isRecord(args)) return { ok: false, code: 'invalid_intent', reason: '工具参数必须是对象' }
       await deps.buffer.ensureHydrated(exec?.signal)
       const intent = { ...args, tool: name } as unknown as ChatToolIntent
-      return await deps.supervisor.submit(intent, deps.buffer.snapshot())
+      return formatSupervisorToolOutcome(await deps.supervisor.submit(intent, deps.buffer.snapshot()))
     },
   })
 
@@ -320,15 +384,15 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
             ? Math.max(0, Math.floor(args.maxChars))
             : undefined
           const result = await deps.hostQuery.readTranscript(target, maxChars === undefined ? undefined : { maxChars })
-          return { ok: true, kind, target, result }
+          return toLosslessJson({ ok: true, kind, target, result })
         }
         if (kind === 'models') {
           const driverId = typeof args.driverId === 'string' && args.driverId.trim().length > 0 ? args.driverId.trim() : undefined
-          return { ok: true, kind, driverId: driverId ?? null, result: await deps.hostQuery.listModels(driverId) }
+          return toLosslessJson({ ok: true, kind, driverId: driverId ?? null, result: await deps.hostQuery.listModels(driverId) })
         }
         if (kind === 'presets') {
           const driverId = typeof args.driverId === 'string' && args.driverId.trim().length > 0 ? args.driverId.trim() : undefined
-          return { ok: true, kind, driverId: driverId ?? null, result: await deps.hostQuery.listPresets(driverId) }
+          return toLosslessJson({ ok: true, kind, driverId: driverId ?? null, result: await deps.hostQuery.listPresets(driverId) })
         }
         return { ok: false, error: 'kind 必须是 transcript、models 或 presets' }
       } catch (error) {
@@ -365,7 +429,7 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
           filePath,
           ...(caption === undefined ? {} : { caption }),
         })
-        return result ?? { ok: false, error: '通道外发端口不可用' }
+        return toLosslessJson(result ?? { ok: false, error: '通道外发端口不可用' })
       },
     })
   }

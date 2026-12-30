@@ -417,6 +417,69 @@ try {
   await runtime.drain()
   assert.equal(storage.getTicket(alertTicketId).status, 'done')
   assert.equal(storage.getExecutor(executorId).sandboxMode, 'workspace-write')
+
+  // Non-blocking Chat write tools: ria_chat_tickets and ria_chat_scope commit and return immediately
+  // without blocking on slow background dispatch or workspace recon.
+  {
+    let releaseDispatch
+    const dispatchGate = new Promise(resolve => { releaseDispatch = resolve })
+    const origDispatch = driver.dispatch.bind(driver)
+    let dispatchInvoked = false
+    driver.dispatch = async (...args) => {
+      dispatchInvoked = true
+      await dispatchGate
+      return await origDispatch(...args)
+    }
+    try {
+      const fastCreate = okOrFail(await service.submit({
+        tool: 'ria_chat_tickets',
+        create: [{ goal: 'Non-blocking ticket create', workspaceHint: 'E2E Workspace', executorHint: 'Executor One' }],
+      }, humanTurnSnapshot('dispatch without blocking chat')), 'non-blocking ticket create')
+      const fastTicketId = fastCreate.result.ticketIds[0]
+      assert.ok(fastTicketId)
+      assert.equal(fastCreate.result.dispatchScheduled, true)
+      assert.equal(storage.getTicket(fastTicketId).status, 'open', 'ticket must return as open before slow dispatch settles')
+      releaseDispatch()
+      await runtime.drain()
+      assert.equal(dispatchInvoked, true)
+      assert.equal(storage.getTicket(fastTicketId).status, 'running')
+      fake.getAgent(executorId).wake()
+      await runtime.drain()
+      llm.enqueueForStage('turn_verdict', doneVerdict('non-blocking done'))
+      fake.finishTurn(executorId, { finalText: 'non-blocking done' })
+      await runtime.drain()
+      assert.equal(storage.getTicket(fastTicketId).status, 'done')
+    } finally {
+      driver.dispatch = origDispatch
+      releaseDispatch?.()
+    }
+  }
+  {
+    let releaseRecon
+    const reconGate = new Promise(resolve => { releaseRecon = resolve })
+    const origRecon = service.reconManager.ensureWorkspaceRecon.bind(service.reconManager)
+    let reconStarted = false
+    service.reconManager.ensureWorkspaceRecon = async req => {
+      reconStarted = true
+      await reconGate
+      return await origRecon(req)
+    }
+    try {
+      const fastScope = okOrFail(await service.submit({
+        tool: 'ria_chat_scope',
+        ops: [{ action: 'takeover', targetType: 'auto', workspaceHint: 'E2E Workspace', forceRecon: true }],
+      }, humanTurnSnapshot('takeover workspace without blocking chat')), 'non-blocking scope')
+      assert.equal(fastScope.result.ok, true)
+      assert.equal(fastScope.result.reconScheduled, true)
+      assert.deepEqual(fastScope.result.reconResults, [])
+      releaseRecon()
+      await runtime.drain()
+      assert.equal(reconStarted, true)
+    } finally {
+      service.reconManager.ensureWorkspaceRecon = origRecon
+      releaseRecon?.()
+    }
+  }
 } finally {
   try { env.runtime.dispose() } catch { /* ignore */ }
   try { rmSync(env.root, { recursive: true, force: true }) } catch { /* ignore */ }

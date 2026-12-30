@@ -527,6 +527,33 @@ export interface DshSessionQuery {
   readTitle(sessionId: string, signal?: AbortSignal): Promise<DshSessionTitleSnapshot | undefined>
 }
 
+export interface DshSessionPersistenceSnapshot {
+  readonly header?: {
+    readonly id?: string
+    readonly createdAt?: number | null
+    readonly cwd?: string | null
+    readonly origin?: string | null
+    readonly parentSession?: string | null
+    readonly agentPreset?: string | null
+  }
+  readonly revision?: string
+  readonly eventCount?: number
+  readonly sizeBytes?: number
+}
+
+export interface DshSessionPersistenceHandle {
+  readonly id?: string
+  readonly header?: DshSessionPersistenceSnapshot['header']
+  read(offset?: number, length?: number, options?: { readonly signal?: AbortSignal }): Promise<{ readonly events: readonly { readonly type: string; readonly seq?: number; readonly time?: number; readonly data?: unknown; readonly surfaceOp?: unknown }[] }>
+  close(): Promise<void>
+}
+
+export interface DshSessionPersistence {
+  stat?(id: string, options?: { readonly signal?: AbortSignal }): Promise<DshSessionPersistenceSnapshot | null | undefined>
+  open?(id: string, access: 'read', options?: { readonly signal?: AbortSignal }): Promise<DshSessionPersistenceHandle>
+  list?(options?: { readonly signal?: AbortSignal }): Promise<readonly DshSessionPersistenceSnapshot[]>
+}
+
 export type DshScheduleTiming =
   | { readonly kind: 'after'; readonly after_seconds: number }
   | { readonly kind: 'at'; readonly at: string | number | { readonly date: string; readonly time: string; readonly time_zone: string } }
@@ -663,6 +690,7 @@ export interface DshHostContext {
   readonly agents: DshAgents
   readonly llm: DshLlm
   readonly sessionQuery?: DshSessionQuery
+  readonly sessionPersistence?: DshSessionPersistence
   readonly sessionProjections?: DshSessionProjections
   readonly modelController?: DshModelController
   readonly agentPresets?: DshAgentPresets

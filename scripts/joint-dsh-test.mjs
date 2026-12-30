@@ -139,6 +139,8 @@ function main() {
       assert(cold.probe?.status === 'busy', 'cold probe should report durable pending input as busy, got ' + JSON.stringify(cold.probe))
       assert(cold.probe?.pendingInputIds?.includes('cold-pending-msg') === true, 'cold probe must recover the durable pending inbox id')
       assert(cold.probe?.lastSeq === seed.seq, 'cold probe lastSeq should equal the last public seq')
+      assert(cold.readSessionAfterFast === 0 && cold.stateAfterFast === 0, 'fast cold probe must never call readSession/state')
+      assert(cold.readSessionAfterFull === 0 && cold.stateAfterFull === 0, 'full cold probe must use persistence.stat/cache/open without readSession/state')
 
       // 3. Real host: Step 3 plugin bootstrap (Chat session, AGENTS.md injection, tools, model route, HTTP meta, dispose).
       const bootstrapOut = join(temp, 'bootstrap.json')
@@ -169,6 +171,9 @@ function main() {
       assert(bootstrap.greetingTurnEnded === true, 'The greeting turn must complete')
       assert(bootstrap.lockMessageVisible === false, 'The internal lock message must never become a visible user message')
       assert(bootstrap.webUuidMessageCaptured === true, 'A real Web message with a host UUID rpcId must enter RecentUserBuffer as human')
+      assert(bootstrap.readSessionValidated === true, 'Chat session log must pass DSH v4 validateSessionLog: ' + String(bootstrap.readSessionError))
+      assert(bootstrap.projectionsOk === true, 'sessionController.projections must succeed on Chat session: ' + String(bootstrap.projectionsError))
+      assert(bootstrap.toolPipelineLosslessOk === true, 'Chat tool execution through real DSH tool pipeline must pass lossless JSON validation: ' + String(bootstrap.toolPipelineError))
       assert(Array.isArray(bootstrap.mountedTools) && bootstrap.mountedTools.length === 11, 'Expected 11 mounted Chat tools, got ' + JSON.stringify(bootstrap.mountedTools))
       assert(bootstrap.modelRoute?.provider === 'fake' && bootstrap.modelRoute?.model === 'fake-model', 'resolveChatModelRoute must read the live Chat model: ' + JSON.stringify(bootstrap.modelRoute))
       assert(bootstrap.metaStatus === 200, 'GET /plugins/dsh-ria/api/meta must return 200, got ' + bootstrap.metaStatus)

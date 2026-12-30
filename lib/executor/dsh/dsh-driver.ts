@@ -17,6 +17,7 @@ import type {
   InteractionTimeout,
   ModelRef,
   NativeInteractionOutcome,
+  ProbeOptions,
   ProbeResult,
   SandboxMode,
   SessionSnapshot,
@@ -37,6 +38,7 @@ import type {
   DshSession,
   DshSessionEvent,
   DshSessionHeader,
+  DshSessionPersistenceSnapshot,
   DshSessionSummary,
   DshUserMessage,
   DshUserQuestionProjectionView,
@@ -638,23 +640,54 @@ export class DshSessionDriver implements ExecutorDriver {
     return result
   }
 
-  private async readContinuedQuestions(executorId: string, session?: DshSession): Promise<Array<{ callId: string; questions: InteractionQuestion[] }>> {
+  private extractContinuedQuestions(values: Readonly<Record<string, unknown>> | undefined): Array<{ callId: string; questions: InteractionQuestion[] }> {
+    const value = asRecord(values?.userQuestions) as unknown as DshUserQuestionProjectionView | undefined
+    if (!value || !Array.isArray(value.active)) return []
+    const result: Array<{ callId: string; questions: InteractionQuestion[] }> = []
+    for (const item of value.active) {
+      if (!isRecord(item) || item.state !== 'continued' || typeof item.callId !== 'string' || !Array.isArray(item.questions)) continue
+      result.push({ callId: item.callId, questions: interactionQuestionsFromDsh(item.questions as never) })
+    }
+    return result
+  }
+
+  private extractPendingInputIdsFromInbox(inboxValue: unknown): string[] {
+    const inbox = asRecord(inboxValue)
+    if (!inbox) return []
+    const pendingInputIds: string[] = []
+    for (const key of ['next-turn', 'next-step'] as const) {
+      const list = inbox[key]
+      if (!Array.isArray(list)) continue
+      for (const item of list) {
+        const record = asRecord(item)
+        if (!record) continue
+        const id = asString(record.id)
+        const source = asRecord(record.source)
+        const decoded = decodeRpcId(source?.rpcId)
+        if (decoded !== null) pendingInputIds.push(decoded.messageId)
+        else if (id !== undefined) pendingInputIds.push(id)
+      }
+    }
+    return pendingInputIds
+  }
+
+  private readContinuedQuestionsFromCache(header: DshSessionHeader): Array<{ callId: string; questions: InteractionQuestion[] }> {
     const projections = this.ctx.sessionProjections
     if (!projections) return []
     try {
-      let snapshot = session ? projections.getProjections(session, ['userQuestions']) : undefined
-      if (!snapshot && !session && this.ctx.sessionQuery) {
-        const log = await this.ctx.sessionQuery.readSession(executorId)
-        snapshot = projections.getProjectionsFromCache(log.session, ['userQuestions'])
-      }
-      const value = asRecord(snapshot?.values.userQuestions) as unknown as DshUserQuestionProjectionView | undefined
-      if (!value || !Array.isArray(value.active)) return []
-      const result: Array<{ callId: string; questions: InteractionQuestion[] }> = []
-      for (const item of value.active) {
-        if (!isRecord(item) || item.state !== 'continued' || typeof item.callId !== 'string' || !Array.isArray(item.questions)) continue
-        result.push({ callId: item.callId, questions: interactionQuestionsFromDsh(item.questions as never) })
-      }
-      return result
+      const snapshot = projections.getProjectionsFromCache(header, ['userQuestions'])
+      return this.extractContinuedQuestions(snapshot?.values)
+    } catch {
+      return []
+    }
+  }
+
+  private readContinuedQuestionsLive(session: DshSession | undefined): Array<{ callId: string; questions: InteractionQuestion[] }> {
+    const projections = this.ctx.sessionProjections
+    if (!projections || !session) return []
+    try {
+      const snapshot = projections.getProjections(session, ['userQuestions'])
+      return this.extractContinuedQuestions(snapshot?.values)
     } catch {
       return []
     }
@@ -717,7 +750,9 @@ export class DshSessionDriver implements ExecutorDriver {
     const summaryValues = summary?.projections?.values
     const values = projectionValues ?? summaryValues ?? {}
     let title = asString(values.title) ?? asString(summaryValues?.title)
-    if (title === undefined && this.ctx.sessionQuery) {
+    // Never open cold session logs during listSessions when sessionProjections is mounted;
+    // DSH's own SessionList relies solely on the zero-I/O projection cache for cold rows.
+    if (title === undefined && this.ctx.sessionProjections === undefined && summaryValues === undefined && this.ctx.sessionQuery) {
       try {
         title = (await this.ctx.sessionQuery.readTitle(executorId, signal))?.title
       } catch {
@@ -873,22 +908,22 @@ export class DshSessionDriver implements ExecutorDriver {
     return snapshot
   }
 
-  async probe(executorId: string): Promise<ProbeResult> {
+  async probe(executorId: string, opts?: ProbeOptions): Promise<ProbeResult> {
     const liveSession = this.ctx.sessions.get(executorId)
     const agent = this.ctx.agents.get(executorId)
     const archived = this.ctx.workspaceRegistry?.archivedSessionIds.includes(executorId) ?? false
     if (!liveSession && !agent) {
       if (archived) return { status: 'archived' }
-      const persisted = await this.probeColdSession(executorId)
+      const mode = opts?.mode ?? 'full'
+      const persisted = await this.probeColdSession(executorId, mode)
       if (persisted === null) return { status: 'unreachable' }
       const activeBackground = this.probeActiveBackground(executorId)
-      const continuedQuestions = await this.readContinuedQuestions(executorId)
       return {
         status: persisted.pendingInputIds.length > 0 || activeBackground.length > 0 ? 'busy' : 'idle',
-        lastSeq: persisted.lastSeq,
+        ...(persisted.lastSeq === undefined ? {} : { lastSeq: persisted.lastSeq }),
         pendingInputIds: persisted.pendingInputIds,
         activeBackground,
-        continuedQuestions,
+        continuedQuestions: persisted.continuedQuestions,
       }
     }
     const session = liveSession ?? agent?.session
@@ -907,7 +942,7 @@ export class DshSessionDriver implements ExecutorDriver {
       || (boundary?.openTurnStartSeq ?? null) !== null
       || pendingInputIds.length > 0
       || activeBackground.length > 0
-    const continuedQuestions = await this.readContinuedQuestions(executorId, session)
+    const continuedQuestions = this.readContinuedQuestionsLive(session)
     return {
       status: busy ? 'busy' : 'idle',
       ...(lastSeq === undefined ? {} : { lastSeq }),
@@ -917,8 +952,116 @@ export class DshSessionDriver implements ExecutorDriver {
     }
   }
 
-  private async probeColdSession(executorId: string): Promise<{ lastSeq: number; pendingInputIds: string[] } | null> {
+  private scanColdEvents(
+    executorId: string,
+    events: readonly DshSessionEvent[],
+  ): { lastSeq: number; pendingInputIds: string[] } {
+    const state: NormalizeState = {
+      inboxMirrors: new Map<string, InboxMirror>(),
+      turnCaches: new Map<string, TurnCache>(),
+      jobSettledSeq: null,
+    }
+    let lastSeq = 0
+    for (const event of events) {
+      lastSeq = Math.max(lastSeq, publicEventSeq(event.seq))
+      this.normalizeSessionEvent(executorId, event, state, false, () => {})
+    }
+    const mirror = state.inboxMirrors.get(executorId)
+    const pendingInputIds: string[] = []
+    for (const entry of [...(mirror?.nextTurn ?? []), ...(mirror?.nextStep ?? [])]) {
+      const decoded = decodeRpcId(entry.rpcId)
+      pendingInputIds.push(decoded?.messageId ?? entry.id)
+    }
+    return { lastSeq, pendingInputIds }
+  }
+
+  private async probeColdSession(
+    executorId: string,
+    mode: 'full' | 'fast',
+  ): Promise<{ lastSeq?: number; pendingInputIds: string[]; continuedQuestions: Array<{ callId: string; questions: InteractionQuestion[] }> } | null> {
     const signal = new AbortController().signal
+    const persistence = this.ctx.sessionPersistence
+    const projections = this.ctx.sessionProjections
+
+    // Fast zero-log-load path: stat() reads only the header and getProjectionsFromCache()
+    // decodes inbox + userQuestions + asOfSeq from the persisted cache without decompressing logs.
+    if (persistence?.stat !== undefined) {
+      let statSnapshot: DshSessionPersistenceSnapshot | null | undefined
+      let statChecked = false
+      try {
+        statSnapshot = await persistence.stat(executorId, { signal })
+        statChecked = true
+      } catch {
+        statSnapshot = undefined
+      }
+      if (statChecked && (statSnapshot === undefined || statSnapshot === null)) return null
+      if (statSnapshot !== undefined && statSnapshot !== null) {
+        const rawHeader = statSnapshot.header
+        const header: DshSessionHeader | undefined = rawHeader !== undefined && typeof rawHeader.id === 'string' && rawHeader.id.length > 0
+          ? {
+              id: rawHeader.id,
+              createdAt: typeof rawHeader.createdAt === 'number' ? rawHeader.createdAt : 0,
+              ...(typeof rawHeader.cwd === 'string' ? { cwd: rawHeader.cwd } : {}),
+              ...(typeof rawHeader.origin === 'string' ? { origin: rawHeader.origin } : {}),
+              ...(typeof rawHeader.parentSession === 'string' ? { parentSession: rawHeader.parentSession } : {}),
+              ...(typeof rawHeader.agentPreset === 'string' ? { agentPreset: rawHeader.agentPreset } : {}),
+            }
+          : undefined
+        let cached = undefined
+        let anyCached = undefined
+        if (projections !== undefined && header !== undefined) {
+          try { cached = projections.getProjectionsFromCache(header, ['inbox', 'userQuestions']) } catch { cached = undefined }
+          if (cached?.asOfSeq === undefined) {
+            try { anyCached = projections.getProjectionsFromCache(header) } catch { anyCached = undefined }
+          }
+        }
+        const rawAsOfSeq = cached?.asOfSeq ?? anyCached?.asOfSeq
+        const cachedLastSeq = typeof statSnapshot.eventCount === 'number' && Number.isFinite(statSnapshot.eventCount)
+          ? Math.max(0, statSnapshot.eventCount)
+          : (typeof rawAsOfSeq === 'number' && Number.isFinite(rawAsOfSeq) ? Math.max(0, rawAsOfSeq + 1) : undefined)
+        const continuedQuestions = this.extractContinuedQuestions(cached?.values)
+        if (cached !== undefined && cached.values.inbox !== undefined) {
+          return {
+            ...(cachedLastSeq === undefined ? {} : { lastSeq: cachedLastSeq }),
+            pendingInputIds: this.extractPendingInputIdsFromInbox(cached.values.inbox),
+            continuedQuestions,
+          }
+        }
+        if (mode === 'fast') {
+          return {
+            ...(cachedLastSeq === undefined ? {} : { lastSeq: cachedLastSeq }),
+            pendingInputIds: [],
+            continuedQuestions,
+          }
+        }
+        // Full cold probe on projection cache miss: read the persisted log at most ONCE via a
+        // direct read handle without populating SessionObservationReader's retained LRU cache.
+        if (persistence.open !== undefined) {
+          try {
+            const handle = await persistence.open(executorId, 'read', { signal })
+            try {
+              const { events } = await handle.read(0, undefined, { signal })
+              const normalizedEvents: DshSessionEvent[] = events.map((event, index) => ({
+                type: event.type,
+                seq: typeof event.seq === 'number' ? event.seq : index,
+                time: typeof event.time === 'number' ? event.time : 0,
+                data: event.data ?? {},
+                ...(event.surfaceOp === undefined ? {} : { surfaceOp: event.surfaceOp as DshSessionEvent['surfaceOp'] }),
+              }))
+              const scanned = this.scanColdEvents(executorId, normalizedEvents)
+              return {
+                lastSeq: cachedLastSeq ?? scanned.lastSeq,
+                pendingInputIds: scanned.pendingInputIds,
+                continuedQuestions,
+              }
+            } finally {
+              await handle.close()
+            }
+          } catch { /* fall through to single-read fallback */ }
+        }
+      }
+    }
+
     const controller = this.ctx.sessionController
     let stateLastSeq: number | null = null
     if (typeof controller.state === 'function') {
@@ -933,36 +1076,30 @@ export class DshSessionDriver implements ExecutorDriver {
             const decoded = decodeRpcId(item.rpcId)
             pendingInputIds.push(decoded?.messageId ?? item.id)
           }
-          return { lastSeq: stateLastSeq, pendingInputIds }
+          return { lastSeq: stateLastSeq, pendingInputIds, continuedQuestions: [] }
+        }
+        if (mode === 'fast') {
+          return { lastSeq: stateLastSeq, pendingInputIds: [], continuedQuestions: [] }
         }
       } catch { /* fall through to persisted log */ }
     }
     if (this.ctx.sessionQuery) {
       try {
         const log = await this.ctx.sessionQuery.readSession(executorId)
-        const state: NormalizeState = {
-          inboxMirrors: new Map<string, InboxMirror>(),
-          turnCaches: new Map<string, TurnCache>(),
-          jobSettledSeq: null,
+        const scanned = this.scanColdEvents(executorId, log.events)
+        return {
+          lastSeq: stateLastSeq ?? scanned.lastSeq,
+          pendingInputIds: scanned.pendingInputIds,
+          continuedQuestions: this.readContinuedQuestionsFromCache(log.session),
         }
-        let lastSeq = 0
-        for (const event of log.events) {
-          lastSeq = Math.max(lastSeq, publicEventSeq(event.seq))
-          this.normalizeSessionEvent(executorId, event, state, false, () => {})
-        }
-        const mirror = state.inboxMirrors.get(executorId)
-        const pendingInputIds: string[] = []
-        for (const entry of [...(mirror?.nextTurn ?? []), ...(mirror?.nextStep ?? [])]) {
-          const decoded = decodeRpcId(entry.rpcId)
-          pendingInputIds.push(decoded?.messageId ?? entry.id)
-        }
-        return { lastSeq: stateLastSeq ?? lastSeq, pendingInputIds }
       } catch { /* fall through to controller list */ }
     }
-    if (stateLastSeq !== null) return { lastSeq: stateLastSeq, pendingInputIds: [] }
+    if (stateLastSeq !== null) return { lastSeq: stateLastSeq, pendingInputIds: [], continuedQuestions: [] }
     try {
       const listed = await controller.list({}, signal)
-      if (listed.items.some(item => item.sessionId === executorId)) return { lastSeq: 0, pendingInputIds: [] }
+      if (listed.items.some(item => item.sessionId === executorId)) {
+        return { lastSeq: 0, pendingInputIds: [], continuedQuestions: [] }
+      }
     } catch { /* ignore */ }
     return null
   }
@@ -1147,7 +1284,7 @@ export class DshSessionDriver implements ExecutorDriver {
     const agent = await this.requireAgent(executorId)
     let questions: InteractionQuestion[] | undefined
     if (typeof answers === 'string') {
-      const continued = await this.readContinuedQuestions(executorId, agent.session)
+      const continued = this.readContinuedQuestionsLive(agent.session)
       questions = continued.find(item => item.callId === callId)?.questions
     }
     const normalized = this.toDshAnswer(answers, questions)

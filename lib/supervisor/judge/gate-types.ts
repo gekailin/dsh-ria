@@ -6,6 +6,7 @@ import type {
   ExecutorCapabilities,
   ExecutorInteractionRequest,
   InteractionResolution,
+  ProbeOptions,
   ProbeResult,
   SessionSnapshot,
 } from '../../executor/types.ts'
@@ -127,7 +128,7 @@ export interface ResolveDriverPort {
   listSessions(): Promise<readonly SessionSnapshot[]>
   listModels?(): Promise<readonly ResolveModelEntry[]>
   listPresets?(): Promise<readonly ResolvePresetEntry[]>
-  probe?(executorId: string): Promise<ProbeResult>
+  probe?(executorId: string, opts?: ProbeOptions): Promise<ProbeResult>
   probeWorkspaceHead?(cwd: string): Promise<string | null>
   supportsSessionOps?: ResolveSessionOpsSupport
 }

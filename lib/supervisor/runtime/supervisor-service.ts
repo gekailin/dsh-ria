@@ -152,6 +152,7 @@ export class SupervisorService {
           ...(request.force !== undefined ? { force: request.force } : {}),
         }),
       },
+      backgroundTasks: deps.core.tasks,
       unfollowExecutor: executorId => this.core.applyScopeUnfollow(executorId),
       syncManagedForDriver: driverId => this.core.engine.syncManagedForDriver(driverId),
       setObserveAutoApprove: enabled => {
@@ -483,6 +484,7 @@ export class SupervisorService {
     try {
       if (hasBatchWork) {
         committed = await this.core.submitTicketBatch(input, {
+          dispatchMode: 'background',
           beforeCommit: () => {
             const pre = verifyResolvedPreconditions(this.core.storage, plan)
             if (pre) throw new CoordinatorReject(pre)
@@ -551,6 +553,7 @@ export class SupervisorService {
           topics: committed.topics,
           steers: steered,
           reserved: [...reserved],
+          ...(committed.tickets.some(ticket => ticket.status === 'open') ? { dispatchScheduled: true } : {}),
           ...(failedSteers.length > 0 ? { failedSteers, partialFailure: true } : {}),
         },
         resolvedPlan: plan,

@@ -40,8 +40,33 @@ function firstLine(text: string, limit = 80): string {
   return line.length > limit ? line.slice(0, limit) : line
 }
 
+const ONBOARD_MARKER = '[RIA_ONBOARD]'
+const REFLECTION_AUDIT_MARKER = '[RIA_REFLECTION_AUDIT]'
+
+function displayExecutorIdOf(ticket: Ticket): string | null {
+  return ticket.executorId ?? ticket.attempts[ticket.attempts.length - 1]?.executorId ?? null
+}
+
+function shouldWakeChatForTicketEvent(notice: TicketNotification): boolean {
+  const { event, ticket, reason } = notice
+  if (event === 'ticket.claimed' || event === 'ticket.queued' || event === 'ticket.message_settled' || event === 'ticket.background_updated') {
+    return false
+  }
+  if (event === 'ticket.dispatched') {
+    return reason === 'observed' || reason === 'observed_resume'
+  }
+  if (event === 'ticket.settled' && ticket.inspector && ticket.status === 'done') {
+    // WorkspaceProfileSyncer emits 【接管摸底简报】 and ReflectionResultApplier emits
+    // the formatted reflection brief respecting settings.reflection.audit.notifyChat.
+    if (ticket.goal.startsWith(ONBOARD_MARKER) || ticket.goal.startsWith(REFLECTION_AUDIT_MARKER)) {
+      return false
+    }
+  }
+  return true
+}
+
 function ticketLine(ticket: Ticket): string {
-  return `- ${ticket.ticketId} [${ticket.status}] ${firstLine(ticket.goal)} (executor=${ticket.executorId ?? '-'})`
+  return `- ${ticket.ticketId} [${ticket.status}] ${firstLine(ticket.goal)} (executor=${displayExecutorIdOf(ticket) ?? '-'})`
 }
 
 /**
@@ -137,16 +162,18 @@ export class ChatOutboundAdapter implements ChatOutboundPort {
   }
 
   async notifyTicketEvent(notice: TicketNotification): Promise<void> {
+    if (!shouldWakeChatForTicketEvent(notice)) return
     const ticket = notice.ticket
     const plan = notice.plan
       ?? (ticket.planId === null || ticket.planId === undefined ? null : this.storage.getPlan(ticket.planId))
+    const displayExecutorId = displayExecutorIdOf(ticket)
     const lines = [
       '[RIA_TICKET_NOTICE]',
       `event: ${notice.event}`,
       `ticketId: ${ticket.ticketId}`,
       `status: ${ticket.status}`,
-      `executorId: ${ticket.executorId ?? '未派发'}`,
-      `executorTitle: ${ticket.executorId === null ? '-' : (this.storage.getExecutor(ticket.executorId)?.title ?? '-')}`,
+      `executorId: ${displayExecutorId ?? '未派发'}`,
+      `executorTitle: ${displayExecutorId === null ? '-' : (this.storage.getExecutor(displayExecutorId)?.title ?? '-')}`,
       `resolution.summary: ${ticket.resolution?.summary ?? '（无）'}`,
     ]
     if (notice.reason !== undefined) lines.push(`reason: ${notice.reason}`)

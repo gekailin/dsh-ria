@@ -234,18 +234,50 @@ export class TicketDispatcher {
       if (driver) capabilitiesByDriver[driverId] = driver.capabilities
     }
     const probes: Record<string, 'idle' | 'busy' | 'unreachable' | 'archived'> = {}
-    for (const executor of executors) {
-      if (executor.driverId !== ticket.driverId) continue
-      try {
-        probes[executor.executorId] = (await this.deps.registry.probe(executor.executorId)).status
-      } catch {
-        probes[executor.executorId] = 'unreachable'
-      }
-    }
     const lastAttempt = ticket.attempts[ticket.attempts.length - 1]
     const mode = lastAttempt
       ? (lastAttempt.outcome === 'failed' || lastAttempt.outcome === 'cancelled' ? 'reopen' : 'update')
       : 'create'
+    const lastExecutorId = lastAttempt?.executorId ?? null
+    const preferred = ticket.preferredExecutorId ?? null
+    const userRequestedChange = preferred !== null && preferred !== lastExecutorId
+    const probeFast = async (executorId: string): Promise<'idle' | 'busy' | 'unreachable' | 'archived'> => {
+      const existing = probes[executorId]
+      if (existing !== undefined) return existing
+      try {
+        const status = (await this.deps.registry.probe(executorId, { mode: 'fast' })).status
+        probes[executorId] = status
+        return status
+      } catch {
+        probes[executorId] = 'unreachable'
+        return 'unreachable'
+      }
+    }
+    if (ticket.dispatchSpec === null) {
+      const targetCwd = normalizeCwd(ticket.driverId, ticket.workspaceCwd)
+      let resolvedSingle = false
+      if ((mode === 'update' || mode === 'reopen') && !userRequestedChange && lastExecutorId !== null) {
+        const prev = executors.find(executor => executor.executorId === lastExecutorId && executor.driverId === ticket.driverId)
+        if (prev && prev.mode !== 'unfollowed' && !prev.archived && normalizeCwd(prev.driverId, prev.cwd) === targetCwd) {
+          const status = await probeFast(prev.executorId)
+          resolvedSingle = status === 'idle' || status === 'busy'
+        }
+      }
+      if (!resolvedSingle) {
+        const allowPreferred = !(mode === 'update' || mode === 'reopen') || userRequestedChange
+        if (preferred !== null && allowPreferred) {
+          const chosen = executors.find(executor => executor.executorId === preferred && executor.driverId === ticket.driverId)
+          if (chosen) await probeFast(chosen.executorId)
+        } else {
+          for (const executor of executors) {
+            if (executor.driverId !== ticket.driverId) continue
+            if (executor.mode !== 'dispatch' || executor.archived) continue
+            if (normalizeCwd(executor.driverId, executor.cwd) !== targetCwd) continue
+            await probeFast(executor.executorId)
+          }
+        }
+      }
+    }
     const workspace = this.deps.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)
     const projectScope = workspace ? `project:${workspace.workspaceId}` : null
     const hasProjectDispatchRules = projectScope !== null && this.deps.storage.listCognitions().some(cognition =>
@@ -392,7 +424,7 @@ export class TicketDispatcher {
       }
 
       let probe: Awaited<ReturnType<ExecutorRegistry['probe']>>
-      try { probe = await this.deps.registry.probe(executorId) } catch { probe = { status: 'unreachable' } }
+      try { probe = await this.deps.registry.probe(executorId, { mode: 'fast' }) } catch { probe = { status: 'unreachable' } }
 
       const latestAfterProbe = this.deps.storage.getTicket(ticketId)
       if (!latestAfterProbe || latestAfterProbe.status !== 'open') {

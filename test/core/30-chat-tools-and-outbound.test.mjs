@@ -8,6 +8,7 @@ import {
   ChatOutboundAdapter,
   ChatSessionController,
   RecentUserBuffer,
+  toLosslessJson,
 } from '../../lib/chat/index.ts'
 import { FakeChatHost } from '../support/fake-chat-host.mjs'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
@@ -72,6 +73,15 @@ try {
     event.type === 'assistant/message' && event.data.message.id === 'ria:chat-greeting:' + sessionId,
   )
   assert.equal(greetingEvents.length, 1, 'the initial greeting must be appended exactly once')
+  const systemHeadIdx = agent.session.events.findIndex(event =>
+    event.type === 'system/message' && event.data.message.id === 'ria:chat-system-head:' + sessionId,
+  )
+  const greetingIdx = agent.session.events.findIndex(event =>
+    event.type === 'assistant/message' && event.data.message.id === 'ria:chat-greeting:' + sessionId,
+  )
+  assert.ok(systemHeadIdx >= 0 && systemHeadIdx < greetingIdx, 'empty system/message head must occupy surface[0] before the greeting')
+  assert.equal(agent.session.events[systemHeadIdx].data.message.source.kind, 'system-prompt')
+  assert.equal(agent.session.events[systemHeadIdx].data.message.source.sections, undefined)
   assert.equal(greetingEvents[0].data.message.role, 'assistant')
   assert.match(greetingEvents[0].data.message.content[0].text, /阿汐/)
   assert.equal(greetingEvents[0].data.message.source.kind, 'model')
@@ -284,6 +294,109 @@ try {
 
   buffer.onPreStepClaimed(21, [{ id: delivered.id, source: delivered.source, content: delivered.content }])
   assert.deepEqual([...buffer.snapshot().activeTurnWakePlanIds], ['P-chat'])
+
+  // Noisy intermediate ticket events and completed inspector onboard/reflection tickets must not wake Chat;
+  // settled tickets with cleared executorId must display the last attempt's executorId.
+  const followupsBeforeNoise = agent.followups.length
+  await outbound.notifyTicketEvent({ event: 'ticket.claimed', ticket: noticeTicket, at: h.clock.now() })
+  await outbound.notifyTicketEvent({ event: 'ticket.queued', ticket: noticeTicket, at: h.clock.now() })
+  await outbound.notifyTicketEvent({ event: 'ticket.message_settled', ticket: noticeTicket, at: h.clock.now() })
+  await outbound.notifyTicketEvent({ event: 'ticket.background_updated', ticket: noticeTicket, at: h.clock.now() })
+  await outbound.notifyTicketEvent({ event: 'ticket.dispatched', ticket: noticeTicket, at: h.clock.now(), reason: 'ria' })
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: { ...noticeTicket, inspector: true, status: 'done', goal: '[RIA_ONBOARD] mode=full' },
+    at: h.clock.now(),
+  })
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: { ...noticeTicket, inspector: true, status: 'done', goal: '[RIA_REFLECTION_AUDIT] forDate=2026-12-30' },
+    at: h.clock.now(),
+  })
+  assert.equal(agent.followups.length, followupsBeforeNoise, 'noisy intermediate and done onboard/reflection notices must not wake Chat')
+  await outbound.notifyTicketEvent({
+    event: 'ticket.dispatched',
+    ticket: noticeTicket,
+    at: h.clock.now(),
+    reason: 'observed',
+  })
+  assert.equal(agent.followups.length, followupsBeforeNoise + 1, 'observed ticket.dispatched must still wake Chat')
+  await outbound.notifyTicketEvent({
+    event: 'ticket.settled',
+    ticket: {
+      ...noticeTicket,
+      status: 'done',
+      executorId: null,
+      attempts: [{ executorId: seeded.executorId, trigger: 'ria', messageId: 'm1', claimedSeq: 1, outcome: 'done' }],
+    },
+    at: h.clock.now(),
+  })
+  const settledMsg = agent.followups[agent.followups.length - 1].content.map(block => block.text ?? '').join('\n')
+  assert.match(settledMsg, new RegExp(`executorId: ${seeded.executorId}`))
+  assert.ok(!settledMsg.includes('executorId: 未派发'), 'settled ticket must fall back to last attempt executorId')
+
+  // Lossless JSON tool output contract: domain tools strip internal resolvedPlan (which carries Map)
+  // and normalize non-JSON values (undefined, Map, Set, -0, NaN, cycles).
+  function assertLosslessJson(value, path = 'root') {
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return
+    if (typeof value === 'number') {
+      assert.ok(Number.isFinite(value) && !Object.is(value, -0), `non-lossless number at ${path}`)
+      return
+    }
+    assert.equal(typeof value, 'object', `non-JSON primitive (${typeof value}) at ${path}`)
+    if (Array.isArray(value)) {
+      assert.equal(Object.getPrototypeOf(value), Array.prototype, `non-plain array at ${path}`)
+      for (let i = 0; i < value.length; i += 1) assertLosslessJson(value[i], `${path}[${i}]`)
+      return
+    }
+    const proto = Object.getPrototypeOf(value)
+    assert.ok(proto === Object.prototype || proto === null, `non-plain object at ${path}`)
+    for (const [k, v] of Object.entries(value)) {
+      assert.notEqual(v, undefined, `undefined property ${path}.${k} is not lossless JSON`)
+      assertLosslessJson(v, `${path}.${k}`)
+    }
+  }
+  const cyclic = { a: 1, u: undefined, m: new Map([['k', { nested: undefined, s: new Set([1, -0, Number.NaN]) }]]) }
+  cyclic.self = cyclic
+  const sanitized = toLosslessJson(cyclic)
+  assertLosslessJson(sanitized)
+  assert.equal(sanitized.self, '[Circular]')
+  assert.deepEqual(sanitized.m, { k: { s: [1, 0, null] } })
+  assert.equal('u' in sanitized, false)
+
+  const memoryTool = agent.registeredTools.find(tool => tool.name === 'ria_chat_memory')
+  assert.ok(memoryTool)
+  const approvedSupervisor = new SupervisorService({
+    core: h.runtime,
+    chat: h.chat,
+    hostSchedule: h.schedule,
+    semanticGate: { review: async () => ({ decision: 'approve' }) },
+  })
+  const jsonHost = new FakeChatHost()
+  const jsonBuffer = new RecentUserBuffer({
+    getChatSessionId: () => h.runtime.stateConfig.read().chatSessionId,
+    host: jsonHost,
+    clock: h.clock,
+  })
+  jsonBuffer.onPreStepClaimed(1, [{ id: 'u-json', source: { kind: 'user', rpcId: 'uuid-1' }, content: [{ type: 'text', text: '记住这条规则' }] }])
+  const jsonController = new ChatSessionController({
+    host: jsonHost,
+    supervisor: approvedSupervisor,
+    buffer: jsonBuffer,
+    hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+    riaRoot: h.root,
+  })
+  await jsonController.ensureChatSession()
+  const jsonAgent = jsonHost.getAgent(h.runtime.stateConfig.read().chatSessionId)
+  const memWrite = jsonAgent.registeredTools.find(tool => tool.name === 'ria_chat_memory')
+  const memOut = await memWrite.execute({
+    ops: [{ action: 'upsert', scopeHint: 'global', kind: 'rule', title: 'Lossless JSON rule', body: 'Always plain JSON', reason: 'test' }],
+  }, {})
+  assert.equal(memOut.ok, true)
+  assert.equal('resolvedPlan' in memOut, false, 'internal resolvedPlan with Map must never leak into tool output')
+  assertLosslessJson(memOut)
+  jsonController.dispose()
+  approvedSupervisor.dispose()
 
   const userMessageId = await outbound.notifySessionUserMessage({
     executorId: seeded.executorId,

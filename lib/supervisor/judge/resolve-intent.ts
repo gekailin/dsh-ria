@@ -33,7 +33,7 @@ import type {
   Workspace,
   WorkspaceKind,
 } from '../../storage/types.ts'
-import type { ExecutorCapabilities, SessionSnapshot } from '../../executor/types.ts'
+import type { ExecutorCapabilities, ProbeOptions, SessionSnapshot } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import {
   approve,
@@ -342,7 +342,7 @@ export function createRegistryResolveEnvironment(
       }
       if (driver.listModels) port.listModels = () => driver.listModels?.() ?? Promise.resolve([])
       if (driver.listPresets) port.listPresets = () => driver.listPresets?.() ?? Promise.resolve([])
-      if (driver.probe) port.probe = (executorId: string) => driver.probe(executorId)
+      if (driver.probe) port.probe = (executorId: string, opts?: ProbeOptions) => driver.probe(executorId, opts)
       if (driver.probeWorkspaceHead) {
         port.probeWorkspaceHead = (cwd: string) => driver.probeWorkspaceHead?.(cwd) ?? Promise.resolve(null)
       }
@@ -453,8 +453,10 @@ async function probeLastObservedSeq(
   const driver = input.env.getDriver(driverId)
   if (!driver?.probe) return 0
   try {
-    const probe = await driver.probe(executorId)
-    return typeof probe.lastSeq === 'number' && Number.isFinite(probe.lastSeq) ? probe.lastSeq : 0
+    const fast = await driver.probe(executorId, { mode: 'fast' })
+    if (typeof fast.lastSeq === 'number' && Number.isFinite(fast.lastSeq)) return fast.lastSeq
+    const full = await driver.probe(executorId, { mode: 'full' })
+    return typeof full.lastSeq === 'number' && Number.isFinite(full.lastSeq) ? full.lastSeq : 0
   } catch {
     return 0
   }
@@ -1099,7 +1101,11 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
     const opChanges: ResolvedScopeSessionChange[] = []
     const opWorkspaceIds: string[] = []
     const driverHint = asTrimmed(op.driverHint).length > 0 ? asTrimmed(op.driverHint) : undefined
-    const targetType = op.targetType ?? (op.workspaceHint !== undefined ? 'workspaces' : (op.targets !== undefined ? 'sessions' : 'auto'))
+    const rawTargetType = op.targetType ?? (op.workspaceHint !== undefined ? 'workspaces' : (op.targets !== undefined ? 'sessions' : 'auto'))
+    const hasTargets = Array.isArray(op.targets) && op.targets.length > 0
+    const targetType = rawTargetType === 'auto' && !hasTargets && op.workspaceHint !== undefined
+      ? 'workspaces'
+      : rawTargetType
 
     if (targetType === 'all_workspaces') {
       if (op.action === 'unfollow') {
@@ -1164,6 +1170,22 @@ export async function resolveScopeIntent(input: ResolveScopeInput): Promise<Gate
       for (const target of targets) {
         const sessionRes = await findSessionByTitle(input, target, op.driverHint, cache, workspaceLocator)
         if (!sessionRes.ok) {
+          if (targetType === 'auto' && op.workspaceHint === undefined) {
+            const wsFallback = await resolveWorkspaceTarget(input, target, op.driverHint, now)
+            if (wsFallback.ok) {
+              const wsTarget = wsFallback.value
+              addWorkspaceTarget(wsTarget)
+              if (wsTarget.workspaceId !== null) opWorkspaceIds.push(wsTarget.workspaceId)
+              for (const change of await workspaceSessionChanges(input, wsTarget, op.action, cache)) {
+                const res = pushChange(change)
+                if (!res.ok) return res.reject
+                opChanges.push(change)
+                addLocator(change.driverId, change.cwd)
+                if (change.workspaceId !== null) opWorkspaceIds.push(change.workspaceId)
+              }
+              continue
+            }
+          }
           if (op.action !== 'unfollow' && targetType === 'sessions') {
             const looksLikeWorkspace = input.storage.listWorkspaces().some(workspace =>
               workspace.workspaceId === target || workspace.name === target || sameLocator(workspace.driverId, workspace.cwd, target)
@@ -2166,14 +2188,50 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
       ...autoDangerExcluded,
     ])]
     const probes: Record<string, 'idle' | 'busy' | 'unreachable' | 'archived'> = {}
-    if (driver.probe) {
-      for (const executor of executorCandidates) {
-        if (executor.driverId !== choice.driverId) continue
+    if (driver.probe && dispatchSpec === null) {
+      const probeFast = async (executorId: string): Promise<'idle' | 'busy' | 'unreachable' | 'archived'> => {
+        const existing = probes[executorId]
+        if (existing !== undefined) return existing
         try {
-          probes[executor.executorId] = (await driver.probe(executor.executorId)).status
+          const status = (await driver.probe!(executorId, { mode: 'fast' })).status
+          probes[executorId] = status
+          return status
         } catch {
-          probes[executor.executorId] = 'unreachable'
+          probes[executorId] = 'unreachable'
+          return 'unreachable'
         }
+      }
+      const probePool = async (): Promise<void> => {
+        for (const executor of executorCandidates) {
+          if (executor.driverId !== choice.driverId) continue
+          if (executor.mode !== 'dispatch' || executor.archived) continue
+          if (!sameLocator(choice.driverId, executor.cwd, choice.cwd)) continue
+          await probeFast(executor.executorId)
+        }
+      }
+      if (preferredForResolve !== null) {
+        const chosen = executorCandidates.find(executor =>
+          executor.executorId === preferredForResolve && executor.driverId === choice.driverId
+        )
+        if (chosen) await probeFast(chosen.executorId)
+      } else if (phaseA.ruleTargetExecutorId) {
+        const ruleTarget = executorCandidates.find(executor =>
+          executor.executorId === phaseA.ruleTargetExecutorId && executor.driverId === choice.driverId
+        )
+        let resolvedByRule = false
+        if (
+          ruleTarget
+          && !effectiveExcludedExecutorIds.includes(ruleTarget.executorId)
+          && !ruleTarget.archived
+          && ruleTarget.mode !== 'unfollowed'
+          && sameLocator(choice.driverId, ruleTarget.cwd, choice.cwd)
+        ) {
+          const status = await probeFast(ruleTarget.executorId)
+          resolvedByRule = status === 'idle' || status === 'busy'
+        }
+        if (!resolvedByRule) await probePool()
+      } else {
+        await probePool()
       }
     }
     const ticketProbe: ResolveExecutorTicket = {
@@ -2736,7 +2794,7 @@ async function finishStopPlan(
     const driver = input.env.getDriver(executor.driverId)
     if (!driver?.probe) return
     try {
-      const probe = await driver.probe(executor.executorId)
+      const probe = await driver.probe(executor.executorId, { mode: 'fast' })
       if (probe.status === 'busy') abortSet.add(executor.executorId)
     } catch { /* unreachable executor has no active turn to abort */ }
   }

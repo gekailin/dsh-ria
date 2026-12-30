@@ -117,7 +117,7 @@ export class SessionOpsCoordinator {
           })
         }
         let probe: Awaited<ReturnType<ExecutorRegistry['probe']>>
-        try { probe = await this.deps.registry.probe(op.executorId) } catch { probe = { status: 'unreachable' } }
+        try { probe = await this.deps.registry.probe(op.executorId, { mode: 'fast' }) } catch { probe = { status: 'unreachable' } }
         if (probe.status === 'busy') {
           return reject({
             code: 'executor_busy',

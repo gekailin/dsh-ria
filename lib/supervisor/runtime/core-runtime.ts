@@ -213,6 +213,7 @@ export class CoreRuntime {
       registry: this.registry,
       clock: this.clock,
       locks: this.locks,
+      tasks: this.tasks,
     })
 
     this.observed = new ObservedSlotManager({

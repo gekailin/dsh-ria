@@ -99,6 +99,7 @@ function createSafeHostContext(ctx: RiaPluginContext): DshHostContext {
     agents: ctx.agents,
     llm: ctx.llm,
     get sessionQuery() { return optionalService<DshHostContext['sessionQuery']>(ctx, 'sessionQuery') },
+    get sessionPersistence() { return optionalService<DshHostContext['sessionPersistence']>(ctx, 'sessionPersistence') },
     get sessionProjections() { return optionalService<DshHostContext['sessionProjections']>(ctx, 'sessionProjections') },
     get modelController() { return optionalService<DshHostContext['modelController']>(ctx, 'modelController') },
     get agentPresets() { return optionalService<DshHostContext['agentPresets']>(ctx, 'agentPresets') },
@@ -135,6 +136,16 @@ function routeOf(selection: unknown): JudgeLlmRoute | undefined {
   }
 }
 
+function routeFromModelSelectionProjection(values: unknown): JudgeLlmRoute | undefined {
+  if (!isRecord(values) || !isRecord(values.modelSelection)) return undefined
+  const selection = values.modelSelection
+  for (const candidate of [selection.pending, selection.next, selection.current, selection.lastUsed, selection]) {
+    const route = routeOf(candidate)
+    if (route !== undefined) return route
+  }
+  return undefined
+}
+
 /**
  * Supervisor Judge calls follow the Chat session's current model selection.
  * The live Agent wins; a cold session falls back to its request header and then
@@ -163,6 +174,27 @@ export async function resolveChatModelRoute(
       }
     } catch { /* fall through to projections */ }
   }
+  // Zero-I/O cache lookup before falling back to full cold projection load.
+  const persistence = optionalService<DshHostContext['sessionPersistence']>(ctx, 'sessionPersistence')
+  const projections = optionalService<DshHostContext['sessionProjections']>(ctx, 'sessionProjections')
+  if (persistence?.stat !== undefined && projections !== undefined) {
+    try {
+      const stat = await persistence.stat(sessionId, signal === undefined ? undefined : { signal })
+      const rawHeader = stat?.header
+      if (rawHeader !== undefined && typeof rawHeader.id === 'string' && rawHeader.id.length > 0) {
+        const cached = projections.getProjectionsFromCache({
+          id: rawHeader.id,
+          createdAt: typeof rawHeader.createdAt === 'number' ? rawHeader.createdAt : 0,
+          ...(typeof rawHeader.cwd === 'string' ? { cwd: rawHeader.cwd } : {}),
+          ...(typeof rawHeader.origin === 'string' ? { origin: rawHeader.origin } : {}),
+          ...(typeof rawHeader.parentSession === 'string' ? { parentSession: rawHeader.parentSession } : {}),
+          ...(typeof rawHeader.agentPreset === 'string' ? { agentPreset: rawHeader.agentPreset } : {}),
+        }, ['modelSelection'])
+        const route = routeFromModelSelectionProjection(cached?.values)
+        if (route !== undefined) return route
+      }
+    } catch { /* fall through to sessionController.projections */ }
+  }
   const controller = ctx.sessionController as unknown as {
     projections?(request: { sessionId: string }, signal: AbortSignal): Promise<unknown>
   }
@@ -173,13 +205,8 @@ export async function resolveChatModelRoute(
         signal ?? new AbortController().signal,
       )
       const values = isRecord(projection) && isRecord(projection.values) ? projection.values : projection
-      if (isRecord(values) && isRecord(values.modelSelection)) {
-        const selection = values.modelSelection
-        for (const candidate of [selection.pending, selection.next, selection.current, selection.lastUsed, selection]) {
-          const route = routeOf(candidate)
-          if (route !== undefined) return route
-        }
-      }
+      const route = routeFromModelSelectionProjection(values)
+      if (route !== undefined) return route
     } catch { /* no persisted projection yet */ }
   }
   return null

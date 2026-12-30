@@ -43,6 +43,8 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
 > - `ria_chat_tickets.actions` 仅保留单单 `cancel` 供「取消在跑老单 + 建 Follow 新单」的**同批双桶原子换方案**（如案例 04）使用。
 >
 > **同回合先建计划再立即派首单约定**：若用户同时要求建立 `Plan` 并立即派第 1 张工单，Chat 先调 `ria_chat_plan` 写入轻量 `plans` 表取得新铸造的 `planId`，再在下一步调用 `ria_chat_tickets(create)` 传入该 `planId`——`commitTicketBatch` 在单次 SQLite 同步事务内创建/复用 `Topic` 并直读 `plans.notes` 固化写入不可变轻量快照 `ticket.planNotes`（对 `plans` 表 0 写入）。
+>
+> **工具非阻塞返回与纯无损 JSON 契约**：`ria_chat_scope` 与 `ria_chat_tickets` 在 SQLite 事务提交后立刻返回 Chat，后续工作区摸底（`ensureWorkspaceRecon`）与工单自动派发（`tryAutoDispatch`，含冷会话恢复与建员）交由 `CoreRuntime.tasks` 后台异步推进，绝不阻塞 Chat；全部 Chat 工具出口剥离内部 `resolvedPlan` 并净化为严格无损 JSON（无 `Map/Set`、无 `undefined` 键），满足 DSH `dsh-tools` 的 `snapshotJsonValue` 校验；Chat 空白锁定欢迎语须先写入空 `system/message` 占位头占据 `surface[0]`（`source: { kind: 'system-prompt' }`）再写欢迎 `assistant/message`，满足 DSH v4 日志回放与投影格式约束。
 
 ---
 
@@ -72,7 +74,7 @@ Chat 是全局唯一面对用户的常驻 DSH 会话，负责自然语言沟通�
   - `session_user_message` 与 `observedSlot` 建单/续跑通知均属系统事件（`RecentUserBuffer.isHumanTurn = false`，受分层 Gate 硬规则保护，严禁误调 `forward` 或擅自建/改单）；仅当全局设置 **`settings.contextAssist === true`** 且本回合在 `activeTurnWakeTicketIds` 命中对应已领取在跑工单（`isClaimed(T)`）时，Chat 可结合完整上下文判断是否存在高价值缺失背景（如近期聊过的跨会话背景、同仓并发写预警或可用参考资料目录），确有必要时通过 `ria_chat_tickets({ actions: [{ action: 'steer', kind: 'context_assist', ticketId, message }] })` 经 Supervisor 双层门控（含同回合每单至多 1 条占位）向正在开放回合内执行的会话以 `ifBusyOnly` 发送非强制补充说明（DSH 走 `agent.inject()` 绝不误唤醒空闲会话并在异常 `turn/end` 同步清除残留；无原生 `steer` 能力执行者直接返回 `{ delivered: false }` 零打断；无需补充时保持克制静默，不向用户刷屏）；已取关会话（`mode = 'unfollowed'`，含因在途工单维持的延长监听期）一律不再推送与已有工单无关的消息，`reconcileOnBoot` 启动对账亦不补发历史未建单闲聊。
 - **有工单（统一涵盖普通工单与 `origin='observed'` 工单，含 `forward` 自动建单与续接 `blocked` 老单，绝不区分来源）**：
   - 每次 `turn_end` 结算落库时，执行者最终回复原文（`latestReply`）与结构化结论（`resolution`）统一记入 Ticket；
-  - Supervisor 向 Chat 发送结构化标准工单通知（含完整 `ticketId`、状态、`resolution.summary`；中短原文直接内联 `latestReply`，超长原文附长度指针由 Chat 通过 `ria_chat_query({ queries: [{ view: 'tickets', filter: { ticketId }, includeReply: true }] })` 读取完整内容，**绝不跨去读会话日志替代工单结论**）；
+  - Supervisor 向 Chat 发送结构化标准工单通知（含完整 `ticketId`、状态、执行者 `executorId / executorTitle`〔结单释放 `ticket.executorId` 后自动回退末次 `attempt.executorId`〕、`resolution.summary`；中短原文直接内联 `latestReply`，超长原文附长度指针由 Chat 通过 `ria_chat_query({ queries: [{ view: 'tickets', filter: { ticketId }, includeReply: true }] })` 读取完整内容，**绝不跨去读会话日志替代工单结论**）；`ticket.claimed / ticket.queued / ticket.message_settled / ticket.background_updated` 及非 `observed` 派发不额外唤醒 Chat LLM；已成功完成（`status='done'`）的 `[RIA_ONBOARD]` / `[RIA_REFLECTION_AUDIT]` 内部摸底与反思工单统一由 `WorkspaceProfileSyncer`（【接管摸底简报】）与 `ReflectionResultApplier` 交付单条结构化简报，不再叠加原始 `ticket.settled` 重复唤醒；
   - **动态计划防失忆自动附带**：若该工单关联了 `planId` 且 `plans` 表中该计划处于 `active`（或刚暂停），标准工单通知自动从 `plans` 表读取并附带该计划的**最新实时全文**（`planId / displayTitle(派生 Topic.title 或 notes 摘要) / status / trigger / notes`）以及同 `planId` 下全部真实工单的状态简表（`ticketId / goal / status`），确保即使 Chat 经历 compaction 或重启也始终掌握全局进度并据此动态决定下一步（发返工单、设下一阶段触发器、进下一模块、等待并行同伴或请示用户）；触发器点火（`schedule / on_boot / on_tickets / on_driver_ready`）或监听告警（`plan_watch_degraded`）同样附带最新 `Plan` 全文及触发源工单 `latestReply`；
   - **Chat 如实转告铁律**：Chat 须如实把工单中记录的执行者回复与结论转告用户（事实与原文结论在前，不擅自隐瞒关键细节或夹带私货；如需发表评论或建议，另起一段附在最后）。
 - **未被工单收录的执行者回复（全系统统一规则，`forward` 零状态）**：

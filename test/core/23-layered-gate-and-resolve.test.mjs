@@ -2023,5 +2023,61 @@ function diskSnapshot(root) {
   assert.equal(query.resolvedPlan.tool, 'ria_chat_query')
 }
 
+// 8. Scope targetType='auto' with workspaceHint or workspace targets, plus targeted fast probing.
+{
+  const h = fresh()
+  const cwd = '/tmp/auto-scope-ws'
+  const otherCwd = '/tmp/other-probe-ws'
+  const wsA = seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-auto-a', title: 'Ria 顾问' })
+  seedWorkspaceAndExecutor(h, { cwd, executorId: 'exec-auto-b', title: 'Ria 开发', workspaceId: wsA.workspaceId })
+  seedWorkspaceAndExecutor(h, { cwd: otherCwd, executorId: 'exec-other-ws', title: 'Other WS' })
+  const probed = []
+  const baseDsh = h.registry.getDriver('dsh')
+  const env = makeEnv(h, {
+    extraDrivers: {
+      dsh: {
+        driverId: 'dsh',
+        capabilities: baseDsh.capabilities,
+        listSessions: async () => [
+          ...(await baseDsh.listSessions()),
+          { executorId: 'host-auto-new', driverId: 'dsh', title: 'Host Auto New', cwd, archived: false, sandboxMode: 'workspace-write', permissionPreset: 'workspace-write' },
+        ],
+        probe: async (id, opts) => {
+          probed.push({ id, mode: opts?.mode ?? 'full' })
+          return { status: 'idle', lastSeq: 12 }
+        },
+      },
+    },
+  })
+  const byHint = await resolveScopeIntent(baseInput(h, {
+    tool: 'ria_chat_scope',
+    ops: [{ action: 'takeover', targetType: 'auto', workspaceHint: wsA.workspaceId }],
+  }, human(), settings(), env))
+  assert.equal(byHint.ok, true, JSON.stringify(byHint))
+  assert.ok(byHint.resolvedPlan.sessionChanges.some(change => change.executorId === 'host-auto-new'))
+
+  const byTarget = await resolveScopeIntent(baseInput(h, {
+    tool: 'ria_chat_scope',
+    ops: [{ action: 'takeover', targetType: 'auto', targets: [wsA.workspaceId] }],
+  }, human(), settings(), env))
+  assert.equal(byTarget.ok, true, JSON.stringify(byTarget))
+  assert.ok(byTarget.resolvedPlan.sessionChanges.some(change => change.executorId === 'host-auto-new'))
+
+  probed.length = 0
+  const preferredResolved = await resolveTicketsIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '只读复核', workspaceHint: wsA.workspaceId, executorHint: 'Ria 顾问' }],
+  }, human(), settings(), env, {
+    phaseA: async () => ({
+      workspace: { kind: 'existing', workspaceId: wsA.workspaceId },
+      accessMode: 'read',
+      preferredExecutorId: 'exec-auto-a',
+      concurrentWriteConflict: false,
+    }),
+  }))
+  assert.equal(preferredResolved.ok, true, JSON.stringify(preferredResolved))
+  assert.deepEqual(probed, [{ id: 'exec-auto-a', mode: 'fast' }], 'explicit preferredExecutorId must probe only that executor in fast mode')
+}
+
 for (const h of harnesses) h.cleanup()
 console.log('23-layered-gate-and-resolve ok')

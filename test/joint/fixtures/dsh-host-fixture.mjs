@@ -18,7 +18,38 @@ const { LlmAdapter } = await import(pathToFileURL(process.env.RIA_JOINT_DSH_LLM)
 class FakeAdapter extends LlmAdapter {
   providerInfo(provider) { return { id: provider, name: 'Fake Provider' } }
   async listModels(provider) { return [{ provider, id: 'fake-model', name: 'Fake Model' }] }
-  async *stream() {
+  async *stream(request) {
+    if (MODE === 'bootstrap') {
+      const messages = Array.isArray(request?.messages) ? request.messages : []
+      const promptText = JSON.stringify(messages)
+      if (promptText.includes('semantic_gate')) {
+        const text = JSON.stringify({ decision: 'approve' })
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
+      const hasToolResult = messages.some(message => message && message.role === 'tool')
+      if (!hasToolResult && promptText.includes('hello from joint chat')) {
+        const callId = 'joint-mem-call-1'
+        const args = JSON.stringify({
+          ops: [{
+            action: 'upsert',
+            scopeHint: 'global',
+            kind: 'rule',
+            title: 'Joint Lossless Rule',
+            body: 'Verify lossless JSON tool output on real DSH host',
+            reason: 'joint test',
+          }],
+        })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: callId, name: 'ria_chat_memory', argumentsDelta: args }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'ria_chat_memory', arguments: args } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+    }
     const text = 'fake model reply'
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text }
@@ -49,10 +80,36 @@ export function apply(ctx) {
       } else if (MODE === 'read-cold') {
         const seed = JSON.parse(readFileSync(process.env.RIA_JOINT_SEED, 'utf8'))
         const driver = new DshSessionDriver(ctx)
+        let readSessionCalls = 0
+        let controllerStateCalls = 0
+        const origReadSession = ctx.sessionQuery.readSession.bind(ctx.sessionQuery)
+        const origState = ctx.sessionController.state.bind(ctx.sessionController)
+        ctx.sessionQuery.readSession = async (...args) => {
+          readSessionCalls += 1
+          return await origReadSession(...args)
+        }
+        ctx.sessionController.state = async (...args) => {
+          controllerStateCalls += 1
+          return await origState(...args)
+        }
+        const fastProbe = await driver.probe(seed.sessionId, { mode: 'fast' })
+        const readSessionAfterFast = readSessionCalls
+        const stateAfterFast = controllerStateCalls
         const probe = await driver.probe(seed.sessionId)
+        const readSessionAfterFull = readSessionCalls
+        const stateAfterFull = controllerStateCalls
         const listed = await driver.listSessions()
-        const state = await ctx.sessionController.state({ sessionId: seed.sessionId }, new AbortController().signal)
-        Object.assign(out, { probe, state, listedCwd: listed.find(item => item.executorId === seed.sessionId)?.cwd ?? null })
+        const state = await origState({ sessionId: seed.sessionId }, new AbortController().signal)
+        Object.assign(out, {
+          fastProbe,
+          probe,
+          state,
+          readSessionAfterFast,
+          stateAfterFast,
+          readSessionAfterFull,
+          stateAfterFull,
+          listedCwd: listed.find(item => item.executorId === seed.sessionId)?.cwd ?? null,
+        })
       } else if (MODE === 'bootstrap') {
         ctx.llm.registerAdapter(['fake'], new FakeAdapter())
         const riaRoot = process.env.RIA_JOINT_BOOTSTRAP_ROOT
@@ -112,7 +169,44 @@ export function apply(ctx) {
           source: { kind: 'user', rpcId: '9b2a6c4e-1f2d-4a8b-9c7e-3d5f6a7b8c90' },
         })
         if (typeof chatAgent.whenIdle === 'function') await chatAgent.whenIdle()
+        await ctx.sessions.flush(ctx.sessions.get(chatSessionId))
+        let readSessionValidated = false
+        let readSessionError = null
+        try {
+          const validated = await ctx.sessionQuery.readSession(chatSessionId)
+          readSessionValidated = Array.isArray(validated.events) && validated.events.length > 0
+        } catch (error) {
+          readSessionError = error instanceof Error ? error.message : String(error)
+        }
+        let projectionsOk = false
+        let projectionsError = null
+        try {
+          const proj = await ctx.sessionController.projections({ sessionId: chatSessionId }, new AbortController().signal)
+          projectionsOk = proj !== null && proj !== undefined
+        } catch (error) {
+          projectionsError = error instanceof Error ? error.message : String(error)
+        }
         const events = ctx.sessions.get(chatSessionId).snapshotEvents()
+        const memToolResult = events.find(event =>
+          event.type === 'tool/result'
+          && event.data
+          && event.data.message
+          && event.data.message.toolCallId === 'joint-mem-call-1',
+        )
+        const memResultText = memToolResult
+          ? (memToolResult.data.message.content ?? []).filter(b => b && b.type === 'text').map(b => b.text).join('\n')
+          : ''
+        let memParsed = null
+        try { memParsed = memResultText ? JSON.parse(memResultText) : null } catch { memParsed = null }
+        const toolPipelineLosslessOk = memToolResult !== undefined
+          && memToolResult.data.message.isError !== true
+          && memToolResult.data.error === undefined
+          && memParsed?.ok === true
+          && memParsed?.tool === 'ria_chat_memory'
+          && !Object.hasOwn(memParsed ?? {}, 'resolvedPlan')
+        const toolPipelineError = toolPipelineLosslessOk
+          ? null
+          : (memResultText || JSON.stringify(memToolResult?.data?.error ?? 'missing tool/result'))
         const greeting = events.find(event =>
           event.type === 'assistant/message'
           && event.data
@@ -199,6 +293,12 @@ export function apply(ctx) {
           baselineContainsMarker: baselineText.includes('UNIQUE_JOINT_AGENTS_MARKER'),
           baselineSourceKind: baseline?.data?.source?.kind ?? null,
           webUuidMessageCaptured,
+          readSessionValidated,
+          readSessionError,
+          projectionsOk,
+          projectionsError,
+          toolPipelineLosslessOk,
+          toolPipelineError,
           mountedTools,
           metaStatus,
           metaBody,

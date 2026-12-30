@@ -29,11 +29,18 @@ export interface TicketBatchCoordinatorDeps {
   registry: ExecutorRegistry
   clock: ClockPort
   locks?: LockManager
+  tasks?: { track(promise: Promise<unknown>): void }
 }
 
 export interface TicketBatchSubmitOptions {
   /** Runs inside the synchronous commit transaction before any write; throw to abort. */
   beforeCommit?: () => void
+  /**
+   * 'background' schedules tryAutoDispatch on the tracked task runner and returns immediately
+   * after the synchronous SQLite commit so Chat write tools never block on cold session resume
+   * or executor creation. Defaults to 'sync' for deterministic internal/test callers.
+   */
+  dispatchMode?: 'sync' | 'background'
 }
 
 /**
@@ -63,7 +70,7 @@ export class TicketBatchCoordinator {
     const at = this.deps.clock.now()
     const prepared = this.prepare(input, at)
     const result = this.commit(input, at, prepared, options)
-    await this.applyEffects(result, prepared)
+    await this.applyEffects(result, prepared, options?.dispatchMode ?? 'sync')
     return {
       ...result,
       tickets: result.tickets.map(ticket => this.deps.storage.getTicket(ticket.ticketId) ?? ticket),
@@ -149,7 +156,11 @@ export class TicketBatchCoordinator {
     })
   }
 
-  private async applyEffects(result: CommitTicketBatchResult, prepared: PreparedBatch): Promise<void> {
+  private async applyEffects(
+    result: CommitTicketBatchResult,
+    prepared: PreparedBatch,
+    dispatchMode: 'sync' | 'background',
+  ): Promise<void> {
     const effects = [...prepared.cancelPreps.values()].flatMap(prep => {
       const ticket = result.tickets.find(candidate => candidate.ticketId === prep.ticket.ticketId)
       if (!ticket || ticket.status !== 'cancelled') return []
@@ -168,8 +179,22 @@ export class TicketBatchCoordinator {
       result.tickets.filter(ticket => ticket.status === 'open').map(ticket => ticket.ticketId),
     )
     await this.deps.engine.completeBatchCancellations(effects, sameBatchOpenIds)
-    for (const ticket of result.tickets) {
-      if (ticket.status === 'open') await this.deps.engine.tryAutoDispatch(ticket.ticketId)
+    const openTicketIds = result.tickets
+      .filter(ticket => ticket.status === 'open')
+      .map(ticket => ticket.ticketId)
+    if (openTicketIds.length === 0) return
+    if (dispatchMode === 'background' && this.deps.tasks !== undefined) {
+      this.deps.tasks.track((async () => {
+        for (const ticketId of openTicketIds) {
+          try {
+            await this.deps.engine.tryAutoDispatch(ticketId)
+          } catch { /* individual dispatch errors settle the ticket or audit inside dispatcher */ }
+        }
+      })())
+      return
+    }
+    for (const ticketId of openTicketIds) {
+      await this.deps.engine.tryAutoDispatch(ticketId)
     }
   }
 }

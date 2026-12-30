@@ -214,13 +214,22 @@ export interface ArchiveOptions {
   permanent?: boolean
 }
 
+export interface ProbeOptions {
+  /**
+   * 'fast' avoids decompressing cold session logs when cached projections are absent
+   * (used for scheduling probes where a cold session has no live Agent running).
+   * Defaults to 'full', which may still perform a single cold read on cache miss.
+   */
+  readonly mode?: 'full' | 'fast'
+}
+
 export interface ExecutorDriver {
   readonly kind: ExecutorDriverKind
   readonly driverId: string
   readonly capabilities: ExecutorCapabilities
 
   listSessions(): Promise<SessionSnapshot[]>
-  probe(executorId: string): Promise<ProbeResult>
+  probe(executorId: string, opts?: ProbeOptions): Promise<ProbeResult>
   create(spec: {
     cwd: string
     title?: string

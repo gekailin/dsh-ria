@@ -7,6 +7,7 @@ import type {
   ExecutorInteractionRequest,
   InteractionDecision,
   ModelRef,
+  ProbeOptions,
   ProbeResult,
   SessionSnapshot,
   SteerOptions,
@@ -133,11 +134,11 @@ export class ExecutorRegistry {
     return sessions
   }
 
-  async probe(executorId: string): Promise<ProbeResult> {
+  async probe(executorId: string, opts?: ProbeOptions): Promise<ProbeResult> {
     const driver = this.resolveForExecutor(executorId)
     if (!driver) return { status: 'unreachable' }
     try {
-      return await driver.probe(executorId)
+      return await driver.probe(executorId, opts)
     } catch {
       return { status: 'unreachable' }
     }

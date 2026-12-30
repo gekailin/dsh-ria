@@ -411,4 +411,100 @@ try {
   }
 }
 
+// Zero-log-load cold probe & listSessions: stat + projection cache must avoid reading cold logs.
+{
+  const coldId = 'session-giant-cold'
+  const uncachedId = 'session-uncached-cold'
+  let readSessionCalls = 0
+  let stateCalls = 0
+  let readTitleCalls = 0
+  let openCalls = 0
+  const headers = new Map([
+    [coldId, { id: coldId, createdAt: 100, cwd: '/tmp/giant' }],
+    [uncachedId, { id: uncachedId, createdAt: 200, cwd: '/tmp/giant' }],
+  ])
+  const host = {
+    on: () => () => {},
+    sessions: { get: () => undefined, list: () => [], flush: async () => true },
+    agents: { get: () => undefined, list: () => [], turnBoundaryOf: () => ({ openTurnStartSeq: null }) },
+    llm: { listProviders: async () => [], listModels: async () => [], resolveCallConfig: async cfg => cfg },
+    sessionController: {
+      create: async () => { throw new Error('unused') },
+      resolveAgent: async () => { throw new Error('unused') },
+      rename: async () => {},
+      list: async () => ({ items: [] }),
+      state: async () => { stateCalls += 1; throw new Error('cold probe must not call state() when persistence.stat succeeds') },
+    },
+    sessionPersistence: {
+      stat: async id => {
+        const header = headers.get(id)
+        return header ? { header, revision: 'rev-1' } : undefined
+      },
+      open: async id => {
+        openCalls += 1
+        return {
+          id,
+          header: headers.get(id),
+          read: async () => ({ events: [{ type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } }] }),
+          close: async () => {},
+        }
+      },
+    },
+    sessionProjections: {
+      getProjections: () => ({ values: {} }),
+      getProjectionsFromCache: (header, keys) => {
+        if (header.id !== coldId) return undefined
+        const values = {}
+        if (!keys || keys.includes('inbox')) {
+          values.inbox = {
+            'next-turn': [{ id: 'msg-1', role: 'user', content: [], source: { kind: 'user', rpcId: 'ria:dispatch:D-cached' } }],
+            'next-step': [],
+          }
+        }
+        if (!keys || keys.includes('userQuestions')) {
+          values.userQuestions = { active: [{ state: 'continued', callId: 'cq-1', questions: [{ id: 'q1', question: 'Confirm?' }] }] }
+        }
+        return { asOfSeq: 125254, values }
+      },
+    },
+    sessionQuery: {
+      listSessions: async () => [...headers.values()].map(header => ({ header, live: false, persisted: true })),
+      readSession: async () => { readSessionCalls += 1; throw new Error('cold probe must not call readSession()') },
+      readTitle: async () => { readTitleCalls += 1; throw new Error('listSessions must not call readTitle() when sessionProjections is mounted') },
+    },
+  }
+  const driver = new DshSessionDriver(host)
+  const cachedProbe = await driver.probe(coldId)
+  assert.equal(cachedProbe.status, 'busy')
+  assert.equal(cachedProbe.lastSeq, 125255)
+  assert.deepEqual(cachedProbe.pendingInputIds, ['D-cached'])
+  assert.equal(cachedProbe.continuedQuestions?.length, 1)
+  assert.equal(cachedProbe.continuedQuestions?.[0]?.callId, 'cq-1')
+  assert.equal(readSessionCalls, 0)
+  assert.equal(stateCalls, 0)
+  assert.equal(openCalls, 0)
+
+  const fastMiss = await driver.probe(uncachedId, { mode: 'fast' })
+  assert.equal(fastMiss.status, 'idle')
+  assert.equal(openCalls, 0, 'fast probe on cache miss must never open cold logs')
+  assert.equal(readSessionCalls, 0)
+  assert.equal(stateCalls, 0)
+
+  const missingProbe = await driver.probe('session-absent')
+  assert.equal(missingProbe.status, 'unreachable')
+  assert.equal(openCalls, 0)
+
+  const fullMiss = await driver.probe(uncachedId, { mode: 'full' })
+  assert.equal(fullMiss.status, 'idle')
+  assert.equal(fullMiss.lastSeq, 1)
+  assert.equal(openCalls, 1, 'full probe on cache miss must read the log at most once via persistence.open')
+  assert.equal(readSessionCalls, 0)
+  assert.equal(stateCalls, 0)
+
+  const listed = await driver.listSessions()
+  assert.equal(listed.length, 2)
+  assert.equal(readTitleCalls, 0, 'listSessions must not decompress untitled cold sessions when sessionProjections is mounted')
+  driver.dispose()
+}
+
 console.log('dsh driver integration tests passed')

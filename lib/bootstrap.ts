@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import { appendDailyLog } from './storage/daily-logs.ts'
 import { RiaStorage } from './storage/storage.ts'
+import { normalizeCwd } from './storage/rules.ts'
 import { StateConfigStore, cleanupStateTmp } from './storage/state-config.ts'
 import { ExecutorRegistry } from './executor/registry.ts'
 import { DshHostSchedulePort, DshSessionDriver } from './executor/dsh/index.ts'
@@ -894,13 +895,15 @@ export class RiaBootstrap {
     if (storage === undefined || driver === undefined) return
     const registry = optionalService<DshHostContext['workspaceRegistry']>(this.ctx, 'workspaceRegistry')
     if (registry === undefined || typeof registry.resolveBySession !== 'function') return
-    const inspectorRoot = inspectorRootFor(this.riaRoot)
+    const archivedIds = new Set(registry.archivedSessionIds ?? [])
+    const inspectorRoot = normalizeCwd('dsh', inspectorRootFor(this.riaRoot))
     const candidates = storage.listExecutors().filter(executor =>
       executor.driverId === 'dsh'
       && executor.createdBy === 'ria'
       && executor.mode !== 'unfollowed'
       && !executor.archived
-      && executor.cwd !== inspectorRoot)
+      && !archivedIds.has(executor.executorId)
+      && normalizeCwd('dsh', executor.cwd) !== inspectorRoot)
     if (candidates.length === 0) return
     let items: readonly { readonly sessionId: string; readonly origin?: string; readonly cwd?: string }[]
     try {
@@ -919,6 +922,7 @@ export class RiaBootstrap {
       if (registry.resolveBySession(executor.executorId) !== undefined) continue
       const cwd = summary.cwd ?? executor.cwd
       if (cwd.length === 0) continue
+      if (normalizeCwd('dsh', cwd) === inspectorRoot) continue
       const workspaceTitle = storage.getWorkspaceByLocator(executor.driverId, executor.cwd)?.name
         ?? (basename(cwd) || cwd)
       const attachedOk = await driver.ensureWorkspaceMembership(executor.executorId, cwd, { workspaceTitle })

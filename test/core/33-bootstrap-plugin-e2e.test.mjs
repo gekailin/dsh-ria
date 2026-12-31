@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -622,7 +622,6 @@ try {
     assert.equal(raceHost.routes.length, 0)
   }
 
-  // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.
   // Startup workspace reconciliation adopts only Ria-managed, top-level DSH
   // sessions and is idempotent without touching user sessions or Inspectors.
   {
@@ -682,13 +681,18 @@ try {
       parentSession: targetSession.id,
     })
     const archivedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
+    const hostArchivedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
+    const unfollowedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
     const inspectorSession = reconcileHost.fake.addSession({ cwd: inspectorCwd, agentPreset: 'ptc' })
     seedExecutor(targetSession.id, scratchCwd)
     seedExecutor(userSession.id, userCwd, { createdBy: 'user' })
     seedExecutor(subagentSession.id, scratchCwd)
     seedExecutor(sideSession.id, scratchCwd)
     seedExecutor(archivedSession.id, scratchCwd, { archived: true })
+    seedExecutor(hostArchivedSession.id, scratchCwd)
+    seedExecutor(unfollowedSession.id, scratchCwd, { mode: 'unfollowed' })
     seedExecutor(inspectorSession.id, inspectorCwd, { mode: 'observe' })
+    await reconcileHost.fake.workspaceRegistry.archiveSession(hostArchivedSession.id)
     await reconcileBoot.start()
     const reconciledWorkspace = reconcileHost.fake.workspaceRegistry.getWorkspace(scratchCwd)
     assert.ok(reconciledWorkspace, 'startup reconciliation must create a workspace for the orphaned Ria session')
@@ -701,6 +705,10 @@ try {
     assert.equal(reconciledWorkspace.sessionIds.includes(subagentSession.id), false)
     assert.equal(reconciledWorkspace.sessionIds.includes(sideSession.id), false)
     assert.equal(reconciledWorkspace.sessionIds.includes(archivedSession.id), false)
+    assert.equal(reconciledWorkspace.sessionIds.includes(hostArchivedSession.id), false,
+      'host-archived sessions must be skipped even when SQLite still says archived=false')
+    assert.equal(reconciledWorkspace.sessionIds.includes(unfollowedSession.id), false,
+      'unfollowed executors are outside the managed scope')
     const createsAfterStart = reconcileHost.fake.workspaceRegistry.createCalls.length
     await reconcileBoot.reconcileWorkspaceSessions()
     await reconcileBoot.reconcileWorkspaceSessions()
@@ -708,6 +716,44 @@ try {
       'workspace reconciliation must be idempotent')
     assert.deepEqual(reconciledWorkspace.sessionIds, [targetSession.id])
     await reconcileBoot.dispose()
+  }
+
+  // A symlinked stateDir must still normalize the Inspector root so archived-
+  // independent Inspector sessions never enter host workspace reconciliation.
+  {
+    const realRoot = freshRoot('dsh-ria-workspace-reconcile-real-')
+    const linkParent = freshRoot('dsh-ria-workspace-reconcile-link-')
+    const aliasRoot = join(linkParent, 'state-link')
+    const realInspectorCwd = join(realRoot, 'inspectors')
+    mkdirSync(realInspectorCwd, { recursive: true })
+    symlinkSync(realRoot, aliasRoot, 'dir')
+    const linkHost = makeHostContext()
+    const linkBoot = applyRiaPlugin(linkHost.fake, { stateDir: aliasRoot, chatPreset: 'standard' })
+    const inspectorSession = linkHost.fake.addSession({ cwd: realInspectorCwd, agentPreset: 'ptc' })
+    linkBoot.storage.upsertExecutor({
+      executorId: inspectorSession.id,
+      driverId: 'dsh',
+      title: 'Inspector via symlink',
+      cwd: realInspectorCwd,
+      mode: 'observe',
+      sandboxMode: 'read-only',
+      permissionPreset: 'read-only',
+      createdBy: 'ria',
+      posTags: [],
+      negTags: [],
+      tags: [],
+      profiledAt: null,
+      lastObservedSeq: 0,
+      model: null,
+      archived: false,
+      createdAt: 1000,
+      updatedAt: 1000,
+    })
+    await linkBoot.start()
+    assert.equal(linkHost.fake.workspaceRegistry.getWorkspace(realInspectorCwd), undefined,
+      'Inspector cwd must be normalized against a symlinked stateDir and skipped')
+    assert.equal(linkHost.fake.workspaceRegistry.createCalls.some(call => call.path.includes('inspectors')), false)
+    await linkBoot.dispose()
   }
 
   // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.

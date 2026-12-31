@@ -627,10 +627,13 @@ try {
   {
     const reconcileRoot = freshRoot('dsh-ria-workspace-reconcile-')
     const reconcileHost = makeHostContext()
-    const reconcileBoot = applyRiaPlugin(reconcileHost.fake, { stateDir: reconcileRoot, chatPreset: 'standard' })
     const scratchCwd = join(reconcileRoot, 'scratch', 'workspace-reconcile')
+    const hostArchivedCwd = join(reconcileRoot, 'scratch', 'host-archived-only')
     const userCwd = '/tmp/user-native-workspace-reconcile'
     const inspectorCwd = join(reconcileRoot, 'inspectors')
+    const hostArchivedSession = reconcileHost.fake.addSession({ cwd: hostArchivedCwd, agentPreset: 'ptc' })
+    await reconcileHost.fake.workspaceRegistry.archiveSession(hostArchivedSession.id)
+    const reconcileBoot = applyRiaPlugin(reconcileHost.fake, { stateDir: reconcileRoot, chatPreset: 'standard' })
     reconcileBoot.storage.insertWorkspace({
       workspaceId: 'W-reconcile',
       name: 'U2 连接测试',
@@ -681,7 +684,6 @@ try {
       parentSession: targetSession.id,
     })
     const archivedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
-    const hostArchivedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
     const unfollowedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
     const inspectorSession = reconcileHost.fake.addSession({ cwd: inspectorCwd, agentPreset: 'ptc' })
     seedExecutor(targetSession.id, scratchCwd)
@@ -689,10 +691,15 @@ try {
     seedExecutor(subagentSession.id, scratchCwd)
     seedExecutor(sideSession.id, scratchCwd)
     seedExecutor(archivedSession.id, scratchCwd, { archived: true })
-    seedExecutor(hostArchivedSession.id, scratchCwd)
+    seedExecutor(hostArchivedSession.id, hostArchivedCwd)
     seedExecutor(unfollowedSession.id, scratchCwd, { mode: 'unfollowed' })
     seedExecutor(inspectorSession.id, inspectorCwd, { mode: 'observe' })
-    await reconcileHost.fake.workspaceRegistry.archiveSession(hostArchivedSession.id)
+    assert.equal(reconcileBoot.storage.getExecutor(hostArchivedSession.id)?.archived, false,
+      'precondition: SQLite must still report archived=false before boot reconciliation')
+    assert.equal(reconcileBoot.storage.getExecutor(hostArchivedSession.id)?.mode, 'dispatch',
+      'precondition: SQLite must still keep mode=dispatch before boot reconciliation')
+    assert.equal(reconcileHost.fake.workspaceRegistry.archivedSessionIds.includes(hostArchivedSession.id), true,
+      'precondition: host workspaceRegistry must already mark the session archived')
     await reconcileBoot.start()
     const reconciledWorkspace = reconcileHost.fake.workspaceRegistry.getWorkspace(scratchCwd)
     assert.ok(reconciledWorkspace, 'startup reconciliation must create a workspace for the orphaned Ria session')
@@ -705,8 +712,10 @@ try {
     assert.equal(reconciledWorkspace.sessionIds.includes(subagentSession.id), false)
     assert.equal(reconciledWorkspace.sessionIds.includes(sideSession.id), false)
     assert.equal(reconciledWorkspace.sessionIds.includes(archivedSession.id), false)
-    assert.equal(reconciledWorkspace.sessionIds.includes(hostArchivedSession.id), false,
-      'host-archived sessions must be skipped even when SQLite still says archived=false')
+    assert.equal(reconcileHost.fake.workspaceRegistry.getWorkspace(hostArchivedCwd), undefined,
+      'host-archived sessions must not cause a new Workspace to be created even when SQLite still says archived=false')
+    assert.equal(reconcileHost.fake.workspaceRegistry.resolveBySession(hostArchivedSession.id), undefined,
+      'host-archived sessions must not be attached to any Workspace')
     assert.equal(reconciledWorkspace.sessionIds.includes(unfollowedSession.id), false,
       'unfollowed executors are outside the managed scope')
     const createsAfterStart = reconcileHost.fake.workspaceRegistry.createCalls.length

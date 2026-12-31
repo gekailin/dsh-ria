@@ -896,7 +896,7 @@ export class RiaBootstrap {
     const registry = optionalService<DshHostContext['workspaceRegistry']>(this.ctx, 'workspaceRegistry')
     if (registry === undefined || typeof registry.resolveBySession !== 'function') return
     const archivedIds = new Set(registry.archivedSessionIds ?? [])
-    const inspectorRoot = normalizeCwd('dsh', inspectorRootFor(this.riaRoot))
+    const inspectorRoot = normalizeCwd('dsh', inspectorRootFor(normalizeCwd('dsh', this.riaRoot)))
     const candidates = storage.listExecutors().filter(executor =>
       executor.driverId === 'dsh'
       && executor.createdBy === 'ria'

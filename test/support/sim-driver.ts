@@ -277,6 +277,7 @@ export class SimExecutorDriver implements ExecutorDriver {
   async create(spec: {
     cwd: string
     title?: string
+    workspaceTitle?: string
     preset?: string
     inspector?: boolean
     model?: ModelRef

@@ -194,6 +194,7 @@ export interface ExecutorDriver {
   create(spec: {
     cwd: string
     title?: string
+    workspaceTitle?: string     // 可选：当 cwd 无宿主 Workspace 时创建分组使用的显示名（Supervisor 透传 Ria Workspace 名称；缺省回退目录 basename）
     preset?: string              // Agent Preset ID（DSH 侧经 sessionController.create({ cwd, agentPreset: spec.preset }) 设置；仅建会话时可设，DSH 暂不支持更改已有会话的 Agent preset）
     inspector?: boolean          // true 时使用专用只读 Inspector 模板（仅 read/glob/grep/session 只读工具）
     model?: ModelRef

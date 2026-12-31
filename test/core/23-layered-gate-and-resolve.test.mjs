@@ -646,7 +646,7 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
   assert.equal(create.workspace.create, true)
   assert.equal(create.workspace.workspaceId, draft.workspaceId)
   assert.equal(create.workspace.draft.workspaceId, draft.workspaceId)
-  assert.deepEqual(create.createSpec, { cwd: '/tmp/scope-new', title: '阿文', preset: 'reviewer', model: { provider: 'sim', model: 'sim-model' }, sandboxMode: 'read-only' })
+  assert.deepEqual(create.createSpec, { cwd: '/tmp/scope-new', title: '阿文', workspaceTitle: '新工作区', preset: 'reviewer', model: { provider: 'sim', model: 'sim-model' }, sandboxMode: 'read-only' })
   assert.ok(create.ruleTitle && create.ruleTitle.includes('阿文'))
   assert.ok(create.ruleBody.includes('文档') && create.ruleBody.includes('代码'))
   assert.equal(plan.userRules.length, 0)

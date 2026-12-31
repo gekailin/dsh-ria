@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync } from 'node:fs'
+import { basename } from 'node:path'
 import type {
   ArchiveOptions,
   BackgroundWorkRef,
@@ -43,6 +44,7 @@ import type {
   DshSessionSummary,
   DshUserMessage,
   DshUserQuestionProjectionView,
+  DshWorkspace,
 } from './host-types.ts'
 
 type CreateSpec = Parameters<ExecutorDriver['create']>[0]
@@ -830,6 +832,69 @@ export class DshSessionDriver implements ExecutorDriver {
     }
   }
 
+  /**
+   * Ensure one DSH session is accounted by a Workspace. Existing Workspaces win;
+   * a missing path workspace is created with the Ria workspace title, or the
+   * directory basename when no title is supplied. Membership failures are
+   * diagnostic-only so they never block session creation.
+   */
+  async ensureWorkspaceMembership(
+    sessionId: string,
+    cwd: string,
+    options: { inspector?: boolean; workspaceTitle?: string } = {},
+  ): Promise<boolean> {
+    const registry = this.ctx.workspaceRegistry
+    if (registry === undefined) {
+      this.audit({
+        event: 'workspace.attach_failed',
+        driverId: this.driverId,
+        sessionId,
+        cwd,
+        workspaceId: null,
+        reason: 'workspace_registry_unavailable',
+      })
+      return false
+    }
+    let workspace: DshWorkspace | undefined
+    try {
+      if (options.inspector === true) {
+        workspace = typeof registry.create === 'function'
+          ? await registry.create(cwd, 'Ria Inspectors')
+          : await registry.resolveByPath?.(cwd)
+      } else {
+        workspace = await registry.resolveByPath?.(cwd)
+        if (workspace === undefined && typeof registry.create === 'function') {
+          const requested = typeof options.workspaceTitle === 'string' ? options.workspaceTitle.trim() : ''
+          workspace = await registry.create(cwd, requested.length > 0 ? requested : (basename(cwd) || cwd))
+        }
+      }
+      if (workspace === undefined) {
+        this.audit({
+          event: 'workspace.attach_failed',
+          driverId: this.driverId,
+          sessionId,
+          cwd,
+          workspaceId: null,
+          reason: 'workspace_not_found',
+        })
+        return false
+      }
+      await workspace.attachSession(sessionId)
+      return true
+    } catch (error) {
+      this.audit({
+        event: 'workspace.attach_failed',
+        driverId: this.driverId,
+        sessionId,
+        cwd,
+        workspaceId: workspace?.id ?? null,
+        reason: 'attach_failed',
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
+  }
+
   async listModels(): Promise<Array<{ provider: string; model: string; label?: string; reasoningEfforts?: string[] }>> {
     if (this.ctx.modelController) {
       try {
@@ -891,13 +956,10 @@ export class DshSessionDriver implements ExecutorDriver {
     })
     const sessionId = created.sessionId
     if (spec.inspector !== true || inspectorCwd !== undefined) {
-      try {
-        const registry = this.ctx.workspaceRegistry
-        const workspace = inspectorCwd !== undefined && typeof registry?.create === 'function'
-          ? await registry.create(inspectorCwd, 'Ria Inspectors')
-          : await registry?.resolveByPath?.(cwd)
-        if (workspace !== undefined) await workspace.attachSession(sessionId)
-      } catch { /* best effort workspace attach */ }
+      await this.ensureWorkspaceMembership(sessionId, cwd, {
+        inspector: inspectorCwd !== undefined,
+        ...(spec.workspaceTitle !== undefined ? { workspaceTitle: spec.workspaceTitle } : {}),
+      })
     }
     const agent = await this.requireAgent(sessionId)
     this.syncInboxMirrorFromAgent(agent)

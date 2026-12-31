@@ -248,6 +248,8 @@ export interface ExecutorDriver {
   create(spec: {
     cwd: string
     title?: string
+    /** Optional display title for a host workspace created to group this session. */
+    workspaceTitle?: string
     preset?: string
     inspector?: boolean
     model?: ModelRef

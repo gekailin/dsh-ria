@@ -1327,6 +1327,7 @@ export class AcpDriver implements ExecutorDriver {
   async create(spec: {
     cwd: string
     title?: string
+    workspaceTitle?: string
     preset?: string
     inspector?: boolean
     model?: ModelRef
@@ -1334,6 +1335,7 @@ export class AcpDriver implements ExecutorDriver {
     allowInheritedTools?: readonly string[]
   }): Promise<SessionSnapshot> {
     void spec.preset
+    void spec.workspaceTitle
     void spec.allowInheritedTools
     const conn = await this.ensureConnection()
     const response = asRecord(await conn.request('session/new', {

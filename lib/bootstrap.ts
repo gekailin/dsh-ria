@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { appendDailyLog } from './storage/daily-logs.ts'
 import { RiaStorage } from './storage/storage.ts'
 import { StateConfigStore, cleanupStateTmp } from './storage/state-config.ts'
@@ -882,6 +882,55 @@ export class RiaBootstrap {
     }
   }
 
+  /**
+   * Idempotently adopt Ria-managed DSH sessions that the host never grouped.
+   * Only Ria-created, still-managed top-level sessions are candidates; user
+   * sessions, Inspectors, archived executors, subagents and side sessions are
+   * left untouched. Failures are logged and never block startup.
+   */
+  private async reconcileWorkspaceSessions(): Promise<void> {
+    const storage = this.storage
+    const driver = this.driver
+    if (storage === undefined || driver === undefined) return
+    const registry = optionalService<DshHostContext['workspaceRegistry']>(this.ctx, 'workspaceRegistry')
+    if (registry === undefined || typeof registry.resolveBySession !== 'function') return
+    const inspectorRoot = inspectorRootFor(this.riaRoot)
+    const candidates = storage.listExecutors().filter(executor =>
+      executor.driverId === 'dsh'
+      && executor.createdBy === 'ria'
+      && executor.mode !== 'unfollowed'
+      && !executor.archived
+      && executor.cwd !== inspectorRoot)
+    if (candidates.length === 0) return
+    let items: readonly { readonly sessionId: string; readonly origin?: string; readonly cwd?: string }[]
+    try {
+      items = (await this.ctx.sessionController.list({}, new AbortController().signal)).items
+    } catch (error) {
+      this.log('warn', 'dsh-ria: workspace reconciliation could not list sessions: ' + (error instanceof Error ? error.message : String(error)))
+      return
+    }
+    const summaries = new Map(items.map(item => [item.sessionId, item]))
+    let attached = 0
+    for (const executor of candidates) {
+      if (this.disposed) return
+      const summary = summaries.get(executor.executorId)
+      if (summary === undefined) continue
+      if (summary.origin === 'subagent' || summary.origin === 'side') continue
+      if (registry.resolveBySession(executor.executorId) !== undefined) continue
+      const cwd = summary.cwd ?? executor.cwd
+      if (cwd.length === 0) continue
+      const workspaceTitle = storage.getWorkspaceByLocator(executor.driverId, executor.cwd)?.name
+        ?? (basename(cwd) || cwd)
+      const attachedOk = await driver.ensureWorkspaceMembership(executor.executorId, cwd, { workspaceTitle })
+      if (attachedOk) {
+        attached += 1
+      } else {
+        this.log('warn', 'dsh-ria: could not attach Ria session ' + executor.executorId + ' to a workspace for ' + cwd)
+      }
+    }
+    if (attached > 0) this.log('info', 'dsh-ria: attached ' + attached + ' Ria session(s) to host workspaces')
+  }
+
   start(): Promise<void> {
     if (this.startPromise !== null) return this.startPromise
     if (this.role === 'relay') {
@@ -894,6 +943,12 @@ export class RiaBootstrap {
       this.agentsMdSyncer?.sync()
       if (this.disposed) return
       await this.chatController?.ensureChatSession()
+      if (this.disposed) return
+      try {
+        await this.reconcileWorkspaceSessions()
+      } catch (error) {
+        this.log('warn', 'dsh-ria: workspace reconciliation failed: ' + (error instanceof Error ? error.message : String(error)))
+      }
       if (this.disposed) return
       this.chatOutbound?.beginBootReconcile()
       let reconcileResult: SupervisorBootReconcileResult | undefined

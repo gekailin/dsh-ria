@@ -173,6 +173,7 @@ export class ExecutorRegistry {
   async create(driverId: string, spec: {
     cwd: string
     title?: string
+    workspaceTitle?: string
     preset?: string
     inspector?: boolean
     model?: ModelRef

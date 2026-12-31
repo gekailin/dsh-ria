@@ -648,4 +648,61 @@ async function interactionSetup() {
   fake.finishTurn(executorId, { finalText: 'done' })
 }
 
+// 2c. A normal new executor in a directory with no Workspace creates and attaches one.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const root = mkdtempSync(join(tmpdir(), 'dsh-conformance-workspace-create-'))
+  try {
+    const created = await driver.create({ cwd: root, title: 'Worker', workspaceTitle: 'U2 连接测试' })
+    const workspace = fake.workspaceRegistry.getWorkspace(root)
+    assert.ok(workspace, 'a missing host workspace must be created for a new executor cwd')
+    assert.equal(workspace.title, 'U2 连接测试')
+    assert.ok(fake.workspaceRegistry.createCalls.some(call => call.path === root && call.title === 'U2 连接测试'))
+    assert.ok(workspace.attachCalls.includes(created.executorId))
+    assert.ok(workspace.sessionIds.includes(created.executorId))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// 2d. An existing Workspace is reused without creating a duplicate.
+{
+  const fake = new FakeDshHost()
+  const driver = new DshSessionDriver(fake)
+  const root = mkdtempSync(join(tmpdir(), 'dsh-conformance-workspace-existing-'))
+  try {
+    const workspace = fake.workspaceRegistry.addWorkspace(root, { id: 'W-existing' })
+    const beforeCreates = fake.workspaceRegistry.createCalls.length
+    const created = await driver.create({ cwd: root, title: 'Worker', workspaceTitle: 'Ignored title' })
+    assert.equal(fake.workspaceRegistry.createCalls.length, beforeCreates, 'an existing Workspace must not be recreated')
+    assert.ok(workspace.attachCalls.includes(created.executorId))
+    assert.ok(fake.workspaceRegistry.resolveBySession(created.executorId) === workspace)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// 2e. Attach failures are audited and never block session creation.
+{
+  const fake = new FakeDshHost()
+  const audits = []
+  const driver = new DshSessionDriver(fake, { onAudit: entry => audits.push(entry) })
+  const root = mkdtempSync(join(tmpdir(), 'dsh-conformance-workspace-fail-'))
+  try {
+    const workspace = fake.workspaceRegistry.addWorkspace(root, { id: 'W-fail' })
+    workspace.attachFailure = 'attach boom'
+    const created = await driver.create({ cwd: root, title: 'Worker' })
+    assert.ok(created.executorId)
+    const failure = audits.find(entry => entry.event === 'workspace.attach_failed')
+    assert.ok(failure, 'attach failure must emit a diagnostic audit entry')
+    assert.equal(failure.sessionId, created.executorId)
+    assert.equal(failure.cwd, root)
+    assert.equal(failure.workspaceId, 'W-fail')
+    assert.match(String(failure.error), /attach boom/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 console.log('driver conformance and DSH-specific tests passed')

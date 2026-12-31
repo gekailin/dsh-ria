@@ -443,11 +443,15 @@ export class TicketDispatcher {
       const sandboxMode = ticket.inspector
         ? 'read-only' as const
         : decision.spec?.sandboxMode
+      const workspaceTitle = ticket.inspector
+        ? undefined
+        : this.deps.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)?.name
       const snapshot = await this.deps.registry.create(decision.driverId, {
         cwd: ticket.workspaceCwd,
         title: ticket.inspector
           ? inspectorSessionTitle(ticket)
           : (decision.spec?.title ?? firstLinePreview(ticket.goal)),
+        ...(workspaceTitle === undefined ? {} : { workspaceTitle }),
         ...(preset !== undefined ? { preset } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(sandboxMode !== undefined ? { sandboxMode } : {}),

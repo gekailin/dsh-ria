@@ -1802,12 +1802,14 @@ class FakeWorkspace implements DshWorkspace {
   readonly sessionIds: string[] = []
   private readonly host: FakeDshHost
   readonly attachCalls: string[] = []
+  attachFailure: string | null = null
   constructor(host: FakeDshHost, id: string, title = id) {
     this.host = host
     this.id = id
     this.title = title
   }
   async attachSession(sessionId: string): Promise<void> {
+    if (this.attachFailure !== null) throw new Error(this.attachFailure)
     if (!this.host.getSession(sessionId)) throw new Error(`cannot attach unknown session: ${sessionId}`)
     this.attachCalls.push(sessionId)
     if (!this.sessionIds.includes(sessionId)) this.sessionIds.push(sessionId)
@@ -1819,11 +1821,19 @@ class FakeWorkspaceRegistry implements DshWorkspaceRegistry {
   private readonly workspaces = new Map<string, FakeWorkspace>()
   private readonly archived = new Set<string>()
   readonly archiveCalls: string[] = []
+  readonly createCalls: Array<{ path: string; title?: string }> = []
   private counter = 0
   constructor(host: FakeDshHost) { this.host = host }
   get archivedSessionIds(): readonly string[] { return [...this.archived] }
   resolveByPath(path: string): Promise<DshWorkspace | undefined> { return Promise.resolve(this.workspaces.get(path)) }
+  resolveBySession(sessionId: string): FakeWorkspace | undefined {
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.sessionIds.includes(sessionId)) return workspace
+    }
+    return undefined
+  }
   async create(path: string, title?: string): Promise<FakeWorkspace> {
+    this.createCalls.push({ path, ...(title === undefined ? {} : { title }) })
     const existing = this.workspaces.get(path)
     if (existing !== undefined) return existing
     const workspace = new FakeWorkspace(this.host, `workspace-${++this.counter}`, title ?? path)
@@ -1843,6 +1853,7 @@ class FakeWorkspaceRegistry implements DshWorkspaceRegistry {
     return workspace
   }
   getWorkspace(path: string): FakeWorkspace | undefined { return this.workspaces.get(path) }
+  removeWorkspace(path: string): void { this.workspaces.delete(path) }
 }
 
 function cloneScheduleEntry(entry: DshScheduleCatalogEntry): DshScheduleCatalogEntry {

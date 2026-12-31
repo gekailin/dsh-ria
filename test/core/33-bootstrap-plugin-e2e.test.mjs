@@ -623,6 +623,94 @@ try {
   }
 
   // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.
+  // Startup workspace reconciliation adopts only Ria-managed, top-level DSH
+  // sessions and is idempotent without touching user sessions or Inspectors.
+  {
+    const reconcileRoot = freshRoot('dsh-ria-workspace-reconcile-')
+    const reconcileHost = makeHostContext()
+    const reconcileBoot = applyRiaPlugin(reconcileHost.fake, { stateDir: reconcileRoot, chatPreset: 'standard' })
+    const scratchCwd = join(reconcileRoot, 'scratch', 'workspace-reconcile')
+    const userCwd = '/tmp/user-native-workspace-reconcile'
+    const inspectorCwd = join(reconcileRoot, 'inspectors')
+    reconcileBoot.storage.insertWorkspace({
+      workspaceId: 'W-reconcile',
+      name: 'U2 连接测试',
+      driverId: 'dsh',
+      cwd: scratchCwd,
+      kind: 'temp',
+      activeProfileTicketId: null,
+      onboardedAt: null,
+      onboardedHead: null,
+      overview: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    })
+    const seedExecutor = (executorId, cwd, overrides = {}) => {
+      reconcileBoot.storage.upsertExecutor({
+        executorId,
+        driverId: 'dsh',
+        title: executorId,
+        cwd,
+        mode: 'dispatch',
+        sandboxMode: 'workspace-write',
+        permissionPreset: 'workspace-write',
+        createdBy: 'ria',
+        posTags: [],
+        negTags: [],
+        tags: [],
+        profiledAt: null,
+        lastObservedSeq: 0,
+        model: null,
+        archived: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+        ...overrides,
+      })
+    }
+    const targetSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
+    const userSession = reconcileHost.fake.addSession({ cwd: userCwd, agentPreset: 'ptc' })
+    const subagentSession = reconcileHost.fake.addSession({
+      cwd: scratchCwd,
+      agentPreset: 'ptc',
+      origin: 'subagent',
+      parentSession: targetSession.id,
+    })
+    const sideSession = reconcileHost.fake.addSession({
+      cwd: scratchCwd,
+      agentPreset: 'ptc',
+      origin: 'side',
+      parentSession: targetSession.id,
+    })
+    const archivedSession = reconcileHost.fake.addSession({ cwd: scratchCwd, agentPreset: 'ptc' })
+    const inspectorSession = reconcileHost.fake.addSession({ cwd: inspectorCwd, agentPreset: 'ptc' })
+    seedExecutor(targetSession.id, scratchCwd)
+    seedExecutor(userSession.id, userCwd, { createdBy: 'user' })
+    seedExecutor(subagentSession.id, scratchCwd)
+    seedExecutor(sideSession.id, scratchCwd)
+    seedExecutor(archivedSession.id, scratchCwd, { archived: true })
+    seedExecutor(inspectorSession.id, inspectorCwd, { mode: 'observe' })
+    await reconcileBoot.start()
+    const reconciledWorkspace = reconcileHost.fake.workspaceRegistry.getWorkspace(scratchCwd)
+    assert.ok(reconciledWorkspace, 'startup reconciliation must create a workspace for the orphaned Ria session')
+    assert.equal(reconciledWorkspace.title, 'U2 连接测试')
+    assert.deepEqual(reconciledWorkspace.sessionIds, [targetSession.id])
+    assert.equal(reconcileHost.fake.workspaceRegistry.getWorkspace(userCwd), undefined,
+      'startup reconciliation must not adopt user-owned sessions')
+    assert.equal(reconcileHost.fake.workspaceRegistry.getWorkspace(inspectorCwd), undefined,
+      'Inspector sessions have their own workspace path and must be skipped')
+    assert.equal(reconciledWorkspace.sessionIds.includes(subagentSession.id), false)
+    assert.equal(reconciledWorkspace.sessionIds.includes(sideSession.id), false)
+    assert.equal(reconciledWorkspace.sessionIds.includes(archivedSession.id), false)
+    const createsAfterStart = reconcileHost.fake.workspaceRegistry.createCalls.length
+    await reconcileBoot.reconcileWorkspaceSessions()
+    await reconcileBoot.reconcileWorkspaceSessions()
+    assert.equal(reconcileHost.fake.workspaceRegistry.createCalls.length, createsAfterStart,
+      'workspace reconciliation must be idempotent')
+    assert.deepEqual(reconciledWorkspace.sessionIds, [targetSession.id])
+    await reconcileBoot.dispose()
+  }
+
+  // Relay mode: no state.sqlite, no Chat/Supervisor/channel startup.
   const relayRoot = freshRoot('dsh-ria-relay-')
   const relayHost = makeHostContext()
   const relay = applyRiaPlugin(relayHost.fake, { stateDir: relayRoot, role: 'relay' })

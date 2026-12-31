@@ -84,7 +84,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 
 #### B. `create(spec)` 与 `inspector: true` 隔离
 1. 调用 `ctx.sessionController.create({ cwd, ...(spec.preset ? { agentPreset: spec.preset } : {}) })`（不传 `sessionId`、不传 `workspaceId`）；`spec.inspector === true` 时 `cwd` 固定为 `<riaRoot>/inspectors` 并先创建该目录；
-2. 非 Inspector 通过 `ctx.workspaceRegistry?.resolveByPath?.(cwd)` 挂到已有工作区；Inspector 通过 `workspaceRegistry.create(<riaRoot>/inspectors, 'Ria Inspectors')` 创建/复用专属工作区并 `attachSession(sessionId)`（不挂到目标业务工作区；尽力操作，失败不阻断）；
+2. 非 Inspector 先 `ctx.workspaceRegistry?.resolveByPath?.(cwd)` 查找已有工作区；未命中时 `workspaceRegistry.create(cwd, spec.workspaceTitle ?? basename(cwd))` 创建（`workspaceTitle` 由 Supervisor 从 Ria Workspace 名称透传，缺省回退目录 basename），再 `attachSession(sessionId)`；已存在则直接 attach，不重复创建。Inspector 通过 `workspaceRegistry.create(<riaRoot>/inspectors, 'Ria Inspectors')` 创建/复用专属工作区并 `attachSession(sessionId)`（不挂到目标业务工作区）。attach 失败或找不到 Workspace 时写 `workspace.attach_failed` 审计（含 `sessionId / cwd / workspaceId / reason / error`），不阻断执行者创建；
 3. `const { agent } = await ctx.sessionController.resolveAgent(sessionId)`（失败抛错）；
 4. 若 `spec.title` 非空，调 `await ctx.sessionController.rename({ sessionId, title: spec.title })`；
 5. 若 `spec.model?.provider && spec.model?.model`：先 `const resolved = await ctx.llm.resolveCallConfig({ provider, model, reasoningEffort })`，再调 `agent.model.select(resolved)` + `await ctx.sessions.flush(agent.session)`（**严禁调 `sessionController.selectModel()`**）；

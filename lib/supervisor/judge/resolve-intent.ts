@@ -798,6 +798,7 @@ async function resolveCreateExecutor(
   const createSpec: ResolvedScopeCreateExecutor['createSpec'] = {
     cwd: targetCwd,
     title,
+    workspaceTitle: workspace.name,
     ...(preset !== null ? { preset } : {}),
     ...(model !== null ? { model } : {}),
     ...(sandboxMode !== null ? { sandboxMode } : {}),

@@ -525,6 +525,7 @@ export interface DshWorkspaceRegistry {
   list?(): readonly DshWorkspace[]
   create?(path: string, title?: string): Promise<DshWorkspace>
   resolveByPath?(path: string): Promise<DshWorkspace | undefined>
+  resolveBySession?(sessionId: string): DshWorkspace | undefined
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
 }
 

@@ -292,6 +292,10 @@ try {
   ))
   assert.ok(driver.listSessions !== undefined)
 
+  // Remove the host Workspace so the ticket-created executor must recreate it
+  // using the Ria Workspace display name passed by the dispatcher.
+  fake.workspaceRegistry.removeWorkspace(cwd)
+
   // One approved ticket create can immediately create a dedicated executor and dispatch to it,
   // instead of first creating an empty executor or reusing a busy preferred executor.
   const newExecutorTicketOutcome = okOrFail(await service.submit({
@@ -318,6 +322,10 @@ try {
   const newExecutorAgent = fake.getAgent(newExecutorTicket.executorId)
   assert.ok(newExecutorAgent)
   assert.equal(newExecutorAgent.session.header.agentPreset, 'reviewer')
+  const recreatedWorkspace = fake.workspaceRegistry.getWorkspace(cwd)
+  assert.ok(recreatedWorkspace, 'ticket-dispatched new executor must create a missing host Workspace')
+  assert.equal(recreatedWorkspace.title, 'E2E Workspace')
+  assert.ok(recreatedWorkspace.sessionIds.includes(newExecutorTicket.executorId))
 
   const observeOutcome = okOrFail(await service.submit({
     tool: 'ria_chat_scope',

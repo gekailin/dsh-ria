@@ -888,6 +888,7 @@ export interface ResolvedScopeCreateExecutor {
   createSpec: {
     cwd: string
     title: string
+    workspaceTitle?: string
     preset?: string
     model?: ModelRef
     sandboxMode?: SandboxMode

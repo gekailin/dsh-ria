@@ -14,6 +14,8 @@ import type {
   PhaseACognitionEntry,
   PhaseAInput,
   PhaseAWorkspaceProfile,
+  PendingConfirmationContext,
+  ResolvedConfirmationReply,
   SemanticGateInput,
 } from './gate-types.ts'
 import {
@@ -68,6 +70,34 @@ function renderPhaseACognitions(entries: readonly PhaseACognitionEntry[]): strin
     .sort((a, b) => a.cognitionId.localeCompare(b.cognitionId))
     .map(entry => `- [${entry.cognitionId}] scope=${entry.scope} kind=${entry.kind} important=${entry.important ? 'true' : 'false'} 标题：${entry.title}\n  正文：${clip(entry.body, 1200)}`)
     .join('\n')
+}
+
+function renderPendingConfirmation(pending: PendingConfirmationContext | null | undefined): string[] {
+  if (pending === undefined || pending === null) return []
+  return [
+    '## 待确认请示上下文（上一轮 Gate 拦截摘要）',
+    json({
+      sourceTurn: pending.sourceTurn,
+      tool: pending.tool,
+      reason: clip(pending.reason, 800),
+      ...(pending.question !== undefined ? { question: clip(pending.question, 600) } : {}),
+      ...(pending.options !== undefined ? { options: pending.options } : {}),
+      ...(pending.candidates !== undefined ? { candidates: pending.candidates } : {}),
+      ...(pending.workspaceDrafts !== undefined && pending.workspaceDrafts.length > 0
+        ? { workspaceDrafts: pending.workspaceDrafts }
+        : {}),
+    }),
+    '',
+  ]
+}
+
+function renderConfirmationReplyLine(reply: ResolvedConfirmationReply | null | undefined): string[] {
+  if (reply === undefined || reply === null) return []
+  if (reply.kind === 'option') return []
+  if (reply.kind === 'sandbox_choice') {
+    return [`- 本回合用户短回复明确选择了沙箱权限：${reply.sandboxMode}（原文：${clip(reply.text, 200)}，对应第 ${reply.sourceTurn} 轮请示）`]
+  }
+  return [`- 本回合用户短回复为对第 ${reply.sourceTurn} 轮请示的直接肯定确认：${clip(reply.text, 200)}`]
 }
 
 const JSON_ONLY_RULE = '只输出一个合法 JSON 对象，不要输出 Markdown 代码块、解释或额外文字。'
@@ -513,9 +543,11 @@ export function buildSemanticGatePrompt(input: SemanticGateInput): JudgePrompt {
       ? '（无）'
       : (evidence.recentAssistantMessages ?? []).map(message => `- seq=${message.seq} turn=${message.turn}：${clip(message.text, 2000)}`).join('\n'),
     ...(evidence.resolvedOptionReply != null
-      ? [`- 本回合用户短回复匹配上一轮选项：${evidence.resolvedOptionReply.label}. ${clip(evidence.resolvedOptionReply.text, 500)}（仅解析指代，不构成人类授权）`]
+      ? [`- 本回合用户短回复匹配上一轮选项：${evidence.resolvedOptionReply.label}. ${clip(evidence.resolvedOptionReply.text, 500)}（结合当前人类回复与上一轮请示核对授权一致性）`]
       : []),
+    ...renderConfirmationReplyLine(evidence.resolvedConfirmationReply),
     '',
+    ...renderPendingConfirmation(evidence.pendingConfirmation),
     '## 本回合人类原话（仅 current turn）',
     evidence.currentTurnHumanMessages.length === 0
       ? '（无）'
@@ -595,7 +627,13 @@ export function buildSemanticGatePrompt(input: SemanticGateInput): JudgePrompt {
     '- 对同一计划链的相邻步骤使用一致授权标准：不得无理由批准修复步骤却拒绝后续复查步骤；若任一步超出历史 Plan 范围或需要新的人类授权，则都应 reject 并给出 need_user_confirm。',
     '- 最近 Assistant 消息只用于理解上一轮 Ria 已向用户展示的选项、编号或候选项，本身不是人类授权，也不能替代人类原话。',
     '- 当近期真实人类消息是对上一轮 Assistant 所列选项/编号的简短选择（如「A」「2」「第一个」），应结合该 Assistant 消息解析其含义并视为用户已作出选择；不得以选项原文未再次出现在人类消息中为由拒绝。',
+    '- 当「待确认请示上下文」或紧邻的上一轮 Assistant 消息刚刚向用户提出了明确单一请示，而本回合人类原话为直接肯定或沙箱选择（如「确认」「同意」「同意授权」「可以」「好」「行」「就这样」「read-only」「workspace-write」）且无否定意图时，应视为用户确认了该请示并 approve，严禁要求用户照抄整句或重复说明任务。',
+    '- 向处于 observe（仅关注）模式的会话派单时：若本回合人类原话明确指派任务（如「让顾问复核一下」「先让顾问查查…」）、肯定回复了上一轮关于向其派单的请示（如「同意授权」），或在已获授权的 active Plan 闭环相邻步骤中推进，应 approve；仅当用户只要求原文转发/传话或未授权派单时才 reject(need_user_confirm)。',
+    '- 临时工作区（kind="temp"，位于 <riaRoot>/scratch/）的目录编号后缀由系统内部生成；只要用户已确认使用临时工作区及沙箱权限，不得因编号后缀差异拒单。',
     '- 当 intent 携带 newExecutor（Resolve 展开为 dispatchSpec 新建执行者）时，核对人类原话或可信提问回答是否明确授权新建执行者、工单 goal 是否写明具体任务即可；标题、沙箱等执行元数据可由 Ria 在授权范围内拟定，不得仅因未逐字出现在人类原话中而反复拒绝。若未授权新建执行者，或任务/权限仍不明确，仍 reject 且 code="need_user_confirm"。',
+    '- 新建工作区（newWorkspaces 非空）不得以“元数据可由 Ria 拟定”为由绕过审批：必须确认工作区路径（或临时工作区）、执行者与沙箱权限已经展示并获用户确认，否则必须 reject 且 code="need_user_confirm"。',
+    '- 必须核对任务实际目标路径/系统域与目标工作区 cwd 是否匹配：把 DSH 宿主配置（如 ~/.dsh/profiles/...）、全局系统环境或跨仓库写任务派给不匹配的业务代码工作区（如 dsh-ria）时，必须 reject 且 code="need_user_confirm"。',
+    '- 变更既有会话的 sandboxMode / permission（如从 read-only 改为 workspace-write 或 danger-full-access）属于高风险操作：仅当用户本轮原话明确要求调整权限/沙箱、或明确确认了上一轮关于提权/改沙箱的请示时才可 approve；若用户本轮只是询问/查看设置开关状态而未确认变更目标会话沙箱，必须 reject 且 code="need_user_confirm"。',
     '- 用户以短句确认新建执行者并派发（如「新建独立执行者立即派」）时，应结合紧邻且主题一致的近期人类消息与该工单已展开的 goal 判断；授权与任务一致就 approve，不得反复要求用户重述任务、标题或沙箱。',
     '- 高风险写、权限提升（如 danger-full-access）、跨工作区等仍必须有人类原话或可信提问回答的明示授权；chatContext 不能替代可信人类输入。',
     '',
@@ -661,9 +699,11 @@ export function buildPhaseAPrompt(input: PhaseAInput): JudgePrompt {
       ? '（无）'
       : (input.recentAssistantMessages ?? []).map(message => `- seq=${message.seq} turn=${message.turn}：${clip(message.text, 2000)}`).join('\n'),
     ...(input.resolvedOptionReply != null
-      ? [`- 本回合用户短回复匹配上一轮选项：${input.resolvedOptionReply.label}. ${clip(input.resolvedOptionReply.text, 500)}（仅解析指代，不构成人类授权）`]
+      ? [`- 本回合用户短回复匹配上一轮选项：${input.resolvedOptionReply.label}. ${clip(input.resolvedOptionReply.text, 500)}（结合当前人类回复与上一轮请示核对）`]
       : []),
+    ...renderConfirmationReplyLine(input.resolvedConfirmationReply),
     '',
+    ...renderPendingConfirmation(input.pendingConfirmation),
     '## 全局规则/经验（仅 active，scope=global）',
     renderPhaseACognitions(globalRules),
     '',
@@ -692,7 +732,8 @@ export function buildPhaseAPrompt(input: PhaseAInput): JudgePrompt {
     '',
     '## 约束',
     '- workspace 必须是四选一：existing(workspaceId) / create(name, path, driverId?) / temp(name?) / need_user_confirm(reason, options?)。',
-    '- 只在用户原话明确指向已有项目或 workspaceHint 命中时选 existing；新建目录若原话未明确确认路径，选 need_user_confirm。',
+    '- workspaceHint 与 executorHint 仅作参考，不等同于用户授权；不得因 Chat 传入了 workspaceHint/executorHint 就无条件选 existing。必须核对任务实际要操作的目录或系统域（如 ~/.dsh/ 宿主配置、全局环境、远端主机、其他仓库）与候选工作区 cwd 是否匹配；若任务属于宿主/全局/跨仓库操作且候选工作区中无对应工作区，必须返回 need_user_confirm，严禁误派给 dsh-ria 等不匹配的业务代码工作区。',
+    '- 只在用户原话明确指向已有项目、或任务域与候选工作区真实匹配时选 existing；新建目录若原话未明确确认路径，选 need_user_confirm。若「待确认请示上下文」已给出固定的 temp scratch 草案且用户已确认临时工作区，返回 kind="temp" 即可，Resolve 会复用固定路径。',
     '- 通用调研与已有项目领域相关但无法确定归属时选 need_user_confirm。',
     '- accessMode 只能是 "read" 或 "write"，依据用户原话判断（只读审阅/调研/解释默认 read；修改文件/实现/提交为 write）。',
     '- preferredExecutorId 仅在用户显式点名执行者时填写，且必须来自上方执行者画像；否则为 null。',

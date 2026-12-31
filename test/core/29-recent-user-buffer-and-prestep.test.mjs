@@ -4,7 +4,7 @@ import {
   RecentUserBuffer,
 } from '../../lib/chat/recent-user-buffer.ts'
 import { ChatSessionController } from '../../lib/chat/chat-controller.ts'
-import { resolvePreviousOptionReply } from '../../lib/supervisor/judge/gate-types.ts'
+import { resolveConfirmationReply, resolvePreviousOptionReply } from '../../lib/supervisor/judge/gate-types.ts'
 import { makeHarness } from '../support/harness.ts'
 
 const harnesses = []
@@ -800,6 +800,77 @@ try {
     }
     assert.equal(resolvePreviousOptionReply(noLogSnapshot)?.label, 'A',
       'stale/zero seq falls back to turn ordering')
+  }
+
+  // S2: Per-turn assistant deduplication (drops Step 1 preamble), 8-turn / 12k budget,
+  //     and turn-bounded pendingConfirmation + workspaceDrafts retention.
+  {
+    const h = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: h.clock,
+    })
+    for (let turn = 1; turn <= 8; turn += 1) {
+      buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: turn * 10, time: 1000 + turn * 10, data: { turn } })
+      // Step 1 preamble and Step 2 final reply on the same turn: only the final reply should stay.
+      buffer.onSessionEvent('S-chat', {
+        type: 'assistant/message',
+        seq: turn * 10 + 1,
+        time: 1000 + turn * 10 + 1,
+        data: { turn, message: { role: 'assistant', content: [{ type: 'text', text: `收到，第 ${turn} 轮我来处理…` }] } },
+        surfaceOp: 'append',
+      })
+      buffer.onSessionEvent('S-chat', {
+        type: 'assistant/message',
+        seq: turn * 10 + 2,
+        time: 1000 + turn * 10 + 2,
+        data: { turn, message: { role: 'assistant', content: [{ type: 'text', text: `第 ${turn} 轮最终结论：是否继续？` }] } },
+        surfaceOp: 'append',
+      })
+      buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: turn * 10 + 3, time: 1000 + turn * 10 + 3, data: { turn, reason: 'completed' } })
+    }
+    const snap8 = buffer.snapshot()
+    assert.equal(snap8.recentAssistantMessages.length, 8, 'assistant window retains 8 full turns')
+    assert.equal(snap8.recentAssistantMessages.some(item => item.text.includes('收到，第')), false,
+      'Step 1 progress preambles must be overwritten by the turn final reply')
+    assert.ok(snap8.recentAssistantMessages[0].text.includes('第 1 轮最终结论'))
+    assert.ok(snap8.recentAssistantMessages[7].text.includes('第 8 轮最终结论'))
+
+    buffer.recordPendingConfirmation({
+      sourceTurn: 8,
+      tool: 'ria_chat_tickets',
+      reason: '需确认临时工作区与沙箱权限',
+      question: '请确认沙箱 read-only 或 workspace-write',
+      options: ['read-only', 'workspace-write'],
+      workspaceDrafts: [{
+        sourceTurn: 8,
+        tool: 'ria_chat_tickets',
+        workspaceId: 'workspace-fixed-1',
+        name: 'U2 连接测试',
+        driverId: 'dsh',
+        cwd: '/tmp/scratch/workspace-fixed-1',
+        kind: 'temp',
+        executorTitle: 'U2 连接测试',
+        sandboxMode: 'workspace-write',
+        accessMode: 'read',
+      }],
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 90, time: 2000, data: { turn: 9 } })
+    buffer.onPreStepClaimed(9, [{ id: 'u9', source: { kind: 'user' }, content: 'read-only' }])
+    buffer.onSessionEvent('S-chat', { type: 'user/message', seq: 91, time: 2001, data: { source: { kind: 'user' }, content: 'read-only' }, surfaceOp: 'append' })
+    const snap9 = buffer.snapshot()
+    assert.equal(snap9.pendingConfirmation?.sourceTurn, 8)
+    assert.equal(snap9.pendingWorkspaceDrafts?.[0]?.workspaceId, 'workspace-fixed-1')
+    const resolvedConfirm = resolveConfirmationReply(snap9)
+    assert.equal(resolvedConfirm?.kind, 'sandbox_choice')
+    assert.equal(resolvedConfirm?.sandboxMode, 'read-only')
+    assert.equal(resolvedConfirm?.sourceTurn, 8)
+
+    // Turn-bounded expiration (zero timers): after >4 turns, stale pendingConfirmation expires automatically.
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 140, time: 3000, data: { turn: 14 } })
+    buffer.onPreStepClaimed(14, [{ id: 'u14', source: { kind: 'user' }, content: '确认' }])
+    assert.equal(buffer.snapshot().pendingConfirmation, undefined)
+    assert.equal(buffer.snapshot().pendingWorkspaceDrafts, undefined)
   }
 
   console.log('29-recent-user-buffer-and-prestep ok')

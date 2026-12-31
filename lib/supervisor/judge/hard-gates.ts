@@ -2,17 +2,27 @@
 // Pre-resolve checks reject unauthorized intents before Phase A / semantic LLM calls;
 // post-resolve checks implement the 0-LLM fast-approve paths and remaining hard rules.
 
-import { isClaimed } from '../../storage/rules.ts'
+import { isClaimed, normalizeCwd } from '../../storage/rules.ts'
 import type { ReadonlyRiaStorage } from '../../storage/storage.ts'
-import type { Executor, PlanItem, RiaSettings, Ticket } from '../../storage/types.ts'
-import { hasId, reject, resolvePreviousOptionReply } from './gate-types.ts'
+import type { Executor, PlanItem, RiaSettings, SandboxMode, Ticket } from '../../storage/types.ts'
+import {
+  activePendingWorkspaceDrafts,
+  extractSandboxModeChoice,
+  hasId,
+  reject,
+  resolveConfirmationReply,
+  resolvePreviousOptionReply,
+} from './gate-types.ts'
 import type {
   ChatToolIntent,
   GateRejectDetails,
+  PendingWorkspaceDraft,
   RecentUserMessage,
   RecentUserSnapshot,
   ResolveEnvironment,
+  ResolvedBatchPlan,
   ResolvedPlanBatch,
+  ResolvedScopePlan,
   ResolvedStopPlan,
   ResolvedToolPlan,
 } from './gate-types.ts'
@@ -42,14 +52,19 @@ export function currentTurnHumanMessages(snapshot: RecentUserSnapshot): RecentUs
 }
 
 const EXPLICIT_DISPATCH_CUE = /派单|派发|派活|建单|新建(?:工单|任务|执行者)|创建(?:工单|任务)|改派(?:工单)?|立即派|派给|dispatch|create\s+(?:a\s+)?ticket|new\s+ticket|assign\s+(?:a\s+)?(?:ticket|task)/i
-const BROAD_DISPATCH_CUE = /交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|执行|处理|跑|修复|实现|开发|修改|检查|验证|跟进|推进|开工|接手|干活|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check/i
+const BROAD_DISPATCH_CUE = /交给|交由|安排|要求|指示|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手|复核|复查|查查|排查|调研|审阅|审核|看看|分析)|执行|处理|跑|修复|实现|开发|修改|检查|验证|复核|复查|查查|排查|调研|审阅|审核|跟进|推进|开工|接手|干活|同意授权|授权|dispatch|execute|run|fix|implement|handle|create (?:a )?(?:ticket|task)|check|review|audit|investigate/i
 const NEGATED_DISPATCH = /不(?:要|需|用|必)?(?:派单|派发|派活|建单|新建(?:工单|任务)|创建(?:工单|任务)|改派|立即派|派给|dispatch|create\s+(?:a\s+)?ticket)/gi
-const FORWARD_INSTRUCTION = /转发|转给|转述|转告|传话|发给|forward/i
-const FORWARD_SHORTHAND = /^(?:请|帮我|麻烦)?\s*转(?!换|向|行|移|化|正|折)[^：:]{1,24}$/i
+const FORWARD_LEADING_VERB = /^(?:(?:请|帮我|麻烦|直接|先|只|仅)\s*)*(?:(?:原样|原文|直接)\s*)?(?:转发|转给|转述|转告|传话|forward\b)/i
+const FORWARD_SEND_TO = /^(?:(?:请|帮我|麻烦|直接|先|只|仅)\s*)*发给(?!.{0,16}的(?:通知|消息|简报|提示))/i
+const FORWARD_BA = /^(?:(?:请|帮我|麻烦|直接|先|只|仅)\s*)*把.{1,60}(?:转发|转给|转述|转告|传话|发给)/i
+const FORWARD_SHORTHAND = /^(?:请|帮我|麻烦)?\s*转(?!换|向|行|移|化|正|折)[^：:，,。！？!?\n]{1,24}$/i
 
 function looksLikeForwardInstruction(text: string): boolean {
-  const firstClause = text.split(/[：:]/)[0] ?? text
-  return FORWARD_INSTRUCTION.test(firstClause) || FORWARD_SHORTHAND.test(firstClause.trim())
+  const firstClause = (text.split(/[：:]/)[0] ?? text).trim()
+  return FORWARD_LEADING_VERB.test(firstClause)
+    || FORWARD_SEND_TO.test(firstClause)
+    || FORWARD_BA.test(firstClause)
+    || FORWARD_SHORTHAND.test(firstClause)
 }
 
 function dispatchInstructionText(text: string): string {
@@ -66,7 +81,7 @@ function hasBroadDispatchCue(text: string): boolean {
 
 const HOUSEKEEPING_CUE = /清理|取消|删除|归档|移除/
 const HOUSEKEEPING_TARGET = /工单|摸底|任务|T-[A-Za-z0-9-]+|(?:清理|取消|删除|归档|移除)(?:这|那|两|三|几)?(?:张|个)?单/i
-const NEW_WORK_CUE = /派单|派发|派活|建单|新建|创建|开单|做|实现|开发|修|改|处理|检查|验证|排查|复核|复查|跟进|推进|跑|执行|写|加|删|优化|重构|测试|部署|提交|继续|开始|安排|交给|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|看看|查看|调研|分析|确认|同意|追加|按上述|整理|清理|补|完成|解决|上线|发布|回滚|审阅|审核|handle|fix|implement|run|check|test|review|verify|write|add|update|modify|continue|start|dispatch|execute|create|build|develop|process/i
+const NEW_WORK_CUE = /派单|派发|派活|建单|新建|创建|重建|另建|重派|重开|改派|开单|做|实现|开发|修|改|处理|检查|验证|排查|复核|复查|跟进|推进|跑|执行|写|加|删|优化|重构|测试|部署|提交|继续|开始|安排|交给|让.{0,20}(?:做|跑|执行|处理|修|改|实现|开发|检查|验证|跟进|推进|接手)|看看|查看|调研|分析|确认|同意|追加|按上述|整理|清理|补|完成|解决|上线|发布|回滚|审阅|审核|handle|fix|implement|run|check|test|review|verify|write|add|update|modify|continue|start|dispatch|execute|create|recreate|rebuild|build|develop|process/i
 
 function stripHousekeepingWords(text: string): string {
   return text.replace(/(?:清理|取消|删除|归档|移除|工单|摸底|任务|两张|这些|这个|那个|请|帮我|把|一下|掉|了|的)/g, '')
@@ -95,6 +110,233 @@ export function hasExplicitDispatchAuthorization(snapshot: RecentUserSnapshot): 
   if (optionReply === null) return false
   if (hasExplicitDispatchCue(optionReply.text)) return true
   return !forwardOnly && hasBroadDispatchCue(optionReply.text)
+}
+
+/** True when this human turn consists solely of raw-forward phrasing without explicit dispatch authorization. */
+function isPureForwardOnlyHumanTurn(snapshot: RecentUserSnapshot): boolean {
+  const messages = currentTurnHumanMessages(snapshot)
+  if (messages.length === 0) return false
+  const optionReply = resolvePreviousOptionReply(snapshot)
+  if (optionReply !== null && (hasExplicitDispatchCue(optionReply.text) || hasBroadDispatchCue(optionReply.text))) {
+    return false
+  }
+  let sawForward = false
+  for (const message of messages) {
+    const text = message.text.trim()
+    if (text.length === 0) continue
+    const instruction = dispatchInstructionText(text)
+    if (hasExplicitDispatchCue(instruction)) return false
+    if (looksLikeForwardInstruction(text)) {
+      sawForward = true
+    } else {
+      return false
+    }
+  }
+  return sawForward
+}
+
+function sameNormalizedLocator(driverId: string, left: string, right: string): boolean {
+  try {
+    return normalizeCwd(driverId, left) === normalizeCwd(driverId, right)
+  } catch {
+    return left === right
+  }
+}
+
+/** Collect new-workspace creation drafts that require explicit user confirmation (C-f154a8f4-5). */
+export function collectNewWorkspaceConfirmationDrafts(
+  intent: ChatToolIntent,
+  resolved: ResolvedToolPlan | undefined,
+  snapshot: RecentUserSnapshot,
+): PendingWorkspaceDraft[] {
+  if (resolved === undefined) return []
+  if (intent.tool === 'ria_chat_tickets') {
+    const plan = resolved as ResolvedBatchPlan
+    if (plan.newWorkspaces.length === 0) return []
+    const out: PendingWorkspaceDraft[] = []
+    for (const workspace of plan.newWorkspaces) {
+      const create = plan.creates.find(item =>
+        (item.workspace.kind === 'create' || item.workspace.kind === 'temp')
+        && item.workspace.workspaceId === workspace.workspaceId,
+      )
+      const sandboxMode = create?.dispatchSpec?.sandboxMode
+        ?? (create !== undefined ? (create.accessMode === 'read' ? 'read-only' : 'workspace-write') : null)
+      out.push({
+        sourceTurn: snapshot.activeTurn,
+        tool: 'ria_chat_tickets',
+        workspaceId: workspace.workspaceId,
+        name: workspace.name,
+        driverId: workspace.driverId,
+        cwd: workspace.cwd,
+        kind: workspace.kind,
+        executorTitle: create?.dispatchSpec?.title ?? null,
+        sandboxMode,
+        accessMode: create?.accessMode ?? null,
+      })
+    }
+    return out
+  }
+  if (intent.tool === 'ria_chat_scope') {
+    const plan = resolved as ResolvedScopePlan
+    if (plan.newWorkspaces.length === 0) return []
+    const out: PendingWorkspaceDraft[] = []
+    const seen = new Set<string>()
+    for (const create of plan.createExecutors) {
+      if (!create.workspace.create || create.workspace.draft === undefined) continue
+      const draft = create.workspace.draft
+      seen.add(draft.workspaceId)
+      out.push({
+        sourceTurn: snapshot.activeTurn,
+        tool: 'ria_chat_scope',
+        workspaceId: draft.workspaceId,
+        name: draft.name,
+        driverId: draft.driverId,
+        cwd: draft.cwd,
+        kind: draft.kind,
+        executorTitle: create.title,
+        sandboxMode: create.sandboxMode,
+        accessMode: null,
+      })
+    }
+    // Adopting existing unmanaged host sessions (sessionChanges.length > 0) registers
+    // their existing directory metadata without creating a new directory/executor.
+    if (plan.sessionChanges.length === 0) {
+      for (const workspace of plan.newWorkspaces) {
+        if (seen.has(workspace.workspaceId)) continue
+        out.push({
+          sourceTurn: snapshot.activeTurn,
+          tool: 'ria_chat_scope',
+          workspaceId: workspace.workspaceId,
+          name: workspace.name,
+          driverId: workspace.driverId,
+          cwd: workspace.cwd,
+          kind: workspace.kind,
+          executorTitle: null,
+          sandboxMode: null,
+          accessMode: null,
+        })
+      }
+    }
+    return out
+  }
+  return []
+}
+
+const NEW_WORKSPACE_REJECT_RE = /不同意|不确认|不要新建|不新建|取消新建|拒绝|暂不|先不|复用现有|不创建|cancel|reject|deny/i
+const NEW_WORKSPACE_APPROVE_CUE_RE = /确认|同意|同意授权|批准|允许|可以|好|行|就用|用这个|用新的临时工作区|用临时工作区|新建工作区|创建工作区|confirm|approve|yes|ok/i
+const DANGER_SANDBOX_EXPLICIT_RE = /danger-full-access|完全访问/i
+
+function sandboxAllowedByChoice(chosen: SandboxMode | null, requested: SandboxMode | null): boolean {
+  if (chosen === null || requested === null) return true
+  if (chosen === 'read-only') return requested === 'read-only'
+  if (chosen === 'workspace-write') return requested !== 'danger-full-access'
+  return true
+}
+
+function isNewWorkspaceDraftConfirmed(draft: PendingWorkspaceDraft, snapshot: RecentUserSnapshot): boolean {
+  if (!snapshot.isHumanTurn) return false
+  const messages = currentTurnHumanMessages(snapshot)
+  const combined = messages.map(message => message.text.trim()).filter(Boolean).join('\n')
+  if (combined.length === 0) return false
+
+  const confirmation = resolveConfirmationReply(snapshot)
+  const optionReply = resolvePreviousOptionReply(snapshot)
+  const explicitSandbox = confirmation?.sandboxMode ?? extractSandboxModeChoice(combined)
+
+  if (draft.sandboxMode === 'danger-full-access') {
+    const dangerMentioned = DANGER_SANDBOX_EXPLICIT_RE.test(combined)
+      || (confirmation !== null && DANGER_SANDBOX_EXPLICIT_RE.test(confirmation.text))
+    if (!dangerMentioned) return false
+  }
+
+  // 1. Confirmed against a prior-turn cached PendingWorkspaceDraft (keeps workspaceId fixed).
+  const priorDrafts = activePendingWorkspaceDrafts(snapshot, { allowSameTurn: false })
+  const matchedPrior = priorDrafts.find(prior => {
+    if (prior.driverId !== draft.driverId || prior.kind !== draft.kind) return false
+    if (draft.kind === 'temp') {
+      return prior.workspaceId === draft.workspaceId
+        || sameNormalizedLocator(draft.driverId, prior.cwd, draft.cwd)
+    }
+    return sameNormalizedLocator(draft.driverId, prior.cwd, draft.cwd)
+  })
+  if (matchedPrior !== undefined) {
+    if (NEW_WORKSPACE_REJECT_RE.test(combined)) return false
+    if (optionReply !== null && NEW_WORKSPACE_REJECT_RE.test(optionReply.text)) return false
+    const hasQuestionAnswer = messages.some(message => message.origin === 'question_answer')
+    const positive = confirmation !== null
+      || hasQuestionAnswer
+      || NEW_WORKSPACE_APPROVE_CUE_RE.test(combined)
+      || explicitSandbox !== null
+    if (positive && sandboxAllowedByChoice(explicitSandbox, draft.sandboxMode)) {
+      return true
+    }
+  }
+
+  // 2. Trusted ask_user_question card answer or numbered option reply explicitly confirming this workspace.
+  const hasQuestionAnswer = messages.some(message => message.origin === 'question_answer')
+  if (hasQuestionAnswer || optionReply !== null) {
+    const selectedText = optionReply?.text ?? combined
+    if (!NEW_WORKSPACE_REJECT_RE.test(selectedText) && !NEW_WORKSPACE_REJECT_RE.test(combined)) {
+      const matchesTarget = draft.kind === 'temp'
+        ? /临时工作区|scratch/i.test(selectedText) || selectedText.includes(draft.cwd)
+        : selectedText.includes(draft.cwd) || selectedText.includes(draft.name)
+      if (matchesTarget && sandboxAllowedByChoice(explicitSandbox, draft.sandboxMode)) {
+        return true
+      }
+    }
+  }
+
+  // 3. Single-turn explicit human authorization stating path (or temp + delegate/sandbox) and sandbox.
+  if (NEW_WORKSPACE_REJECT_RE.test(combined)) return false
+  const explicitCreateOrApprove = /(?:批准|确认|同意|授权).{0,24}(?:新建|创建|用)|(?:新建|创建).{0,16}(?:工作区|执行者)|用(?:新的)?临时工作区/i.test(combined)
+  if (!explicitCreateOrApprove) return false
+  if (draft.kind === 'project') {
+    const mentionsPath = combined.includes(draft.cwd)
+    if (!mentionsPath) return false
+    if (explicitSandbox !== null) return sandboxAllowedByChoice(explicitSandbox, draft.sandboxMode)
+    return false
+  }
+  const mentionsTemp = /临时工作区|scratch/i.test(combined)
+  const delegatesDir = /(?:目录|路径).{0,10}(?:自定|自己定|系统分配|自动)|scratch/i.test(combined)
+  if (!mentionsTemp) return false
+  if (explicitSandbox !== null) return sandboxAllowedByChoice(explicitSandbox, draft.sandboxMode)
+  return delegatesDir && (draft.sandboxMode === null || draft.sandboxMode === 'read-only')
+}
+
+function evaluateNewWorkspaceHardGate(
+  intent: ChatToolIntent,
+  resolved: ResolvedToolPlan | undefined,
+  snapshot: RecentUserSnapshot,
+): GateRejectDetails | null {
+  const drafts = collectNewWorkspaceConfirmationDrafts(intent, resolved, snapshot)
+  if (drafts.length === 0) return null
+  const unconfirmed = drafts.filter(draft => !isNewWorkspaceDraftConfirmed(draft, snapshot))
+  if (unconfirmed.length === 0) return null
+  const summary = unconfirmed.map(draft => {
+    const pathDisplay = draft.kind === 'temp'
+      ? `${draft.cwd}（系统分配的临时 scratch 目录）`
+      : draft.cwd
+    const fields = [
+      `工作区路径：${pathDisplay}`,
+      `工作区名称：${draft.name}`,
+      `驱动：${draft.driverId}`,
+      `执行者：${draft.executorTitle ?? '待新建专用执行者'}`,
+      `沙箱权限：${draft.sandboxMode ?? '未指定'}`,
+      ...(draft.accessMode !== null ? [`访问模式：${draft.accessMode}`] : []),
+    ]
+    return fields.join('，')
+  }).join('；')
+  const singleTempOrRead = unconfirmed.length === 1 && (unconfirmed[0]?.kind === 'temp' || unconfirmed[0]?.accessMode === 'read')
+  const options = singleTempOrRead
+    ? ['确认新建工作区（沙箱 read-only）', '确认新建工作区（沙箱 workspace-write）', '取消，不新建工作区']
+    : ['确认按上述路径、执行者与沙箱权限新建工作区', '取消，不新建工作区']
+  return reject({
+    code: 'need_user_confirm',
+    reason: `新建工作区须经用户明确审批，请先向用户展示并确认：${summary}`,
+    question: `是否确认新建以下工作区与执行者？${summary}`,
+    options,
+    pendingWorkspaceDrafts: unconfirmed,
+  })
 }
 
 /** Same-turn explicit confirmation that the current running step may be interrupted. */
@@ -488,7 +730,31 @@ function postGate(input: HardGateInput): HardGateDecision {
         : storage.getExecutor(targetId)
       if (target === null) continue
       const isObserve = target.mode === 'observe' || create.observeExecutor?.executorId === targetId
-      if (isObserve && !hasExplicitDispatchAuthorization(snapshot)) {
+      if (!isObserve) continue
+      if (!snapshot.isHumanTurn) {
+        const scheduleTurn = snapshot.isScheduleTurn === true && snapshot.isScheduleChange !== true
+        const activePlan = create.planId !== null ? storage.getPlan(create.planId) : null
+        const wokenActivePlan = activePlan !== null
+          && activePlan.status === 'active'
+          && (activePlan.trigger == null || activePlan.trigger.firedAt != null)
+          && hasId(snapshot.activeTurnWakePlanIds, activePlan.planId)
+        if (!scheduleTurn && !wokenActivePlan) {
+          return {
+            kind: 'reject',
+            reject: reject({
+              code: 'need_user_confirm',
+              reason: `目标会话「${target.title}」处于仅关注（observe）模式，系统回调回合缺少本回合因果唤醒的 active Plan，禁止自动向其派单。`,
+              question: '是否授权向该 observe 会话派单？',
+              options: ['只转发原文，不建单', '明确授权向该会话派单（或先 takeover）'],
+            }),
+          }
+        }
+        continue
+      }
+      const blockedByForwardRedLine = (
+        snapshot.forwardAttemptedThisTurn === true && !hasExplicitDispatchAuthorization(snapshot)
+      ) || isPureForwardOnlyHumanTurn(snapshot)
+      if (blockedByForwardRedLine) {
         return {
           kind: 'reject',
           reject: reject({
@@ -500,6 +766,8 @@ function postGate(input: HardGateInput): HardGateDecision {
         }
       }
     }
+    const newWorkspaceReject = evaluateNewWorkspaceHardGate(intent, resolved, snapshot)
+    if (newWorkspaceReject !== null) return { kind: 'reject', reject: newWorkspaceReject }
     return { kind: 'semantic' }
   }
   if (intent.tool === 'ria_chat_plan') {
@@ -547,7 +815,12 @@ function postGate(input: HardGateInput): HardGateDecision {
     return { kind: 'semantic' }
   }
   if (intent.tool === 'ria_chat_respond') return { kind: 'semantic' }
-  if (intent.tool === 'ria_chat_scope' || intent.tool === 'ria_chat_memory') return { kind: 'semantic' }
+  if (intent.tool === 'ria_chat_scope') {
+    const newWorkspaceReject = evaluateNewWorkspaceHardGate(intent, resolved, snapshot)
+    if (newWorkspaceReject !== null) return { kind: 'reject', reject: newWorkspaceReject }
+    return { kind: 'semantic' }
+  }
+  if (intent.tool === 'ria_chat_memory') return { kind: 'semantic' }
   return { kind: 'semantic' }
 }
 

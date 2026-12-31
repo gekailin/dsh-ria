@@ -787,6 +787,37 @@ function baseFixture() {
     }],
   })
   assert.match(phaseAPromptWithWrite.prompt, /\[T-run\] driverId=dsh cwd=\/tmp\/w executor=exec-1 goal=修改鉴权中间件/)
+
+  // S3 prompt assertions: Phase A domain/hint rules, Semantic Gate pendingConfirmation,
+  // natural confirmation, observe, temp scratch suffix, new workspace, Turn 198 & Turn 285 rules.
+  assert.match(phaseAPrompt.prompt, /workspaceHint 与 executorHint 仅作参考，不等同于用户授权/)
+  assert.match(phaseAPrompt.prompt, /严禁误派给 dsh-ria 等不匹配的业务代码工作区/)
+  const s3GatePrompt = buildSemanticGatePrompt({
+    ...baseInput,
+    evidence: {
+      ...baseInput.evidence,
+      pendingConfirmation: {
+        sourceTurn: 264,
+        tool: 'ria_chat_tickets',
+        reason: '需确认新建临时工作区与沙箱权限',
+        question: '请确认临时工作区路径与沙箱权限',
+        options: ['read-only', 'workspace-write'],
+      },
+      resolvedConfirmationReply: {
+        kind: 'sandbox_choice',
+        text: 'read-only',
+        sandboxMode: 'read-only',
+        sourceTurn: 264,
+      },
+    },
+  })
+  assert.match(s3GatePrompt.prompt, /待确认请示上下文/)
+  assert.match(s3GatePrompt.prompt, /明确选择了沙箱权限：read-only/)
+  assert.match(s3GatePrompt.prompt, /严禁要求用户照抄整句或重复说明任务/)
+  assert.match(s3GatePrompt.prompt, /不得因编号后缀差异拒单/)
+  assert.match(s3GatePrompt.prompt, /新建工作区（newWorkspaces 非空）不得以“元数据可由 Ria 拟定”为由绕过审批/)
+  assert.match(s3GatePrompt.prompt, /把 DSH 宿主配置.*派给不匹配的业务代码工作区.*必须 reject/)
+  assert.match(s3GatePrompt.prompt, /若用户本轮只是询问\/查看设置开关状态而未确认变更目标会话沙箱，必须 reject/)
 }
 
 for (const h of harnesses) h.cleanup()

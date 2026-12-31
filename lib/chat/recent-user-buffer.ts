@@ -1,5 +1,12 @@
 import type { ClockPort } from '../supervisor/ports.ts'
-import type { RecentAssistantMessage, RecentUserMessage, RecentUserSnapshot } from '../supervisor/judge/gate-types.ts'
+import {
+  isPendingConfirmationFresh,
+  type PendingConfirmationContext,
+  type PendingWorkspaceDraft,
+  type RecentAssistantMessage,
+  type RecentUserMessage,
+  type RecentUserSnapshot,
+} from '../supervisor/judge/gate-types.ts'
 import type { AttachmentRef } from '../storage/types.ts'
 import {
   CHAT_RPC_PREFIX,
@@ -250,6 +257,8 @@ export interface RecentUserBufferOptions {
   getActiveVerdictTicketIds?: () => readonly string[]
   maxMessages?: number
   maxChars?: number
+  maxAssistantMessages?: number
+  maxAssistantChars?: number
   wakeMapLimit?: number
 }
 
@@ -263,7 +272,7 @@ function toAttachmentRefs(attachments: ChatInboundAttachment[] | undefined): Att
 }
 
 function truncateAssistantText(text: string): string {
-  return text.length <= 4000 ? text : '…' + text.slice(-3999)
+  return text.length <= 3000 ? text : '…' + text.slice(-2999)
 }
 
 /**
@@ -280,9 +289,13 @@ export class RecentUserBuffer {
   private readonly getActiveVerdictTicketIds: (() => readonly string[]) | undefined
   private readonly maxMessages: number
   private readonly maxChars: number
+  private readonly maxAssistantMessages: number
+  private readonly maxAssistantChars: number
   private readonly wakeMapLimit: number
   private messages: RecentUserMessage[] = []
   private assistantMessages: RecentAssistantMessage[] = []
+  private pendingConfirmation: PendingConfirmationContext | null = null
+  private pendingWorkspaceDrafts: readonly PendingWorkspaceDraft[] | null = null
   private activeTurn = 0
   private forwardAttemptedTurn: number | null = null
   private sessionTurn = 0
@@ -314,6 +327,8 @@ export class RecentUserBuffer {
     this.getActiveVerdictTicketIds = options.getActiveVerdictTicketIds
     this.maxMessages = options.maxMessages ?? 10
     this.maxChars = options.maxChars ?? 12_000
+    this.maxAssistantMessages = options.maxAssistantMessages ?? 8
+    this.maxAssistantChars = options.maxAssistantChars ?? 12_000
     this.wakeMapLimit = options.wakeMapLimit ?? 500
   }
 
@@ -679,14 +694,44 @@ export class RecentUserBuffer {
 
   private rememberAssistantMessage(message: RecentAssistantMessage): void {
     if (this.assistantMessages.some(existing => existing.seq === message.seq)) return
-    this.assistantMessages.push(message)
+    if (message.turn > 0) {
+      const sameTurnIndex = this.assistantMessages.findIndex(existing => existing.turn === message.turn)
+      if (sameTurnIndex >= 0) {
+        const existing = this.assistantMessages[sameTurnIndex]
+        if (existing !== undefined && message.seq < existing.seq) return
+        this.assistantMessages[sameTurnIndex] = message
+      } else {
+        this.assistantMessages.push(message)
+      }
+    } else {
+      this.assistantMessages.push(message)
+    }
     this.assistantMessages.sort((a, b) => a.seq - b.seq)
-    while (this.assistantMessages.length > 4) this.assistantMessages.shift()
+    while (this.assistantMessages.length > this.maxAssistantMessages) this.assistantMessages.shift()
     let total = this.assistantMessages.reduce((sum, item) => sum + item.text.length, 0)
-    while (total > 6000 && this.assistantMessages.length > 1) {
+    while (total > this.maxAssistantChars && this.assistantMessages.length > 1) {
       const removed = this.assistantMessages.shift()
       if (removed !== undefined) total -= removed.text.length
     }
+  }
+
+  /** Remember the latest unresolved need_user_confirm prompt/options across turns (zero timers). */
+  recordPendingConfirmation(entry: PendingConfirmationContext): void {
+    const drafts = entry.workspaceDrafts !== undefined && entry.workspaceDrafts.length > 0
+      ? entry.workspaceDrafts.map(item => ({ ...item }))
+      : undefined
+    this.pendingConfirmation = {
+      ...entry,
+      ...(entry.options !== undefined ? { options: [...entry.options] } : {}),
+      ...(entry.candidates !== undefined ? { candidates: [...entry.candidates] } : {}),
+      ...(drafts !== undefined ? { workspaceDrafts: drafts } : {}),
+    }
+    if (drafts !== undefined) this.pendingWorkspaceDrafts = drafts
+  }
+
+  clearPendingConfirmation(options: { clearWorkspaceDrafts?: boolean } = {}): void {
+    this.pendingConfirmation = null
+    if (options.clearWorkspaceDrafts === true) this.pendingWorkspaceDrafts = null
   }
 
   markContextAssistUsed(ticketId: string): void {
@@ -736,9 +781,25 @@ export class RecentUserBuffer {
   snapshot(): RecentUserSnapshot {
     const used = new Set<string>(this.usedContextAssistTicketIds)
     for (const ticketId of this.getUsedContextAssistTickets?.() ?? []) used.add(ticketId)
+    if (!isPendingConfirmationFresh(this.pendingConfirmation, this.activeTurn)) {
+      this.pendingConfirmation = null
+    }
+    if (this.pendingWorkspaceDrafts !== null && this.pendingWorkspaceDrafts.length > 0) {
+      const freshDrafts = this.pendingWorkspaceDrafts.filter(draft =>
+        isPendingConfirmationFresh({ sourceTurn: draft.sourceTurn, tool: draft.tool, reason: '' }, this.activeTurn),
+      )
+      this.pendingWorkspaceDrafts = freshDrafts.length > 0 ? freshDrafts : null
+    }
+    const pending = this.pendingConfirmation
+    const priorPending = pending !== null && (this.activeTurn <= 0 || pending.sourceTurn < this.activeTurn)
+      ? pending
+      : null
+    const drafts = this.pendingWorkspaceDrafts ?? pending?.workspaceDrafts
     return {
       messages: [...this.messages],
       recentAssistantMessages: [...this.assistantMessages],
+      ...(priorPending !== null ? { pendingConfirmation: priorPending } : {}),
+      ...(drafts !== undefined && drafts.length > 0 ? { pendingWorkspaceDrafts: drafts } : {}),
       forwardAttemptedThisTurn: this.forwardAttemptedTurn !== null && this.forwardAttemptedTurn === this.activeTurn,
       activeTurn: this.activeTurn,
       isHumanTurn: this.isHumanTurn,
@@ -757,6 +818,8 @@ export class RecentUserBuffer {
     this.generation += 1
     this.messages = []
     this.assistantMessages = []
+    this.pendingConfirmation = null
+    this.pendingWorkspaceDrafts = null
     this.activeTurn = 0
     this.sessionTurn = 0
     this.forwardAttemptedTurn = null

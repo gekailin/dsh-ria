@@ -126,6 +126,11 @@ export class TrackedReadonlyStorage implements ReadonlyRiaStorage {
     this.evidence.ticketIds.add(ticket.ticketId)
   }
 
+  /** Remove strict version tracking for a ticket (e.g. running user steer) while retaining gate evidence. */
+  untrackTicketVersion(ticketId: string): void {
+    this.ticketVersions.delete(ticketId)
+  }
+
   trackExecutor(executor: Executor): void {
     this.executorSnapshots.set(executor.executorId, expectedExecutorSnapshotOf(executor))
     this.evidence.executorIds.add(executor.executorId)

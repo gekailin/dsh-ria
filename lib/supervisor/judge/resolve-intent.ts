@@ -36,6 +36,8 @@ import type {
 import type { ExecutorCapabilities, ProbeOptions, SessionSnapshot } from '../../executor/types.ts'
 import type { ExecutorRegistry } from '../../executor/registry.ts'
 import {
+  activePendingConfirmation,
+  activePendingWorkspaceDrafts,
   approve,
   clonePreconditions,
   emptyPreconditions,
@@ -45,6 +47,7 @@ import {
   normalizePhaseAResult,
   normalizeSemanticGateDecision,
   reject,
+  resolveConfirmationReply,
   resolvePreviousOptionReply,
   scopeSessionChangeNeedsRecon,
   scopeWorkspaceNeedsRecon,
@@ -121,6 +124,7 @@ import {
   type TicketCreateIntent,
 } from './gate-types.ts'
 import {
+  collectNewWorkspaceConfirmationDrafts,
   contextAssistLevel1,
   currentTurnHumanMessages,
   detectHighRiskSessionSteps,
@@ -522,8 +526,14 @@ async function resolveWorkspaceTarget(
     }
     const cwd = normalizeLocator(driverId, asTrimmed(candidate.cwd).length > 0 ? asTrimmed(candidate.cwd) : hint)
     const name = asTrimmed(candidate.name).length > 0 ? asTrimmed(candidate.name) : workspaceNameFromCwd(cwd)
+    const reusableDraft = activePendingWorkspaceDrafts(input.snapshot, { allowSameTurn: true }).find(item =>
+      item.kind === 'project'
+      && item.driverId === driverId
+      && sameLocator(driverId, item.cwd, cwd)
+      && !workspaceExists(input.storage)(item.workspaceId),
+    )
     const draft = makeWorkspaceDraft(
-      allocateId(input, 'workspace', workspaceExists(input.storage)),
+      reusableDraft?.workspaceId ?? allocateId(input, 'workspace', workspaceExists(input.storage)),
       name,
       driverId,
       cwd,
@@ -546,8 +556,14 @@ async function resolveWorkspaceTarget(
       return fail('need_user_confirm', `驱动 ${driverId} 未注册，无法登记工作区「${hint}」`, { candidates: [driverId] })
     }
     const cwd = normalizeLocator(driverId, hint)
+    const reusableDraft = activePendingWorkspaceDrafts(input.snapshot, { allowSameTurn: true }).find(item =>
+      item.kind === 'project'
+      && item.driverId === driverId
+      && sameLocator(driverId, item.cwd, cwd)
+      && !workspaceExists(input.storage)(item.workspaceId),
+    )
     const draft = makeWorkspaceDraft(
-      allocateId(input, 'workspace', workspaceExists(input.storage)),
+      reusableDraft?.workspaceId ?? allocateId(input, 'workspace', workspaceExists(input.storage)),
       workspaceNameFromCwd(cwd),
       driverId,
       cwd,
@@ -1921,6 +1937,8 @@ function buildPhaseAInput(
     recentUserMessages: input.snapshot.messages,
     recentAssistantMessages: input.snapshot.recentAssistantMessages ?? [],
     resolvedOptionReply: resolvePreviousOptionReply(input.snapshot),
+    resolvedConfirmationReply: resolveConfirmationReply(input.snapshot),
+    pendingConfirmation: activePendingConfirmation(input.snapshot),
     globalRules: activeCognitions(input, cognition => cognition.scope === 'global'),
     userRules: activeCognitions(input, cognition => cognition.scope === 'user'),
     workspaces,
@@ -2005,7 +2023,28 @@ function resolvePhaseAWorkspaceChoice(
         locator: existingWorkspaceLocator(existing),
       })
     }
-    const workspaceId = allocateId(input, 'workspace', workspaceExists(input.storage))
+    const pendingDrafts = activePendingWorkspaceDrafts(input.snapshot, { allowSameTurn: true })
+    const reusableTemp = pendingDrafts.find(item =>
+      item.kind === 'temp'
+      && item.driverId === driverId
+      && sameLocator(driverId, item.cwd, cwd)
+      && !workspaceExists(input.storage)(item.workspaceId),
+    )
+    if (reusableTemp !== undefined) {
+      const draft = makeWorkspaceDraft(reusableTemp.workspaceId, decision.name || reusableTemp.name, driverId, reusableTemp.cwd, 'temp', now)
+      return ok({
+        choice: { kind: 'temp', workspaceId: draft.workspaceId, name: draft.name, driverId, cwd: draft.cwd, draft },
+        draft,
+        locator: draftWorkspaceLocator(draft),
+      })
+    }
+    const reusableProject = pendingDrafts.find(item =>
+      item.kind === 'project'
+      && item.driverId === driverId
+      && sameLocator(driverId, item.cwd, cwd)
+      && !workspaceExists(input.storage)(item.workspaceId),
+    )
+    const workspaceId = reusableProject?.workspaceId ?? allocateId(input, 'workspace', workspaceExists(input.storage))
     const draft = makeWorkspaceDraft(workspaceId, decision.name, driverId, cwd, 'project', now)
     return ok({
       choice: { kind: 'create', workspaceId, name: draft.name, driverId, cwd: draft.cwd, draft },
@@ -2017,9 +2056,16 @@ function resolvePhaseAWorkspaceChoice(
   if (riaRoot.length === 0) {
     return fail('need_user_confirm', '缺少 Ria 根目录，无法登记临时工作区')
   }
-  const workspaceId = allocateId(input, 'workspace', workspaceExists(input.storage))
-  const cwd = normalizeLocator(driverId, `${riaRoot}/scratch/${workspaceId}`)
-  const draft = makeWorkspaceDraft(workspaceId, decision.name ?? '临时工作区', driverId, cwd, 'temp', now)
+  const reusableTemp = activePendingWorkspaceDrafts(input.snapshot, { allowSameTurn: true }).find(item =>
+    item.kind === 'temp'
+    && item.driverId === driverId
+    && !workspaceExists(input.storage)(item.workspaceId),
+  )
+  const workspaceId = reusableTemp?.workspaceId ?? allocateId(input, 'workspace', workspaceExists(input.storage))
+  const cwd = reusableTemp !== undefined
+    ? normalizeLocator(driverId, reusableTemp.cwd)
+    : normalizeLocator(driverId, `${riaRoot}/scratch/${workspaceId}`)
+  const draft = makeWorkspaceDraft(workspaceId, decision.name ?? reusableTemp?.name ?? '临时工作区', driverId, cwd, 'temp', now)
   return ok({
     choice: { kind: 'temp', workspaceId, name: draft.name, driverId, cwd: draft.cwd, draft },
     draft,
@@ -2634,7 +2680,17 @@ export async function resolveTicketsIntent(input: ResolveTicketsInput): Promise<
         expectedVersion: ticket.version,
         interruptAndContinue,
       })
-      preconditions.expectedTicketVersions[ticketId] = ticket.version
+      if (kind === 'user') {
+        preconditions.expectedRunningSteerTargets = {
+          ...(preconditions.expectedRunningSteerTargets ?? {}),
+          [ticketId]: targetExecutorId,
+        }
+        if (input.storage instanceof TrackedReadonlyStorage && !(ticketId in preconditions.expectedTicketVersions)) {
+          input.storage.untrackTicketVersion(ticketId)
+        }
+      } else {
+        preconditions.expectedTicketVersions[ticketId] = ticket.version
+      }
       continue
     }
     if (action.action !== 'update') {
@@ -4113,6 +4169,8 @@ function buildSemanticGateEvidence(input: ResolveIntentBase, intent: ChatToolInt
     recentUserMessages: [...input.snapshot.messages],
     recentAssistantMessages: [...(input.snapshot.recentAssistantMessages ?? [])],
     resolvedOptionReply: resolvePreviousOptionReply(input.snapshot),
+    resolvedConfirmationReply: resolveConfirmationReply(input.snapshot),
+    pendingConfirmation: activePendingConfirmation(input.snapshot),
     currentTurnHumanMessages: currentTurnHumanMessages(input.snapshot),
     activeTopics,
     recentTickets,
@@ -4173,7 +4231,12 @@ export async function gateIntent(input: GateAndResolveInput): Promise<GateOutcom
   }
   const decision = normalizeSemanticGateDecision(rawDecision)
   if (decision.decision === 'approve') return approve(resolved)
-  return semanticGateReject(decision)
+  const rejected = semanticGateReject(decision)
+  if (rejected.code === 'need_user_confirm') {
+    const drafts = collectNewWorkspaceConfirmationDrafts(input.intent, resolved, input.snapshot)
+    if (drafts.length > 0) rejected.pendingWorkspaceDrafts = drafts
+  }
+  return rejected
 }
 
 export function toolNameOf(intent: ChatToolIntent): ChatToolName {

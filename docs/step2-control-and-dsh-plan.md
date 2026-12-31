@@ -212,7 +212,7 @@ Step 1 的 `WorkspaceProfileSyncer` 仅更新了 `workspaces` 行。Step 2 须�
 
 ### 4.3 分层 Gate 与只读 `Resolve` 预解析细则（全 8+1 写工具）
 
-- **统一读时前置版本校对摘要**：每个 `Resolved*Plan` 必带受影响实体的读时状态（`expectedTicketVersions`、`expectedCognitionVersions`、`expectedPlanUpdatedAt`、`expectedExecutorSnapshots: Map<id, { mode, archived, driverId, cwd, sandboxMode }>`、`expectedWorkspaceLocators`），供 Runtime 在落盘同步事务内复核，漂移即整批原子拒绝返回 `need_user_confirm`。
+- **统一读时前置版本校对摘要**：每个 `Resolved*Plan` 必带受影响实体的读时状态（`expectedTicketVersions`、`expectedRunningSteerTargets`（running `user steer` 仅核验工单仍为 `running` 且绑定 `executorId` 未变，不因执行者中间事件递增 `version` 误拒；`update/cancel/reopen/mark_reviewed` 保持严格精确版本校验）、`expectedCognitionVersions`、`expectedPlanUpdatedAt`、`expectedExecutorSnapshots: Map<id, { mode, archived, driverId, cwd, sandboxMode }>`、`expectedWorkspaceLocators`），供 Runtime 在落盘同步事务内复核，漂移即整批原子拒绝返回 `need_user_confirm`。
 - **0-LLM 硬规则快门禁（`hard-gates.ts`）**：
   1. `ria_chat_tickets(actions: [mark_reviewed])`（批内仅含 `mark_reviewed`）→ **0 LLM 直接放行**（仅校验工单存在且符合 `needsReview` 终态/阻塞态）；
   2. `ria_chat_stop(mode='pause')` 且 `isHumanTurn === true` → 当 `scope='all'`、精确命中单工单/单会话/单工作区、或 `scope='workspace'` 省略 `target`（确定性锁定最近活跃有 `running / open` 单的工作区，并在回执列出其他仍在运行工作区）时 → **0 LLM 瞬间放行**；

@@ -62,6 +62,150 @@ export interface ResolvedOptionReply {
   sourceTurn: number
 }
 
+export interface PendingWorkspaceDraft {
+  /** Chat turn on which this draft was presented via need_user_confirm. */
+  sourceTurn: number
+  tool: 'ria_chat_tickets' | 'ria_chat_scope'
+  workspaceId: string
+  name: string
+  driverId: string
+  cwd: string
+  kind: WorkspaceKind
+  executorTitle: string | null
+  sandboxMode: SandboxMode | null
+  accessMode: 'read' | 'write' | null
+}
+
+export interface PendingConfirmationContext {
+  sourceTurn: number
+  tool: ChatToolName
+  reason: string
+  question?: string
+  options?: readonly string[]
+  candidates?: readonly string[]
+  workspaceDrafts?: readonly PendingWorkspaceDraft[]
+}
+
+export interface ResolvedConfirmationReply {
+  kind: 'option' | 'affirmative' | 'sandbox_choice'
+  label?: string
+  text: string
+  sandboxMode?: SandboxMode
+  sourceTurn: number
+}
+
+/** Maximum Chat turn span a pending confirmation or workspace draft stays active (zero timers). */
+export const MAX_PENDING_CONFIRMATION_TURN_SPAN = 4
+
+export function isPendingConfirmationFresh(
+  pending: PendingConfirmationContext | null | undefined,
+  activeTurn: number,
+): pending is PendingConfirmationContext {
+  if (pending === undefined || pending === null) return false
+  if (activeTurn <= 0) return true
+  if (activeTurn < pending.sourceTurn) return false
+  return activeTurn - pending.sourceTurn <= MAX_PENDING_CONFIRMATION_TURN_SPAN
+}
+
+export function activePendingConfirmation(snapshot: RecentUserSnapshot): PendingConfirmationContext | null {
+  const pending = snapshot.pendingConfirmation ?? null
+  if (!isPendingConfirmationFresh(pending, snapshot.activeTurn)) return null
+  if (snapshot.activeTurn > 0 && pending.sourceTurn >= snapshot.activeTurn) return null
+  return pending
+}
+
+export function activePendingWorkspaceDrafts(
+  snapshot: RecentUserSnapshot,
+  options: { allowSameTurn?: boolean } = {},
+): readonly PendingWorkspaceDraft[] {
+  const raw = snapshot.pendingWorkspaceDrafts ?? snapshot.pendingConfirmation?.workspaceDrafts ?? []
+  if (raw.length === 0) return []
+  const activeTurn = snapshot.activeTurn
+  return raw.filter(draft => {
+    if (activeTurn <= 0) return true
+    if (activeTurn < draft.sourceTurn) return false
+    if (activeTurn - draft.sourceTurn > MAX_PENDING_CONFIRMATION_TURN_SPAN) return false
+    return options.allowSameTurn === true ? draft.sourceTurn <= activeTurn : draft.sourceTurn < activeTurn
+  })
+}
+
+const CONFIRMATION_NEGATION_RE = /不同意|不确认|不要|不批准|拒绝|取消|暂不|先不|算了|否\b|别建|不新建|不改|cancel|reject|deny|abort|\bno\b/i
+const AFFIRMATIVE_SHORT_RE = /^(?:(?:好的?|行|可以|同意|确认|同意授权|批准|通过|没问题|就这样|就按这个|按这个来|按上述(?:要求|方案)?(?:执行|追加|处理|办理)?|是的?|嗯|ok|okay|yes|confirm|confirmed|approve|approved|go\s+ahead)[，,。.!！\s]*)+$/i
+const AFFIRMATIVE_PREFIX_RE = /^(?:确认|同意|同意授权|批准|允许|可以|就用|用这个|用新的临时工作区|用临时工作区|按上述|是的?|confirm|approve|yes)/i
+const ASSISTANT_PROMPT_CUE_RE = /[?？]|是否|请(?:确认|回复|选择|告知)|需要你(?:先)?确认|选择|选项|沙箱|read-only|workspace-write|授权/i
+
+export function extractSandboxModeChoice(text: string): SandboxMode | null {
+  const trimmed = text.trim()
+  if (trimmed.length === 0 || CONFIRMATION_NEGATION_RE.test(trimmed)) return null
+  const hasDanger = /danger-full-access|完全访问/i.test(trimmed)
+  const hasWrite = /workspace-write/i.test(trimmed)
+  const hasReadOnly = /read-only|只读/i.test(trimmed)
+  const count = (hasDanger ? 1 : 0) + (hasWrite ? 1 : 0) + (hasReadOnly ? 1 : 0)
+  if (count !== 1) return null
+  if (hasDanger) return 'danger-full-access'
+  if (hasWrite) return 'workspace-write'
+  return 'read-only'
+}
+
+export function resolveConfirmationReply(snapshot: RecentUserSnapshot): ResolvedConfirmationReply | null {
+  const option = resolvePreviousOptionReply(snapshot)
+  if (option !== null) {
+    const sandboxMode = extractSandboxModeChoice(option.text)
+    return {
+      kind: 'option',
+      label: option.label,
+      text: option.text,
+      ...(sandboxMode === null ? {} : { sandboxMode }),
+      sourceTurn: option.sourceTurn,
+    }
+  }
+  const messages = snapshot.currentTurnHumanMessages
+    ?? snapshot.messages.filter(message => message.turn === snapshot.activeTurn)
+  const latest = [...messages].reverse().find(message => message.text.trim().length > 0)
+  if (latest === undefined) return null
+  const reply = latest.text.trim()
+  if (reply.length === 0 || reply.length > 120 || CONFIRMATION_NEGATION_RE.test(reply)) return null
+
+  const pending = activePendingConfirmation(snapshot)
+  let sourceTurn: number | null = pending?.sourceTurn ?? null
+  if (sourceTurn === null) {
+    const loggedCurrent = snapshot.messages.filter(message =>
+      message.turn === snapshot.activeTurn && message.text.trim().length > 0)
+    const latestLogged = [...loggedCurrent].reverse().find(message => message.text === latest.text)
+      ?? loggedCurrent[loggedCurrent.length - 1]
+    const cutoffSeq = latestLogged !== undefined && latestLogged.seq > 0 ? latestLogged.seq : null
+    const assistants = (snapshot.recentAssistantMessages ?? [])
+      .filter(message =>
+        message.turn < snapshot.activeTurn
+        && (cutoffSeq === null || message.seq < cutoffSeq)
+        && message.text.trim().length > 0)
+      .sort((left, right) => left.seq - right.seq)
+    const assistant = assistants[assistants.length - 1]
+    if (assistant !== undefined && ASSISTANT_PROMPT_CUE_RE.test(assistant.text)) {
+      sourceTurn = assistant.turn
+    }
+  }
+  if (sourceTurn === null) return null
+
+  const sandboxChoice = extractSandboxModeChoice(reply)
+  if (sandboxChoice !== null && reply.length <= 80) {
+    return {
+      kind: 'sandbox_choice',
+      text: reply,
+      sandboxMode: sandboxChoice,
+      sourceTurn,
+    }
+  }
+  if (AFFIRMATIVE_SHORT_RE.test(reply) || (reply.length <= 60 && AFFIRMATIVE_PREFIX_RE.test(reply))) {
+    return {
+      kind: 'affirmative',
+      text: reply,
+      sourceTurn,
+    }
+  }
+  return null
+}
+
 function requestedOptionLabel(reply: string): string | null {
   const stripped = reply.trim()
     .replace(/[。.!！\s]+$/g, '')
@@ -167,6 +311,10 @@ export interface RecentUserSnapshot {
   messages: readonly RecentUserMessage[]
   /** Recent assistant messages, oldest first (bounded; never human authorization). */
   recentAssistantMessages?: readonly RecentAssistantMessage[]
+  /** Most recent unresolved need_user_confirm context from a prior turn (turn-bounded, zero timers). */
+  pendingConfirmation?: PendingConfirmationContext | null
+  /** Pending new-workspace confirmation drafts cached across turns so workspaceId stays stable. */
+  pendingWorkspaceDrafts?: readonly PendingWorkspaceDraft[]
   /** True once the current Chat turn called ria_chat_forward, even if it failed. */
   forwardAttemptedThisTurn?: boolean
   /** Current Chat turn number. */
@@ -533,6 +681,8 @@ export interface GateRejectDetails {
   runningTicketId?: string
   winner?: string
   outcome?: InteractionResolution
+  /** Internal: fixed new-workspace drafts presented by this need_user_confirm for next-turn reuse. */
+  pendingWorkspaceDrafts?: PendingWorkspaceDraft[]
 }
 
 export interface GateApprove<T> {
@@ -580,6 +730,8 @@ export interface ExpectedWorkspaceLocator {
 
 export interface ResolvedPreconditions {
   expectedTicketVersions: Record<string, number>
+  /** Running user-steer targets verified by status=running + executorId (tolerates intermediate version ticks). */
+  expectedRunningSteerTargets?: Record<string, string>
   expectedCognitionVersions: Record<string, number>
   expectedPlanUpdatedAt: Record<string, number>
   expectedExecutorSnapshots: Map<string, ExpectedExecutorSnapshot>
@@ -589,6 +741,7 @@ export interface ResolvedPreconditions {
 export function emptyPreconditions(): ResolvedPreconditions {
   return {
     expectedTicketVersions: {},
+    expectedRunningSteerTargets: {},
     expectedCognitionVersions: {},
     expectedPlanUpdatedAt: {},
     expectedExecutorSnapshots: new Map(),
@@ -599,6 +752,7 @@ export function emptyPreconditions(): ResolvedPreconditions {
 export function clonePreconditions(input: ResolvedPreconditions): ResolvedPreconditions {
   return {
     expectedTicketVersions: { ...input.expectedTicketVersions },
+    expectedRunningSteerTargets: { ...(input.expectedRunningSteerTargets ?? {}) },
     expectedCognitionVersions: { ...input.expectedCognitionVersions },
     expectedPlanUpdatedAt: { ...input.expectedPlanUpdatedAt },
     expectedExecutorSnapshots: new Map(input.expectedExecutorSnapshots),
@@ -608,6 +762,12 @@ export function clonePreconditions(input: ResolvedPreconditions): ResolvedPrecon
 
 export function mergePreconditions(target: ResolvedPreconditions, source: ResolvedPreconditions): ResolvedPreconditions {
   Object.assign(target.expectedTicketVersions, source.expectedTicketVersions)
+  if (source.expectedRunningSteerTargets !== undefined) {
+    target.expectedRunningSteerTargets = {
+      ...(target.expectedRunningSteerTargets ?? {}),
+      ...source.expectedRunningSteerTargets,
+    }
+  }
   Object.assign(target.expectedCognitionVersions, source.expectedCognitionVersions)
   Object.assign(target.expectedPlanUpdatedAt, source.expectedPlanUpdatedAt)
   for (const [id, snap] of source.expectedExecutorSnapshots) target.expectedExecutorSnapshots.set(id, snap)
@@ -639,6 +799,26 @@ export function verifyResolvedPreconditions(
       return reject({
         code: 'need_user_confirm',
         reason: `工单 ${ticketId} 在裁决期间已变更（读时版本 ${expected}，当前版本 ${ticket.version}），整批未执行，请重新确认`,
+        candidates: [ticketId],
+      })
+    }
+  }
+  for (const [ticketId, expectedExecutorId] of Object.entries(plan.expectedRunningSteerTargets ?? {})) {
+    const ticket = storage.getTicket(ticketId)
+    if (ticket === null) {
+      return reject({ code: 'need_user_confirm', reason: `工单 ${ticketId} 已不存在，计划已过期，请重新确认`, candidates: [ticketId] })
+    }
+    if (ticket.status !== 'running') {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `工单 ${ticketId} 在裁决期间已不再处于 running（当前状态 ${ticket.status}），整批未执行，请重新确认`,
+        candidates: [ticketId],
+      })
+    }
+    if (ticket.executorId !== expectedExecutorId) {
+      return reject({
+        code: 'need_user_confirm',
+        reason: `工单 ${ticketId} 的绑定执行者在裁决期间已变更（读时 ${expectedExecutorId}，当前 ${ticket.executorId ?? '无'}），整批未执行，请重新确认`,
         candidates: [ticketId],
       })
     }
@@ -807,6 +987,8 @@ export interface PhaseAInput {
   recentUserMessages: readonly RecentUserMessage[]
   recentAssistantMessages?: readonly RecentAssistantMessage[]
   resolvedOptionReply?: ResolvedOptionReply | null
+  resolvedConfirmationReply?: ResolvedConfirmationReply | null
+  pendingConfirmation?: PendingConfirmationContext | null
   globalRules: readonly PhaseACognitionEntry[]
   userRules: readonly PhaseACognitionEntry[]
   workspaces: readonly PhaseAWorkspaceProfile[]
@@ -1245,6 +1427,8 @@ export interface SemanticGateEvidence {
   recentUserMessages: readonly RecentUserMessage[]
   recentAssistantMessages: readonly RecentAssistantMessage[]
   resolvedOptionReply?: ResolvedOptionReply | null
+  resolvedConfirmationReply?: ResolvedConfirmationReply | null
+  pendingConfirmation?: PendingConfirmationContext | null
   currentTurnHumanMessages: readonly RecentUserMessage[]
   activeTopics: ReadonlyArray<{ topicId: string; title: string; updatedAt: number }>
   recentTickets: readonly SemanticTicketSummary[]

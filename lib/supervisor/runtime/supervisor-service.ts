@@ -30,7 +30,7 @@ import type {
 import type { InteractionResolution } from '../../executor/types.ts'
 import type { ResolveExecutorDecision } from '../judge/resolve-executor.ts'
 import { createRegistryResolveEnvironment, gateIntent } from '../judge/resolve-intent.ts'
-import { idList, reject, verifyResolvedPreconditions } from '../judge/gate-types.ts'
+import { idList, isPendingConfirmationFresh, reject, verifyResolvedPreconditions } from '../judge/gate-types.ts'
 import type {
   ChatToolIntent,
   ChatToolName,
@@ -39,6 +39,8 @@ import type {
   GateRejectDetails,
   HostWorkspaceCandidate,
   P6SelectionHandler,
+  PendingConfirmationContext,
+  PendingWorkspaceDraft,
   PhaseAHandler,
   RecentUserSnapshot,
   ResolveEnvironment,
@@ -119,6 +121,8 @@ export class SupervisorService {
   private readonly storage: SupervisorStorage
   private readonly queryService: SupervisorQueryService
   private readonly writeAudit: (entry: Record<string, unknown>) => void
+  private pendingConfirmation: PendingConfirmationContext | null = null
+  private pendingWorkspaceDrafts: readonly PendingWorkspaceDraft[] | null = null
 
   constructor(deps: SupervisorServiceDeps) {
     this.deps = deps
@@ -259,15 +263,37 @@ export class SupervisorService {
     }
     let outcome: GateOutcome<ResolvedToolPlan>
     const committedAssists = this.core.contextAssistUsedTickets()
-    const gateSnapshot: RecentUserSnapshot = reserved.size === 0 && committedAssists.length === 0
-      ? snapshot
-      : {
-          ...snapshot,
-          usedContextAssistTicketIds: new Set([
-            ...idList(snapshot.usedContextAssistTicketIds),
-            ...committedAssists,
-          ].filter(ticketId => !reserved.has(ticketId))),
-        }
+    if (!isPendingConfirmationFresh(this.pendingConfirmation, snapshot.activeTurn)) {
+      this.pendingConfirmation = null
+    }
+    if (this.pendingWorkspaceDrafts !== null && this.pendingWorkspaceDrafts.length > 0) {
+      const freshDrafts = this.pendingWorkspaceDrafts.filter(draft =>
+        isPendingConfirmationFresh({ sourceTurn: draft.sourceTurn, tool: draft.tool, reason: '' }, snapshot.activeTurn),
+      )
+      this.pendingWorkspaceDrafts = freshDrafts.length > 0 ? freshDrafts : null
+    }
+    const cachedPending = this.pendingConfirmation
+    const effectivePending = snapshot.pendingConfirmation !== undefined
+      ? snapshot.pendingConfirmation
+      : (cachedPending !== null && (snapshot.activeTurn <= 0 || cachedPending.sourceTurn < snapshot.activeTurn)
+          ? cachedPending
+          : null)
+    const effectiveDrafts = snapshot.pendingWorkspaceDrafts !== undefined
+      ? snapshot.pendingWorkspaceDrafts
+      : (this.pendingWorkspaceDrafts ?? cachedPending?.workspaceDrafts)
+    const gateSnapshot: RecentUserSnapshot = {
+      ...snapshot,
+      ...(effectivePending !== null ? { pendingConfirmation: effectivePending } : {}),
+      ...(effectiveDrafts !== undefined && effectiveDrafts.length > 0 ? { pendingWorkspaceDrafts: effectiveDrafts } : {}),
+      ...(reserved.size === 0 && committedAssists.length === 0
+        ? {}
+        : {
+            usedContextAssistTicketIds: new Set([
+              ...idList(snapshot.usedContextAssistTicketIds),
+              ...committedAssists,
+            ].filter(ticketId => !reserved.has(ticketId))),
+          }),
+    }
     try {
       outcome = await gateIntent({
         intent,
@@ -289,6 +315,21 @@ export class SupervisorService {
     }
     if (!outcome.ok) {
       this.releaseContextAssistReservations(reserved, new Set())
+      if (outcome.code === 'need_user_confirm') {
+        const drafts = outcome.pendingWorkspaceDrafts !== undefined && outcome.pendingWorkspaceDrafts.length > 0
+          ? outcome.pendingWorkspaceDrafts.map(item => ({ ...item }))
+          : undefined
+        this.pendingConfirmation = {
+          sourceTurn: snapshot.activeTurn,
+          tool: intent.tool,
+          reason: outcome.reason,
+          ...(outcome.question !== undefined ? { question: outcome.question } : {}),
+          ...(outcome.options !== undefined ? { options: [...outcome.options] } : {}),
+          ...(outcome.candidates !== undefined ? { candidates: [...outcome.candidates] } : {}),
+          ...(drafts !== undefined ? { workspaceDrafts: drafts } : {}),
+        }
+        if (drafts !== undefined) this.pendingWorkspaceDrafts = drafts
+      }
       return outcome
     }
     const plan = outcome.resolvedPlan
@@ -333,6 +374,26 @@ export class SupervisorService {
       })
     }
     this.releaseContextAssistReservations(reserved, consumed)
+    if (applied.ok && snapshot.isHumanTurn) {
+      this.pendingConfirmation = null
+      if (intent.tool === 'ria_chat_tickets' || intent.tool === 'ria_chat_scope') {
+        this.pendingWorkspaceDrafts = null
+      }
+    } else if (!applied.ok && applied.code === 'need_user_confirm') {
+      const drafts = applied.pendingWorkspaceDrafts !== undefined && applied.pendingWorkspaceDrafts.length > 0
+        ? applied.pendingWorkspaceDrafts.map(item => ({ ...item }))
+        : undefined
+      this.pendingConfirmation = {
+        sourceTurn: snapshot.activeTurn,
+        tool: intent.tool,
+        reason: applied.reason,
+        ...(applied.question !== undefined ? { question: applied.question } : {}),
+        ...(applied.options !== undefined ? { options: [...applied.options] } : {}),
+        ...(applied.candidates !== undefined ? { candidates: [...applied.candidates] } : {}),
+        ...(drafts !== undefined ? { workspaceDrafts: drafts } : {}),
+      }
+      if (drafts !== undefined) this.pendingWorkspaceDrafts = drafts
+    }
     return applied
   }
 
@@ -355,6 +416,8 @@ export class SupervisorService {
 
   dispose(): void {
     this.reflectionApplier.dispose()
+    this.pendingConfirmation = null
+    this.pendingWorkspaceDrafts = null
   }
 
   private wrapCoordinator(

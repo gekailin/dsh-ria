@@ -105,6 +105,10 @@ function formatSupervisorToolOutcome(outcome: unknown): LosslessJson {
     const { resolvedPlan: _internalPlan, ...publicOutcome } = outcome
     return toLosslessJson(publicOutcome)
   }
+  if (isRecord(outcome) && outcome.ok === false && 'pendingWorkspaceDrafts' in outcome) {
+    const { pendingWorkspaceDrafts: _internalDrafts, ...publicOutcome } = outcome
+    return toLosslessJson(publicOutcome)
+  }
   return toLosslessJson(outcome)
 }
 
@@ -361,7 +365,25 @@ export function createChatTools(deps: ChatToolDeps): ChatToolDefinition[] {
       await deps.buffer.ensureHydrated(exec?.signal)
       const intent = { ...args, tool: name } as unknown as ChatToolIntent
       if (name === 'ria_chat_forward') deps.buffer.noteForwardAttempt()
-      const outcome = await deps.supervisor.submit(intent, deps.buffer.snapshot())
+      const snapshot = deps.buffer.snapshot()
+      const outcome = await deps.supervisor.submit(intent, snapshot)
+      if (outcome.ok === false && outcome.code === 'need_user_confirm') {
+        deps.buffer.recordPendingConfirmation({
+          sourceTurn: snapshot.activeTurn,
+          tool: name,
+          reason: outcome.reason,
+          ...(outcome.question !== undefined ? { question: outcome.question } : {}),
+          ...(outcome.options !== undefined ? { options: outcome.options } : {}),
+          ...(outcome.candidates !== undefined ? { candidates: outcome.candidates } : {}),
+          ...(outcome.pendingWorkspaceDrafts !== undefined && outcome.pendingWorkspaceDrafts.length > 0
+            ? { workspaceDrafts: outcome.pendingWorkspaceDrafts }
+            : {}),
+        })
+      } else if (outcome.ok === true && name !== 'ria_chat_query' && snapshot.isHumanTurn) {
+        deps.buffer.clearPendingConfirmation({
+          clearWorkspaceDrafts: name === 'ria_chat_tickets' || name === 'ria_chat_scope',
+        })
+      }
       if (name === 'ria_chat_query' && isRecord(outcome) && outcome.ok === true && isRecord(outcome.result)
         && Array.isArray(outcome.result.results)) {
         const queries = Array.isArray(args.queries) ? args.queries : []

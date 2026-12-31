@@ -558,6 +558,92 @@ try {
     assert.equal(followupTicket.status, 'running')
     assert.equal(followupTicket.planId, wakePlanId)
   }
+
+  // S1/S2 E2E (Turns 263-266): temp workspace confirmation caches fixed workspaceId across turns
+  // (even across an intervening system callback), blocks sandbox escalation, and commits on "read-only"
+  // without drifting workspaceId.
+  {
+    let tempCounter = 0
+    const tempService = new SupervisorService({
+      core: runtime,
+      chat: env.chat,
+      semanticGate: { review: async () => ({ decision: 'approve' }) },
+      phaseA: async () => ({
+        workspace: { kind: 'temp', name: 'U2 连接测试' },
+        accessMode: 'read',
+        acceptance: '测试连接 U2',
+        preferredExecutorId: null,
+        ruleTargetExecutorId: null,
+        excludedExecutorIds: [],
+        dispatchSpec: null,
+        concurrentWriteConflict: false,
+      }),
+    })
+    const turnSnap = (turn, text) => ({
+      messages: [{ seq: turn * 10, turn, at: env.clock.now(), channel: 'web', text }],
+      activeTurn: turn,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: new Set(),
+      activeTurnWakeTicketIds: new Set(),
+      usedContextAssistTicketIds: new Set(),
+      currentTurnHumanMessages: [{ seq: turn * 10, turn, at: env.clock.now(), channel: 'web', text }],
+      isScheduleTurn: false,
+      isScheduleChange: false,
+    })
+    // Turn 264: user says "用临时工作区" without sandbox confirmation -> hard-blocked with fixed draft.
+    const turn264 = await tempService.submit({
+      tool: 'ria_chat_tickets',
+      create: [{ goal: '用 agentd.py 测试连接 U2', newExecutor: { title: 'U2 连接测试', sandboxMode: 'workspace-write' } }],
+    }, turnSnap(264, '用临时工作区'))
+    assert.equal(turn264.ok, false)
+    assert.equal(turn264.code, 'need_user_confirm')
+    assert.equal(turn264.pendingWorkspaceDrafts?.length, 1)
+    const fixedId = turn264.pendingWorkspaceDrafts[0].workspaceId
+    const fixedCwd = turn264.pendingWorkspaceDrafts[0].cwd
+    assert.ok(fixedCwd.includes('/scratch/'))
+
+    // An intervening system callback turn must NOT clear the pending human workspace draft.
+    const sysTurn265 = await tempService.submit({
+      tool: 'ria_chat_plan',
+      ops: [{ action: 'create', status: 'pending', notes: '系统回调待办' }],
+    }, {
+      messages: [],
+      activeTurn: 265,
+      isHumanTurn: false,
+      activeTurnWakePlanIds: new Set(),
+      activeTurnWakeTicketIds: new Set(),
+      usedContextAssistTicketIds: new Set(),
+      currentTurnHumanMessages: [],
+      isScheduleTurn: false,
+      isScheduleChange: false,
+    })
+    assert.equal(sysTurn265.ok, true)
+
+    // Turn 266a: user replies "read-only" but intent still tries workspace-write -> blocked (no escalation).
+    const escalated = await tempService.submit({
+      tool: 'ria_chat_tickets',
+      create: [{ goal: '用 agentd.py 测试连接 U2', newExecutor: { title: 'U2 连接测试', sandboxMode: 'workspace-write' } }],
+    }, turnSnap(266, 'read-only'))
+    assert.equal(escalated.ok, false)
+    assert.equal(escalated.code, 'need_user_confirm')
+    assert.equal(escalated.pendingWorkspaceDrafts[0].workspaceId, fixedId,
+      'rejected retry must still reuse the exact fixed workspaceId')
+
+    // Turn 267: user replies "read-only" with matching read-only sandbox -> commits with exact fixedId!
+    const turn267 = okOrFail(await tempService.submit({
+      tool: 'ria_chat_tickets',
+      create: [{ goal: '用 agentd.py 测试连接 U2', newExecutor: { title: 'U2 连接测试', sandboxMode: 'read-only' } }],
+    }, turnSnap(267, 'read-only')), 'turn 267 confirmed temp workspace')
+    await runtime.drain()
+    const createdWs = storage.getWorkspace(fixedId)
+    assert.ok(createdWs, `confirmed temp workspace must keep exact cached id ${fixedId}`)
+    assert.equal(createdWs.cwd, fixedCwd)
+    const createdTicket = storage.getTicket(turn267.result.ticketIds[0])
+    assert.ok(createdTicket)
+    assert.equal(createdTicket.workspaceCwd, fixedCwd)
+    tempService.dispose()
+    void tempCounter
+  }
 } finally {
   try { env.runtime.dispose() } catch { /* ignore */ }
   try { rmSync(env.root, { recursive: true, force: true }) } catch { /* ignore */ }

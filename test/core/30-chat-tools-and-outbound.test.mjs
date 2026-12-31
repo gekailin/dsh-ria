@@ -141,6 +141,9 @@ try {
   assert.match(promptBefore, /向处于仅关注（observe）模式的会话派单必须得到用户本轮明确指令/)
   assert.match(promptBefore, /必须传 executorHint/)
   assert.match(promptBefore, /UNKNOWN_TOOL/)
+  assert.match(promptBefore, /严禁给宿主\/全局\/远端任务顺手填写无关业务工作区的 workspaceHint/)
+  assert.match(promptBefore, /<riaRoot>\/scratch\/.*严禁自行编造 \/tmp/)
+  assert.match(promptBefore, /严禁向用户承诺“后续审批我都自动允许”/)
 
   // 3. ChatAgentsMdSyncer projection, idempotency, escaping, sorting and budget.
   const syncer = new ChatAgentsMdSyncer({
@@ -1022,6 +1025,70 @@ try {
     }, snapshot)
     assert.equal(fullPlanOutcome.result.results[0].items[0].tickets[0].goal.length, 1000)
     compactSupervisor.dispose()
+  }
+
+  // S2 tools.ts wiring: need_user_confirm records pendingConfirmation in RecentUserBuffer,
+  // strips internal pendingWorkspaceDrafts from public tool JSON, and clears on human write success.
+  {
+    const th = fresh()
+    const buffer = new RecentUserBuffer({
+      getChatSessionId: () => 'S-chat',
+      clock: th.clock,
+    })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 1, time: 1000, data: { turn: 264 } })
+    buffer.onPreStepClaimed(264, [{ id: 'u-264', source: { kind: 'user' }, content: '用临时工作区' }])
+    let callIndex = 0
+    const seenSnapshots = []
+    const tools = createChatTools({
+      supervisor: {
+        submit: async (_intent, snapshot) => {
+          seenSnapshots.push(snapshot)
+          callIndex += 1
+          if (callIndex === 1) {
+            return {
+              ok: false,
+              code: 'need_user_confirm',
+              reason: '新建工作区须经用户明确审批',
+              question: '是否确认新建临时工作区？',
+              options: ['read-only', 'workspace-write'],
+              pendingWorkspaceDrafts: [{
+                sourceTurn: 264,
+                tool: 'ria_chat_tickets',
+                workspaceId: 'workspace-tool-1',
+                name: 'U2 连接测试',
+                driverId: 'dsh',
+                cwd: '/tmp/scratch/workspace-tool-1',
+                kind: 'temp',
+                executorTitle: 'U2 连接测试',
+                sandboxMode: 'workspace-write',
+                accessMode: 'read',
+              }],
+            }
+          }
+          return { ok: true, tool: 'ria_chat_tickets', result: { ticketIds: ['T-tool-ok'] } }
+        },
+      },
+      buffer,
+      getSettings: () => th.runtime.stateConfig.read().settings,
+      hostQuery: { readTranscript: async () => null, listModels: async () => [], listPresets: async () => [] },
+    })
+    const ticketsTool = tools.find(tool => tool.name === 'ria_chat_tickets')
+    assert.ok(ticketsTool)
+    const firstResult = await ticketsTool.execute({ create: [{ goal: '测试连接' }] }, {})
+    assert.equal(firstResult.ok, false)
+    assert.equal(firstResult.code, 'need_user_confirm')
+    assert.equal('pendingWorkspaceDrafts' in firstResult, false,
+      'internal pendingWorkspaceDrafts must be stripped from public Chat tool JSON')
+
+    buffer.onSessionEvent('S-chat', { type: 'turn/end', seq: 2, time: 1001, data: { turn: 264, reason: 'completed' } })
+    buffer.onSessionEvent('S-chat', { type: 'turn/start', seq: 3, time: 1002, data: { turn: 265 } })
+    buffer.onPreStepClaimed(265, [{ id: 'u-265', source: { kind: 'user' }, content: 'read-only' }])
+    const secondResult = await ticketsTool.execute({ create: [{ goal: '测试连接' }] }, {})
+    assert.equal(secondResult.ok, true)
+    assert.equal(seenSnapshots[1]?.pendingConfirmation?.sourceTurn, 264)
+    assert.equal(seenSnapshots[1]?.pendingWorkspaceDrafts?.[0]?.workspaceId, 'workspace-tool-1')
+    assert.equal(buffer.snapshot().pendingConfirmation, undefined, 'human write success clears pendingConfirmation')
+    assert.equal(buffer.snapshot().pendingWorkspaceDrafts, undefined, 'human tickets success clears pendingWorkspaceDrafts')
   }
   console.log('30-chat-tools-and-outbound ok')
 } finally {

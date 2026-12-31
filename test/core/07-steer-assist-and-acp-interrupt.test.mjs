@@ -607,6 +607,45 @@ try {
     await h.runtime.drain()
   }
 
+  // Running user steer succeeds even when the ticket version advances during Semantic Gate latency.
+  {
+    const { h, executorId } = fresh()
+    await dispatchAndClaim(h, executorId, 'T-steer-version-drift')
+    const service = new SupervisorService({
+      core: h.runtime,
+      chat: h.chat,
+      semanticGate: {
+        review: async () => {
+          // Simulate an intermediate running event incrementing ticket.version while Gate is deciding.
+          h.storage.appendTicketEvent({
+            ticketId: 'T-steer-version-drift',
+            type: 'ticket.background_updated',
+            payload: { backgroundWorkIds: ['job-mid'] },
+            actor: 'system:executor',
+            at: h.clock.now() + 5,
+          }, h.storage.getTicket('T-steer-version-drift').version)
+          return { decision: 'approve' }
+        },
+      },
+    })
+    const message = { seq: 1, turn: 1, at: 1000, channel: 'web', text: 'read也能直接读工区外' }
+    const outcome = await service.submit({
+      tool: 'ria_chat_tickets',
+      actions: [{ action: 'steer', kind: 'user', ticketId: 'T-steer-version-drift', message: '改用 read 读取外部路径' }],
+    }, {
+      messages: [message],
+      activeTurn: 1,
+      isHumanTurn: true,
+      activeTurnWakePlanIds: [],
+      activeTurnWakeTicketIds: [],
+      usedContextAssistTicketIds: [],
+      currentTurnHumanMessages: [message],
+    })
+    assert.equal(outcome.ok, true, JSON.stringify(outcome))
+    assert.equal(outcome.result.steers.length, 1)
+    assert.equal(outcome.result.steers[0].ticketId, 'T-steer-version-drift')
+  }
+
   console.log('steer, context assist and ACP interrupt tests passed')
 } finally {
   for (const h of harnesses) h.cleanup()

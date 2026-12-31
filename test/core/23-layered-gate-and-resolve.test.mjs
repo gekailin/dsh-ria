@@ -4,7 +4,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createDefaultStateConfig } from '../../dist/index.js'
 import { gateIntent, resolveScopeIntent, resolvePlanIntent, resolveTicketsIntent, resolveStopIntent, resolveForwardIntent, resolveRespondIntent, resolveMemoryIntent, resolveSessionIntent, resolveIntent, createRegistryResolveEnvironment } from '../../dist/supervisor/judge/resolve-intent.js'
-import { resolveOptionReplyFromAssistant, resolvePreviousOptionReply, verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
+import { resolveConfirmationReply, resolveOptionReplyFromAssistant, resolvePreviousOptionReply, verifyResolvedPreconditions } from '../../dist/supervisor/judge/gate-types.js'
 import { makeHarness, seedWorkspaceAndExecutor } from '../support/harness.ts'
 import { SimExecutorDriver } from '../support/sim-driver.ts'
 
@@ -21,9 +21,10 @@ function settings(overrides = {}) {
 }
 
 function human(text = '请处理这个任务', extra = {}) {
+  const turn = extra.activeTurn ?? 1
   return {
-    messages: [{ seq: 1, turn: 1, at: 1000, channel: 'web', text }],
-    activeTurn: 1,
+    messages: [{ seq: turn * 10, turn, at: 1000, channel: 'web', text }],
+    activeTurn: turn,
     isHumanTurn: true,
     activeTurnWakePlanIds: [],
     activeTurnWakeTicketIds: [],
@@ -624,13 +625,36 @@ function phaseAExisting(workspaceId, capture, extra = {}) {
       { action: 'set_observe_auto_approve', enabled: true },
     ],
   }
-  const out = await gateIntent(baseInput(h, intent, human(), settings(), env, { semanticGate: gate }))
+  // Unconfirmed create_executor on a new workspace must be blocked before Semantic Gate (C-f154a8f4-5).
+  const unconfirmedScope = await gateIntent(baseInput(h, intent, human('接管并新建执行者'), settings(), env, { semanticGate: gate }))
+  assert.equal(unconfirmedScope.ok, false)
+  assert.equal(unconfirmedScope.code, 'need_user_confirm')
+  assert.equal(gate.calls.length, 0, 'unconfirmed new workspace in scope create_executor must not reach Semantic Gate')
+  assert.match(unconfirmedScope.reason, /\/tmp\/scope-new/)
+  assert.match(unconfirmedScope.reason, /阿文/)
+  assert.match(unconfirmedScope.reason, /read-only/)
+  assert.equal(unconfirmedScope.pendingWorkspaceDrafts?.length, 1)
+  const confirmedScopeSnap = human('确认', {
+    activeTurn: 2,
+    pendingConfirmation: {
+      sourceTurn: 1,
+      tool: 'ria_chat_scope',
+      reason: unconfirmedScope.reason,
+      question: unconfirmedScope.question,
+      options: unconfirmedScope.options,
+      workspaceDrafts: unconfirmedScope.pendingWorkspaceDrafts,
+    },
+    pendingWorkspaceDrafts: unconfirmedScope.pendingWorkspaceDrafts,
+  })
+  const out = await gateIntent(baseInput(h, intent, confirmedScopeSnap, settings(), env, { semanticGate: gate }))
   assert.equal(out.ok, true)
   assert.equal(gate.calls.length, 1)
   const plan = out.resolvedPlan
   assert.equal(plan.ops.length, 4)
   assert.equal(plan.newWorkspaces.length, 1)
   const draft = plan.newWorkspaces[0]
+  assert.equal(draft.workspaceId, unconfirmedScope.pendingWorkspaceDrafts[0].workspaceId,
+    'confirmed scope create_executor must reuse the cached pending workspaceId')
   assert.equal(draft.cwd, '/tmp/scope-new')
   assert.equal(draft.name, '新工作区')
   assert.equal(draft.driverId, 'dsh')
@@ -2662,6 +2686,173 @@ function diskSnapshot(root) {
   }, system(), s, env, { semanticGate: makeGate({ decision: 'approve' }) }))
   assert.equal(pendingTrigger.ok, false)
   assert.equal(pendingTrigger.code, 'invalid_intent')
+}
+
+// 12. S1/S2 regressions: narrowed observe hard gate (Turns 183/184/228/238/243/275),
+//     natural affirmative confirmation (Turn 151), new-workspace hard gate (Turns 200 & 263-266),
+//     and running user-steer optimistic lock.
+{
+  const h = fresh()
+  const cwd = '/tmp/gate-s1-s2-observe'
+  const { executorId: advisorId, workspaceId } = seedWorkspaceAndExecutor(h, {
+    cwd, executorId: 'exec-ria-advisor', title: 'Ria 顾问', mode: 'observe',
+  })
+  const env = makeEnv(h)
+  const s = settings()
+  const phaseA = phaseAExisting(workspaceId, null, { preferredExecutorId: advisorId, accessMode: 'read' })
+
+  // Turns 228 / 238 / 243 / 275: normal human requests targeting an observe session
+  // (including mid-sentence "转发" noun in Turn 228) must reach Semantic Gate rather
+  // than being hard-rejected by BROAD_DISPATCH_CUE or unanchored forward regex.
+  for (const text of [
+    '先让顾问查查gekailin2转发任务失败的问题。该会话是有配置好可用的模型的，不知道是不是acp调用时参数不对。',
+    '让顾问复核一下',
+    '让ria顾问复核一下',
+  ]) {
+    const gate = makeGate({ decision: 'approve' })
+    const res = await gateIntent(baseInput(h, {
+      tool: 'ria_chat_tickets',
+      create: [{ goal: '复核/排查任务', workspaceHint: workspaceId, executorHint: advisorId }],
+    }, human(text), s, env, { semanticGate: gate, phaseA }))
+    assert.equal(res.ok, true, `${text}: ${JSON.stringify(res)}`)
+    assert.equal(gate.calls.length, 1, `human observe request must reach Semantic Gate: ${text}`)
+  }
+
+  // Turn 183 -> Turn 184: system callback with an active woken Plan targeting an observe
+  // session passes hard gate into Semantic Gate; without an active woken Plan it is hard-blocked.
+  insertPlan(h, { planId: 'P-review-loop', status: 'active', notes: '开发修复完成后由 Ria 顾问复核' })
+  const wokenGate = makeGate({ decision: 'approve' })
+  const wokenObserve = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '复核修复提交', workspaceHint: workspaceId, executorHint: advisorId, planId: 'P-review-loop' }],
+  }, system({ activeTurn: 183, activeTurnWakePlanIds: ['P-review-loop'] }), s, env, { semanticGate: wokenGate, phaseA }))
+  assert.equal(wokenObserve.ok, true, JSON.stringify(wokenObserve))
+  assert.equal(wokenGate.calls.length, 1, 'woken active Plan observe review step must reach Semantic Gate')
+
+  // Turn 184 ("同意授权") and Turn 151 ("确认"): natural affirmative replies against a prior
+  // confirmation prompt resolve via resolveConfirmationReply and reach Semantic Gate with pendingConfirmation.
+  const gate184 = makeGate({ decision: 'approve' })
+  const snap184 = human('同意授权', {
+    activeTurn: 184,
+    recentAssistantMessages: [{ seq: 3775, turn: 183, at: 900, text: '是否授权我现在向 Ria 顾问派复核单，核对 6e0aa5b 的修复？' }],
+    pendingConfirmation: {
+      sourceTurn: 183,
+      tool: 'ria_chat_tickets',
+      reason: '目标会话「Ria 顾问」处于 observe 模式，需用户确认授权',
+      question: '是否授权向该 observe 会话派单？',
+      options: ['只转发原文，不建单', '明确授权向该会话派单（或先 takeover）'],
+    },
+  })
+  const res184 = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '复核 6e0aa5b 修复', workspaceHint: workspaceId, executorHint: advisorId }],
+  }, snap184, s, env, { semanticGate: gate184, phaseA }))
+  assert.equal(res184.ok, true, JSON.stringify(res184))
+  assert.equal(gate184.calls.length, 1)
+  assert.equal(gate184.calls[0].evidence.resolvedConfirmationReply?.kind, 'affirmative')
+  assert.equal(gate184.calls[0].evidence.resolvedConfirmationReply?.sourceTurn, 183)
+  assert.equal(gate184.calls[0].evidence.pendingConfirmation?.sourceTurn, 183)
+
+  // Turn 151 ("确认") & negation guard ("不同意").
+  const confirmSnap = human('确认', {
+    activeTurn: 151,
+    messages: [{ seq: 3206, turn: 151, at: 1000, channel: 'web', text: '确认' }],
+    recentAssistantMessages: [{ seq: 3198, turn: 150, at: 900, text: '是否确认修改 prompt 并纳入本单测试提交？' }],
+  })
+  assert.equal(resolveConfirmationReply(confirmSnap)?.kind, 'affirmative')
+  assert.equal(resolveConfirmationReply(human('不同意', {
+    activeTurn: 151,
+    messages: [{ seq: 3206, turn: 151, at: 1000, channel: 'web', text: '不同意' }],
+    recentAssistantMessages: [{ seq: 3198, turn: 150, at: 900, text: '是否确认修改 prompt 并纳入本单测试提交？' }],
+  })), null)
+
+  // Turn 200 ("取消工单并重建"): creating a brand-new workspace (/home/gkl/.dsh/profiles/web)
+  // without prior user confirmation must be hard-blocked before Semantic Gate; next turn "确认"
+  // reuses the fixed workspaceId and passes.
+  let allocCount = 0
+  const envWithAlloc = makeEnv(h, {
+    allocateId: prefix => { allocCount += 1; return `${prefix}-fixed-${allocCount}` },
+  })
+  const hostProfilePhaseA = async () => ({
+    workspace: { kind: 'create', name: 'DSH Web Profile', path: '/tmp/host-web-profile', driverId: 'dsh' },
+    accessMode: 'write',
+    acceptance: '停用 dsh-context',
+    preferredExecutorId: null,
+    ruleTargetExecutorId: null,
+    excludedExecutorIds: [],
+    dispatchSpec: null,
+    concurrentWriteConflict: false,
+  })
+  const gate200 = makeGate({ decision: 'approve' })
+  const blocked200 = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '停用 dsh-context 插件', workspaceHint: '/tmp/host-web-profile', newExecutor: { title: 'DSH 宿主维护', sandboxMode: 'workspace-write' } }],
+  }, human('取消工单并重建', { activeTurn: 200 }), s, envWithAlloc, { semanticGate: gate200, phaseA: hostProfilePhaseA }))
+  assert.equal(blocked200.ok, false)
+  assert.equal(blocked200.code, 'need_user_confirm')
+  assert.equal(gate200.calls.length, 0, 'Turn 200 unconfirmed new workspace must be hard-blocked before Semantic Gate')
+  assert.match(blocked200.reason, /\/tmp\/host-web-profile/)
+  assert.match(blocked200.reason, /DSH 宿主维护/)
+  assert.match(blocked200.reason, /workspace-write/)
+  assert.equal(blocked200.pendingWorkspaceDrafts?.length, 1)
+  const fixedProfileId = blocked200.pendingWorkspaceDrafts[0].workspaceId
+
+  const allocBeforeConfirm = allocCount
+  const confirmed201 = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    create: [{ goal: '停用 dsh-context 插件', workspaceHint: '/tmp/host-web-profile', newExecutor: { title: 'DSH 宿主维护', sandboxMode: 'workspace-write' } }],
+  }, human('确认', {
+    activeTurn: 201,
+    pendingConfirmation: {
+      sourceTurn: 200,
+      tool: 'ria_chat_tickets',
+      reason: blocked200.reason,
+      question: blocked200.question,
+      options: blocked200.options,
+      workspaceDrafts: blocked200.pendingWorkspaceDrafts,
+    },
+    pendingWorkspaceDrafts: blocked200.pendingWorkspaceDrafts,
+  }), s, envWithAlloc, { semanticGate: gate200, phaseA: hostProfilePhaseA }))
+  assert.equal(confirmed201.ok, true, JSON.stringify(confirmed201))
+  assert.equal(gate200.calls.length, 1)
+  assert.equal(confirmed201.resolvedPlan.newWorkspaces[0].workspaceId, fixedProfileId)
+  assert.equal(allocCount, allocBeforeConfirm, 'confirming cached workspace draft must not increment allocateId')
+
+  // Running user-steer optimistic lock: intermediate running version bump must NOT fail precondition,
+  // while leaving running status (blocked/done) MUST still reject.
+  createTicket(h, { ticketId: 'T-STEER-VER', cwd, executorId: advisorId, at: 1000 })
+  h.storage.appendTicketEvent({
+    ticketId: 'T-STEER-VER',
+    type: 'ticket.dispatched',
+    payload: { attemptNo: 1, executorId: advisorId, dispatchMessageId: 'D-sv-1', trigger: 'initial' },
+    actor: 'system:test',
+    at: 1010,
+  }, h.storage.getTicket('T-STEER-VER').version)
+  const steerGate = makeGate({ decision: 'approve' })
+  const steerOut = await gateIntent(baseInput(h, {
+    tool: 'ria_chat_tickets',
+    actions: [{ action: 'steer', kind: 'user', ticketId: 'T-STEER-VER', message: '改用 read 读取外部路径' }],
+  }, human('read也能直接读工区外'), s, env, { semanticGate: steerGate }))
+  assert.equal(steerOut.ok, true, JSON.stringify(steerOut))
+  assert.equal(steerOut.resolvedPlan.expectedTicketVersions['T-STEER-VER'], undefined,
+    'running user steer must not require strict exact version equality')
+  assert.equal(steerOut.resolvedPlan.expectedRunningSteerTargets?.['T-STEER-VER'], advisorId)
+  // Bump ticket version while still running on the same executor.
+  h.storage.appendTicketEvent({
+    ticketId: 'T-STEER-VER',
+    type: 'ticket.background_updated',
+    payload: { backgroundWorkIds: ['job-1'] },
+    actor: 'system:executor',
+    at: 1020,
+  }, h.storage.getTicket('T-STEER-VER').version)
+  assert.equal(verifyResolvedPreconditions(h.storage, steerOut.resolvedPlan), null,
+    'intermediate running version bump must not reject user steer precondition')
+  // Settling the ticket out of running MUST reject user steer precondition.
+  settleTicket(h, 'T-STEER-VER', 'blocked', { blockerCode: 'need_clarification', blockerMessage: '已停止', at: 1030 })
+  const afterLeaveRunning = verifyResolvedPreconditions(h.storage, steerOut.resolvedPlan)
+  assert.ok(afterLeaveRunning)
+  assert.equal(afterLeaveRunning.code, 'need_user_confirm')
+  assert.match(afterLeaveRunning.reason, /不再处于 running/)
 }
 
 for (const h of harnesses) h.cleanup()

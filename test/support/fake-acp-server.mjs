@@ -2,7 +2,7 @@
 // Speaks newline-delimited JSON-RPC on stdio. Behavior is selected by prompt text
 // so each test can exercise normal, hang, permission, cancel and exit paths.
 import { createInterface } from 'node:readline'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 
 const env = process.env
 const supportsImages = env.FAKE_ACP_IMAGE !== '0'
@@ -10,12 +10,21 @@ const supportList = env.FAKE_ACP_NO_LIST !== '1'
 const includeModes = env.FAKE_ACP_MODES === '1'
 const includeModel = env.FAKE_ACP_NO_MODEL !== '1'
 const includeModels = env.FAKE_ACP_MODELS === '1'
+const emptyModelOptions = env.FAKE_ACP_EMPTY_MODEL_OPTIONS === '1'
 const includeModeOption = env.FAKE_ACP_NO_MODES !== '1'
 const protocolVersion = env.FAKE_ACP_PROTOCOL_VERSION ? Number(env.FAKE_ACP_PROTOCOL_VERSION) : 1
 const traceFile = env.FAKE_ACP_TRACE_FILE
 
-if (typeof env.FAKE_ACP_STDERR === 'string' && env.FAKE_ACP_STDERR.length > 0) {
+const stderrOnceFile = typeof env.FAKE_ACP_STDERR_ONCE_FILE === 'string' ? env.FAKE_ACP_STDERR_ONCE_FILE : ''
+const stderrAlreadyWritten = stderrOnceFile.length > 0 && existsSync(stderrOnceFile)
+if (stderrAlreadyWritten && env.FAKE_ACP_EXIT_WHEN_STDERR_ONCE === '1') {
+  process.exit(1)
+}
+if (!stderrAlreadyWritten && typeof env.FAKE_ACP_STDERR === 'string' && env.FAKE_ACP_STDERR.length > 0) {
   process.stderr.write(`${env.FAKE_ACP_STDERR}\n`)
+  if (stderrOnceFile.length > 0) {
+    try { writeFileSync(stderrOnceFile, '1') } catch { /* test-only marker */ }
+  }
 }
 
 let nextSessionNumber = 1
@@ -74,7 +83,7 @@ function makeConfigOptions() {
       category: 'model',
       type: 'select',
       currentValue: 'opencode/model-a',
-      options: [
+      options: emptyModelOptions ? [] : [
         { value: 'opencode/model-a', name: 'OpenCode / Model A' },
         { value: 'opencode/model-b', name: 'OpenCode / Model B' },
         { value: 'other/model-c', name: 'Other / Model C' },

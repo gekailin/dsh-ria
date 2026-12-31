@@ -247,19 +247,70 @@ try {
 }
 
 // Stale routed headers must be refreshed with an internal follow-up turn before
-// the official /compact command runs.
+// the official /compact command runs, and that internal turn must never leak
+// turn_end("OK") into the TicketEngine (post-hoc attribution or Chat reply).
 {
+  const staleRoot = makeRoot('dsh-compact-stale-')
+  const staleCwd = '/tmp/dsh-compact-stale'
   const staleFake = new FakeDshHost({ autoRun: true })
-  const staleDriver = new DshSessionDriver(staleFake)
+  const stale = createRuntime(staleRoot, staleFake, 'boot-stale', 4000)
   try {
-    const created = await staleDriver.create({ cwd: '/tmp/dsh-compact-stale', title: 'Stale header' })
-    staleFake.setSessionRequestHeader(created.executorId, { provider: 'deepseek', model: 'deepseek-chat' })
-    await staleDriver.updateSession(created.executorId, {
+    const created = await stale.driver.create({
+      cwd: staleCwd,
+      title: 'Stale header',
+      sandboxMode: 'workspace-write',
+    })
+    const executorId = seedExecutor(stale.runtime, created, staleCwd, 'W-stale')
+    staleFake.setSessionRequestHeader(executorId, { provider: 'deepseek', model: 'deepseek-chat' })
+    await stale.driver.updateSession(executorId, {
       model: { provider: 'deepseek', model: 'deepseek-reasoner' },
     })
-    const agent = staleFake.getAgent(created.executorId)
+    const agent = staleFake.getAgent(executorId)
     assert.ok(agent)
-    const compacting = staleDriver.compact(created.executorId)
+
+    const now = stale.clock.now()
+    const failed = stale.storage.commitTicketBatch({
+      tickets: [{
+        ticketId: 'T-stale-failed',
+        goal: 'old failed task on the observed executor',
+        driverId: 'dsh',
+        workspaceCwd: staleCwd,
+        preferredExecutorId: executorId,
+        executorId,
+        accessMode: 'write',
+        status: 'running',
+        attempts: [{
+          attemptNo: 1,
+          executorId,
+          dispatchMessageId: 'M-stale-failed',
+          trigger: 'ria',
+          startedAt: now,
+          claimedAt: now,
+          claimedSeq: 1,
+          endSeq: null,
+          finishedAt: null,
+          outcome: 'running',
+          error: null,
+          summary: null,
+        }],
+        at: now,
+      }],
+    }).tickets[0]
+    stale.storage.settleTicket('T-stale-failed', 'failed', {
+      attemptMode: 'finalize_current',
+      attemptOutcome: 'failed',
+      resolution: { outcome: 'failed', summary: null, reason: 'old failure' },
+      endSeq: 2,
+    }, 'test', now + 1, failed.version)
+
+    const turns = []
+    stale.driver.subscribe(event => {
+      if (event.type === 'turn_end') turns.push(event)
+    })
+    const verdictsBefore = stale.judge.verdictInputs.length
+    const observedBefore = stale.judge.observedInputs.length
+    const repliesBefore = stale.chat.replies.length
+    const compacting = stale.driver.compact(executorId)
     for (let index = 0; index < 1000 && agent.status !== 'running'; index += 1) {
       await new Promise(resolve => setImmediate(resolve))
     }
@@ -269,10 +320,11 @@ try {
       0,
       'the refresh follow-up must be claimed by the running turn',
     )
-    staleFake.finishTurn(created.executorId, { finalText: 'OK' })
+    staleFake.finishTurn(executorId, { finalText: 'OK' })
     await compacting
+    await stale.runtime.drain()
     assert.equal(
-      staleFake.commands.calls.filter(call => call.agentId === created.executorId && call.line === '/compact').length,
+      staleFake.commands.calls.filter(call => call.agentId === executorId && call.line === '/compact').length,
       1,
     )
     const header = agent.session.requestHeader()
@@ -287,8 +339,13 @@ try {
       }),
       'header refresh must use an internal source kind, not a human message',
     )
+    assert.equal(turns.length, 0, 'internal refresh turn_end must not leak to the driver surface')
+    assert.equal(stale.judge.verdictInputs.length, verdictsBefore)
+    assert.equal(stale.judge.observedInputs.length, observedBefore, 'internal refresh must not trigger post-hoc attribution')
+    assert.equal(stale.chat.replies.length, repliesBefore, 'internal refresh must not reply to Chat')
+    assert.equal(stale.chat.replies.some(reply => reply.text === 'OK'), false)
   } finally {
-    staleDriver.dispose()
+    stale.runtime.dispose()
   }
 }
 

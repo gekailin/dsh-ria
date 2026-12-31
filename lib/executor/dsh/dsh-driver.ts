@@ -84,6 +84,8 @@ interface InboxMirror {
 interface TurnCache {
   lastAssistantText: string
   deliverables: string[]
+  /** The current turn was started solely to refresh a stale routed request header. */
+  internalRefresh?: boolean
 }
 
 interface NormalizeState {
@@ -406,6 +408,11 @@ export class DshSessionDriver implements ExecutorDriver {
         const compactCheckpoint = sourceKind === 'compact-checkpoint'
         const text = textOfContent(data.content)
         const eventMessageId = asString(data.id)
+        if (sourceKind === 'ria-compact-refresh') {
+          const cache = state.turnCaches.get(executorId) ?? { lastAssistantText: '', deliverables: [] }
+          cache.internalRefresh = true
+          state.turnCaches.set(executorId, cache)
+        }
         let origin: InputOrigin = 'internal'
         let messageId: string | undefined = eventMessageId
         let callId: string | undefined
@@ -509,17 +516,19 @@ export class DshSessionDriver implements ExecutorDriver {
         const cache = state.turnCaches.get(executorId)
         const error = stopReason === 'error' ? turnEndErrorMessage(reasonRecord.error) : undefined
         const activeBackground = live ? this.probeActiveBackground(executorId) : []
-        sink({
-          seq,
-          type: 'turn_end',
-          executorId,
-          stopReason,
-          finalText: cache?.lastAssistantText ?? '',
-          ...(cache && cache.deliverables.length > 0 ? { deliverables: [...cache.deliverables] } : {}),
-          ...(error === undefined ? {} : { error }),
-          activeBackground,
-          at: event.time,
-        })
+        if (cache?.internalRefresh !== true) {
+          sink({
+            seq,
+            type: 'turn_end',
+            executorId,
+            stopReason,
+            finalText: cache?.lastAssistantText ?? '',
+            ...(cache && cache.deliverables.length > 0 ? { deliverables: [...cache.deliverables] } : {}),
+            ...(error === undefined ? {} : { error }),
+            activeBackground,
+            at: event.time,
+          })
+        }
         state.turnCaches.delete(executorId)
         if (live && TERMINAL_TURN_REASONS.has(reasonKind)) {
           const liveAgent = this.ctx.agents.get(executorId)

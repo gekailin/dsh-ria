@@ -51,6 +51,23 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** Remove common credential shapes from stderr text before it reaches logs or errors. */
+export function redactSensitiveStderr(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(--token(?:\s+|=))("[^"]*"|'[^']*'|[^\s"']+)/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|api[_-]?key|key)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\b(api[_-]?key\s*[=:]\s*)([^\s"']+)/gi, '$1[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[REDACTED]')
+}
+
+/** Redact, trim and bound a stderr summary. */
+export function summarizeStderr(text: string, maxChars = 2000): string | undefined {
+  const trimmed = redactSensitiveStderr(text).trim()
+  if (trimmed.length === 0) return undefined
+  return trimmed.length <= maxChars ? trimmed : `…${trimmed.slice(-(maxChars - 1))}`
+}
+
 export class AcpStdioConnection {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly reader: ReturnType<typeof createInterface>
@@ -193,8 +210,8 @@ export class AcpStdioConnection {
   private fail(reason: string): void {
     if (this.closed) return
     this.closed = true
-    const stderr = this.stderrTail.trim()
-    const suffix = stderr.length === 0 ? '' : `; stderr: ${stderr.length <= 2000 ? stderr : '…' + stderr.slice(-1999)}`
+    const stderr = summarizeStderr(this.stderrTail)
+    const suffix = stderr === undefined ? '' : `; stderr: ${stderr}`
     const fullReason = `${reason}${suffix}`
     this.closeReason = fullReason
     const error = new AcpRpcError(-32000, `ACP connection closed: ${fullReason}`)

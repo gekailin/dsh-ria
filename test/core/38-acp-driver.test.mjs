@@ -429,6 +429,67 @@ try {
     )
   }
 
+  // 1f. An empty model configOption must fall back to models/session/set_model.
+  {
+    const cwd = makeRoot('acp-empty-model-option-cwd-')
+    const traceFile = join(makeRoot('acp-empty-model-option-trace-'), 'trace.jsonl')
+    const driver = createDriver('empty-model-option', {
+      FAKE_ACP_MODELS: '1',
+      FAKE_ACP_EMPTY_MODEL_OPTIONS: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    const created = await driver.create({
+      cwd,
+      title: 'Empty model option',
+      model: { provider: 'legacy', model: 'model-y' },
+    })
+    assert.deepEqual(created.model, { provider: 'legacy', model: 'model-y' })
+    assert.equal(
+      readTrace(traceFile).some(entry => entry.method === 'session/set_config_option'),
+      false,
+      'an empty model configOption must not receive a models catalog value',
+    )
+    assert.ok(
+      readTrace(traceFile).some(entry => entry.method === 'session/set_model'),
+      'empty model configOption must fall back to session/set_model',
+    )
+    assert.deepEqual(
+      (await driver.listModels()).map(item => `${item.provider}/${item.model}`).sort(),
+      ['legacy/model-x', 'legacy/model-y'],
+    )
+  }
+
+  // 1g. An explicit provider must not be bypassed by a bare model value or label.
+  {
+    const cwd = makeRoot('acp-model-provider-cwd-')
+    const traceFile = join(makeRoot('acp-model-provider-trace-'), 'trace.jsonl')
+    const driver = createDriver('model-provider', {
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_TRACE_FILE: traceFile,
+    })
+    const created = await driver.create({ cwd, title: 'Provider match' })
+    for (const model of [
+      { provider: 'wrong', model: 'opencode/model-a' },
+      { provider: 'wrong', model: 'OpenCode / Model A' },
+    ]) {
+      await driver.updateSession(created.executorId, { model })
+    }
+    assert.equal(
+      readTrace(traceFile).some(entry => entry.method === 'session/set_config_option'),
+      false,
+      'explicit provider mismatch must not fall through to bare value or label matching',
+    )
+    const unchanged = (await driver.listSessions()).find(item => item.executorId === created.executorId)
+    assert.deepEqual(unchanged.model, { provider: 'opencode', model: 'model-a' })
+    await driver.updateSession(created.executorId, { model: { model: 'opencode/model-b' } })
+    assert.equal(
+      readTrace(traceFile).filter(entry => entry.method === 'session/set_config_option').length,
+      1,
+      'omitting provider still allows bare model matching',
+    )
+  }
+
   // 2. Permission requests go through the interaction bridge; allow-once is the
   //    only allow kind selected, and missing/unmanaged bridges default to cancel.
   {
@@ -568,7 +629,9 @@ try {
   {
     const cwd = makeRoot('acp-exit-')
     const audits = []
-    const driver = createDriver('exit', { FAKE_ACP_STDERR: 'fatal model catalog warning' }, {
+    const driver = createDriver('exit', {
+      FAKE_ACP_STDERR: 'fatal Authorization: Bearer secret-token-123 --token tok_abc api_key=sk-abcdefgh1234',
+    }, {
       onAudit: entry => audits.push(entry),
     })
     const collector = collect(driver)
@@ -580,18 +643,74 @@ try {
       audits.some(entry =>
         entry.event === 'acp.stderr'
         && entry.driverId === 'acp:exit'
-        && String(entry.stderr).includes('fatal model catalog warning')),
+        && String(entry.stderr).includes('fatal')
+        && String(entry.stderr).includes('[REDACTED]')
+        && !String(entry.stderr).includes('secret-token-123')
+        && !String(entry.stderr).includes('tok_abc')
+        && !String(entry.stderr).includes('sk-abcdefgh1234')),
       'ACP stderr must be recorded through the diagnostic audit sink',
     )
     const previousTurns = count(collector, 'turn_end')
     const previousClosed = count(collector, 'closed')
     await driver.dispatch(snapshot.executorId, { messageId: 'e1', text: 'EXIT' })
     const closed = await waitForCount(collector, 'closed', previousClosed, 'closed after agent exit')
-    assert.ok(closed.reason.includes('fatal model catalog warning'), 'closed reason must carry the stderr summary')
+    assert.ok(closed.reason.includes('[REDACTED]'), 'closed reason must carry the redacted stderr summary')
+    assert.equal(closed.reason.includes('secret-token-123'), false)
+    assert.equal(closed.reason.includes('tok_abc'), false)
+    assert.equal(closed.reason.includes('sk-abcdefgh1234'), false)
     assert.equal(count(collector, 'turn_end'), previousTurns, 'exit must not synthesize a turn_end')
     const probe = await driver.probe(snapshot.executorId)
     assert.equal(probe.status, 'unreachable')
-    assert.match(probe.diagnostic ?? '', /fatal model catalog warning/)
+    assert.match(probe.diagnostic ?? '', /\[REDACTED\]/)
+    assert.equal((probe.diagnostic ?? '').includes('secret-token-123'), false)
+  }
+
+  // 4b. Routine info-level stderr must not be written to audit on every chunk.
+  {
+    const cwd = makeRoot('acp-stderr-info-')
+    const audits = []
+    const driver = createDriver('stderr-info', { FAKE_ACP_STDERR: 'I1231 routine info line' }, {
+      onAudit: entry => audits.push(entry),
+    })
+    const collector = collect(driver)
+    const snapshot = await driver.create({ cwd, title: 'stderr info' })
+    const previousClosed = count(collector, 'closed')
+    await driver.dispatch(snapshot.executorId, { messageId: 'info-exit', text: 'EXIT' })
+    await waitForCount(collector, 'closed', previousClosed, 'info stderr close')
+    assert.equal(
+      audits.some(entry => entry.event === 'acp.stderr'),
+      false,
+      'routine info lines must not flood the diagnostic audit log',
+    )
+  }
+
+  // 4c. A fresh connection must clear the previous connection's stderr cache.
+  {
+    const cwd = makeRoot('acp-stderr-reset-')
+    const marker = join(makeRoot('acp-stderr-reset-marker-'), 'written')
+    const audits = []
+    const driver = createDriver('stderr-reset', {
+      FAKE_ACP_PRELOAD: '1',
+      FAKE_ACP_CWD: cwd,
+      FAKE_ACP_STDERR: 'fatal first connection only',
+      FAKE_ACP_STDERR_ONCE_FILE: marker,
+      FAKE_ACP_EXIT_WHEN_STDERR_ONCE: '1',
+    }, {
+      onAudit: entry => audits.push(entry),
+    })
+    const collector = collect(driver)
+    const target = 'acp:stderr-reset:ses_preloaded'
+    await driver.probe(target)
+    for (let index = 0; index < 1000 && !audits.some(entry => entry.event === 'acp.stderr'); index += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.ok(audits.some(entry => entry.event === 'acp.stderr'))
+    const previousClosed = count(collector, 'closed')
+    await driver.dispatch(target, { messageId: 'reset-exit', text: 'EXIT' })
+    await waitForCount(collector, 'closed', previousClosed, 'stderr reset close')
+    const probe = await driver.probe(target)
+    assert.equal(probe.status, 'unreachable')
+    assert.equal(probe.diagnostic, undefined, 'a fresh connection must not carry the old stderr')
   }
 
   // 5. Capability negotiation is fail-closed for read-only inspector and images.
@@ -823,7 +942,7 @@ try {
           name: 'shared',
           command: process.execPath,
           args: [fakeAcp],
-          env: { FAKE_ACP_PRELOAD: '1', FAKE_ACP_CWD: root, FAKE_ACP_STDERR: 'bootstrap stderr diagnostic' },
+          env: { FAKE_ACP_PRELOAD: '1', FAKE_ACP_CWD: root, FAKE_ACP_STDERR: 'bootstrap stderr error: model catalog unavailable' },
         },
         { name: 'pluginOnly', command: process.execPath, args: [fakeAcp] },
       ],
@@ -852,7 +971,7 @@ try {
       if (auditNow.some(entry =>
         entry.event === 'acp.stderr'
         && entry.driverId === 'acp:shared'
-        && String(entry.stderr).includes('bootstrap stderr diagnostic'))) {
+        && String(entry.stderr).includes('bootstrap stderr error: model catalog unavailable'))) {
         observedStderr = true
         break
       }

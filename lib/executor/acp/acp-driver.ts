@@ -22,7 +22,7 @@ import type {
   SteerOptions,
   TurnStopReason,
 } from '../types.ts'
-import { AcpRpcError, AcpStdioConnection } from './jsonrpc-stdio.ts'
+import { AcpRpcError, AcpStdioConnection, redactSensitiveStderr, summarizeStderr } from './jsonrpc-stdio.ts'
 import type { AcpStdioHooks } from './jsonrpc-stdio.ts'
 
 const ACP_PROTOCOL_VERSION = 1
@@ -192,11 +192,11 @@ function parseModelRef(value: string): ModelRef {
 }
 
 function modelMatchesValue(value: string, model: ModelRef): boolean {
-  if (model.model === undefined || model.model.length === 0) return false
-  if (model.provider !== undefined && model.provider.length > 0) {
-    return value === `${model.provider}/${model.model}`
-  }
-  return value === model.model || value.endsWith(`/${model.model}`)
+  const rawModel = typeof model.model === 'string' ? model.model.trim() : ''
+  if (rawModel.length === 0) return false
+  const provider = typeof model.provider === 'string' ? model.provider.trim() : ''
+  if (provider.length > 0) return value === `${provider}/${rawModel}`
+  return value === rawModel || value.endsWith(`/${rawModel}`)
 }
 
 function modelsEqual(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
@@ -292,10 +292,18 @@ function normalizeModels(raw: unknown): AcpSessionModels | undefined {
   return { currentModelId: asString(record.currentModelId) ?? null, availableModels }
 }
 
-function summarizeStderr(text: string, maxChars = 2000): string | undefined {
-  const trimmed = text.trim()
-  if (trimmed.length === 0) return undefined
-  return trimmed.length <= maxChars ? trimmed : `…${trimmed.slice(-(maxChars - 1))}`
+const STDERR_DIAGNOSTIC_LINE = /(?:^[EWF]\d{4}\s)|(?:\b(?:error|warn(?:ing)?|fatal|panic|exception|fail(?:ed|ure)?|denied|unauthorized|invalid)\b)/i
+
+function summarizeDiagnosticStderr(text: string): { text: string; truncated: boolean } | undefined {
+  const lines = redactSensitiveStderr(text)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && STDERR_DIAGNOSTIC_LINE.test(line))
+  if (lines.length === 0) return undefined
+  const joined = lines.join('\n')
+  const summary = summarizeStderr(joined)
+  if (summary === undefined) return undefined
+  return { text: summary, truncated: joined.length > summary.length }
 }
 
 export class AcpDriver implements ExecutorDriver {
@@ -364,14 +372,14 @@ export class AcpDriver implements ExecutorDriver {
 
   private recordStderr(chunk: string): void {
     this.lastStderr = (this.lastStderr + chunk).slice(-8000)
-    const summary = summarizeStderr(chunk)
-    if (summary === undefined) return
+    const diagnostic = summarizeDiagnosticStderr(chunk)
+    if (diagnostic === undefined) return
     try {
       this.onAudit?.({
         event: 'acp.stderr',
         driverId: this.driverId,
-        stderr: summary,
-        truncated: chunk.trim().length > summary.length,
+        stderr: diagnostic.text,
+        truncated: diagnostic.truncated,
       })
     } catch { /* diagnostics must never break the protocol stream */ }
   }
@@ -481,6 +489,7 @@ export class AcpDriver implements ExecutorDriver {
   }
 
   private async connect(): Promise<AcpStdioConnection> {
+    this.lastStderr = ''
     let conn: AcpStdioConnection | null = null
     const hooks: AcpStdioHooks = {
       onNotification: (method, params) => {
@@ -1089,16 +1098,24 @@ export class AcpDriver implements ExecutorDriver {
   private async setModelSelection(state: AcpSessionState, conn: AcpStdioConnection, model: ModelRef): Promise<boolean> {
     const rawModel = typeof model.model === 'string' ? model.model.trim() : ''
     if (rawModel.length === 0 || rawModel.includes('MODEL_PLACEHOLDER_')) return false
-    const wanted = model.provider === undefined ? rawModel : `${model.provider}/${rawModel}`
+    const provider = typeof model.provider === 'string' ? model.provider.trim() : ''
+    const providerSpecified = provider.length > 0
+    const wanted = providerSpecified ? `${provider}/${rawModel}` : rawModel
     if (wanted.includes('MODEL_PLACEHOLDER_')) return false
     const option = this.findModelOption(state)
-    const values = this.modelChoices(state)
+    const optionChoices = option?.values
+      .filter((item): item is AcpConfigValue & { value: string } => typeof item.value === 'string')
+      .map(item => ({ value: item.value, ...(item.name === undefined ? {} : { name: item.name }) })) ?? []
+    const values = optionChoices.length > 0 ? optionChoices : this.modelChoices(state)
+    const useConfigOption = option !== undefined && optionChoices.length > 0
     const selected = values.find(item =>
       modelMatchesValue(item.value, model)
-      || item.value.toLowerCase() === rawModel.toLowerCase()
-      || (item.name !== undefined && item.name.toLowerCase() === rawModel.toLowerCase()))
+      || (!providerSpecified && (
+        item.value.toLowerCase() === rawModel.toLowerCase()
+        || (item.name !== undefined && item.name.toLowerCase() === rawModel.toLowerCase())
+      )))
     if (!selected) return false
-    if (option !== undefined) {
+    if (useConfigOption && option !== undefined) {
       await this.setConfigOption(state, conn, option, selected.value)
     } else {
       if (state.models?.currentModelId === selected.value) {

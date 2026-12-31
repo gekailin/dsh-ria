@@ -278,6 +278,83 @@ function makePlanCoordinator(h, events = [], rechecks = []) {
     assert.equal(h.storage.allCognitionEvents().length, beforeCognitionEvents)
     // Unknown view is rejected rather than silently returning nothing.
     assert.throws(() => service.queryOne({ view: 'unknown' }), /view|switch|undefined/)
+    // Dashboard ticket detail/log projections are read-only, bounded, and never expose raw payloads.
+    const detail = service.dashboardTicket('T-q')
+    assert.ok(detail)
+    assert.equal(detail.ticketId, 'T-q')
+    assert.equal(detail.goal, 'query a ticket')
+    assert.equal(detail.acceptance, null)
+    assert.equal(detail.status, 'done')
+    assert.equal(detail.executorId, executorId)
+    assert.equal(detail.driverId, 'dsh')
+    assert.equal(detail.workspaceCwd, cwd)
+    assert.equal(detail.workspaceName, h.storage.getWorkspace(workspaceId).name)
+    assert.equal(detail.planId, 'PL-q')
+    assert.equal(detail.planTitle, 'Query plan')
+    assert.equal(detail.latestReply, 'the complete reply body')
+    assert.equal(detail.resolution.outcome, 'done')
+    assert.equal(detail.resolution.summary, 'query done')
+    assert.ok(detail.attemptCount >= 1)
+    assert.equal(detail.attempts.length, detail.attemptCount)
+    assert.equal('attachments' in detail, false)
+    assert.equal('dispatchSpec' in detail, false)
+    assert.equal('follows' in detail, false)
+    const log = service.dashboardTicketLog('T-q')
+    assert.ok(log)
+    assert.equal(log.ticketId, 'T-q')
+    assert.equal(log.total, log.events.length)
+    assert.equal(log.truncated, false)
+    assert.ok(log.events.some(event => event.type === 'ticket.created' && event.summary.includes('创建工单')))
+    assert.ok(log.events.some(event => event.type === 'ticket.settled' && event.summary.includes('结算为 done')))
+    assert.equal(log.events.every(event => !('payload' in event)), true)
+    assert.equal(service.dashboardTicket('T-missing'), null)
+    assert.equal(service.dashboardTicketLog('T-missing'), null)
+
+    // Credentials in ticket bodies, replies, resolution, attempts, and events are redacted.
+    await h.runtime.createTicket({
+      ticketId: 'T-q-sensitive',
+      topicTitle: 'Sensitive Topic',
+      goal: 'goal Bearer goal-token-123 api_key=sk-goal123456',
+      acceptance: 'accept --token accept-token-123',
+      driverId: 'dsh',
+      workspaceCwd: cwd,
+      preferredExecutorId: executorId,
+      planId: 'PL-q',
+      at: 1004,
+    })
+    await h.runtime.drain()
+    const sensitiveBefore = h.storage.getTicket('T-q-sensitive')
+    assert.ok(sensitiveBefore)
+    h.storage.settleTicket('T-q-sensitive', 'failed', {
+      attemptMode: 'finalize_current',
+      attemptOutcome: 'failed',
+      resolution: {
+        outcome: 'failed',
+        summary: 'summary api_key=sk-summary123456',
+        reason: 'reason --token reason-token-123',
+      },
+      latestReply: 'reply Bearer reply-token-123',
+      error: 'attempt error Bearer attempt-token-123',
+      endSeq: 2,
+      finishedAt: 1005,
+    }, 'test', 1005, sensitiveBefore.version)
+    const sensitiveDetail = service.dashboardTicket('T-q-sensitive')
+    assert.ok(sensitiveDetail)
+    assert.match(sensitiveDetail.goal, /\[REDACTED\]/)
+    assert.match(sensitiveDetail.acceptance, /\[REDACTED\]/)
+    assert.match(sensitiveDetail.latestReply, /\[REDACTED\]/)
+    assert.match(sensitiveDetail.resolution.summary, /\[REDACTED\]/)
+    assert.match(sensitiveDetail.resolution.reason, /\[REDACTED\]/)
+    const sensitiveBody = JSON.stringify(sensitiveDetail)
+    for (const secret of ['goal-token-123', 'accept-token-123', 'reply-token-123', 'reason-token-123', 'attempt-token-123', 'sk-goal123456', 'sk-summary123456']) {
+      assert.equal(sensitiveBody.includes(secret), false, 'dashboard detail must not leak ' + secret)
+    }
+    const sensitiveLog = service.dashboardTicketLog('T-q-sensitive')
+    assert.ok(sensitiveLog)
+    const sensitiveLogBody = JSON.stringify(sensitiveLog)
+    assert.match(sensitiveLogBody, /\[REDACTED\]/)
+    assert.equal(sensitiveLogBody.includes('reason-token-123'), false)
+    assert.equal(sensitiveLogBody.includes('sk-summary123456'), false)
     // Adding another ticket/topic must not make the Plan displayTitle jump.
     await h.runtime.createTicket({
       ticketId: 'T-q2',

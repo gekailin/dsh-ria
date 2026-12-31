@@ -4,7 +4,11 @@ import type {
   ChannelStatusSnapshot,
   ExternalChannelId,
 } from './channels/types.ts'
-import type { DashboardSummary } from './supervisor/runtime/query-service.ts'
+import type {
+  DashboardSummary,
+  DashboardTicketDetail,
+  DashboardTicketLog,
+} from './supervisor/runtime/query-service.ts'
 import type { StateConfig } from './storage/types.ts'
 
 export const CONTROL_HTTP_PREFIX = '/plugins/dsh-ria/api'
@@ -20,6 +24,8 @@ export interface ControlHttpSupervisorPort {
   runReflection(options?: { force?: boolean; forDate?: string }): Promise<unknown>
   syncReflectionSchedule(): Promise<unknown>
   dashboard(): DashboardSummary
+  dashboardTicket(ticketId: string): DashboardTicketDetail | null
+  dashboardTicketLog(ticketId: string): DashboardTicketLog | null
 }
 
 export interface ControlHttpChannelPort {
@@ -345,6 +351,26 @@ export class ControlHttpRouter {
       }
       if (relative === '/dashboard' && method === 'GET') {
         writeJson(res, 200, this.deps.supervisor.dashboard())
+        return
+      }
+      const dashboardTicketMatch = /^\/dashboard\/tickets\/([^/]+)(\/log)?$/.exec(relative)
+      if (dashboardTicketMatch !== null && method === 'GET') {
+        let ticketId: string
+        try {
+          ticketId = decodeURIComponent(dashboardTicketMatch[1] ?? '')
+        } catch {
+          throw new HttpError(400, '工单 ID 无效')
+        }
+        if (ticketId.length === 0) throw new HttpError(400, '工单 ID 无效')
+        if (dashboardTicketMatch[2] === '/log') {
+          const log = this.deps.supervisor.dashboardTicketLog(ticketId)
+          if (log === null) throw new HttpError(404, '工单不存在')
+          writeJson(res, 200, log)
+          return
+        }
+        const detail = this.deps.supervisor.dashboardTicket(ticketId)
+        if (detail === null) throw new HttpError(404, '工单不存在')
+        writeJson(res, 200, detail)
         return
       }
       if (relative === '/settings' && method === 'GET') {

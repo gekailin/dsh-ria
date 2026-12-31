@@ -492,6 +492,62 @@ function sampleDashboard() {
   }
 }
 
+function sampleTicketDetail() {
+  return {
+    ticketId: "T-dash",
+    topicId: "topic-1",
+    topicTitle: "Sample Topic",
+    goal: "Sample Ticket Goal",
+    acceptance: "Sample Acceptance",
+    status: "done",
+    version: 4,
+    origin: "ria",
+    driverId: "dsh",
+    workspaceCwd: "/tmp/sample",
+    workspaceName: "Sample Workspace",
+    accessMode: "write",
+    inspector: false,
+    planId: "P-dash",
+    planTitle: "Sample Plan",
+    planNotes: "Plan note",
+    executorId: "exec-dash",
+    preferredExecutorId: "exec-dash",
+    latestReply: "sample reply",
+    resolution: { outcome: "done", summary: "query done", reason: null, deliverables: ["/tmp/sample/out.txt"] },
+    blockerCode: null,
+    blockerMessage: null,
+    retryNote: null,
+    reviewedAt: 1100,
+    reviewedBy: "user",
+    finishedAt: 1000,
+    createdAt: 900,
+    updatedAt: 1000,
+    attemptCount: 1,
+    attempts: [{
+      attemptNo: 1,
+      executorId: "exec-dash",
+      trigger: "initial",
+      startedAt: 900,
+      finishedAt: 1000,
+      outcome: "done",
+      error: "attempt error",
+      summary: "attempt summary",
+    }],
+  }
+}
+
+function sampleTicketLog() {
+  return {
+    ticketId: "T-dash",
+    total: 2,
+    truncated: false,
+    events: [
+      { seq: 1, type: "ticket.created", actor: "ria", at: 900, summary: "创建工单 · driver=dsh" },
+      { seq: 2, type: "ticket.settled", actor: "system", at: 1000, summary: "结算为 done · 摘要：query done" },
+    ],
+  }
+}
+
 function sampleSettings() {
   return {
     observeAutoApprove: false,
@@ -615,6 +671,135 @@ function makeSettingsFetch(state) {
   resolveRefresh()
   await client.flush()
   assert.match(textOf(mounted.tree()), /Sample Ticket/)
+  mounted.unmount()
+}
+
+// 1b. Clicking a ticket row opens the detail dialog; logs stay collapsed and load lazily.
+{
+  const client = loadClient({ sidebar: true })
+  const calls = []
+  client.setFetch(async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase()
+    calls.push({ url, method })
+    if (url === API + "/dashboard") return response(sampleDashboard())
+    if (url === API + "/dashboard/tickets/T-dash") return response(sampleTicketDetail())
+    if (url === API + "/dashboard/tickets/T-dash/log") return response(sampleTicketLog())
+    throw new Error("unexpected fetch " + method + " " + url)
+  })
+  const mounted = await mountRiaDashboard(client)
+  await client.flush()
+  const row = findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-row"] === "T-dash")
+  assert.ok(row, "ticket rows must be selectable")
+  assert.equal(row.props.tabIndex, 0)
+  row.props.onClick()
+  await client.flush()
+  const modal = findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-detail"] === "1")
+  assert.ok(modal, "ticket row click must open the detail dialog")
+  assert.equal(modal.props.role, "dialog")
+  assert.equal(modal.props["aria-modal"], "true")
+  let text = textOf(mounted.tree())
+  assert.match(text, /工单详情/)
+  assert.match(text, /Sample Ticket Goal/)
+  assert.match(text, /Sample Acceptance/)
+  assert.match(text, /exec-dash/)
+  assert.match(text, /Sample Workspace/)
+  assert.match(text, /Sample Plan/)
+  assert.match(text, /sample reply/)
+  assert.match(text, /query done/)
+  assert.match(text, /attempt error/)
+  assert.equal(calls.some(call => call.url === API + "/dashboard/tickets/T-dash/log"), false,
+    "ticket logs must not load until the log section is expanded")
+  let toggle = button(mounted.tree(), "toggle-ticket-log")
+  assert.equal(toggle.props["aria-expanded"], "false")
+  assert.equal(textOf(mounted.tree()).includes("ticket.created"), false)
+  toggle.props.onClick()
+  await client.flush()
+  assert.equal(calls.filter(call => call.url === API + "/dashboard/tickets/T-dash/log").length, 1)
+  text = textOf(mounted.tree())
+  assert.match(text, /ticket.created/)
+  assert.match(text, /创建工单/)
+  toggle = button(mounted.tree(), "toggle-ticket-log")
+  assert.equal(toggle.props["aria-expanded"], "true")
+  toggle.props.onClick()
+  await client.flush()
+  assert.equal(calls.filter(call => call.url === API + "/dashboard/tickets/T-dash/log").length, 1,
+    "collapsing cached logs must not refetch")
+  button(mounted.tree(), "toggle-ticket-log").props.onClick()
+  await client.flush()
+  assert.equal(calls.filter(call => call.url === API + "/dashboard/tickets/T-dash/log").length, 1,
+    "re-expanding cached logs must not refetch")
+  button(mounted.tree(), "close-ticket-detail").props.onClick()
+  await client.flush()
+  assert.equal(
+    findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-detail"] === "1"),
+    null,
+  )
+  // The overlay dismisses the dialog too.
+  row.props.onClick()
+  await client.flush()
+  const overlay = findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-overlay"] === "1")
+  assert.ok(overlay)
+  overlay.props.onClick()
+  await client.flush()
+  assert.equal(
+    findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-detail"] === "1"),
+    null,
+  )
+  // Escape closes the dialog via the document keydown listener.
+  row.props.onClick()
+  await client.flush()
+  client.dispatchKey("Escape")
+  await client.flush()
+  assert.equal(
+    findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-detail"] === "1"),
+    null,
+  )
+  mounted.unmount()
+}
+
+// 1c. Ticket dialog surfaces loading, retryable errors, and missing-field placeholders.
+{
+  const client = loadClient({ sidebar: true })
+  let failDetail = true
+  let failLog = true
+  client.setFetch(async url => {
+    if (url === API + "/dashboard") return response(sampleDashboard())
+    if (url === API + "/dashboard/tickets/T-dash") {
+      if (failDetail) return response({ error: "详情读取失败" }, false, 500)
+      const detail = sampleTicketDetail()
+      detail.acceptance = null
+      detail.latestReply = null
+      return response(detail)
+    }
+    if (url === API + "/dashboard/tickets/T-dash/log") {
+      if (failLog) return response({ error: "日志读取失败" }, false, 500)
+      return response(sampleTicketLog())
+    }
+    throw new Error("unexpected fetch " + url)
+  })
+  const mounted = await mountRiaDashboard(client)
+  await client.flush()
+  const row = findElement(mounted.tree(), element => element.props && element.props["data-ria-ticket-row"] === "T-dash")
+  assert.ok(row)
+  row.props.onClick()
+  assert.match(textOf(mounted.tree()), /正在加载工单详情/)
+  await client.flush()
+  assert.match(textOf(mounted.tree()), /工单详情加载失败：详情读取失败/)
+  failDetail = false
+  button(mounted.tree(), "retry-ticket-detail").props.onClick()
+  await client.flush()
+  let text = textOf(mounted.tree())
+  assert.match(text, /Sample Ticket Goal/)
+  assert.match(text, /（未填写）/)
+  assert.match(text, /（暂无回复）/)
+  button(mounted.tree(), "toggle-ticket-log").props.onClick()
+  assert.match(textOf(mounted.tree()), /正在加载日志/)
+  await client.flush()
+  assert.match(textOf(mounted.tree()), /日志加载失败：日志读取失败/)
+  failLog = false
+  button(mounted.tree(), "retry-ticket-log").props.onClick()
+  await client.flush()
+  assert.match(textOf(mounted.tree()), /创建工单/)
   mounted.unmount()
 }
 

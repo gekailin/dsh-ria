@@ -14,6 +14,8 @@
 - 看板前端与后端统一使用全 TypeScript 构建（通过 `npm run build` 产出至 `dist/`，`npm run typecheck` 0 错误），通过 HTTP + SSE 实时订阅工单、Topic、Executor 与挂起审批/提问变化。
 - **当前已落地的极简 Web 管理界面**（`lib/client.js`，原生 DSH client 插件 slots）：只保留一个 `sidebar.panellist`「阿汐・Ria」+ `main` 入口：点击主入口在侧栏右侧 main 内容区铺满看板（不再使用 `shell.overlay` 全屏遮罩；`DASHBOARD_PAGE_STYLE` 提供 `height/width:100%`、`minHeight:0`、`overflowY:auto` 的可滚动容器，工作区/会话/最近工单/主题/计划/记忆长列表均可滚到底部）。侧边栏行 trailing 槽之前注入 `data-ria-chip-group` 的 chat/settings 两个 chips（避开 DSH 取消固定按钮并为其留出空间；展开显示、折叠隐藏，不依赖当前是否打开 Ria Chat 会话；Chat `conversation.session.header.actions` 不再注册重复入口）。气泡 chip 缓存 `chatSessionId`、必要时仅调用一次 `/chat/ensure`，再经 `openKnown/openSession` 跳转 Ria Chat（缓存命中不重复 ensure；仅未知/已回收 session 触发一次 `sessions.refresh` 重试）。设置不再占用独立侧栏或 main，而是通过 DSH `settings.section` 注册 `id='ria'`、`label='阿汐・Ria'` 的 section，侧边栏设置 chip 经无注入访问 `ctx.get('settingsNavigation').open({ section: 'ria' })` 直接定位到该 section；设置表单与通道管理继续使用原有 `GET/PATCH /settings` 与 `GET /channels`、`POST /channels/:id/{login,login/poll,pause,logout,reconnect}`（字段级 PATCH diff、校验/错误提示/CSRF 行为保持不变）。轻量只读 `GET /chat/session` 兼容保留，但侧边栏 chips 不再依赖它识别当前 Chat 会话；看板数据仍来自只读 `GET /plugins/dsh-ria/api/dashboard`（不返回 `latestReply`、`acceptance`、`attachments`、认知 `body` 等完整/敏感字段）。完整 Thread / SSE / 审批卡等高级看板目标仍留待后续 `lib/board/`。
 
+- **工单详情弹窗与按需日志**：点击看板「最近工单」任意行打开只读详情弹窗（不跳转页面），展示目标、验收标准、执行者、工作区、计划、最近回复、结论、阻塞与尝试记录；日志区默认折叠，展开时才请求 `GET /dashboard/tickets/:ticketId/log`。弹窗支持关闭按钮、遮罩与 Esc 关闭，加载失败可重试，缺失字段显示占位文案。详情主数据来自新增只读 `GET /dashboard/tickets/:ticketId`，服务端仅返回安全裁剪字段（不含 `attachments`、`dispatchSpec`、原始事件 payload），并对回显文本做长度有界与凭据脱敏；日志接口按 `ticket_events` 生成摘要并同样脱敏。
+
 ### 1.2 Topic Thread 线程视图与仅末端待阅
 - **纵向线性 Thread 为主视图**（仅在分叉处局部缩进展示树分支）：
   - **实线边**：由已生效 `follows`（`followAppliedAt != null`）绘制；

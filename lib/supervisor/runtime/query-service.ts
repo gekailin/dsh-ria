@@ -18,7 +18,7 @@ import type {
   Workspace,
   WorkspaceKind,
 } from '../../storage/types.ts'
-import { firstLinePreview, needsReview, normalizeCwd, workspaceProfileStatus } from '../../storage/rules.ts'
+import { firstLinePreview, needsReview, normalizeCwd, ticketExecutorId, workspaceProfileStatus } from '../../storage/rules.ts'
 
 export type QueryView = 'workspaces' | 'sessions' | 'tickets' | 'topics' | 'plans' | 'cognitions'
 
@@ -175,6 +175,73 @@ export interface DashboardTicketItem {
   updatedAt: number
 }
 
+export interface DashboardTicketAttempt {
+  attemptNo: number
+  executorId: string
+  trigger: string
+  startedAt: number
+  finishedAt: number | null
+  outcome: string
+  error: string | null
+  summary: string | null
+}
+
+export interface DashboardTicketResolution {
+  outcome: TicketResolution['outcome']
+  summary: string | null
+  reason: string | null
+  deliverables: string[]
+}
+
+/** Dedicated read-only projection for the Web ticket detail dialog. */
+export interface DashboardTicketDetail {
+  ticketId: string
+  topicId: string
+  topicTitle: string | null
+  goal: string
+  acceptance: string | null
+  status: TicketStatus
+  version: number
+  origin: Ticket['origin']
+  driverId: string
+  workspaceCwd: string
+  workspaceName: string | null
+  accessMode: Ticket['accessMode']
+  inspector: boolean
+  planId: string | null
+  planTitle: string | null
+  planNotes: string | null
+  executorId: string | null
+  preferredExecutorId: string | null
+  latestReply: string | null
+  resolution: DashboardTicketResolution | null
+  blockerCode: string | null
+  blockerMessage: string | null
+  retryNote: string | null
+  reviewedAt: number | null
+  reviewedBy: Ticket['reviewedBy']
+  finishedAt: number | null
+  createdAt: number
+  updatedAt: number
+  attemptCount: number
+  attempts: DashboardTicketAttempt[]
+}
+
+export interface DashboardTicketLogEntry {
+  seq: number
+  type: string
+  actor: string
+  at: number
+  summary: string
+}
+
+export interface DashboardTicketLog {
+  ticketId: string
+  total: number
+  truncated: boolean
+  events: DashboardTicketLogEntry[]
+}
+
 export interface DashboardTopicItem {
   topicId: string
   title: string
@@ -227,6 +294,32 @@ const MAX_LIMIT = 1000
 const DASHBOARD_LIST_LIMIT = 50
 const DASHBOARD_RECENT_TICKET_LIMIT = 20
 const DASHBOARD_COGNITION_LIMIT = 30
+const DASHBOARD_DETAIL_TEXT_LIMIT = 16000
+const DASHBOARD_DETAIL_SHORT_LIMIT = 2000
+const DASHBOARD_DETAIL_LOG_LIMIT = 500
+const DASHBOARD_DETAIL_ATTEMPT_LIMIT = 50
+const DASHBOARD_DETAIL_EVENT_LIMIT = 500
+
+function redactDashboardText(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(--(?:token|api[_-]?key)(?:\s+|=))("[^"]*"|'[^']*'|[^\s"']+)/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|api[_-]?key|key)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/\b((?:api[_-]?key|password|passwd|secret|token)\s*[=:]\s*)([^\s"']+)/gi, '$1[REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[REDACTED]')
+}
+
+function boundedDashboardText(value: string | null | undefined, maxChars: number): string | null {
+  if (value === null || value === undefined) return null
+  const redacted = redactDashboardText(value)
+  if (redacted.length <= maxChars) return redacted
+  return redacted.slice(0, maxChars) + '…'
+}
+
+function dashboardLogText(value: string | null | undefined, maxChars = DASHBOARD_DETAIL_LOG_LIMIT): string {
+  const bounded = boundedDashboardText(value, maxChars)
+  return bounded === null ? '' : bounded.replace(/\s+/g, ' ').trim()
+}
 
 function containsIgnoreCase(value: string, needle: string | undefined): boolean {
   if (!needle) return true
@@ -407,6 +500,164 @@ export class SupervisorQueryService {
         important: importantCognitions,
         items: cognitionItems,
       },
+    }
+  }
+
+  /** Read-only ticket detail projection for the dashboard modal. */
+  dashboardTicket(ticketId: string): DashboardTicketDetail | null {
+    const ticket = this.storage.getTicket(ticketId)
+    if (!ticket) return null
+    const topic = this.storage.getTopic(ticket.topicId)
+    const plan = ticket.planId === null ? null : this.storage.getPlan(ticket.planId)
+    let workspaceName: string | null = null
+    try {
+      workspaceName = this.storage.getWorkspaceByLocator(ticket.driverId, ticket.workspaceCwd)?.name ?? null
+    } catch { /* malformed legacy locator still shows the ticket */ }
+    const resolution = ticket.resolution === null
+      ? null
+      : {
+          outcome: ticket.resolution.outcome,
+          summary: boundedDashboardText(ticket.resolution.summary, DASHBOARD_DETAIL_SHORT_LIMIT),
+          reason: boundedDashboardText(ticket.resolution.reason, DASHBOARD_DETAIL_SHORT_LIMIT),
+          deliverables: (ticket.resolution.deliverables ?? [])
+            .slice(0, DASHBOARD_DETAIL_ATTEMPT_LIMIT)
+            .map(item => boundedDashboardText(item, DASHBOARD_DETAIL_LOG_LIMIT) ?? ''),
+        }
+    const attempts = ticket.attempts.slice(-DASHBOARD_DETAIL_ATTEMPT_LIMIT).map(attempt => ({
+      attemptNo: attempt.attemptNo,
+      executorId: attempt.executorId,
+      trigger: attempt.trigger,
+      startedAt: attempt.startedAt,
+      finishedAt: attempt.finishedAt ?? null,
+      outcome: attempt.outcome,
+      error: boundedDashboardText(attempt.error, DASHBOARD_DETAIL_SHORT_LIMIT),
+      summary: boundedDashboardText(attempt.summary, DASHBOARD_DETAIL_SHORT_LIMIT),
+    }))
+    return {
+      ticketId: ticket.ticketId,
+      topicId: ticket.topicId,
+      topicTitle: boundedDashboardText(topic?.title, DASHBOARD_DETAIL_SHORT_LIMIT),
+      goal: boundedDashboardText(ticket.goal, DASHBOARD_DETAIL_TEXT_LIMIT) ?? '',
+      acceptance: boundedDashboardText(ticket.acceptance, DASHBOARD_DETAIL_TEXT_LIMIT),
+      status: ticket.status,
+      version: ticket.version,
+      origin: ticket.origin,
+      driverId: ticket.driverId,
+      workspaceCwd: boundedDashboardText(ticket.workspaceCwd, DASHBOARD_DETAIL_SHORT_LIMIT) ?? '',
+      workspaceName: boundedDashboardText(workspaceName, DASHBOARD_DETAIL_SHORT_LIMIT),
+      accessMode: ticket.accessMode,
+      inspector: ticket.inspector,
+      planId: ticket.planId,
+      planTitle: plan === null ? null : boundedDashboardText(this.planDisplayTitle(plan), DASHBOARD_DETAIL_SHORT_LIMIT),
+      planNotes: boundedDashboardText(ticket.planNotes, DASHBOARD_DETAIL_TEXT_LIMIT),
+      executorId: ticketExecutorId(ticket),
+      preferredExecutorId: ticket.preferredExecutorId,
+      latestReply: boundedDashboardText(ticket.latestReply, DASHBOARD_DETAIL_TEXT_LIMIT),
+      resolution,
+      blockerCode: ticket.blockerCode,
+      blockerMessage: boundedDashboardText(ticket.blockerMessage, DASHBOARD_DETAIL_SHORT_LIMIT),
+      retryNote: boundedDashboardText(ticket.retryNote, DASHBOARD_DETAIL_SHORT_LIMIT),
+      reviewedAt: ticket.reviewedAt,
+      reviewedBy: ticket.reviewedBy,
+      finishedAt: ticket.finishedAt,
+      createdAt: ticket.createdAt,
+      updatedAt: ticket.updatedAt,
+      attemptCount: ticket.attempts.length,
+      attempts,
+    }
+  }
+
+  /** Read-only, sanitized ticket event log for the lazy dashboard log section. */
+  dashboardTicketLog(ticketId: string): DashboardTicketLog | null {
+    const ticket = this.storage.getTicket(ticketId)
+    if (!ticket) return null
+    const allEvents = this.storage.listTicketEvents(ticketId)
+    const events = allEvents.slice(-DASHBOARD_DETAIL_EVENT_LIMIT)
+    return {
+      ticketId: ticket.ticketId,
+      total: allEvents.length,
+      truncated: events.length < allEvents.length,
+      events: events.map(event => ({
+        seq: event.seq,
+        type: event.type,
+        actor: dashboardLogText(event.actor, 160),
+        at: event.at,
+        summary: this.dashboardTicketLogSummary(event),
+      })),
+    }
+  }
+
+  private dashboardTicketLogSummary(event: TicketEvent): string {
+    const text = (value: string | null | undefined, maxChars = 400): string => dashboardLogText(value, maxChars)
+    const join = (parts: string[]): string => parts.filter(part => part.length > 0).join(' · ')
+    switch (event.type) {
+      case 'ticket.created': {
+        const attachments = event.payload.attachments?.length ?? 0
+        return join([
+          '创建工单',
+          `driver=${text(event.payload.driverId, 120)}`,
+          `cwd=${text(event.payload.workspaceCwd, 240)}`,
+          `access=${event.payload.accessMode ?? 'write'}`,
+          attachments > 0 ? `附件 ${attachments}` : '',
+        ])
+      }
+      case 'ticket.updated': {
+        const keys = Object.keys(event.payload.patch)
+          .filter(key => (event.payload.patch as Record<string, unknown>)[key] !== undefined)
+        return join(['更新字段', keys.length > 0 ? keys.join(', ') : '无'])
+      }
+      case 'ticket.queued':
+        return join([
+          `排队等待执行者 ${text(event.payload.executorId, 160)}`,
+          event.payload.waitingUpstream === true ? '等待上游' : '',
+        ])
+      case 'ticket.dispatched':
+        return join([
+          `派发给 ${text(event.payload.executorId, 160)}`,
+          event.payload.trigger !== undefined ? `trigger=${event.payload.trigger}` : '',
+          event.payload.claimedSeq !== undefined && event.payload.claimedSeq !== null
+            ? `claimedSeq=${event.payload.claimedSeq}`
+            : '',
+          event.payload.prevOutcome !== undefined ? `上次结果=${event.payload.prevOutcome}` : '',
+          event.payload.prevError ? `上次错误：${text(event.payload.prevError)}` : '',
+          event.payload.prevSummary ? `上次摘要：${text(event.payload.prevSummary)}` : '',
+        ])
+      case 'ticket.claimed':
+        return join([
+          '执行者领取工单',
+          event.payload.messageId ? `消息 ${text(event.payload.messageId, 160)}` : '',
+          `claimedSeq=${event.payload.claimedSeq}`,
+        ])
+      case 'ticket.steered':
+        return join(['追加消息', text(event.payload.messageId, 160)])
+      case 'ticket.message_settled':
+        return join(['消息已结算', text(event.payload.messageId, 160)])
+      case 'ticket.background_updated':
+        return `后台任务更新：${event.payload.backgroundWorkIds.length} 个`
+      case 'ticket.settled': {
+        const resolution = event.payload.resolution
+        return join([
+          `结算为 ${event.payload.status}`,
+          resolution?.outcome ? `结论 ${resolution.outcome}` : '',
+          resolution?.summary ? `摘要：${text(resolution.summary)}` : '',
+          resolution?.reason ? `原因：${text(resolution.reason)}` : '',
+          event.payload.blockerCode ? `阻塞 ${event.payload.blockerCode}` : '',
+          event.payload.blockerMessage ? `阻塞说明：${text(event.payload.blockerMessage)}` : '',
+          event.payload.summary ? `摘要：${text(event.payload.summary)}` : '',
+          event.payload.error ? `错误：${text(event.payload.error)}` : '',
+          event.payload.attemptOutcome !== undefined ? `尝试结果=${event.payload.attemptOutcome}` : '',
+        ])
+      }
+      case 'ticket.reopened':
+        return join([
+          '重新打开',
+          event.payload.preferredExecutorId ? `执行者 ${text(event.payload.preferredExecutorId, 160)}` : '',
+          event.payload.retryNote ? `重试说明：${text(event.payload.retryNote)}` : '',
+        ])
+      case 'ticket.reviewed':
+        return `复核：${event.payload.reviewedBy}`
+      case 'ticket.inspector_cleaned':
+        return '清理内部临时会话'
     }
   }
 
